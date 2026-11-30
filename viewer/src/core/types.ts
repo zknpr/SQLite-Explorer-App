@@ -422,6 +422,12 @@ export interface ModificationEntry {
   importedRows?: ImportedRowSnapshots;
   /** Multiple deleted rows data */
   deletedRows?: DeletedRow[];
+  /**
+   * A delete's pre-delete images in the import's compact shape: the desktop
+   * host records this instead of `deletedRows`, whose per-row column names
+   * made a 4,000-row, 51-column delete a 14.8 MB native answer.
+   */
+  deletedRowSnapshots?: ImportedRowSnapshots;
   /** Table definition for create/drop undo/redo */
   tableDef?: { columns: ColumnDefinition[]; options?: CreateTableOptions };
   /** Exact post-create schema required before table_create undo may drop the table. */
@@ -737,13 +743,15 @@ export interface CellUpdate {
   operation?: CellUpdateOperation;
 }
 
-/** Authoritative before/after state captured by an atomic batch update. */
+/**
+ * Authoritative before/after state captured by an atomic batch update. The
+ * prior is `priorState.value`; it is not repeated as a value of its own.
+ */
 export interface CellUpdateResult {
   rowId: RecordId;
   /** Row identity to use after this update. */
   newRowId?: RecordId;
   columnName: string;
-  priorValue?: CellValue;
   newValue?: CellValue;
   priorState: StoredCellState;
   postState: StoredCellState;

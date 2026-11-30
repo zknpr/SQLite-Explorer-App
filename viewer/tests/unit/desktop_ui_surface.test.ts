@@ -49,6 +49,9 @@ function makeFakeWorker(handlers: Record<string, (args: unknown[]) => unknown>, 
         onmessage: null as null | ((ev: { data: unknown }) => void),
         onerror: null as null | ((err: unknown) => void),
         postMessage(msg: Envelope) {
+            // The RPC channel only: the host's check for shared memory
+            // (probeSharedWords) goes unanswered here (desktop_host.test.ts).
+            if (msg?.channel !== 'rpc') return;
             posted.push(msg);
             const { messageId, targetMethod, payload } = msg.content;
             queueMicrotask(() => {
@@ -94,13 +97,10 @@ function makeHost(
         initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }),
         ping: () => true,
         exportDatabase: () => new Uint8Array([9, 9]),
-        // The host routes `insertRow` through insertRowWithHistory (the
-        // method that answers with the exact post-image the replay needs).
-        insertRowWithHistory: (args: unknown[]) => ({
-            rowId: 1,
-            row: { ...(args[1] as Record<string, unknown>) },
-            storageClasses: Object.keys(args[1] as object).map(column => ({ column, storageClass: 'text' }))
-        }),
+        // The host routes `insertRow` through insertRowWithHistory, which
+        // keeps the row's image in the engine and answers its identity and
+        // the history entry's handle.
+        insertRowWithHistory: () => ({ rowId: 1, history: { id: 1, bytes: 64, rows: 1 } }),
         ...handlers
     };
     const posted: Envelope[] = [];

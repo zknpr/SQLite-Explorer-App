@@ -164,6 +164,14 @@ export interface ShimDatabase {
     clearQueryDeadline(): void;
     interrupt(): void;
     readonly inTransaction: boolean;
+    /** True for a connection opened read-only or escalated by enforceReadOnly(). */
+    readonly isReadOnly: boolean;
+    /**
+     * Moves on a ROLLBACK, a schema_version or writable_schema write, or a
+     * statement that failed while it ran: whenever the schema may have moved
+     * behind its cookie. worker.js drops its kept schema facts when it moves.
+     */
+    readonly schemaGeneration: number;
     /**
      * Escalate an open writable session to read-only. Not part of the sql.js
      * surface — callers duck-type it, because sql.js has no read-only state of
@@ -188,6 +196,14 @@ export interface ShimDatabase {
      * this is called, which the sidecar does as each request arrives.
      */
     restoreLockWait(): void;
+    /**
+     * The one result column of `sql`'s first statement, row by row, with no
+     * column probe. Not part of the sql.js surface: for a statement whose
+     * single column the caller wrote (the console's JSON lines).
+     */
+    readFirstColumn(sql: string, params?: NativeBindParams | null): NativeValue[];
+    /** readFirstColumn on the runtime's thread pool, interrupted by `signal` (a console Stop). */
+    readFirstColumnAsync(sql: string, params?: NativeBindParams | null, signal?: AbortSignal): Promise<NativeValue[]>;
     close(): void;
     /** Not part of the sql.js surface; for the sidecar entry only. */
     readonly backingDatabase: NativeDatabase;
@@ -211,6 +227,7 @@ export const NATIVE_SQL_ATTACH_BLOCKED: 'ERR_NATIVE_SQL_ATTACH_BLOCKED';
  * compile chokepoint. In-place `VACUUM` is unaffected. No `errno` (shim policy).
  */
 export const NATIVE_SQL_VACUUM_INTO_BLOCKED: 'ERR_NATIVE_SQL_VACUUM_INTO_BLOCKED';
+export const NATIVE_SQL_PRAGMA_BLOCKED: 'ERR_NATIVE_SQL_PRAGMA_BLOCKED';
 
 /** Copies a SQLite error's non-enumerable `errno` onto a replacement error. */
 export function copyErrno<T extends Error>(target: T, source: unknown): T;

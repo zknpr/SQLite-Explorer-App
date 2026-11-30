@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /** Headless integration coverage for the generated desktop viewer and real WASM worker.
  * Usage: node scripts/qa/port-regressions.mjs [--viewer-dir /path/to/desktop]
- * Chrome can be overridden with CHROME_PATH. Evidence and saved files stay in /tmp.
+ * Chrome can be overridden with CHROME_PATH. Evidence and saved files stay in /tmp, or under
+ * SQLITE_EXPLORER_GUI_EVIDENCE_DIR when it is set.
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -18,7 +19,7 @@ if (args.length && (args.length !== 2 || args[0] !== '--viewer-dir')) {
     throw new Error('Usage: port-regressions.mjs [--viewer-dir PATH]');
 }
 const viewerDir = resolve(args[1] ?? join(appRoot, 'viewer-dist', 'web'));
-const evidence = await mkdtemp('/tmp/sqlite-explorer-port-');
+const evidence = await mkdtemp(join(process.env.SQLITE_EXPLORER_GUI_EVIDENCE_DIR ?? '/tmp', 'sqlite-explorer-port-'));
 const primaryDb = join(evidence, 'primary.sqlite');
 const secondaryDb = join(evidence, 'secondary.sqlite');
 const importCsv = join(evidence, 'import.csv');
@@ -52,7 +53,15 @@ const server = createServer(async (request, response) => {
         if (!file.startsWith(viewerDir + sep)) throw new Error('Outside viewer directory');
         const bytes = await readFile(file);
         const mime = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.css': 'text/css', '.ttf': 'font/ttf' }[extname(file)];
-        response.writeHead(200, { 'Content-Type': mime ?? 'application/octet-stream', 'Cache-Control': 'no-store' });
+        // The app's own headers (tauri.conf.json app.security.headers): the
+        // page is cross-origin isolated, so the console's Stop can share
+        // memory with the WebAssembly worker.
+        response.writeHead(200, {
+            'Content-Type': mime ?? 'application/octet-stream',
+            'Cache-Control': 'no-store',
+            'Cross-Origin-Opener-Policy': 'same-origin',
+            'Cross-Origin-Embedder-Policy': 'require-corp'
+        });
         response.end(bytes);
     } catch {
         response.writeHead(404).end();
@@ -117,7 +126,8 @@ try {
     });
     await page.addInitScript(() => {
         let menuHandler;
-        let settings = { theme: 'dark', defaultPageSize: 5000, cellEditBehavior: 'inline' };
+        // A 3 s query timeout, so the console's still-running notice shows within the run.
+        let settings = { theme: 'dark', defaultPageSize: 5000, cellEditBehavior: 'inline', queryTimeout: 3000 };
         window.__SQLITE_DESKTOP__ = {
             pickDatabase: () => window.__qaPick(),
             pickImportSource: () => window.__qaImportPick(),
@@ -328,6 +338,72 @@ try {
         await page.locator('#deleteModal .modal-cancel').click();
         await saveDb();
         assert.equal(sqlite(primaryDb, 'SELECT count(*) FROM bulk;'), '1100');
+    });
+    await step('console Stop: a write inside a console BEGIN asks first; Keep running keeps it, Stop and discard takes it back', async () => {
+        assert.equal(await page.evaluate(() => globalThis.crossOriginIsolated), true, 'the page must be cross-origin isolated');
+        await table('bulk');
+        await sql('BEGIN');
+        await menu('sql-console');
+        await page.locator('#consoleContainer').waitFor({ state: 'hidden' });
+        await cell(1, 1).dblclick();
+        await page.locator('.cell-input').fill('edited inside the BEGIN');
+        await page.locator('.cell-input').press('Enter');
+        await page.waitForFunction(() => [...document.querySelectorAll('.data-cell')].some(c => c.textContent === 'edited inside the BEGIN'));
+        if (!await page.locator('.cm-content').isVisible()) await menu('sql-console');
+        const stopButton = page.locator('.sql-console-stop');
+        const prompt = page.locator('#destructiveConfirmModal');
+        const question = "Stopping this statement discards every change to primary.sqlite since the console's BEGIN. Stop anyway?";
+        const startRun = async (text) => {
+            await page.locator('.cm-content').fill(text);
+            await page.locator('.sql-console-params').fill('');
+            await page.locator('.sql-console-run').click();
+            await stopButton.waitFor({ state: 'visible' });
+            assert.equal(await page.locator('.sql-console-run').isDisabled(), true, 'Run waits for the run in flight');
+        };
+        const ended = () => page.waitForFunction(() => document.querySelector('.sql-console-stop')?.hidden === true, null, { timeout: 60_000 });
+
+        // A long write that inserts three rows: Keep running lets it finish.
+        await startRun("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c LIMIT 30000000) INSERT INTO bulk(value) SELECT 'kept ' || i FROM c WHERE i % 10000000 = 0");
+        await page.waitForTimeout(200);
+        await stopButton.click();
+        await prompt.waitFor({ state: 'visible' });
+        assert.equal(await prompt.locator('.modal-body').innerText(), question);
+        assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Keep running', 'the safe answer has the focus');
+        assert.equal(await prompt.locator('.btn-danger').innerText(), 'Stop and discard');
+        await page.screenshot({ path: join(evidence, '05-console-stop-question.png') });
+        await prompt.getByRole('button', { name: 'Keep running', exact: true }).click();
+        await prompt.waitFor({ state: 'hidden' });
+        await ended();
+        assert.equal(await page.locator('.sql-console-results-error').count(), 0, await page.locator('#consoleResults').innerText());
+        // The results pane still shows the last run until the next answers: wait for this one's.
+        const count = async (expected) => {
+            await page.locator('.cm-content').fill("SELECT count(*) || ':' || (SELECT value FROM bulk WHERE id = 1) FROM bulk");
+            await page.locator('.sql-console-run').click();
+            await page.waitForFunction(text => document.querySelector('#consoleResults')?.innerText.includes(text), expected);
+        };
+        await count('1103:edited inside the BEGIN');
+
+        // An endless write: past the query timeout it says it is still running; Stop and discard rolls the BEGIN back.
+        await startRun("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) INSERT INTO bulk(value) SELECT 'endless ' || i FROM c WHERE i % 10000000 = 0");
+        await page.waitForFunction(() => /^Still running after the 3 s query timeout/.test(document.querySelector('.sql-console-live')?.textContent ?? ''), null, { timeout: 15_000 });
+        assert.equal(await stopButton.isEnabled(), true);
+        await page.screenshot({ path: join(evidence, '06-console-still-running.png') });
+        await stopButton.click();
+        await prompt.waitFor({ state: 'visible' });
+        assert.equal(await prompt.locator('.modal-body').innerText(), question);
+        await page.screenshot({ path: join(evidence, '07-console-stop-question-again.png') });
+        await prompt.getByRole('button', { name: 'Stop and discard', exact: true }).click();
+        await prompt.waitFor({ state: 'hidden' });
+        await ended();
+        const stopped = await page.locator('#consoleResults').innerText();
+        assert.match(stopped, /Stopped/);
+        assert.match(stopped, /SQLite rolled back the open transaction: every change to primary\.sqlite since its BEGIN was discarded\./);
+        await page.screenshot({ path: join(evidence, '08-console-stopped.png') });
+        await count('1100:row 1');
+        await saveDb();
+        assert.equal(sqlite(primaryDb, "SELECT count(*) || ':' || (SELECT value FROM bulk WHERE id = 1) FROM bulk;"), '1100:row 1');
+        await menu('sql-console');
+        await page.locator('#consoleContainer').waitFor({ state: 'hidden' });
     });
     await step('database switch restores table state and theme layout', async () => {
         await table('people');

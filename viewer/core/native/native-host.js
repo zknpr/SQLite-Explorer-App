@@ -29,23 +29,36 @@ import {
   MAX_FRAME_BYTES,
   NATIVE_FRAME_TOO_LARGE,
   encodeFrame,
+  encodeFrameValue,
+  encodeResponseFrame,
+  encodeResponseFrameParts,
   frameErrorResponse,
   isNativeFrameError,
   toFrameErrorData
 } from './frame-codec.js';
 import { decodeBoundPathArgument } from './bound-path-argument.js';
+import { CONSOLE_LINES_NOT_UTF8, encodeConsoleAnswerParts, readConsoleJsonLines } from './console-json-rows.js';
+import { encodePackedPageFrame } from './packed-page-frame.js';
+import { createParentWatch } from './parent-watch.js';
+import { STATEMENT_NONE, STOP_FORCE, STOP_IF_SAFE, decideConsoleStop } from '../../src/core/console-stop.ts';
 import {
+  MAX_NATIVE_TRANSFER_STRUCTURE_BYTES,
   MAX_NATIVE_TRANSFER_UNITS,
   NATIVE_TRANSFER_METHOD,
   NATIVE_TRANSFER_ROLLED_BACK,
+  NATIVE_TRANSFER_TOO_COMPLEX,
   NATIVE_TRANSFER_UNKNOWN,
   REPLY_TRANSFER_METHODS,
   REQUEST_TRANSFER_METHODS,
   TRANSFER_PIECE_UNITS,
+  TRANSFER_SLOT_BYTES,
+  createTransferStructureCounter,
   decodeTransferText,
   encodeTransferText,
   isTransferId,
+  maxTransferStructureBytes,
   transferPieceBounds,
+  transferStructureBytes,
   wirePieceUnits
 } from './native-transfer.js';
 
@@ -53,6 +66,8 @@ export const EXIT_CLEAN = 0;
 export const EXIT_TRANSPORT_FATAL = 1;
 export const EXIT_USAGE = 2;
 export const EXIT_ORPHANED = 3;
+/** The argv of a sidecar the shell starts before it knows its database (native.rs UNBOUND_ARGUMENT). */
+export const UNBOUND_ARGUMENT = '--unbound';
 
 /** Mirrors DEFAULT_QUERY_TIMEOUT_MS in worker.js (which the seam cannot export). */
 const DEFAULT_QUERY_TIMEOUT_MS = 30000;
@@ -73,23 +88,54 @@ const LOCK_WAIT_MS = 600;
 // argv
 // ---------------------------------------------------------------------------
 
-const args = tjs.args.slice(3);
-if (args.length !== 2 || args[0] === '' || (args[1] !== 'ro' && args[1] !== 'rw')) {
+// tjs.args is [exe, ...runtime options, 'run', script, ...script args]. The
+// shell passes no runtime option; the native lane runs this bundle under
+// --memory-limit, so the arguments are the ones after the script.
+const runAt = tjs.args.indexOf('run', 1);
+const args = runAt === -1 ? [] : tjs.args.slice(runAt + 2);
+// `--unbound`: a sidecar the shell starts ahead of an open (native.rs
+// spawn_unbound), bound by the first frame it reads, the shell's bind
+// (bindFromShell). Until then no database can open.
+const startedUnbound = args.length === 1 && args[0] === UNBOUND_ARGUMENT;
+if (!startedUnbound && (args.length !== 2 || args[0] === '' || (args[1] !== 'ro' && args[1] !== 'rw'))) {
   console.error(
     `[native-worker] bad argv ${JSON.stringify(args)}; ` +
-    'usage: tjs run native-worker-desktop.js <dbPath> ro|rw'
+    `usage: tjs run native-worker-desktop.js <dbPath> ro|rw, or ${UNBOUND_ARGUMENT}`
   );
   tjs.exit(EXIT_USAGE);
 }
-let boundPath;
-try {
-  boundPath = decodeBoundPathArgument(args[0]);
-  if (!boundPath) throw new Error('database path is empty');
-} catch (error) {
-  console.error(`[native-worker] invalid bound path: ${error.message}`);
-  tjs.exit(EXIT_USAGE);
+/** The one database this process may open, or null while it waits for the shell's bind. */
+let boundPath = null;
+/** Read-only until bound: an unbound sidecar opens nothing either way. */
+let boundReadOnly = true;
+if (!startedUnbound) {
+  try {
+    boundPath = decodeBoundPathArgument(args[0]);
+    if (!boundPath) throw new Error('database path is empty');
+  } catch (error) {
+    console.error(`[native-worker] invalid bound path: ${error.message}`);
+    tjs.exit(EXIT_USAGE);
+  }
+  boundReadOnly = args[1] === 'ro';
 }
-const boundReadOnly = args[1] === 'ro';
+
+/**
+ * The shell's bind, for a sidecar started `--unbound`: `{ channel: 'shell',
+ * content: { kind: 'bind', path, mode } }`, the first frame it reads and the
+ * only one. `path` is the canonical path the shell resolved, allowlisted and
+ * pinned (native.rs open_inner, as for the argv it would have spawned with),
+ * taken as the argv path is: compared by exact string equality, never
+ * normalised here; `mode` is `ro` or `rw`. Only the shell writes this
+ * process's stdin, and it never forwards a page's envelope that is not
+ * channel 'rpc' (gate_envelope). True when the frame bound the process.
+ */
+function bindFromShell(content) {
+  const { path, mode } = content ?? {};
+  if (typeof path !== 'string' || path === '' || path.includes('\0') || (mode !== 'ro' && mode !== 'rw')) return false;
+  boundPath = path;
+  boundReadOnly = mode === 'ro';
+  return true;
+}
 
 // ---------------------------------------------------------------------------
 // Engine factory (the worker.js seam's `__desktopNativeCreateEngine`)
@@ -153,7 +199,9 @@ async function loadQueryPlanReader(db) {
  * `measureReply` is the frame check below, and `cellWire` is what a cell
  * costs in the frame (frame-codec.js FRAME_CELL_WIRE), against which a page
  * whose answer comes out over the frame is contained again (sendGuarded,
- * worker.js offerFrameContainment).
+ * worker.js offerFrameContainment). `SQL.consoleLines` reads a console read's
+ * rows as SQLite's JSON lines (console-json-rows.js), which
+ * encodeConsoleAnswerParts writes into the answer as they are.
  *
  * PATH BINDING (layer 2 of the desktop's three-layer path authority; layers
  * 1 and 3 live in the Rust shell): the open is refused unless `config.path`
@@ -169,6 +217,7 @@ export async function createNativeEngine(config) {
   activeDb = null;
   activeOpenFoundNoWal = false;
 
+  if (boundPath === null) throw new Error('refusing to open a database: this sidecar is not bound to one yet');
   if (config?.path !== boundPath) {
     throw new Error(
       'refusing to open a database other than the one this sidecar was ' +
@@ -223,11 +272,26 @@ export async function createNativeEngine(config) {
 
   activeDb = db;
   activeOpenFoundNoWal = foundNoWal;
+  // A database the runtime writes no console lines for (one that is not
+  // UTF-8, refused once it holds rows, whose encoding is then fixed) is read
+  // the usual way from then on, with no refused line read first.
+  let consoleLinesRefused = false;
   return {
-    SQL: Object.freeze({ engine: 'tjs-native', queryPlanReaderActive: true }),
+    SQL: Object.freeze({
+      engine: 'tjs-native',
+      queryPlanReaderActive: true,
+      consoleLines: async (body, columnCount, maxRows, params, signal) => {
+        if (consoleLinesRefused) return null;
+        const read = await readConsoleJsonLines(db, body, columnCount, maxRows, params, signal, true);
+        if (read !== CONSOLE_LINES_NOT_UTF8) return read;
+        consoleLinesRefused = true;
+        return null;
+      }
+    }),
     db,
     measureReply,
-    cellWire: FRAME_CELL_WIRE
+    cellWire: FRAME_CELL_WIRE,
+    consoleStop
   };
 }
 
@@ -239,6 +303,13 @@ export async function createNativeEngine(config) {
 const LONGEST_REPLY_MESSAGE_ID = '\u0000'.repeat(256);
 
 /**
+ * The characters of a success response's JSON around its data, for that
+ * messageId: what encodeResponseFrame writes besides the data's own text.
+ */
+const LONGEST_REPLY_ENVELOPE_CHARS =
+  `{"channel":"rpc","content":{"kind":"response","messageId":${JSON.stringify(encodeFrameValue(LONGEST_REPLY_MESSAGE_ID))},"success":true,"data":}}`.length;
+
+/**
  * Set while one of REPLY_TRANSFER_METHODS runs inside runWithReplyTransfer:
  * its answer may cross as a transfer (native-transfer.js), so measureReply
  * holds it to the transfer ceiling instead of the frame, and keeps the text
@@ -246,6 +317,20 @@ const LONGEST_REPLY_MESSAGE_ID = '\u0000'.repeat(256);
  * @type {null | { measured: null | { data: unknown, text: string } }}
  */
 let replyTransfer = null;
+
+/**
+ * Set while a runConsole runs inside runConsoleInFrame: worker.js measures the
+ * console's whole answer before it returns it (fitConsoleAnswer), and
+ * measureReply keeps the text it encoded for that, so the answer is sent as
+ * that text instead of being encoded a second time (a 1,000-row SELECT * was
+ * about a quarter of its sidecar time in the second encode). The parts are
+ * encodeConsoleAnswerParts's: rows SQLite wrote as JSON lines
+ * (console-json-rows.js) go in as they are, as their UTF-8 bytes where SQLite
+ * gave those. `reserveBytes` is room kept for what runConsoleInFrame adds
+ * after the data (`nativeSession`).
+ * @type {null | { reserveBytes: number, measured: null | { data: unknown, parts: Array<string | Uint8Array> } }}
+ */
+let consoleReply = null;
 
 /**
  * worker.js's measure of one success reply carrying `data`: null when the
@@ -267,12 +352,37 @@ function measureReply(data, reserveBytes = 0) {
     const limit = MAX_NATIVE_TRANSFER_UNITS - reserveBytes;
     const text = encodeTransferText(data);
     if (text.length > limit) return { bytes: text.length, limitBytes: Math.max(0, limit), unit: 'characters' };
-    replyTransfer.measured = { data, text };
+    // The answer comes back as its undo request, a request transfer the push
+    // holds to the structure budget (native-transfer.js WHAT A TRANSFER COSTS
+    // ONCE PARSED). What the host adds around it is labels, keys and row ids,
+    // never more than a slot a character of the reserve.
+    // A text too short to reach the limit is not counted (null).
+    const structureLimit = MAX_NATIVE_TRANSFER_STRUCTURE_BYTES - reserveBytes * TRANSFER_SLOT_BYTES;
+    const structureBytes = maxTransferStructureBytes(text.length) <= structureLimit ? null : transferStructureBytes(text);
+    if (structureBytes !== null && structureBytes > structureLimit) {
+      return { bytes: structureBytes, limitBytes: Math.max(0, structureLimit), unit: 'structure' };
+    }
+    replyTransfer.measured = { data, text, structureBytes };
     return null;
   }
-  const limitBytes = MAX_FRAME_BYTES - reserveBytes;
+  const limitBytes = MAX_FRAME_BYTES - reserveBytes - (consoleReply?.reserveBytes ?? 0);
   if (!(limitBytes > 0)) return { bytes: reserveBytes, limitBytes: 0 };
   try {
+    if (consoleReply !== null) {
+      // The same frame, built from the parts it is then sent as (frame-codec.js
+      // encodeResponseFrameParts: byte for byte what encodeFrame writes). No
+      // character takes more than three bytes, so a frame whose characters fit
+      // the limit at three bytes each, and its byte parts as they are, fits it
+      // without being built, the bound frameOfJson itself settles most frames with.
+      const parts = encodeConsoleAnswerParts(data);
+      let bound = LONGEST_REPLY_ENVELOPE_CHARS * 3;
+      for (const part of parts) bound += typeof part === 'string' ? part.length * 3 : part.length;
+      if (bound > limitBytes) {
+        encodeResponseFrameParts(LONGEST_REPLY_MESSAGE_ID, parts, { maxFrameBytes: limitBytes });
+      }
+      consoleReply.measured = { data, parts };
+      return null;
+    }
     encodeFrame({
       channel: 'rpc',
       content: { kind: 'response', messageId: LONGEST_REPLY_MESSAGE_ID, success: true, data }
@@ -321,6 +431,10 @@ async function walIsAbsent() {
  * Never throws: the exit that follows must happen regardless.
  */
 export async function closeDatabaseForExit() {
+  // A console statement on the runtime's thread pool holds the connection
+  // (every synchronous call, close included, is refused as busy until it
+  // ends): interrupt it. The exit that follows happens either way.
+  for (const run of consoleRuns.values()) stopConsoleRun(run);
   const db = activeDb;
   if (db === null || !activeOpenFoundNoWal) return;
   let walBytes;
@@ -354,6 +468,30 @@ export const transport = createStdioTransport({
     console.error(`[native-worker] transport error: ${error?.message ?? error}`);
   }
 });
+
+/** The sidecar ran out of heap: the page shows the sentence after the code. */
+export const NATIVE_OUT_OF_MEMORY = 'ERR_NATIVE_OUT_OF_MEMORY';
+
+/**
+ * The error a failure is reported as. QuickJS throws null when its heap is too
+ * full to build the error for an allocation that failed: measured under tjs
+ * --memory-limit 128 MiB, a request of a million empty objects being parsed
+ * and a deleteRows of 200,000 rows both answered "null", and the session went
+ * on working. Such a failure is named here and, through worker.js's engine
+ * seam (__desktopNativeNameFailure), in the worker's own answers. A large
+ * allocation that fails leaves room for the error: QuickJS then throws an
+ * InternalError that no catch or finally sees, and the process exits 1 (the
+ * shell reports the sidecar gone): one reason the shell sets no memory limit.
+ */
+export function nameEngineFailure(error) {
+  if (error !== null) return error;
+  const named = new Error(
+    `${NATIVE_OUT_OF_MEMORY}: the native engine ran out of memory before it could answer. The database is ` +
+    'still open; try again with less at a time.'
+  );
+  named.code = NATIVE_OUT_OF_MEMORY;
+  return named;
+}
 
 /** The key of worker.js's offer to contain a page answer again (offerFrameContainment). */
 const CONTAIN_AGAIN = Symbol.for('sqlite-explorer.contain-again');
@@ -402,7 +540,7 @@ const sendGuarded = (message) => {
       }
     }
     try {
-      transport.postMessage(frameErrorResponse(failure, messageIdOf(message)));
+      transport.postMessage(frameErrorResponse(nameEngineFailure(failure), messageIdOf(message)));
     } catch (secondary) {
       console.error(
         `[native-worker] failed to send bounded error response: ${secondary?.message ?? secondary}`
@@ -427,8 +565,35 @@ const sendGuarded = (message) => {
 // exceed the cap the whole route exists to avoid.
 globalThis.postMessage = (message, _transferList) => {
   if (deliverToInProcessCapture(message)) return;
+  const packed = message?.channel === 'rpc' && message.content?.kind === 'response' && message.content.success === true
+    ? message.content.data?.[NATIVE_PACKED_PAGE]
+    : undefined;
+  if (packed !== undefined) {
+    sendPackedPage(messageIdOf(message), packed);
+    return;
+  }
   sendGuarded(message);
 };
+
+/** The key of worker.js's native packed page answer (fetchTableData, pageTransport 'packed'). */
+const NATIVE_PACKED_PAGE = Symbol.for('sqlite-explorer.native-packed-page');
+
+/**
+ * A packed page goes as the one frame that is bytes, not JSON
+ * (packed-page-frame.js), which only the shell's native_read_page accepts.
+ * worker.js sent it only after measuring it within the frame; a frame that
+ * still does not fit, or a page that is not what it counted, is answered as
+ * the failure it is, for the same messageId.
+ */
+function sendPackedPage(messageId, page) {
+  try {
+    transport.postFrame(encodePackedPageFrame(
+      { messageId, ...page.head }, page.rows, page.chunkCount, page.chunkBytes, MAX_FRAME_BYTES
+    ));
+  } catch (error) {
+    sendGuarded(frameErrorResponse(nameEngineFailure(error), messageId));
+  }
+}
 
 // ---------------------------------------------------------------------------
 // In-process worker-method calls (for the shell-originated export route)
@@ -526,7 +691,7 @@ async function handleExportDatabase(messageId) {
       content: { kind: 'response', messageId, success: true, data: bytes }
     });
   } catch (error) {
-    sendGuarded(frameErrorResponse(error, messageId));
+    sendGuarded(frameErrorResponse(nameEngineFailure(error), messageId));
   }
 }
 
@@ -603,8 +768,11 @@ async function handleShellExport(content) {
       // The worker's own exportTable, run in process (its result is bounded
       // by args' maxExportBytes, held briefly here, never framed) — then its
       // chunks land at the shell's temp path. Export first, create the file
-      // second: a failed export leaves no file behind.
-      const result = await invokeWorkerMethodInProcess('exportTable', content.args);
+      // second: a failed export leaves no file behind. UTF-8 chunks: the file
+      // takes each line's bytes as SQLite wrote them, with no string to encode.
+      const args = [...content.args];
+      args[4] = { ...(args[4] ?? {}), utf8Chunks: true };
+      const result = await invokeWorkerMethodInProcess('exportTable', args);
       const chunks = result?.contentChunks;
       if (!Array.isArray(chunks)) {
         throw new Error('exportTable returned no contentChunks array');
@@ -619,17 +787,21 @@ async function handleShellExport(content) {
     sendGuarded({
       channel: 'shell',
       content: {
-        kind: 'export-result', messageId, success: false, error: toFrameErrorData(error)
+        kind: 'export-result', messageId, success: false, error: toFrameErrorData(nameEngineFailure(error))
       }
     });
   }
 }
 
 /**
- * Create `tempPath` and append each export chunk (exportTable emits strings;
- * Uint8Array accepted for future-proofing). Returns total bytes written.
+ * Create `tempPath` and append each export chunk (strings, or UTF-8 bytes
+ * for CSV and JSON). Returns total bytes written.
  * `'wx'` = O_EXCL create: a pre-existing file at the shell's fresh temp path
  * is a protocol violation and fails closed rather than being truncated.
+ * No sync here: the shell's move_atomically (lib.rs) syncs this file before
+ * it renames it into place and the folder after, and nothing is published
+ * before that (the_shell_syncs_what_it_renames_into_place pins it). A sync
+ * here was a second full flush of the same file, 4-7 ms an export.
  */
 async function writeChunksToPath(tempPath, chunks) {
   const handle = await tjs.open(tempPath, 'wx');
@@ -653,9 +825,6 @@ async function writeChunksToPath(tempPath, chunks) {
         view = view.subarray(wrote);
       }
     }
-    // The success reply asserts the bytes ARE in the file; make that hold
-    // across a crash too — the shell renames this file into place next.
-    await handle.sync();
     return bytesWritten;
   } catch (error) {
     failure = error;
@@ -665,7 +834,7 @@ async function writeChunksToPath(tempPath, chunks) {
       await handle.close();
     } catch (closeError) {
       // Never mask the original failure with a close failure; a close failure
-      // after a clean sync IS the caller's error, though.
+      // after clean writes IS the caller's error, though.
       if (failure === null) throw closeError;
       console.error(
         `[native-worker] failed to close export temp file: ${closeError?.message ?? closeError}`
@@ -710,7 +879,7 @@ const REPLY_SAVEPOINT = 'native_host_reply';
 
 /**
  * The open transfer, or null:
- *   { kind: 'request', id, length, parts, pieces: string[], units }
+ *   { kind: 'request', id, length, parts, pieces: string[], units, structure }
  *   { kind: 'reply', id, text, bounds, nextIndex, startedTxn }
  */
 let openTransfer = null;
@@ -820,12 +989,31 @@ function handleTransferOp(content) {
       openTransfer = null;
       return refuse(`Native transfer ${id}: malformed request piece; the request was discarded`);
     }
-    if (index === 0) openTransfer = { kind: 'request', id, length, parts, pieces: [], units: 0 };
+    if (index === 0) {
+      // A request too short to reach the budget is not counted (null).
+      const structure = maxTransferStructureBytes(length) <= MAX_NATIVE_TRANSFER_STRUCTURE_BYTES
+        ? null
+        : createTransferStructureCounter();
+      openTransfer = { kind: 'request', id, length, parts, pieces: [], units: 0, structure };
+    }
     const transfer = openTransfer;
     if (transfer?.kind !== 'request' || transfer.id !== id || transfer.pieces.length !== index
       || transfer.length !== length || transfer.parts !== parts || transfer.units + piece.length > length) {
       openTransfer = null;
       return refuse(`Native transfer ${id}: request piece ${index + 1} is out of order; the request was discarded`);
+    }
+    // Counted before the piece is kept: past the budget, nothing of the
+    // request is held, joined or parsed (native-transfer.js WHAT A TRANSFER
+    // COSTS ONCE PARSED).
+    const structureBytes = transfer.structure?.add(piece) ?? 0;
+    if (structureBytes > MAX_NATIVE_TRANSFER_STRUCTURE_BYTES) {
+      openTransfer = null;
+      return refuse(
+        `This request holds more than the native engine decodes at once: by piece ${index + 1} of ${parts}, about ` +
+        `${structureBytes} bytes of objects, arrays and values once parsed, over the ` +
+        `${MAX_NATIVE_TRANSFER_STRUCTURE_BYTES}-byte limit. Nothing ran; change fewer cells or rows at a time.`,
+        NATIVE_TRANSFER_TOO_COMPLEX
+      );
     }
     transfer.pieces.push(piece);
     transfer.units += piece.length;
@@ -884,7 +1072,18 @@ function takeAssembledPayload(content) {
     || transfer.units !== transfer.length) {
     throw new Error(`The pieces of this ${content.targetMethod} request did not all arrive; nothing ran`);
   }
-  const payload = decodeTransferText(transfer.pieces.join(''));
+  // A decoded Error marker is a new Error, and its backtrace (ten frames of
+  // bundle paths: 2.2 KB an Error measured, against 230 bytes without) is in
+  // no text the structure count read. A page's Error carries no stack worth
+  // keeping, so the decode records none.
+  const stackTraceLimit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 0;
+  let payload;
+  try {
+    payload = decodeTransferText(transfer.pieces.join(''));
+  } finally {
+    Error.stackTraceLimit = stackTraceLimit;
+  }
   if (!Array.isArray(payload)) throw new Error(`${content.targetMethod}: an assembled payload must be an array`);
   return payload;
 }
@@ -919,47 +1118,200 @@ async function runWithReplyTransfer(content) {
     return;
   }
 
-  const text = measured?.data === captured.data ? measured.text : encodeTransferText(captured.data);
-  const response = { channel: 'rpc', content: { kind: 'response', messageId, success: true, data: captured.data } };
-  let fits = false;
-  // Characters never outnumber bytes, so a longer text cannot fit a frame.
-  if (text.length <= MAX_FRAME_BYTES) {
-    try {
-      encodeFrame(response);
-      fits = true;
-    } catch (error) {
-      if (!(isNativeFrameError(error) && error.code === NATIVE_FRAME_TOO_LARGE)) {
-        discardParkedWrite(startedTxn, `a ${targetMethod} whose answer could not be encoded`);
+  // Until it is released, handed to the open transfer or rolled back, the
+  // write is parked here, and a failure below must take it back: no later
+  // frame would, since no transfer is open (a thrown null, QuickJS out of
+  // memory encoding the answer, included).
+  let parked = true;
+  try {
+    const reused = measured?.data === captured.data ? measured : null;
+    const text = reused ? reused.text : encodeTransferText(captured.data);
+    const structureBytes = reused ? reused.structureBytes
+      : maxTransferStructureBytes(text.length) <= MAX_NATIVE_TRANSFER_STRUCTURE_BYTES ? null : transferStructureBytes(text);
+    if (structureBytes !== null && structureBytes > MAX_NATIVE_TRANSFER_STRUCTURE_BYTES) {
+      // worker.js refuses this by name first (assertWriteAnswerFits); a backstop.
+      parked = false;
+      discardParkedWrite(startedTxn, `a ${targetMethod} whose answer is over the structure limit`);
+      throw new Error(
+        `${targetMethod} needs about ${structureBytes} bytes of native engine memory to decode the values undo ` +
+        `restores, over the ${MAX_NATIVE_TRANSFER_STRUCTURE_BYTES}-byte limit of one native engine request. Nothing was changed.`
+      );
+    }
+    // An answer that fits one frame is sent as the frame of the text
+    // measureReply already encoded (frame-codec.js encodeResponseFrame: byte
+    // for byte what encodeFrame writes), sized before the write is released,
+    // rather than encoded twice more: for a 10,000-cell answer (2.3 M units),
+    // 5 ms instead of 100 in QuickJS.
+    let frame = null;
+    // Characters never outnumber bytes, so a longer text cannot fit a frame.
+    if (text.length <= MAX_FRAME_BYTES) {
+      try {
+        frame = encodeResponseFrame(messageId, text);
+      } catch (error) {
+        if (!(isNativeFrameError(error) && error.code === NATIVE_FRAME_TOO_LARGE)) {
+          parked = false;
+          discardParkedWrite(startedTxn, `a ${targetMethod} whose answer could not be encoded`);
+          throw error;
+        }
+      }
+    }
+    if (frame !== null) {
+      try {
+        activeDb.run(`RELEASE ${REPLY_SAVEPOINT}`);
+        parked = false;
+      } catch (error) {
+        parked = false;
+        discardParkedWrite(startedTxn, `a ${targetMethod} whose release failed`);
         throw error;
+      }
+      transport.postFrame(frame);
+      return;
+    }
+    if (text.length > MAX_NATIVE_TRANSFER_UNITS) {
+      // worker.js refuses this by name first (assertWriteAnswerFits); a backstop.
+      parked = false;
+      discardParkedWrite(startedTxn, `a ${targetMethod} whose answer is over the transfer limit`);
+      throw new Error(
+        `${targetMethod} needs ${text.length} encoded characters to return the values undo restores, over the ` +
+        `${MAX_NATIVE_TRANSFER_UNITS}-character limit of one native engine answer. Nothing was changed.`
+      );
+    }
+    const id = `reply_${++replySequence}`;
+    const bounds = transferPieceBounds(text);
+    openTransfer = { kind: 'reply', id, text, bounds, nextIndex: 0, startedTxn };
+    parked = false;
+    sendGuarded({
+      channel: 'rpc',
+      content: { kind: 'transfer', messageId, transfer: { id, length: text.length, parts: bounds.length - 1 } }
+    });
+  } catch (error) {
+    if (parked) discardParkedWrite(startedTxn, `a ${targetMethod} whose answer could not be sent`);
+    throw error;
+  }
+}
+
+/**
+ * The most the `nativeSession` runConsoleInFrame sends after a console answer
+ * encodes to: two booleans and, after a failed COMMIT, its error data (a name
+ * and a message toFrameErrorData bounds at 512 characters, six bytes each at
+ * most, a code and an errno). The answer is measured with this room kept, so
+ * answer and session always fit one frame together.
+ */
+const NATIVE_SESSION_RESERVE_BYTES = 8192;
+
+/**
+ * runConsole in one frame, whatever the host asked of it (desktop-host.js
+ * runConsole). Its answer is sent as the text worker.js measured it as
+ * (consoleReply), and a run on a writable database carries its session
+ * transaction with it: `options.nativeSession = { begin }` asks for what the
+ * host used to send as three more round trips around the run. `begin` is the
+ * host's "no session transaction is open" (its beganForThisRun):
+ *
+ *   - before the run, a BEGIN when none is open; an open one is adopted, as
+ *     the host's BEGIN adopted one ("cannot start a transaction within a
+ *     transaction"), without asking SQLite to refuse it;
+ *   - after it, `inTransaction` (sqlite3_get_autocommit) in place of the
+ *     host's probe, a BEGIN that failed exactly when a transaction was open;
+ *   - and when `begin` was asked and the run changed nothing, the COMMIT of the
+ *     transaction still open (the host's endSessionTxn after its probe).
+ *
+ * The answer's content carries `nativeSession: { open }` (and `commitError`
+ * when that COMMIT failed), on a refusal too, so the host's flag is always the
+ * engine's state after the frame. No statement runs here that the host did not
+ * already send as runQuery, and none on a read-only connection, where runQuery
+ * refuses them: such a request is refused before anything runs. A payload that
+ * is not this shape is the worker's to answer, unchanged.
+ */
+async function runConsoleInFrame(content) {
+  const { messageId } = content;
+  const [sql, options, ...rest] = content.payload;
+  const session = isPlainOptions(options) ? options.nativeSession : undefined;
+  let args = content.payload;
+  if (session !== undefined) {
+    const keys = isPlainOptions(session) ? Object.keys(session) : null;
+    if (keys === null || keys.length !== 1 || typeof session.begin !== 'boolean') {
+      sendGuarded(frameErrorResponse(new Error('runConsole nativeSession must be { begin: boolean }'), messageId));
+      return;
+    }
+    if (activeDb.isReadOnly) {
+      sendGuarded(frameErrorResponse(new Error(
+        'The console session transaction is unavailable because the database is read-only'
+      ), messageId));
+      return;
+    }
+    // The worker's guard first, as it met the host's BEGIN (a runQuery): with
+    // a cell read snapshot open, nothing runs and no state is reported, so the
+    // host keeps its flag (the snapshot's own savepoint is not the session's).
+    try {
+      globalThis.__sqliteExplorerAssertMethodAllowed?.('runQuery');
+    } catch (error) {
+      sendGuarded(frameErrorResponse(nameEngineFailure(error), messageId));
+      return;
+    }
+    const { nativeSession: _session, ...runOptions } = options;
+    args = [sql, runOptions, ...rest];
+  }
+  const sessionState = () => ({ open: activeDb?.inTransaction === true });
+
+  consoleReply = { reserveBytes: session === undefined ? 0 : NATIVE_SESSION_RESERVE_BYTES, measured: null };
+  let captured;
+  let measured;
+  try {
+    if (session?.begin === true && !activeDb.inTransaction) activeDb.run('BEGIN');
+    // The run's stop channel for the worker (consoleStop), for exactly as long as it runs.
+    activeConsoleRun = consoleRuns.get(messageId) ?? null;
+    try {
+      captured = await captureWorkerResponse('runConsole', args);
+    } finally {
+      activeConsoleRun = null;
+    }
+  } catch (error) {
+    sendGuarded({
+      channel: 'rpc',
+      content: {
+        ...frameErrorResponse(nameEngineFailure(error), messageId).content,
+        ...(session === undefined ? {} : { nativeSession: sessionState() })
+      }
+    });
+    return;
+  } finally {
+    measured = consoleReply?.measured ?? null;
+    consoleReply = null;
+  }
+
+  let nativeSession;
+  if (session !== undefined) {
+    nativeSession = sessionState();
+    if (captured.success === true && session.begin && !captured.data?.mutated && nativeSession.open) {
+      try {
+        activeDb.run('COMMIT');
+        nativeSession = sessionState();
+      } catch (error) {
+        nativeSession = { ...sessionState(), commitError: toFrameErrorData(error) };
       }
     }
   }
-  if (fits) {
+  const more = nativeSession === undefined ? undefined : { nativeSession };
+  if (captured.success === true) {
+    let frame = null;
     try {
-      activeDb.run(`RELEASE ${REPLY_SAVEPOINT}`);
-    } catch (error) {
-      discardParkedWrite(startedTxn, `a ${targetMethod} whose release failed`);
-      throw error;
+      const parts = measured?.data === captured.data ? measured.parts : encodeConsoleAnswerParts(captured.data);
+      frame = encodeResponseFrameParts(messageId, parts, undefined, more);
+    } catch {
+      // Over the cap (or not encodable): sent the usual way below, which
+      // answers with the bounded refusal for the same messageId.
     }
-    sendGuarded(response);
-    return;
+    if (frame !== null) {
+      transport.postFrame(frame);
+      return;
+    }
   }
-  if (text.length > MAX_NATIVE_TRANSFER_UNITS) {
-    // worker.js refuses this by name first (assertWriteAnswerFits); a backstop.
-    discardParkedWrite(startedTxn, `a ${targetMethod} whose answer is over the transfer limit`);
-    throw new Error(
-      `${targetMethod} needs ${text.length} encoded characters to return the values undo restores, over the ` +
-      `${MAX_NATIVE_TRANSFER_UNITS}-character limit of one native engine answer. Nothing was changed.`
-    );
-  }
-  const id = `reply_${++replySequence}`;
-  const bounds = transferPieceBounds(text);
-  openTransfer = { kind: 'reply', id, text, bounds, nextIndex: 0, startedTxn };
-  sendGuarded({
-    channel: 'rpc',
-    content: { kind: 'transfer', messageId, transfer: { id, length: text.length, parts: bounds.length - 1 } }
-  });
+  sendGuarded({ channel: 'rpc', content: { ...captured, messageId, ...more } });
 }
+
+/** A runConsole options object (or its nativeSession) as a plain object. */
+const isPlainOptions = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+  && Object.getPrototypeOf(value) === Object.prototype;
 
 // Dispatch: shell-originated messages are routed to the shell-export handler
 // (and ONLY messages already marked `channel:'shell'` — an rpc envelope can
@@ -974,6 +1326,18 @@ async function runWithReplyTransfer(content) {
 async function dispatchFrame(event) {
   const envelope = event?.data;
   try {
+    // A sidecar started unbound reads the shell's bind first, and once: any
+    // other first frame, or a second bind, is a shell bug and ends the process
+    // (the shell then sees EOF and starts one bound by its argv).
+    if (envelope?.channel === 'shell' && envelope.content?.kind === 'bind') {
+      if (startedUnbound && boundPath === null && bindFromShell(envelope.content)) return;
+      console.error('[native-worker] refusing a bind: this sidecar is bound already, was bound by its argv, or the bind is malformed');
+      tjs.exit(EXIT_USAGE);
+    }
+    if (boundPath === null) {
+      console.error('[native-worker] a frame before the shell bound this sidecar; exiting');
+      tjs.exit(EXIT_USAGE);
+    }
     // Each request gets one lock wait, whichever route serves it.
     activeDb?.restoreLockWait();
     let content = envelope?.channel === 'rpc' ? envelope.content : undefined;
@@ -1021,10 +1385,90 @@ async function dispatchFrame(event) {
       await runWithReplyTransfer(content);
       return;
     }
+    if (content?.kind === 'invoke' && content.targetMethod === 'runConsole' && activeDb !== null
+      && isWorkerMessageId(content.messageId) && Array.isArray(content.payload)) {
+      await runConsoleInFrame(content);
+      return;
+    }
     await globalThis.onmessage?.(event);
   } catch (error) {
-    sendGuarded(frameErrorResponse(error, messageIdOf(envelope)));
+    sendGuarded(frameErrorResponse(nameEngineFailure(error), messageIdOf(envelope)));
   }
+}
+
+// ---------------------------------------------------------------------------
+// Console stop (src/core/console-stop.ts)
+// ---------------------------------------------------------------------------
+
+/**
+ * The console runs this sidecar has received and not yet finished, by
+ * messageId: registered as each frame arrives (transport.onmessage), before it
+ * waits for its turn, so a stop also finds a run that has not started, and
+ * forgotten when its dispatch ends. A stop naming any other id finds nothing
+ * and answers 'idle': a stop that arrives after its run ended cannot touch
+ * the run after it, whose id is another.
+ * @type {Map<string, { controller: AbortController, statement: number, stopped: boolean }>}
+ */
+const consoleRuns = new Map();
+/** The run whose runConsole the worker is executing (runConsoleInFrame). */
+let activeConsoleRun = null;
+
+/** worker.js consoleStopControl's native channel: the run in the frame now, or null. */
+function consoleStop() {
+  const run = activeConsoleRun;
+  if (run === null) return null;
+  return {
+    signal: run.controller.signal,
+    get stopped() { return run.stopped; },
+    pending() { return run.stopped; },
+    publish(statementClass) { run.statement = statementClass; },
+    poll() { return run.stopped; }
+  };
+}
+
+/** Grant a stop: the statement on the thread pool is interrupted, and the run ends at its next check. */
+function stopConsoleRun(run) {
+  if (run.stopped) return;
+  run.stopped = true;
+  run.controller.abort();
+}
+
+/**
+ * A shell-originated stop, `{channel:'shell', content:{kind:'stop-console',
+ * messageId, run, force}}` (src-tauri native.rs native_stop_console), answered
+ * at once and out of band: frameChain would hold it behind the very statement
+ * it is meant to stop. That statement runs on the runtime's thread pool
+ * (sqljs-shim.js materializeAsync), so this thread reads the request
+ * meanwhile, and the worker's own code, which publishes each statement's class
+ * before it runs it, is never running when this does. True when the frame was
+ * one; anything else is left to the chain.
+ */
+function answerConsoleStop(envelope) {
+  if (envelope?.channel !== 'shell' || envelope.content?.kind !== 'stop-console') return false;
+  const { messageId, run: runId, force } = envelope.content;
+  if (typeof messageId !== 'string' || !messageId.startsWith('__shell') || !isWorkerMessageId(runId) || typeof force !== 'boolean') {
+    // Trusted sender, malformed request: version skew, as for an unknown kind.
+    console.error('[native-worker] malformed stop-console request; dropped');
+    return true;
+  }
+  const run = consoleRuns.get(runId);
+  let outcome = 'idle';
+  if (run !== undefined) {
+    const decision = run.stopped ? 'stop' : decideConsoleStop(force ? STOP_FORCE : STOP_IF_SAFE, run.statement);
+    if (decision === 'stop') stopConsoleRun(run);
+    outcome = decision === 'stop' ? 'stopped' : 'confirm';
+  }
+  sendGuarded({ channel: 'shell', content: { kind: 'stop-console-result', messageId, outcome } });
+  return true;
+}
+
+/** Registers an arriving runConsole frame (consoleRuns); its messageId, or null for any other frame. */
+function noteConsoleRun(envelope) {
+  const content = envelope?.channel === 'rpc' ? envelope.content : undefined;
+  if (content?.kind !== 'invoke' || content.targetMethod !== 'runConsole' || !isWorkerMessageId(content.messageId)
+    || consoleRuns.has(content.messageId)) return null;
+  consoleRuns.set(content.messageId, { controller: new AbortController(), statement: STATEMENT_NONE, stopped: false });
+  return content.messageId;
 }
 
 // Frames run one at a time, in arrival order, each to completion: what the
@@ -1039,7 +1483,12 @@ async function dispatchFrame(event) {
 // timeout, well inside the 600 s an rpc queued behind it may wait.
 let frameChain = Promise.resolve();
 transport.onmessage = (event) => {
-  const run = frameChain.then(() => dispatchFrame(event));
+  // A console stop skips the chain (answerConsoleStop).
+  if (answerConsoleStop(event?.data)) return undefined;
+  const consoleRunId = noteConsoleRun(event?.data);
+  const run = frameChain.then(() => dispatchFrame(event)).finally(() => {
+    if (consoleRunId !== null) consoleRuns.delete(consoleRunId);
+  });
   frameChain = run.then(() => undefined, () => undefined);
   return run;
 };
@@ -1049,22 +1498,33 @@ transport.onmessage = (event) => {
 // ---------------------------------------------------------------------------
 
 // stdin EOF is the PRIMARY orphan signal (transport.start() resolving in the
-// entry). This ppid poll is the backstop for the write end having been
-// inherited by some other process, which would keep the pipe open after the
-// parent died. Captured at boot: if the parent died even earlier, ppid never
-// changes again and the EOF path is the one that fires.
+// entry). This poll is the backstop for the write end having been inherited
+// by some other process, which would keep the pipe open after the parent
+// died: on Unix the ppid changing, on Windows, which never reparents, the
+// parent's PID no longer naming a process (parent-watch.js, with its limits).
+// Captured at boot: if the parent died even earlier, ppid never changes again
+// (and on Windows the watch never arms), and the EOF path is the one that fires.
 const bootPpid = tjs.ppid;
+const parentGone = createParentWatch({
+  windows: path.sep === '\\',
+  bootPpid,
+  readPpid: () => tjs.ppid,
+  kill: (pid, signal) => tjs.kill(pid, signal),
+  warn: (message) => console.error(message)
+});
 let orphanExitStarted = false;
 setInterval(() => {
-  if (tjs.ppid !== bootPpid && !orphanExitStarted) {
+  if (orphanExitStarted) return;
+  const gone = parentGone();
+  if (gone !== null) {
     orphanExitStarted = true;
-    // The code is named in the breadcrumb because an orphaned process reparents
-    // to the OS reaper (launchd/init), so its real wait-status is not reap-able
-    // by any surviving relative — the log line is the only channel that carries
-    // the numeric exit code out.
+    // The code is named in the breadcrumb because an orphan's real wait-status
+    // is not reap-able by any surviving relative (Unix reparents it to the OS
+    // reaper, launchd/init; on Windows its parent is the process that died) —
+    // the log line is the only channel that carries the numeric exit code out.
     console.error(
       `[native-worker] parent process ${bootPpid} vanished without closing ` +
-      `stdin (ppid now ${tjs.ppid}); exiting (code ${EXIT_ORPHANED})`
+      `stdin (${gone}); exiting (code ${EXIT_ORPHANED})`
     );
     closeDatabaseForExit().finally(() => tjs.exit(EXIT_ORPHANED));
   }

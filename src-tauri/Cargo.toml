@@ -1,6 +1,6 @@
 [package]
 name = "sqlite-explorer-desktop"
-version = "0.4.0"
+version = "0.4.1"
 description = "SQLite Explorer desktop shell"
 edition = "2021"
 license = "MIT"
@@ -19,6 +19,12 @@ qa-webdriver = ["dep:tauri-plugin-wdio-webdriver"]
 # End-to-end update runs on test machines (src/updater.rs `qa_mode`); never part of
 # a release, which a test holds against the workflows.
 qa-updater = []
+# The in-app IPC and operation bench (src/qa_ipc_bench.rs; driven by
+# viewer/scripts/bench/run-in-app.mjs): a hidden window, a pre-granted fixture and
+# an asset overlay. Debug-assertion builds only (the module refuses to compile
+# otherwise) and never in a workflow, which `the_ipc_bench_is_never_in_a_release_build`
+# holds.
+qa-ipc-bench = []
 
 [dependencies]
 tauri = { version = "2.12.7", features = [] }
@@ -32,6 +38,11 @@ serde_json = "1"
 # recv (see RPC_TIMEOUT / Responder in native.rs). "sync" + "time" only — no
 # runtime is constructed here, tauri's global one is reused.
 tokio = { version = "1", features = ["sync", "time"] }
+# SHA-256 of a WebAssembly database's bytes, for a save after a change to the
+# file's change time alone (lib.rs ContentDigest). Already in the release graph
+# under the updater's rustls on every platform, with these default features, so
+# this adds no package and no feature.
+ring = "0.17"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # `applicationShouldTerminate:` — the only veto macOS offers on an OS-initiated
@@ -67,6 +78,8 @@ libc = "0.2"
 webview2-com = "0.39"
 windows = "0.62"
 # File IDs and change times from the same handle that supplied the bytes;
-# modifier key state for the menu shortcuts (src/shell_keys.rs).
-windows-sys = { version = "0.60", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_System_IO", "Win32_UI_Input_KeyboardAndMouse"] }
+# modifier key state for the menu shortcuts (src/shell_keys.rs); the job
+# object that ends the sidecars with the shell (src/native.rs SidecarJob;
+# CreateJobObjectW is declared under Win32_Security, for its attributes type).
+windows-sys = { version = "0.60", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_System_IO", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_JobObjects", "Win32_Security"] }
 percent-encoding = "2"

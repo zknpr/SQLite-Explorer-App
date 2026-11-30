@@ -705,8 +705,21 @@ export function containUnrepresentableTextCells(input: {
   // With every TEXT slot verified or size-contained, and every contained
   // one naming its stored length, there is nothing to replace or correct,
   // and decodeCellContainment already bounded this page.
+  // decodeRawTextColumns gives every row of only verified slots one shared
+  // row: a row known to hold nothing else needs no look at its cells. Known
+  // by identity within this call, in which nothing writes a row.
+  let verifiedRow: readonly RawTextSlot[] | undefined;
+  const onlyVerified = (rawRow: readonly RawTextSlot[]): boolean => {
+    if (rawRow === verifiedRow) return true;
+    for (let index = 0; index < rawRow.length; index++) {
+      if (rawRow[index] !== VERIFIED_TEXT_BYTES) return false;
+    }
+    verifiedRow = rawRow;
+    return true;
+  };
   const needsReplacementPass = !input.decodedWithinBudget || input.rawTextRows.some((rawRow, rowIndex) => {
     if (!rawRow || rawRow.length !== input.rawTextColumnIndices.length) return true;
+    if (onlyVerified(rawRow)) return false;
     return input.rawTextColumnIndices.some((columnIndex, rawIndex) => {
       const rawBytes = rawRow[rawIndex];
       if (rawBytes === VERIFIED_TEXT_BYTES || typeof input.sourceRows[rowIndex][columnIndex] !== 'string') return false;
@@ -982,6 +995,42 @@ function estimateReadOnlyRowReasonsWireBytes(
 }
 
 /**
+ * Whether decodeCellContainment, on the webview's wire, keeps every value of
+ * a page whose cells are numbers, NULLs and `textCells` TEXT strings of
+ * `textBytes` UTF-8 bytes in all, with `oversizedCells` from the SQL-clipped
+ * cells' metadata: then neither the page budget nor the transport's aggregate
+ * is reached, nothing is emptied, and the contained rows are the values. The
+ * same accounting as containCells' exact pass (a string costs its bytes and
+ * two quotes, any other cell 8), for a page read without building its rows
+ * (cell-pack.ts readPlainRow).
+ */
+export function plainPageFitsContainment(page: {
+  rowCount: number;
+  columnCount: number;
+  textCells: number;
+  textBytes: number;
+  scalarCells: number;
+  oversizedCells?: OversizedCellMap;
+  exactIntegerTexts?: ExactIntegerTextMap;
+  maxPageResponseBytes?: number;
+  /** The webview's when absent; a page that travels another way is never plain. */
+  wire?: CellWireModel;
+}): boolean {
+  const pageByteBudget = positiveIntegerOr(page.maxPageResponseBytes ?? DEFAULT_MAX_PAGE_RESPONSE_BYTES, DEFAULT_MAX_PAGE_RESPONSE_BYTES);
+  // Every cell's inline bytes are non-negative, so no prefix of the page
+  // passes the budget unless the whole page does.
+  if (page.textBytes > pageByteBudget) return false;
+  const rowsWireBytes = 2 + Math.max(0, page.rowCount - 1)
+    + page.rowCount * (2 + Math.max(0, page.columnCount - 1))
+    + page.textBytes + 2 * page.textCells
+    + 8 * page.scalarCells;
+  return rowsWireBytes
+    + estimateOversizedCellsWireBytes(page.oversizedCells)
+    + estimateExactIntegerTextsWireBytes(page.exactIntegerTexts)
+    <= aggregateBudgetFor(page.wire ?? WEBVIEW_CELL_WIRE);
+}
+
+/**
  * Strip the private metadata column and return sparse, positionally exact
  * sidecars. `wire` is how the answer travels (CellWireModel): a value it
  * cannot carry becomes an oversized cell with an empty preview, as one past
@@ -1058,7 +1107,10 @@ function containCells(
     if (typeof packed !== 'string' && !(packed === null && metadataMayBeNull)) {
       throw new Error(`Cell containment metadata at row ${rowIndex} is not text`);
     }
-    const tokens = packed === null
+    // NULL metadata: no cell of the row is oversized, so there is no token
+    // to parse for any of them.
+    const noTokens = packed === null;
+    const tokens = noTokens
       ? (noOversizedTokens ??= Array<string>(valueColumnCount).fill(''))
       : packed.split('|');
     if (tokens.length !== valueColumnCount) {
@@ -1070,13 +1122,21 @@ function containCells(
     const values = row.slice(0, valueColumnCount) as CellValue[];
     rowsWireBytes += 2 + Math.max(0, values.length - 1);
     for (let columnIndex = 0; columnIndex < valueColumnCount; columnIndex++) {
-      const sqlMetadata = parseMetadataToken(tokens[columnIndex], rowIndex, columnIndex);
+      const sqlMetadata = noTokens ? undefined : parseMetadataToken(tokens[columnIndex], rowIndex, columnIndex);
       if (sqlMetadata) recordOversizedCell(rowIndex, columnIndex, sqlMetadata);
 
       const value = values[columnIndex];
-      const byteLength = exactLengths
-        ? inlineCellByteLength(value)
-        : typeof value === 'string' ? value.length * 3 : inlineCellByteLength(value);
+      // A number or NULL has no inline bytes: on the webview it costs 8. This
+      // loop runs for every cell of every page, and the checks below (a
+      // Uint8Array test among them) cost the native engine's interpreter a
+      // measurable part of a page.
+      if (typeof value === 'number' || value === null) {
+        rowsWireBytes += ownCosts ? cellBytes(value) : 8;
+        continue;
+      }
+      const byteLength = typeof value === 'string'
+        ? (exactLengths ? utf8ByteLength(value) : value.length * 3)
+        : inlineCellByteLength(value);
       if (byteLength === undefined || byteLength === 0) {
         rowsWireBytes += cellBytes(value);
         continue;

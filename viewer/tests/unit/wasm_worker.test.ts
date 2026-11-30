@@ -1,6 +1,6 @@
 import './vscode_mock_setup';
 
-import { describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert';
 import { existsSync, readFileSync } from 'node:fs';
 import { createHash, webcrypto } from 'node:crypto';
@@ -14,16 +14,26 @@ import {
     DEFAULT_MAX_CELL_EDIT_BYTES,
     fromCellEditRpcErrorData
 } from '../../src/core/cell-edit-policy';
-import { MAX_WEBVIEW_BINARY_VALUE_BYTES } from '../../src/core/webview-transport';
+import {
+    MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES,
+    MAX_WEBVIEW_BINARY_VALUE_BYTES,
+    WEBVIEW_TRANSPORT_SURFACES,
+    assertWebviewTransportPayload
+} from '../../src/core/webview-transport';
 import { MAX_TABLE_PAGE_ROWS } from '../../src/core/query-builder';
+import { withGridPageRows } from '../../src/core/grid-page-columns';
 import { parseImport } from '../../src/core/bulk-import';
 import { projectDeletedRowEntryBytes } from '../../src/core/delete-history';
 import { estimateUndoMemoryBytes } from '../../src/core/undo-history';
+import { createDesktopHost } from '../../core/ui/modules/desktop-host.js';
+import { encodeCellEdits, encodeRowIds } from '../../src/core/history-codec';
 import {
     encodePrimaryKeyRecordId,
+    isPrimaryKeyRecordId,
     isReadOnlyPrimaryKeyRecordId
 } from '../../src/core/row-identity';
-import type { PrimaryKeyColumn, RecordId } from '../../src/core/types';
+import { validateRowId } from '../../src/core/sql-utils';
+import type { CellUpdate, PrimaryKeyColumn, RecordId } from '../../src/core/types';
 
 /**
  * A scratch database to seed a test with, on the bundled sql.js: the two
@@ -114,10 +124,29 @@ function readCurrentWorkerBundle(): Promise<string> {
     return currentWorkerBundle;
 }
 
+/**
+ * engine-history.js keeps an entry of at most SMALL_ENTRY_LIMIT cells or rows
+ * in its shape's shared TEMP tables, and a larger one in a table of its own.
+ * A test that compares a small batch with a large one, or pins a statement
+ * count, runs once with each entry in its own table (0, the path every entry
+ * took before the shared tables) and once with every entry in the shared
+ * tables (HISTORY_PATHS); undefined leaves the worker's own limit.
+ */
+let harnessHistorySmallEntryLimit: number | undefined;
+const HISTORY_PATHS: Array<[number, string]> = [
+    [0, ''],
+    [Number.MAX_SAFE_INTEGER, " (every entry in its shape's shared TEMP tables)"]
+];
+function useHistorySmallEntryLimit(limit: number) {
+    before(() => { harnessHistorySmallEntryLimit = limit; });
+    after(() => { harnessHistorySmallEntryLimit = undefined; });
+}
+
 async function createWorkerHarness(options: {
     content?: Uint8Array;
     queryTimeout?: number;
     now?: () => number;
+    performanceNow?: () => number;
     readOnlyMode?: boolean;
     cellReadSessionIdleTimeoutMs?: number;
     cellReadSessionAbsoluteTimeoutMs?: number;
@@ -129,6 +158,10 @@ async function createWorkerHarness(options: {
     onWarn?: (...args: unknown[]) => void;
     onError?: (...args: unknown[]) => void;
     coerceBigIntsToNumbers?: boolean;
+    fetch?: (url: URL) => Promise<unknown>;
+    location?: string;
+    /** Runs after the worker's script and before its first message (initializeDatabase). */
+    beforeInitialize?: () => Promise<void>;
 } = {}): Promise<WorkerHarness> {
     const source = await readCurrentWorkerBundle();
     const responses: any[] = [];
@@ -164,7 +197,9 @@ async function createWorkerHarness(options: {
         },
         postMessage(message: unknown) {
             responses.push(message);
-        }
+        },
+        ...(options.location ? { location: { href: options.location } } : {}),
+        ...(harnessHistorySmallEntryLimit !== undefined ? { __sqliteExplorerHistorySmallEntryLimit: harnessHistorySmallEntryLimit } : {})
     };
     const context = vm.createContext({
         self: workerGlobal,
@@ -184,8 +219,10 @@ async function createWorkerHarness(options: {
         TextEncoder,
         TextDecoder,
         Date: options.now ? { now: options.now } : Date,
+        performance: options.performanceNow ? { now: options.performanceNow } : performance,
         setTimeout,
-        clearTimeout
+        clearTimeout,
+        ...(options.fetch ? { fetch: options.fetch, URL } : {})
     });
     new vm.Script(source, { filename: 'worker.js' })
         .runInContext(context);
@@ -227,6 +264,7 @@ async function createWorkerHarness(options: {
             path.resolve(process.cwd(), 'vendor/sql.js/sql-wasm.wasm')
         ));
     }
+    await options.beforeInitialize?.();
     await invoke('initializeDatabase', 'test.db', initConfig);
     return {
         invoke,
@@ -238,6 +276,116 @@ async function createWorkerHarness(options: {
 async function workerScalar(worker: WorkerHarness, sql: string): Promise<unknown> {
     const result = await worker.invoke('runQuery', sql);
     return result[0]?.rows?.[0]?.[0];
+}
+
+/**
+ * Engine-side history (worker/engine-history.js) as the page drives it
+ * (desktop-host.js invokeCellBatch, triggerUndo, triggerRedo): a batch edit
+ * crosses as ONE request that history-codec.ts encodeCellEdits makes, the
+ * worker answers the entry's history handle and the rows the edit moved, and
+ * undo and redo send only the handle's id. Every cell edit in this file goes
+ * through these, so the tests exercise the path the app ships.
+ */
+interface CellEditAnswer {
+    history: { id: number; bytes: number; cells: number; rows: number };
+    /** [index of the row's first cell in the request, the row's new identity], for rows whose identity changed. */
+    moved: Array<[number, RecordId]>;
+}
+
+interface CellEditOptions {
+    label?: string;
+    /** The edit limit: the codec holds new values to it, the worker priors and JSON-merge results. */
+    maxEditValueBytes?: number | null;
+    /** The undo limit (desktop-host.js cellBatchUndoBudget): a byte count, or {limitBytes, reservedBytes, ...}. */
+    undoLimit?: unknown;
+}
+
+/**
+ * Edit cells as the page does. The codec's refusals (a duplicate target, a
+ * read-only row token, mixed identity kinds, a new value over the edit limit)
+ * are the ones the worker made before its first statement, and reject here.
+ */
+async function editCells(
+    worker: WorkerHarness,
+    table: string,
+    updates: readonly CellUpdate[],
+    options: CellEditOptions = {}
+): Promise<CellEditAnswer> {
+    const request = encodeCellEdits(table, updates, options.maxEditValueBytes);
+    const answer = await worker.invoke(
+        'updateCellBatch', table, request, options.label, options.maxEditValueBytes, undefined, undefined, options.undoLimit
+    );
+    // The worker's arrays belong to its VM context; this realm's copy of moved
+    // compares with deepStrictEqual. Every other key is kept as answered.
+    return { ...answer, moved: Array.from(answer.moved, ([index, rowId]: [number, RecordId]) => [index, rowId] as [number, RecordId]) };
+}
+
+interface RowDeleteAnswer {
+    history: { id: number; bytes: number; rows: number };
+}
+
+/**
+ * Delete rows as the page does (desktop-host.js deleteRows): the identities
+ * encoded once by history-codec.ts encodeRowIds (whose refusals, a read-only
+ * row token or mixed identity kinds, reject here), the rows' images kept in
+ * the engine, and the entry's handle answered. undoEdit / redoEdit replay it.
+ */
+async function deleteRowsWithHistory(
+    worker: WorkerHarness,
+    table: string,
+    rowIds: readonly RecordId[],
+    undoLimit?: unknown
+): Promise<RowDeleteAnswer> {
+    return worker.invoke('deleteRows', table, encodeRowIds(rowIds), undoLimit);
+}
+
+interface RowInsertAnswer {
+    rowId: RecordId;
+    history: { id: number; bytes: number; rows: number };
+}
+
+interface ImportAnswer {
+    rowCount: number;
+    history: { id: number; bytes: number; rows: number };
+    /** The imported rows' identities, while they total at most 1 MiB of characters. */
+    rowIds?: RecordId[];
+}
+
+/**
+ * Insert a row as the page does (desktop-host.js insertRow rides
+ * insertRowWithHistory): the row's image kept in the engine, the answer its
+ * identity and the entry's handle.
+ */
+const insertWithHistory = (
+    worker: WorkerHarness, table: string, data: Record<string, unknown>, maxEditValueBytes?: number, undoLimit?: unknown
+): Promise<RowInsertAnswer> => worker.invoke('insertRowWithHistory', table, data, maxEditValueBytes, undoLimit);
+
+/**
+ * Import rows as the page does (importRows): the rows' images kept in the
+ * engine, the answer the row count, the entry's handle and, while they fit
+ * the refresh's cap, the rows' identities (copied into this realm).
+ */
+async function importWithHistory(
+    worker: WorkerHarness, table: string, rows: unknown, options?: unknown
+): Promise<ImportAnswer> {
+    const answer = await worker.invoke('importRows', table, rows, options);
+    return answer.rowIds === undefined ? answer : { ...answer, rowIds: Array.from(answer.rowIds as RecordId[]) };
+}
+
+/** Undo or redo an engine-history entry (a cell edit's, a delete's, an insert's or an import's) by its handle, as triggerUndo / triggerRedo do. */
+const undoEdit = (worker: WorkerHarness, answer: { history: { id: number } }) => worker.invoke('undoHistoryEntry', answer.history.id);
+const redoEdit = (worker: WorkerHarness, answer: { history: { id: number } }) => worker.invoke('redoHistoryEntry', answer.history.id);
+
+/**
+ * Each cell's row identity after the edit, as desktop-host.js answers the page
+ * (invokeCellBatch): the row's new identity where the engine says it moved,
+ * else the identity the request named.
+ */
+function editedRowIds(updates: readonly CellUpdate[], answer: CellEditAnswer): RecordId[] {
+    const rowKey = (rowId: RecordId) => (isPrimaryKeyRecordId(rowId) ? String(rowId) : String(validateRowId(rowId)));
+    const movedTo = new Map<string, RecordId>();
+    for (const [index, newRowId] of answer.moved) movedTo.set(rowKey(updates[index].rowId), newRowId);
+    return updates.map(update => movedTo.get(rowKey(update.rowId)) ?? update.rowId);
 }
 
 describe('WASM worker SQL editor queries', () => {
@@ -1262,8 +1410,8 @@ describe('WASM worker views', () => {
                 { format: 'csv', rowIds: [integerKey] }
             );
             assert.strictEqual(Array.from(exported.contentChunks).join(''), 'v');
-            await assert.rejects(worker.invoke('deleteRows', table, [integerKey]));
-            await assert.rejects(worker.invoke('deleteRows', table, [integerKey, otherKey]));
+            await assert.rejects(deleteRowsWithHistory(worker, table, [integerKey]), /one or more row identities no longer exist/);
+            await assert.rejects(deleteRowsWithHistory(worker, table, [integerKey, otherKey]), /one or more row identities no longer exist/);
             assert.deepStrictEqual(await stored(), before);
         }
     });
@@ -1294,7 +1442,7 @@ describe('WASM worker views', () => {
         assert.deepStrictEqual(before, [['text', 'other'], ['real', 'real'], ['text', 'text']]);
         await assert.rejects(worker.invoke('getCellMetadata', { table: 'crafted', rowId: realKey, column: 'v' }));
         await assert.rejects(worker.invoke('updateCell', 'crafted', realKey, 'v', 'edited'));
-        await assert.rejects(worker.invoke('deleteRows', 'crafted', [realKey]));
+        await assert.rejects(deleteRowsWithHistory(worker, 'crafted', [realKey]), /one or more row identities no longer exist/);
         const exported = await worker.invoke(
             'exportTable',
             { table: 'crafted' },
@@ -1355,7 +1503,7 @@ describe('WASM worker views', () => {
         assert.deepStrictEqual(before, [['integer', 'number'], ['integer', 'other'], ['text', 'text']]);
         await assert.rejects(worker.invoke('updateCell', 'crafted_int', textKey, 'v', 'edited'));
         await assert.rejects(worker.invoke('getCellMetadata', { table: 'crafted_int', rowId: textKey, column: 'v' }));
-        await assert.rejects(worker.invoke('deleteRows', 'crafted_int', [textKey]));
+        await assert.rejects(deleteRowsWithHistory(worker, 'crafted_int', [textKey]), /one or more row identities no longer exist/);
         const exported = await worker.invoke(
             'exportTable',
             { table: 'crafted_int' },
@@ -1371,10 +1519,30 @@ describe('WASM worker views', () => {
         const folded = async () => (await worker.invoke('runQuery', 'SELECT a, v FROM folded ORDER BY v'))[0].rows;
         const foldedBefore = await folded();
         const lower = encodePrimaryKeyRecordId(foldedKey, ['a']);
-        await assert.rejects(worker.invoke('deleteRows', 'folded', [lower, encodePrimaryKeyRecordId(foldedKey, [5n])]));
+        await assert.rejects(deleteRowsWithHistory(worker, 'folded', [lower, encodePrimaryKeyRecordId(foldedKey, [5n])]), /Cannot delete from folded/);
         assert.deepStrictEqual(await folded(), foldedBefore);
-        await assert.rejects(worker.invoke('deleteRows', 'folded', [lower]));
+        await assert.rejects(deleteRowsWithHistory(worker, 'folded', [lower]), /Cannot delete from folded/);
         assert.deepStrictEqual(await folded(), foldedBefore);
+
+        // The same crafted key with a twin on each side ('A', 'B', 'a', 'b'):
+        // the key's seek for 'a' lands on 'A', which the identity does not
+        // name. Nothing may be deleted, least of all the twin.
+        const twins = await createSeedDatabase();
+        await twins.executeQuery(
+            'CREATE TABLE folded (a TEXT, v TEXT, PRIMARY KEY (a)) WITHOUT ROWID; ' +
+            "INSERT INTO folded VALUES ('A', 'upper A'), ('B', 'upper B'), ('a', 'lower a'), ('b', 'lower b')"
+        );
+        await twins.executeQuery('PRAGMA writable_schema = ON');
+        await twins.executeQuery(
+            "UPDATE sqlite_schema SET sql = 'CREATE TABLE folded (a TEXT, v TEXT, PRIMARY KEY (a COLLATE NOCASE)) WITHOUT ROWID' " +
+            "WHERE name = 'folded'"
+        );
+        await twins.executeQuery('PRAGMA writable_schema = OFF');
+        const twinWorker = await createWorkerHarness({ content: await twins.serializeDatabase() });
+        const twinRows = async () => (await twinWorker.invoke('runQuery', 'SELECT a, v FROM folded ORDER BY v'))[0].rows;
+        const twinsBefore = await twinRows();
+        await assert.rejects(deleteRowsWithHistory(twinWorker, 'folded', [lower]), /Cannot delete from folded/);
+        assert.deepStrictEqual(await twinRows(), twinsBefore);
     });
 
     it('edits, exports and deletes demo TEXT keys under the TEXT storage check', async () => {
@@ -1406,7 +1574,7 @@ describe('WASM worker views', () => {
             assert.ok((await rows()).some((row: unknown[]) => row[2] === 'text-edited'));
             await worker.invoke('updateCell', table, textKey, 'v', 'text');
             assert.deepStrictEqual(await rows(), before);
-            assert.strictEqual((await worker.invoke('deleteRows', table, [textKey])).length, 1);
+            assert.strictEqual((await deleteRowsWithHistory(worker, table, [textKey])).history.rows, 1);
             assert.deepStrictEqual(await rows(), before.filter((row: unknown[]) => row[2] !== 'text'));
         }
     });
@@ -1479,7 +1647,7 @@ describe('WASM worker views', () => {
         const keyColumns: PrimaryKeyColumn[] = [{ identifier: 'a', declaredType: 'TEXT', position: 1 }];
         const lower = encodePrimaryKeyRecordId(keyColumns, ['a']);
         const missing = encodePrimaryKeyRecordId(keyColumns, ['zz']);
-        await assert.rejects(worker.invoke('deleteRows', 'demo_cased', [lower, missing]));
+        await assert.rejects(deleteRowsWithHistory(worker, 'demo_cased', [lower, missing]), /one or more row identities no longer exist/);
         assert.deepStrictEqual(await stored(), before);
         const metadata = await worker.invoke('getCellMetadata', { table: 'demo_cased', rowId: lower, column: 'v' });
         assert.deepStrictEqual(
@@ -1503,7 +1671,7 @@ describe('WASM worker views', () => {
             ))[0].rows,
             [['A', 'A'], ['a', 'a-edited']]
         );
-        assert.strictEqual((await worker.invoke('deleteRows', 'demo_cased', [lower])).length, 1);
+        assert.strictEqual((await deleteRowsWithHistory(worker, 'demo_cased', [lower])).history.rows, 1);
         assert.deepStrictEqual(await stored(), before.filter((value: unknown) => value !== 'a'));
     });
 
@@ -1518,16 +1686,20 @@ describe('WASM worker views', () => {
         );
         const rowIds = Array.from({ length: 32_768 }, (_, index) => index + 1);
 
-        const deleted = await worker.invoke('deleteRows', 'demo_bulk_rowid_delete', rowIds);
-        assert.strictEqual(deleted.length, 32_768);
-        assert.strictEqual(new Set(deleted.map((row: { rowId: RecordId }) => (
-            String(row.rowId)
-        ))).size, 32_768);
+        const deleted = await deleteRowsWithHistory(worker, 'demo_bulk_rowid_delete', rowIds);
+        assert.strictEqual(deleted.history.rows, 32_768);
         const remaining = await worker.invoke(
             'runQuery',
             'SELECT count(*) FROM demo_bulk_rowid_delete'
         );
         assert.deepStrictEqual(remaining[0].rows, [[0]]);
+        // The old answer listed 32,768 distinct rows; the engine kept them:
+        // the undo gives back every one, value for value.
+        await undoEdit(worker, deleted);
+        assert.deepStrictEqual(
+            (await worker.invoke('runQuery', 'SELECT count(*), count(DISTINCT rowid), sum(value = rowid) FROM demo_bulk_rowid_delete'))[0].rows,
+            [[32_768, 32_768, 32_768]]
+        );
     });
 
     it('chunks a demo rowid batch update above the SQLite bind limit', async () => {
@@ -1546,12 +1718,9 @@ describe('WASM worker views', () => {
             originalValue: 0
         }));
 
-        const outcomes = await worker.invoke(
-            'updateCellBatch',
-            'demo_bulk_rowid_update',
-            updates
-        );
-        assert.strictEqual(outcomes.length, 32_768);
+        const answer = await editCells(worker, 'demo_bulk_rowid_update', updates);
+        assert.strictEqual(answer.history.cells, 32_768);
+        assert.strictEqual(answer.history.rows, 32_768);
         const result = await worker.invoke(
             'runQuery',
             'SELECT count(*), sum(value) FROM demo_bulk_rowid_update'
@@ -1559,26 +1728,45 @@ describe('WASM worker views', () => {
         assert.deepStrictEqual(result[0].rows, [[32_768, 32_768]]);
     });
 
-    it('refuses an unreturnable demo delete snapshot before mutating the row', async () => {
+    it('deletes a row whose image no web transport answer could carry, within the undo budget, and restores it exactly', async () => {
+        // The row-at-a-time worker answered a delete with its rows' images,
+        // and refused a BLOB past the web transport's binary value limit
+        // before deleting anything. The images now stay in the engine: the
+        // undo budget is what bounds the delete, and the undo and redo give
+        // the row back and take it away again byte for byte.
         const worker = await createWorkerHarness();
+        const size = MAX_WEBVIEW_BINARY_VALUE_BYTES + 1;
         await worker.invoke(
             'runQuery',
             'CREATE TABLE demo_oversized_delete_snapshot (payload BLOB); ' +
-            `INSERT INTO demo_oversized_delete_snapshot VALUES (` +
-            `zeroblob(${MAX_WEBVIEW_BINARY_VALUE_BYTES + 1}))`
+            `INSERT INTO demo_oversized_delete_snapshot (rowid, payload) VALUES (1, ` +
+            `randomblob(${size})); ` +
+            'CREATE TABLE demo_oversized_original AS SELECT rowid AS id, payload FROM demo_oversized_delete_snapshot'
         );
+        // The rows, their sizes, and how many are byte for byte the original.
+        const image = async () => Array.from((await worker.invoke(
+            'runQuery',
+            'SELECT count(*), max(length(payload)), ' +
+            '(SELECT count(*) FROM demo_oversized_delete_snapshot AS t JOIN demo_oversized_original AS o ' +
+            'ON o.id = t.rowid AND o.payload = t.payload) FROM demo_oversized_delete_snapshot'
+        ))[0].rows[0]);
+        const before = await image();
+        assert.deepStrictEqual(before, [1, size, 1]);
 
+        // The budget side: a limit the image passes refuses, and nothing is deleted.
         await assert.rejects(
-            worker.invoke('deleteRows', 'demo_oversized_delete_snapshot', [1]),
-            /delete snapshot.*web transport|web transport.*delete snapshot/i
+            deleteRowsWithHistory(worker, 'demo_oversized_delete_snapshot', [1], size - 1),
+            /Delete undo snapshot exceeds the \d+-byte memory budget/
         );
-        assert.strictEqual(
-            await workerScalar(
-                worker,
-                'SELECT count(*) FROM demo_oversized_delete_snapshot'
-            ),
-            1
-        );
+        assert.deepStrictEqual(await image(), before);
+
+        const deleted = await deleteRowsWithHistory(worker, 'demo_oversized_delete_snapshot', [1], 2 * size);
+        assert.strictEqual(deleted.history.rows, 1);
+        assert.strictEqual(await workerScalar(worker, 'SELECT count(*) FROM demo_oversized_delete_snapshot'), 0);
+        await undoEdit(worker, deleted);
+        assert.deepStrictEqual(await image(), before);
+        await redoEdit(worker, deleted);
+        assert.strictEqual(await workerScalar(worker, 'SELECT count(*) FROM demo_oversized_delete_snapshot'), 0);
     });
 
     it('keeps demo table reads, full-cell reads, and exports on main through a TEMP shadow', async () => {
@@ -1674,7 +1862,7 @@ describe('WASM worker views', () => {
             'temp-update'
         );
 
-        await worker.invoke('updateCellBatch', 'demo_main_write_shadow', [{
+        await editCells(worker, 'demo_main_write_shadow', [{
             rowId: 2,
             column: 'value',
             value: 'main-batched'
@@ -1723,7 +1911,7 @@ describe('WASM worker views', () => {
             0
         );
 
-        await worker.invoke('deleteRows', 'demo_main_write_shadow', [5]);
+        await deleteRowsWithHistory(worker, 'demo_main_write_shadow', [5]);
         assert.strictEqual(
             await workerScalar(worker, 'SELECT count(*) FROM main.demo_main_write_shadow WHERE id = 5'),
             0
@@ -1774,7 +1962,7 @@ describe('WASM worker views', () => {
             /INSERT trigger.*undo history/i
         );
         await assert.rejects(
-            worker.invoke('deleteRows', 'demo_main_probe_shadow', [1]),
+            deleteRowsWithHistory(worker, 'demo_main_probe_shadow', [1]),
             /DELETE trigger.*undo history/i
         );
         assert.deepStrictEqual(
@@ -1805,21 +1993,13 @@ describe('WASM worker views', () => {
             `'${JSON.stringify({ a: 2, untouched: 'temp' })}')`
         );
 
-        const affectedCells = await worker.invoke(
-            'updateCellBatch',
-            'demo_main_history_shadow',
-            [{
-                rowId: 1,
-                column: 'document',
-                value: JSON.stringify({ a: 2 }),
-                operation: 'json_patch'
-            }]
-        );
-        await worker.invoke('undoModification', {
-            modificationType: 'cell_update',
-            targetTable: 'demo_main_history_shadow',
-            affectedCells
-        });
+        const edit = await editCells(worker, 'demo_main_history_shadow', [{
+            rowId: 1,
+            column: 'document',
+            value: JSON.stringify({ a: 2 }),
+            operation: 'json_patch'
+        }]);
+        await undoEdit(worker, edit);
         assert.strictEqual(
             await workerScalar(
                 worker,
@@ -1843,22 +2023,14 @@ describe('WASM worker views', () => {
             "CREATE TABLE demo_cell_history_conflict (value TEXT); " +
             "INSERT INTO demo_cell_history_conflict VALUES ('before')"
         );
-        const affectedCells = await worker.invoke(
-            'updateCellBatch',
-            'demo_cell_history_conflict',
-            [{ rowId: 1, column: 'value', value: 'after' }]
-        );
+        const edit = await editCells(worker, 'demo_cell_history_conflict', [{ rowId: 1, column: 'value', value: 'after' }]);
         await worker.invoke(
             'runQuery',
             "UPDATE demo_cell_history_conflict SET value = 'external' WHERE rowid = 1"
         );
 
         await assert.rejects(
-            worker.invoke('undoModification', {
-                modificationType: 'cell_update',
-                targetTable: 'demo_cell_history_conflict',
-                affectedCells
-            }),
+            undoEdit(worker, edit),
             /changed outside SQLite Explorer history.*not applied/i
         );
         assert.strictEqual(
@@ -1875,16 +2047,12 @@ describe('WASM worker views', () => {
             `INSERT INTO demo_json_history_conflict VALUES (` +
             `'${JSON.stringify({ changed: 1, untouched: 'before' })}')`
         );
-        const affectedCells = await worker.invoke(
-            'updateCellBatch',
-            'demo_json_history_conflict',
-            [{
-                rowId: 1,
-                column: 'document',
-                value: JSON.stringify({ changed: 2 }),
-                operation: 'json_patch'
-            }]
-        );
+        const edit = await editCells(worker, 'demo_json_history_conflict', [{
+            rowId: 1,
+            column: 'document',
+            value: JSON.stringify({ changed: 2 }),
+            operation: 'json_patch'
+        }]);
         const external = JSON.stringify({ changed: 3, untouched: 'external' });
         await worker.invoke(
             'runQuery',
@@ -1893,11 +2061,7 @@ describe('WASM worker views', () => {
         );
 
         await assert.rejects(
-            worker.invoke('undoModification', {
-                modificationType: 'cell_update',
-                targetTable: 'demo_json_history_conflict',
-                affectedCells
-            }),
+            undoEdit(worker, edit),
             /changed outside SQLite Explorer history.*not applied/i
         );
         assert.strictEqual(
@@ -1917,11 +2081,27 @@ describe('WASM worker views', () => {
             "INSERT INTO demo_duplicate_pk_batch VALUES ('a', 'pk-before')"
         );
 
+        // The page refuses it before sending (history-codec.ts)...
         await assert.rejects(
-            worker.invoke('updateCellBatch', 'demo_duplicate_rowid_batch', [
+            editCells(worker, 'demo_duplicate_rowid_batch', [
                 { rowId: 1, column: 'value', value: 'first' },
                 { rowId: '+1', column: 'VALUE', value: 'second' }
             ]),
+            /duplicate.*row identity.*column/i
+        );
+        // ...and the worker refuses it again when a request carries it anyway:
+        // two requests encoded apart, their edits joined into one.
+        const joined = (table: string, a: CellUpdate, b: CellUpdate) => {
+            const first = encodeCellEdits(table, [a]);
+            const second = encodeCellEdits(table, [b]);
+            return { ...first, edits: JSON.stringify([...JSON.parse(first.edits), ...JSON.parse(second.edits)]), n: 2 };
+        };
+        await assert.rejects(
+            worker.invoke('updateCellBatch', 'demo_duplicate_rowid_batch', joined(
+                'demo_duplicate_rowid_batch',
+                { rowId: 1, column: 'value', value: 'first' },
+                { rowId: '+1', column: 'value', value: 'second' }
+            )),
             /duplicate.*row identity.*column/i
         );
         assert.strictEqual(
@@ -1934,10 +2114,18 @@ describe('WASM worker views', () => {
             ['a']
         );
         await assert.rejects(
-            worker.invoke('updateCellBatch', 'demo_duplicate_pk_batch', [
+            editCells(worker, 'demo_duplicate_pk_batch', [
                 { rowId: primaryKey, column: 'value', value: 'first' },
                 { rowId: primaryKey, column: 'VALUE', value: 'second' }
             ]),
+            /duplicate.*row identity.*column/i
+        );
+        await assert.rejects(
+            worker.invoke('updateCellBatch', 'demo_duplicate_pk_batch', joined(
+                'demo_duplicate_pk_batch',
+                { rowId: primaryKey, column: 'value', value: 'first' },
+                { rowId: primaryKey, column: 'value', value: 'second' }
+            )),
             /duplicate.*row identity.*column/i
         );
         assert.strictEqual(
@@ -2084,12 +2272,11 @@ describe('WASM worker views', () => {
         await worker.invoke('insertRow', 'demo_patch_limits', { payload: prior }, limit);
 
         await assert.rejects(
-            worker.invoke(
-                'updateCellBatch',
+            editCells(
+                worker,
                 'demo_patch_limits',
                 [{ rowId: 1, column: 'payload', value: patch, operation: 'json_patch' }],
-                undefined,
-                limit
+                { maxEditValueBytes: limit }
             ),
             error => {
                 assert.ok(error instanceof CellEditPolicyError);
@@ -2132,6 +2319,174 @@ describe('WASM worker views', () => {
             wasmUrl,
             './sql-wasm.wasm'
         );
+    });
+
+    it('reads the self-hosted engine module itself and hands sql.js the bytes', async () => {
+        // sql.js compiles a module it is given by URL as it streams in, which
+        // the app's WebKit did several times slower than from the bytes.
+        const fetched: string[] = [];
+        const module = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+        let given: any;
+        await createWorkerHarness({
+            useBundledWasm: false,
+            location: 'tauri://localhost/worker.js',
+            fetch: async (url: URL) => {
+                fetched.push(String(url));
+                return { ok: true, status: 200, arrayBuffer: async () => module.slice().buffer };
+            },
+            initSqlJs: async config => {
+                given = config;
+                return { Database: class { run() { return this; } exec() { return []; } } };
+            }
+        });
+        assert.deepStrictEqual(fetched, ['tauri://localhost/sql-wasm.wasm']);
+        assert.deepStrictEqual([...given.wasmBinary], [...module]);
+        assert.strictEqual(given.locateFile('sql-wasm.wasm'), './sql-wasm.wasm');
+
+        // A read that fails (an HTTP error, a rejected fetch) leaves the
+        // loading to sql.js, as before, and says so; the open goes on.
+        for (const failing of [
+            async () => ({ ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) }),
+            async () => { throw new TypeError('Load failed'); }
+        ]) {
+            const warned: string[] = [];
+            let fallback: any;
+            await createWorkerHarness({
+                useBundledWasm: false,
+                location: 'tauri://localhost/worker.js',
+                fetch: failing,
+                onWarn: (...args) => warned.push(args.map(String).join(' ')),
+                initSqlJs: async config => {
+                    fallback = config;
+                    return { Database: class { run() { return this; } exec() { return []; } } };
+                }
+            });
+            assert.strictEqual(fallback.wasmBinary, undefined);
+            assert.strictEqual(fallback.locateFile('sql-wasm.wasm'), './sql-wasm.wasm');
+            assert.ok(warned.some(line => /Could not read \.\/sql-wasm\.wasm \((HTTP 404|Load failed)\); sql\.js loads it itself/.test(line)), warned.join('\n'));
+        }
+
+        // With fetch but no location to resolve the file against (node runs
+        // worker.js so in the V8 bench harness), sql.js loads it itself.
+        let unfetched: any;
+        await createWorkerHarness({
+            useBundledWasm: false,
+            fetch: async () => { throw new Error('fetch must not be called'); },
+            initSqlJs: async config => {
+                unfetched = config;
+                return { Database: class { run() { return this; } exec() { return []; } } };
+            }
+        });
+        assert.strictEqual(unfetched.wasmBinary, undefined);
+        assert.strictEqual(unfetched.locateFile('sql-wasm.wasm'), './sql-wasm.wasm');
+    });
+
+    it('starts loading the engine module as it starts, and opens its first database on that load', async () => {
+        // The page starts a WebAssembly open's worker while the shell reads
+        // the file (desktop-host.js openEngineFor): the load runs meanwhile.
+        const module = new Uint8Array(readFileSync(path.resolve(process.cwd(), 'vendor/sql.js/sql-wasm.wasm')));
+        const events: string[] = [];
+        let configs = 0;
+        const seed = await createSeedDatabase();
+        await seed.executeQuery('CREATE TABLE seeded (x); INSERT INTO seeded VALUES (1)');
+        const content = new Uint8Array(await seed.serializeDatabase());
+        const worker = await createWorkerHarness({
+            useBundledWasm: false,
+            content,
+            location: 'tauri://localhost/worker.js',
+            onImportScripts: (url) => events.push('import ' + url),
+            fetch: async (url: URL) => {
+                events.push('fetch ' + String(url));
+                return { ok: true, status: 200, arrayBuffer: async () => module.slice().buffer };
+            },
+            initSqlJs: async (config: any) => {
+                configs += 1;
+                const sqlJs = await initSqlJs(config);
+                const Database = new Proxy(sqlJs.Database, {
+                    construct(Target: any, args: any[]): object {
+                        events.push(args[0] === undefined ? 'open empty' : 'open ' + args[0].byteLength + ' bytes');
+                        const database = Reflect.construct(Target, args) as Record<string, any>;
+                        const close = database.close.bind(database);
+                        database.close = () => { events.push('close'); return close(); };
+                        return database;
+                    }
+                });
+                return { ...sqlJs, Database };
+            },
+            beforeInitialize: async () => {
+                // Before any message: the glue imported and the module asked for.
+                assert.deepStrictEqual(events, ['import ./sql-wasm.js', 'fetch tauri://localhost/sql-wasm.wasm']);
+                assert.strictEqual(configs, 0);
+                // Left alone until it is done (a worker started ahead), it
+                // opens and closes an empty connection, the module's start.
+                for (let turn = 0; turn < 200 && !events.includes('close'); turn++) await new Promise(resolve => setImmediate(resolve));
+                assert.strictEqual(configs, 1);
+            }
+        });
+        // initializeDatabase took that load: no second import, read or instantiation.
+        assert.deepStrictEqual(events, [
+            'import ./sql-wasm.js', 'fetch tauri://localhost/sql-wasm.wasm', 'open empty', 'close', 'open ' + content.byteLength + ' bytes'
+        ]);
+        assert.strictEqual(configs, 1);
+        assert.strictEqual(await workerScalar(worker, 'SELECT x FROM seeded'), 1);
+    });
+
+    it("opens a file in the worker that held the boot placeholder, with nothing of the placeholder's connection left", async () => {
+        // desktop-host.js adoptPlaceholderWorker: the first open takes the
+        // worker of the clean placeholder, whose console may have run there.
+        const worker = await createWorkerHarness();
+        const ran = await worker.invoke('runConsole', 'CREATE TEMP TABLE scratch_note (x); PRAGMA foreign_keys = OFF; PRAGMA query_only = ON; SELECT 1', {});
+        assert.strictEqual(ran.error, undefined);
+        assert.strictEqual(ran.mutated, false);
+        const seed = await createSeedDatabase();
+        await seed.executeQuery("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+        const content = new Uint8Array(await seed.serializeDatabase());
+        const opened = await worker.invoke('initializeDatabase', 'file.db', {
+            content,
+            wasmBinary: new Uint8Array(readFileSync(path.resolve(process.cwd(), 'vendor/sql.js/sql-wasm.wasm')))
+        });
+        assert.strictEqual(opened.isReadOnly, false);
+        assert.strictEqual(await workerScalar(worker, "SELECT count(*) FROM temp.sqlite_schema WHERE name = 'scratch_note'"), 0);
+        assert.strictEqual(await workerScalar(worker, 'PRAGMA foreign_keys'), 1);
+        assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0);
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'edited', originalValue: 'a', operation: 'set' }]);
+        assert.strictEqual(await workerScalar(worker, 'SELECT v FROM t WHERE id = 1'), 'edited');
+        await undoEdit(worker, edit);
+        assert.strictEqual(await workerScalar(worker, 'SELECT v FROM t WHERE id = 1'), 'a');
+        const console = await worker.invoke('runConsole', 'SELECT count(*) FROM t', {});
+        assert.strictEqual(console.results[0].rows[0][0], 2);
+        assert.strictEqual(console.rolledBack, false);
+    });
+
+    it('opens no empty connection once its first database is waiting', async () => {
+        const opened: string[] = [];
+        await createWorkerHarness({
+            useBundledWasm: false,
+            location: 'tauri://localhost/worker.js',
+            fetch: async () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) }),
+            initSqlJs: async () => ({
+                Database: class {
+                    constructor(content?: Uint8Array) { opened.push(content === undefined ? 'empty' : 'content'); }
+                    run() { return this; }
+                    exec() { return []; }
+                    close() { opened.push('close'); }
+                }
+            })
+        });
+        // initializeDatabase (no content here) began before the load ended:
+        // its own connection only, no warm-up before it.
+        assert.deepStrictEqual(opened, ['empty']);
+    });
+
+    it('fails its first open when the load it started fails', async () => {
+        // A load that fails is the first open's failure, not an unhandled
+        // rejection and not a hang.
+        await assert.rejects(createWorkerHarness({
+            useBundledWasm: false,
+            location: 'tauri://localhost/worker.js',
+            fetch: async () => ({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) }),
+            initSqlJs: async () => { throw new Error('the engine module did not instantiate'); }
+        }), /the engine module did not instantiate/);
     });
 
     it('deletes a column using the demo worker table-info shape', async () => {
@@ -2186,19 +2541,11 @@ describe('WASM worker views', () => {
             "VALUES (3, 'before', '{\"n\":9007199254740993}')"
         );
 
-        const singleCells = await worker.invoke(
-            'updateCellBatch',
-            'demo_remapped_rowid_history',
-            [{ rowId: 3, column: 'id', value: 34 }]
-        );
-        const remapped = singleCells[0].newRowId;
-        assert.strictEqual(remapped, 34);
-        const singleModification = {
-            modificationType: 'cell_update',
-            targetTable: 'demo_remapped_rowid_history',
-            affectedCells: singleCells
-        };
-        await worker.invoke('undoModification', singleModification);
+        const singleUpdates = [{ rowId: 3, column: 'id', value: 34 }];
+        const single = await editCells(worker, 'demo_remapped_rowid_history', singleUpdates);
+        assert.deepStrictEqual(single.moved, [[0, 34]]);
+        assert.deepStrictEqual(editedRowIds(singleUpdates, single), [34]);
+        await undoEdit(worker, single);
         assert.deepStrictEqual(
             Array.from((await worker.invoke(
                 'runQuery',
@@ -2206,7 +2553,7 @@ describe('WASM worker views', () => {
             ))[0].rows[0]),
             [3, 3, 6, 'before', '{"n":9007199254740993}']
         );
-        await worker.invoke('redoModification', singleModification);
+        await redoEdit(worker, single);
         assert.deepStrictEqual(
             Array.from((await worker.invoke(
                 'runQuery',
@@ -2214,32 +2561,21 @@ describe('WASM worker views', () => {
             ))[0].rows[0]),
             [34, 34, 68, 'before', '{"n":9007199254740993}']
         );
-        await worker.invoke('undoModification', singleModification);
+        await undoEdit(worker, single);
 
-        const affectedCells = await worker.invoke(
-            'updateCellBatch',
-            'demo_remapped_rowid_history',
-            [
-                { rowId: 3, column: 'id', value: 44 },
-                { rowId: 3, column: 'note', value: 'after' },
-                {
-                    rowId: 3,
-                    column: 'payload',
-                    value: '{"added":true}',
-                    operation: 'json_patch'
-                }
-            ]
-        );
-        assert.deepStrictEqual(
-            Array.from(affectedCells, (cell: any) => cell.newRowId),
-            [44, 44, 44]
-        );
-        const batchModification = {
-            modificationType: 'cell_update',
-            targetTable: 'demo_remapped_rowid_history',
-            affectedCells
-        };
-        await worker.invoke('undoModification', batchModification);
+        const batchUpdates: CellUpdate[] = [
+            { rowId: 3, column: 'id', value: 44 },
+            { rowId: 3, column: 'note', value: 'after' },
+            {
+                rowId: 3,
+                column: 'payload',
+                value: '{"added":true}',
+                operation: 'json_patch'
+            }
+        ];
+        const batch = await editCells(worker, 'demo_remapped_rowid_history', batchUpdates);
+        assert.deepStrictEqual(editedRowIds(batchUpdates, batch), [44, 44, 44]);
+        await undoEdit(worker, batch);
         assert.deepStrictEqual(
             Array.from((await worker.invoke(
                 'runQuery',
@@ -2247,7 +2583,7 @@ describe('WASM worker views', () => {
             ))[0].rows[0]),
             [3, 3, 6, 'before', '{"n":9007199254740993}']
         );
-        await worker.invoke('redoModification', batchModification);
+        await redoEdit(worker, batch);
         assert.deepStrictEqual(
             Array.from((await worker.invoke(
                 'runQuery',
@@ -2351,7 +2687,7 @@ describe('WASM worker views', () => {
             'END'
         );
         await assert.rejects(
-            worker.invoke('updateCellBatch', 'demo_triggered_batch_substitution', [
+            editCells(worker, 'demo_triggered_batch_substitution', [
                 { rowId: 5, column: 'note', value: 'changed' }
             ]),
             /UPDATE trigger.*target table.*rowid identity/i
@@ -2488,11 +2824,11 @@ describe('WASM worker views', () => {
             /INSERT trigger.*undo history/i
         );
         await assert.rejects(
-            worker.invoke('deleteRows', 'demo_delete_target', [1]),
+            deleteRowsWithHistory(worker, 'demo_delete_target', [1]),
             /DELETE trigger.*undo history/i
         );
         await assert.rejects(
-            worker.invoke('deleteRows', 'demo_cascade_parent', [1]),
+            deleteRowsWithHistory(worker, 'demo_cascade_parent', [1]),
             /foreign-key.*DELETE.*undo history/i
         );
 
@@ -3911,22 +4247,10 @@ describe('WASM worker views', () => {
             'CREATE TABLE demo_malformed_text_history (' +
             "id INTEGER PRIMARY KEY, value TEXT DEFAULT (CAST(X'80' AS TEXT)))"
         );
-        const insertedRow = await worker.invoke(
-            'insertRowWithHistory',
-            'demo_malformed_text_history',
-            { id: 1 }
-        );
-        const insertion = {
-            modificationType: 'row_insert',
-            targetTable: 'demo_malformed_text_history',
-            targetRowId: insertedRow.rowId,
-            description: 'Insert demo malformed TEXT',
-            rowData: insertedRow.row,
-            insertedRow
-        };
+        const insertion = await insertWithHistory(worker, 'demo_malformed_text_history', { id: 1 });
 
-        await worker.invoke('undoModification', insertion);
-        await worker.invoke('redoModification', insertion);
+        await undoEdit(worker, insertion);
+        await redoEdit(worker, insertion);
         assert.deepStrictEqual(
             (await worker.invoke(
                 'runQuery',
@@ -3936,17 +4260,8 @@ describe('WASM worker views', () => {
             [['text', '80']]
         );
 
-        const deletedRows = await worker.invoke(
-            'deleteRows',
-            'demo_malformed_text_history',
-            [1]
-        );
-        await worker.invoke('undoModification', {
-            modificationType: 'row_delete',
-            targetTable: 'demo_malformed_text_history',
-            description: 'Delete demo malformed TEXT',
-            deletedRows
-        });
+        const deleted = await deleteRowsWithHistory(worker, 'demo_malformed_text_history', [1]);
+        await undoEdit(worker, deleted);
         assert.deepStrictEqual(
             (await worker.invoke(
                 'runQuery',
@@ -3968,25 +4283,17 @@ describe('WASM worker views', () => {
                 'runQuery',
                 `SELECT rowid, ${columns} FROM ${table}`
             ))[0]?.rows.map((values: unknown[]) => Array.from(values)) ?? [];
-            const insertedRow = await worker.invoke('insertRowWithHistory', table, row);
+            const insertion = await insertWithHistory(worker, table, row);
             const one = await contents();
             assert.strictEqual(one.length, 1);
-            const insertion = {
-                modificationType: 'row_insert', targetTable: table, targetRowId: insertedRow.rowId,
-                description: `Insert into ${table}`, rowData: insertedRow.row, insertedRow
-            };
-            await worker.invoke('undoModification', insertion);
+            await undoEdit(worker, insertion);
             assert.deepStrictEqual(await contents(), []);
-            await worker.invoke('redoModification', insertion);
+            await redoEdit(worker, insertion);
             assert.deepStrictEqual(await contents(), one);
-            const deletedRows = await worker.invoke('deleteRows', table, [insertedRow.rowId]);
-            const deletion = {
-                modificationType: 'row_delete', targetTable: table,
-                description: `Delete from ${table}`, deletedRows
-            };
-            await worker.invoke('undoModification', deletion);
+            const deletion = await deleteRowsWithHistory(worker, table, [insertion.rowId]);
+            await undoEdit(worker, deletion);
             assert.deepStrictEqual(await contents(), one);
-            await worker.invoke('redoModification', deletion);
+            await redoEdit(worker, deletion);
             assert.deepStrictEqual(await contents(), []);
         }
     });
@@ -4004,22 +4311,10 @@ describe('WASM worker views', () => {
             (await worker.invoke('runQuery', 'PRAGMA encoding'))[0].rows[0][0],
             'UTF-16le'
         );
-        const insertedRow = await worker.invoke(
-            'insertRowWithHistory',
-            'demo_malformed_utf16_history',
-            { id: 1 }
-        );
-        const insertion = {
-            modificationType: 'row_insert',
-            targetTable: 'demo_malformed_utf16_history',
-            targetRowId: insertedRow.rowId,
-            description: 'Insert demo malformed UTF-16LE TEXT',
-            rowData: insertedRow.row,
-            insertedRow
-        };
+        const insertion = await insertWithHistory(worker, 'demo_malformed_utf16_history', { id: 1 });
 
-        await worker.invoke('undoModification', insertion);
-        await worker.invoke('redoModification', insertion);
+        await undoEdit(worker, insertion);
+        await redoEdit(worker, insertion);
         assert.deepStrictEqual(
             (await worker.invoke(
                 'runQuery',
@@ -4029,17 +4324,8 @@ describe('WASM worker views', () => {
             [['text', '00D8', 'snowman ☃']]
         );
 
-        const deletedRows = await worker.invoke(
-            'deleteRows',
-            'demo_malformed_utf16_history',
-            [1]
-        );
-        await worker.invoke('undoModification', {
-            modificationType: 'row_delete',
-            targetTable: 'demo_malformed_utf16_history',
-            description: 'Delete demo malformed UTF-16LE TEXT',
-            deletedRows
-        });
+        const deleted = await deleteRowsWithHistory(worker, 'demo_malformed_utf16_history', [1]);
+        await undoEdit(worker, deleted);
         assert.deepStrictEqual(
             (await worker.invoke(
                 'runQuery',
@@ -4450,8 +4736,10 @@ describe('WASM worker views', () => {
             offset: 0
         });
         assert.strictEqual(data.rows[0][0], 7);
+        // Array.from: a packed page's rows are built in the worker's own vm
+        // context, whose arrays a strict comparison would tell apart.
         assert.deepStrictEqual(
-            data.rows.slice(1).map((row: unknown[]) => row[0]),
+            Array.from(data.rows.slice(1), (row: unknown[]) => row[0]),
             ['9007199254740992', '9007199254740993']
         );
 
@@ -4469,7 +4757,7 @@ describe('WASM worker views', () => {
             offset: 0
         });
         assert.deepStrictEqual(
-            values.rows.slice(1).map((row: unknown[]) => Array.from(row)),
+            Array.from(values.rows.slice(1), (row: unknown[]) => Array.from(row)),
             [
                 ['9007199254740992', 'lower'],
                 ['9007199254740993', 'edited']
@@ -4486,21 +4774,11 @@ describe('WASM worker views', () => {
             "(9007199254740991, 'lower'), (9007199254740992, 'upper')"
         );
 
-        const insertedRow = await worker.invoke(
-            'insertRowWithHistory',
-            'demo_unsafe_auto_rowid',
-            { value: 'inserted' }
-        );
-        assert.strictEqual(insertedRow.rowId, '9007199254740993');
+        const insertion = await insertWithHistory(worker, 'demo_unsafe_auto_rowid', { value: 'inserted' });
+        assert.strictEqual(insertion.rowId, '9007199254740993');
+        assert.strictEqual(insertion.history.rows, 1);
 
-        await worker.invoke('undoModification', {
-            description: 'Undo unsafe demo auto-rowid insert',
-            modificationType: 'row_insert',
-            targetTable: 'demo_unsafe_auto_rowid',
-            targetRowId: insertedRow.rowId,
-            rowData: insertedRow.row,
-            insertedRow
-        });
+        await undoEdit(worker, insertion);
         const rows = await worker.invoke(
             'runQuery',
             'SELECT CAST(rowid AS TEXT), value FROM demo_unsafe_auto_rowid ORDER BY rowid'
@@ -4536,7 +4814,7 @@ describe('WASM worker views', () => {
             isReadOnlyPrimaryKeyRecordId(row[0] as RecordId)
         )));
         assert.deepStrictEqual(
-            data.rows.map((row: unknown[]) => row[1]),
+            Array.from(data.rows, (row: unknown[]) => row[1]),
             [9007199254740992, 9007199254740992]
         );
         assert.strictEqual(data.exactIntegerTexts[0][1], '9007199254740993');
@@ -4641,12 +4919,15 @@ describe('WASM worker views', () => {
         assert.match(oldIdentity, /^pk:/);
         assert.strictEqual(page.exactIntegerTexts[0][2], '9007199254740993');
 
-        const outcomes = await worker.invoke('updateCellBatch', 'demo_without_rowid', [
+        const updates = [
             { rowId: oldIdentity, column: 'tenant', value: 'south' },
             { rowId: oldIdentity, column: 'value', value: 'after' }
-        ]);
-        const newIdentity = outcomes[0].newRowId;
+        ];
+        const edit = await editCells(worker, 'demo_without_rowid', updates);
+        const newIdentity = editedRowIds(updates, edit)[0];
         assert.ok(newIdentity);
+        assert.notStrictEqual(newIdentity, oldIdentity);
+        assert.deepStrictEqual(edit.moved, [[0, newIdentity]]);
         assert.deepStrictEqual(
             (await worker.invoke(
                 'runQuery',
@@ -4655,12 +4936,7 @@ describe('WASM worker views', () => {
             [['south', '9007199254740993', 'after']]
         );
 
-        const updateModification = {
-            modificationType: 'cell_update',
-            targetTable: 'demo_without_rowid',
-            affectedCells: outcomes
-        };
-        await worker.invoke('undoModification', updateModification);
+        await undoEdit(worker, edit);
         assert.deepStrictEqual(
             (await worker.invoke(
                 'runQuery',
@@ -4668,7 +4944,7 @@ describe('WASM worker views', () => {
             ))[0].rows,
             [['north', '9007199254740993', 'before']]
         );
-        await worker.invoke('redoModification', updateModification);
+        await redoEdit(worker, edit);
         assert.deepStrictEqual(
             (await worker.invoke(
                 'runQuery',
@@ -4677,23 +4953,17 @@ describe('WASM worker views', () => {
             [['south', '9007199254740993', 'after']]
         );
 
-        const deletedRows = await worker.invoke('deleteRows', 'demo_without_rowid', [newIdentity]);
+        const deletion = await deleteRowsWithHistory(worker, 'demo_without_rowid', [newIdentity]);
         assert.strictEqual(
             await workerScalar(worker, 'SELECT count(*) FROM demo_without_rowid'),
             0
         );
-        const deleteModification = {
-            modificationType: 'row_delete',
-            targetTable: 'demo_without_rowid',
-            affectedRowIds: [newIdentity],
-            deletedRows
-        };
-        await worker.invoke('undoModification', deleteModification);
+        await undoEdit(worker, deletion);
         assert.strictEqual(
             await workerScalar(worker, 'SELECT count(*) FROM demo_without_rowid'),
             1
         );
-        await worker.invoke('redoModification', deleteModification);
+        await redoEdit(worker, deletion);
         assert.strictEqual(
             await workerScalar(worker, 'SELECT count(*) FROM demo_without_rowid'),
             0
@@ -4716,16 +4986,12 @@ describe('WASM worker views', () => {
             limit: 10,
             offset: 0
         });
-        const affectedCells = await worker.invoke('updateCellBatch', 'demo_dependent_identity', [
+        const edit = await editCells(worker, 'demo_dependent_identity', [
             { rowId: page.rows[0][0], column: 'tenant', value: 2 },
             { rowId: page.rows[1][0], column: 'sequence', value: 1 }
         ]);
 
-        await worker.invoke('undoModification', {
-            modificationType: 'cell_update',
-            targetTable: 'demo_dependent_identity',
-            affectedCells
-        });
+        await undoEdit(worker, edit);
 
         assert.deepStrictEqual(
             (await worker.invoke(
@@ -4752,17 +5018,9 @@ describe('WASM worker views', () => {
             limit: 10,
             offset: 0
         });
-        const deletedRows = await worker.invoke(
-            'deleteRows',
-            'demo_generated_pk_row',
-            [page.rows[0][0]]
-        );
+        const deleted = await deleteRowsWithHistory(worker, 'demo_generated_pk_row', [page.rows[0][0]]);
 
-        await worker.invoke('undoModification', {
-            modificationType: 'row_delete',
-            targetTable: 'demo_generated_pk_row',
-            deletedRows
-        });
+        await undoEdit(worker, deleted);
 
         assert.deepStrictEqual(
             (await worker.invoke(
@@ -4784,18 +5042,10 @@ describe('WASM worker views', () => {
             '); ' +
             'INSERT INTO demo_generated_rowid_row (rowid, base) VALUES (9, 5)'
         );
-        const deletedRows = await worker.invoke(
-            'deleteRows',
-            'demo_generated_rowid_row',
-            [9]
-        );
-        assert.ok(deletedRows);
+        const deleted = await deleteRowsWithHistory(worker, 'demo_generated_rowid_row', [9]);
+        assert.strictEqual(deleted.history.rows, 1);
 
-        await worker.invoke('undoModification', {
-            modificationType: 'row_delete',
-            targetTable: 'demo_generated_rowid_row',
-            deletedRows
-        });
+        await undoEdit(worker, deleted);
 
         assert.deepStrictEqual(
             (await worker.invoke(
@@ -4820,18 +5070,20 @@ describe('WASM worker views', () => {
             limit: 10,
             offset: 0
         });
-        const affectedCells = await worker.invoke('updateCellBatch', 'demo_typeless_undo', [{
+        const edit = await editCells(worker, 'demo_typeless_undo', [{
             rowId: page.rows[0][0],
             column: 'value',
             value: 'changed'
         }]);
-        assert.strictEqual(typeof affectedCells[0].priorValue, 'bigint');
+        // The old answer's priorState held the prior as a bigint; the engine
+        // keeps it as SQLite stored it, which the undo below must give back
+        // as INTEGER with every digit.
+        assert.strictEqual(
+            await workerScalar(worker, 'SELECT typeof(value) FROM demo_typeless_undo'),
+            'text'
+        );
 
-        await worker.invoke('undoModification', {
-            modificationType: 'cell_update',
-            targetTable: 'demo_typeless_undo',
-            affectedCells
-        });
+        await undoEdit(worker, edit);
 
         assert.deepStrictEqual(
             (await worker.invoke(
@@ -4849,14 +5101,13 @@ describe('WASM worker views', () => {
             'CREATE TABLE demo_typeless_restore (value); ' +
             'INSERT INTO demo_typeless_restore (rowid, value) VALUES (11, 9007199254740993)'
         );
-        const deletedRows = await worker.invoke('deleteRows', 'demo_typeless_restore', [11]);
-        assert.strictEqual(typeof deletedRows[0].row.value, 'bigint');
+        // The old answer's image held the value as a bigint; the engine keeps
+        // it as SQLite stored it, which the undo below must give back as
+        // INTEGER with every digit.
+        const deleted = await deleteRowsWithHistory(worker, 'demo_typeless_restore', [11]);
+        assert.strictEqual(await workerScalar(worker, 'SELECT count(*) FROM demo_typeless_restore'), 0);
 
-        await worker.invoke('undoModification', {
-            modificationType: 'row_delete',
-            targetTable: 'demo_typeless_restore',
-            deletedRows
-        });
+        await undoEdit(worker, deleted);
 
         assert.deepStrictEqual(
             (await worker.invoke(
@@ -5553,10 +5804,12 @@ describe('WASM worker views', () => {
             ['setPragma', 'foreign_keys', 1],
             ['updateCell', 'read_only_rows', 1, 'value', 'changed'],
             ['insertRow', 'read_only_rows', { value: 'inserted' }],
-            ['deleteRows', 'read_only_rows', [1]],
+            ['deleteRows', 'read_only_rows', encodeRowIds([1])],
             ['deleteColumns', 'read_only_rows', ['spare']],
             ['createTable', 'read_only_new_table', [{ name: 'id', type: 'INTEGER' }]],
-            ['updateCellBatch', 'read_only_rows', [{ rowId: 1, column: 'value', value: 'batch' }]],
+            ['updateCellBatch', 'read_only_rows', encodeCellEdits('read_only_rows', [{ rowId: 1, column: 'value', value: 'batch' }])],
+            ['undoHistoryEntry', 1],
+            ['redoHistoryEntry', 1],
             ['addColumn', 'read_only_rows', 'added', 'TEXT'],
             ['createView', 'read_only_new', 'SELECT 2 AS value'],
             ['editView', 'read_only_existing', 'SELECT 2 AS value'],
@@ -5671,20 +5924,28 @@ describe('WASM worker views', () => {
             'SAVEPOINT outer_batch'
         );
 
-        const outcomes = await worker.invoke('updateCellBatch', 'nested_batch', [
+        const edit = await editCells(worker, 'nested_batch', [
             { rowId: 1, column: 'value', value: 'after' }
         ]);
-        assert.deepStrictEqual(JSON.parse(JSON.stringify(outcomes)), [{
-            rowId: 1,
-            columnName: 'value',
-            priorValue: 'before',
-            newValue: 'after',
-            priorState: { storageClass: 'text', value: 'before' },
-            postState: { storageClass: 'text', value: 'after' },
-            operation: 'set'
-        }]);
+        // One cell of one row, nothing moved; the old answer's prior and post
+        // states ('before', 'after') are now the engine's, held below by the
+        // undo and the redo.
+        assert.deepStrictEqual(
+            { cells: edit.history.cells, rows: edit.history.rows, moved: edit.moved },
+            { cells: 1, rows: 1, moved: [] }
+        );
         await worker.invoke('runQuery', 'RELEASE outer_batch');
 
+        assert.strictEqual(
+            await workerScalar(worker, 'SELECT value FROM nested_batch WHERE rowid = 1'),
+            'after'
+        );
+        await undoEdit(worker, edit);
+        assert.strictEqual(
+            await workerScalar(worker, 'SELECT value FROM nested_batch WHERE rowid = 1'),
+            'before'
+        );
+        await redoEdit(worker, edit);
         assert.strictEqual(
             await workerScalar(worker, 'SELECT value FROM nested_batch WHERE rowid = 1'),
             'after'
@@ -5700,7 +5961,7 @@ describe('WASM worker views', () => {
             'SAVEPOINT outer_batch_rollback'
         );
 
-        await worker.invoke('updateCellBatch', 'nested_batch_rollback', [
+        await editCells(worker, 'nested_batch_rollback', [
             { rowId: 1, column: 'value', value: 'after' }
         ]);
         await worker.invoke(
@@ -5758,6 +6019,41 @@ describe('WASM worker views', () => {
         assert.ok(
             performance.now() - startedAt < 500,
             'demo preview completed before timeout rejection instead of being interrupted'
+        );
+    });
+
+    it('names a native engine interrupt at its deadline a timeout while the wall clock still reads early', async () => {
+        // The native engine answers its own deadline with SQLite's interrupt
+        // (errno 9), timed on the monotonic clock; on Windows the runtime's
+        // Date.now() can still read before the deadline then.
+        let monotonic = 0;
+        const worker = await createWorkerHarness({
+            queryTimeout: 200,
+            now: () => 1_000_000,
+            performanceNow: () => (monotonic += 300),
+            initSqlJs: async (config: any) => {
+                const sqlJs = await initSqlJs(config);
+                const Interrupting = new Proxy(sqlJs.Database, {
+                    construct(Target: any, args: any[]): object {
+                        const database = Reflect.construct(Target, args) as Record<string, any>;
+                        for (const kind of ['exec', 'prepare'] as const) {
+                            const original = database[kind].bind(database);
+                            database[kind] = (sql: string, ...rest: unknown[]) => {
+                                if (String(sql).includes('native_deadline_probe')) {
+                                    throw Object.assign(new Error('interrupted'), { errno: 9 });
+                                }
+                                return original(sql, ...rest);
+                            };
+                        }
+                        return database;
+                    }
+                });
+                return { ...sqlJs, Database: Interrupting };
+            }
+        });
+        await assert.rejects(
+            worker.invoke('runQuery', 'SELECT 1 AS native_deadline_probe'),
+            /Query execution timed out after 200ms/
         );
     });
 
@@ -6843,11 +7139,7 @@ describe('web demo worker engine defects', () => {
             }
         );
         await assert.rejects(
-            worker.invoke(
-                'updateCellBatch',
-                'ghost_edit',
-                [{ rowId: 999999, column: 'msg', value: 'ghost' }]
-            ),
+            editCells(worker, 'ghost_edit', [{ rowId: 999999, column: 'msg', value: 'ghost' }]),
             (error: Error) => {
                 assert.match(error.message, /row 999999 no longer exists/);
                 return true;
@@ -6903,11 +7195,7 @@ describe('web demo worker engine defects', () => {
             '780079'
         );
 
-        await worker.invoke(
-            'updateCellBatch',
-            'nul_text',
-            [{ rowId: 1, column: 'name', value: 'p\0q\0r' }]
-        );
+        await editCells(worker, 'nul_text', [{ rowId: 1, column: 'name', value: 'p\0q\0r' }]);
         assert.strictEqual(
             await workerScalar(
                 worker,
@@ -6930,7 +7218,7 @@ describe('web demo worker engine defects', () => {
         );
 
         await assert.rejects(
-            worker.invoke('deleteRows', 'fk_parent', [1]),
+            deleteRowsWithHistory(worker, 'fk_parent', [1]),
             (error: Error) => {
                 assert.match(error.message, /FOREIGN KEY constraint failed/i);
                 return true;
@@ -7017,18 +7305,13 @@ describe('web demo worker engine defects', () => {
             "INSERT INTO docs VALUES ('a','alpha'),('b','beta'),('c','gamma')"
         );
 
-        const deleted = await worker.invoke('deleteRows', 'docs', [2]);
-        assert.deepStrictEqual(
-            Object.keys(deleted[0].row).sort(),
-            ['body', 'title'],
-            'the snapshot must not carry the virtual table’s hidden columns'
-        );
+        // The old answer's image was checked for the hidden columns; the
+        // engine keeps the image, and the restore below is what fails if it
+        // names one (SQLite refuses the INSERT).
+        const deleted = await deleteRowsWithHistory(worker, 'docs', [2]);
+        assert.strictEqual(deleted.history.rows, 1);
 
-        await worker.invoke('undoModification', {
-            modificationType: 'row_delete',
-            targetTable: 'docs',
-            deletedRows: deleted
-        });
+        await undoEdit(worker, deleted);
 
         const rows = await worker.invoke('runQuery', 'SELECT rowid, title, body FROM docs ORDER BY rowid');
         assert.deepStrictEqual(
@@ -7042,6 +7325,11 @@ describe('web demo worker engine defects', () => {
             Array.from(matched[0].rows, (row: unknown[]) => Array.from(row)),
             [[2]]
         );
+        await redoEdit(worker, deleted);
+        assert.deepStrictEqual(
+            (await worker.invoke('runQuery', "SELECT count(*) FROM docs WHERE docs MATCH 'beta'"))[0].rows[0][0],
+            0
+        );
     });
 
     it('keeps generated and fts4 columns behaving as before', async () => {
@@ -7054,10 +7342,8 @@ describe('web demo worker engine defects', () => {
             + 'c INTEGER GENERATED ALWAYS AS (a + 1) VIRTUAL)'
         );
         await worker.invoke('runQuery', 'INSERT INTO gen (a) VALUES (5), (6)');
-        const generated = await worker.invoke('deleteRows', 'gen', [2]);
-        await worker.invoke('undoModification', {
-            modificationType: 'row_delete', targetTable: 'gen', deletedRows: generated
-        });
+        const generated = await deleteRowsWithHistory(worker, 'gen', [2]);
+        await undoEdit(worker, generated);
         const genRows = await worker.invoke('runQuery', 'SELECT a, b, c FROM gen ORDER BY rowid');
         assert.deepStrictEqual(
             Array.from(genRows[0].rows, (row: unknown[]) => Array.from(row)),
@@ -7067,10 +7353,8 @@ describe('web demo worker engine defects', () => {
         // fts4 carries three hidden columns (`<table>`, `docid`, `__langid`).
         await worker.invoke('runQuery', 'CREATE VIRTUAL TABLE notes USING fts4(a, b)');
         await worker.invoke('runQuery', "INSERT INTO notes VALUES ('p','q'), ('r','s')");
-        const notes = await worker.invoke('deleteRows', 'notes', [2]);
-        await worker.invoke('undoModification', {
-            modificationType: 'row_delete', targetTable: 'notes', deletedRows: notes
-        });
+        const notes = await deleteRowsWithHistory(worker, 'notes', [2]);
+        await undoEdit(worker, notes);
         const noteRows = await worker.invoke('runQuery', 'SELECT rowid, a, b FROM notes ORDER BY rowid');
         assert.deepStrictEqual(
             Array.from(noteRows[0].rows, (row: unknown[]) => Array.from(row)),
@@ -7740,6 +8024,23 @@ describe('web demo worker SQL console query plans and parameters', () => {
         assert.strictEqual(await workerScalar(worker, 'SELECT count(*) FROM param_over'), 0);
     });
 
+    it('names the count for a read and for a write\'s plan too, as the native lane pins it', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE param_plan (id INTEGER)');
+
+        const read = await worker.invoke('runConsole', 'SELECT 1 AS one', { params: [1, 2] });
+        assert.match(read.error, /^statement 1: cannot bind 2 positional parameters: /);
+        assert.strictEqual(read.results.length, 0);
+
+        const plan = await worker.invoke(
+            'runConsole',
+            'UPDATE param_plan SET id = 2 WHERE id = 1',
+            { explain: true, params: [1] }
+        );
+        assert.match(plan.error, /cannot bind 1 positional parameter: /);
+        assert.strictEqual(plan.mutated, false);
+    });
+
     it('rejects a malformed parameter list before anything runs', async () => {
         const worker = await createWorkerHarness();
         await worker.invoke('runQuery', 'CREATE TABLE param_guard (id INTEGER)');
@@ -7776,15 +8077,7 @@ describe('web demo worker SQL console query plans and parameters', () => {
 describe('web demo worker importRows', () => {
     const rowCount = async (worker: WorkerHarness, table: string) =>
         Number(await workerScalar(worker, `SELECT count(*) FROM ${table}`));
-    /** The history entry the desktop host records for an import. */
-    const importEntry = (table: string, result: any) => ({
-        modificationType: 'row_insert',
-        targetTable: table,
-        description: `Import ${result.rowCount} rows into ${table}`,
-        importedRows: result.snapshots
-    });
-
-    it('imports every row in one savepoint and answers compact post-images that undo and redo as one edit', async () => {
+    it('imports every row in one savepoint and keeps their images in the engine, undone and redone as one edit', async () => {
         const worker = await createWorkerHarness();
         await worker.invoke(
             'runQuery',
@@ -7800,16 +8093,26 @@ describe('web demo worker importRows', () => {
             { id: 3 },
             { id: '9007199254740993', value: 'first' }
         ];
-        const result = await worker.invoke('importRows', 'items', rows, { maxUndoSnapshotBytes: 1024 * 1024 });
+        const result = await importWithHistory(worker, 'items', rows, { maxUndoSnapshotBytes: 1024 * 1024 });
         assert.equal(result.rowCount, 4);
-        // Generated columns are not insertable and so not part of the post-image.
-        assert.deepEqual(result.snapshots.columns, ['id', 'value', 'note']);
-        assert.equal(result.snapshots.rows.length, 4);
+        assert.equal(result.history.rows, 4);
         // Insertion order, exact identities (the unsafe integer stays a decimal string).
-        assert.deepEqual(result.snapshots.rows.map((row: any) => String(row.rowId)), ['1', '2', '3', '9007199254740993']);
-        // Every row stored [integer, text, null] → ONE storage-class pattern for the batch.
-        assert.deepEqual(result.snapshots.storageClassPatterns, [['integer', 'text', 'null']]);
-        assert.ok(result.snapshots.rows.every((row: any) => row.pattern === 0 && row.values.length === 3));
+        assert.deepEqual(result.rowIds?.map(String), ['1', '2', '3', '9007199254740993']);
+        // The old answer's compact post-images: the insertable columns once
+        // (the generated one is not), ONE storage-class pattern for the batch
+        // (every row stored [integer, text, null]), and per row its identity
+        // and values. The engine keeps the images and charges the entry what
+        // the tracker charged that answer.
+        assert.equal(result.history.bytes, estimateUndoMemoryBytes({
+            columns: ['id', 'value', 'note'],
+            storageClassPatterns: [['integer', 'text', 'null']],
+            rows: [
+                { rowId: 1, values: [1, 'default', null], pattern: 0 },
+                { rowId: 2, values: [2, 'second', null], pattern: 0 },
+                { rowId: 3, values: [3, 'default', null], pattern: 0 },
+                { rowId: '9007199254740993', values: [9007199254740993n, 'first', null], pattern: 0 }
+            ]
+        }));
 
         // sql.js answers an empty SELECT with no result set at all.
         const values = async () => (await worker.invoke(
@@ -7821,16 +8124,17 @@ describe('web demo worker importRows', () => {
         ];
         assert.deepEqual(await values(), imported);
 
-        const entry = importEntry('items', result);
-        await worker.invoke('undoModification', entry);
+        // The redo re-inserts the rows without the generated column, which
+        // SQLite computes again.
+        await undoEdit(worker, result);
         assert.deepEqual(await values(), []);
-        await worker.invoke('redoModification', entry);
+        await redoEdit(worker, result);
         assert.deepEqual(await values(), imported);
 
         // The exact-state guard: an external change to one imported row refuses
         // the undo and must not partly remove the import.
         await worker.invoke('runQuery', "UPDATE items SET value = 'external change' WHERE id = 2");
-        await assert.rejects(worker.invoke('undoModification', entry));
+        await assert.rejects(undoEdit(worker, result), /items: Row changed outside SQLite Explorer history; undo\/redo was not applied\./);
         assert.equal(await rowCount(worker, 'items'), 4);
     });
 
@@ -7851,17 +8155,19 @@ describe('web demo worker importRows', () => {
             (error: unknown) => error instanceof CellEditPolicyError
         );
         await untouched();
-        // Undo memory budget and transport budget, both measured on the answer
-        // while the savepoint is still open.
+        // The undo memory budget, measured on the rows while the savepoint is
+        // still open.
         await assert.rejects(
             worker.invoke('importRows', 'items', [{ id: 1, value: 'x'.repeat(4096) }], { maxUndoSnapshotBytes: 64 }),
             /undo memory budget/
         );
         await untouched();
-        await assert.rejects(
-            worker.invoke('importRows', 'items', [{ id: 1, value: 'x'.repeat(4096) }], { maxSnapshotTransportBytes: 64 }),
-            /can return in one edit/
-        );
+        // A transport budget refused an answer it could not carry; the images
+        // stay in the engine now, so nothing is measured against it: the
+        // import is taken, and its undo takes it back exactly.
+        const carried = await importWithHistory(worker, 'items', [{ id: 1, value: 'x'.repeat(4096) }], { maxSnapshotTransportBytes: 64 });
+        assert.equal(await workerScalar(worker, "SELECT count(*) FROM items WHERE id = 1 AND value = printf('%.*c', 4096, 'x')"), 1);
+        await undoEdit(worker, carried);
         await untouched();
         // Shape refusals, in the worker's own words.
         await assert.rejects(worker.invoke('importRows', 'items', { id: 1 }), /Import rows must be an array/);
@@ -7888,19 +8194,18 @@ describe('web demo worker importRows', () => {
             'CREATE TABLE "odd table" ("group" TEXT, "key" INTEGER, value TEXT NOT NULL DEFAULT \'ok\', ' +
             'PRIMARY KEY ("group", "key")) WITHOUT ROWID'
         );
-        const odd = await worker.invoke('importRows', 'odd table', [
+        const odd = await importWithHistory(worker, 'odd table', [
             { group: 'a"b', key: '9223372036854775807' }, { group: 'a"b', key: 2 }
         ]);
         assert.equal(odd.rowCount, 2);
-        assert.ok(odd.snapshots.rows.every((row: any) => typeof row.rowId === 'string'), 'primary-key identities are encoded strings');
+        assert.ok(odd.rowIds?.length === 2 && odd.rowIds.every(rowId => typeof rowId === 'string'), 'primary-key identities are encoded strings');
         const oddRows = async () => (await worker.invoke(
             'runQuery', 'SELECT "group", CAST("key" AS TEXT), value FROM "odd table" ORDER BY "key"'
         ))[0]?.rows ?? [];
         assert.deepEqual(await oddRows(), [['a"b', '2', 'ok'], ['a"b', '9223372036854775807', 'ok']]);
-        const oddEntry = importEntry('odd table', odd);
-        await worker.invoke('undoModification', oddEntry);
+        await undoEdit(worker, odd);
         assert.deepEqual(await oddRows(), []);
-        await worker.invoke('redoModification', oddEntry);
+        await redoEdit(worker, odd);
         assert.deepEqual(await oddRows(), [['a"b', '2', 'ok'], ['a"b', '9223372036854775807', 'ok']]);
         // NOT NULL on the second row rolls back the first.
         await assert.rejects(
@@ -7912,11 +8217,10 @@ describe('web demo worker importRows', () => {
         // foreign_keys is ON by default in this worker: undo must delete the
         // child (row 2) before its parent (row 1), i.e. in reverse insertion order.
         await worker.invoke('runQuery', 'CREATE TABLE nodes (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES nodes(id))');
-        const nodes = await worker.invoke('importRows', 'nodes', [{ id: 1, parent_id: null }, { id: 2, parent_id: 1 }]);
-        const nodesEntry = importEntry('nodes', nodes);
-        await worker.invoke('undoModification', nodesEntry);
+        const nodes = await importWithHistory(worker, 'nodes', [{ id: 1, parent_id: null }, { id: 2, parent_id: 1 }]);
+        await undoEdit(worker, nodes);
         assert.equal(await rowCount(worker, 'nodes'), 0);
-        await worker.invoke('redoModification', nodesEntry);
+        await redoEdit(worker, nodes);
         assert.deepEqual(
             (await worker.invoke('runQuery', 'SELECT id, parent_id FROM nodes ORDER BY id'))[0].rows,
             [[1, null], [2, 1]]
@@ -7926,12 +8230,16 @@ describe('web demo worker importRows', () => {
     it('refuses a malformed importedRows history entry instead of guessing at a predicate', async () => {
         const worker = await createWorkerHarness();
         await worker.invoke('runQuery', 'CREATE TABLE items (id INTEGER PRIMARY KEY, value TEXT)');
-        const result = await worker.invoke('importRows', 'items', [{ id: 1, value: 'a' }]);
+        await importWithHistory(worker, 'items', [{ id: 1, value: 'a' }]);
+        // The legacy entry the row-at-a-time worker answered for that import,
+        // built here; undoModification still takes the shape until every row
+        // history is the engine's.
+        const snapshots = { columns: ['id', 'value'], storageClassPatterns: [['integer', 'text']], rows: [{ rowId: 1, values: [1, 'a'], pattern: 0 }] };
         for (const importedRows of [
             null,
             { columns: ['id'], storageClassPatterns: [], rows: [] },
-            { ...result.snapshots, rows: [{ rowId: 1, values: [1], pattern: 0 }] },      // width mismatch
-            { ...result.snapshots, rows: [{ rowId: 1, values: [1, 'a'], pattern: 7 }] }  // pattern out of range
+            { ...snapshots, rows: [{ rowId: 1, values: [1], pattern: 0 }] },      // width mismatch
+            { ...snapshots, rows: [{ rowId: 1, values: [1, 'a'], pattern: 7 }] }  // pattern out of range
         ]) {
             await assert.rejects(worker.invoke('undoModification', {
                 modificationType: 'row_insert', targetTable: 'items', description: 'x', importedRows
@@ -8039,7 +8347,7 @@ describe('web demo edits of whole numbers past int32', () => {
         const worker = await createWorkerHarness();
         await worker.invoke('runQuery', "CREATE TABLE demo_int (id INTEGER PRIMARY KEY, a, b BLOB); INSERT INTO demo_int VALUES (1, 'x', 'x'), (2, 'x', 'x')");
         await worker.invoke('updateCell', 'demo_int', 1, 'a', 1730000000000);
-        await worker.invoke('updateCellBatch', 'demo_int', [
+        await editCells(worker, 'demo_int', [
             { rowId: 2, column: 'a', value: 1730000000000 },
             { rowId: 2, column: 'b', value: -2147483649 }
         ]);
@@ -8104,12 +8412,12 @@ describe('web demo edits under schema ON CONFLICT clauses', () => {
             const worker = await seeded(uniqueTable(clause));
             const before = await rows(worker);
             await assert.rejects(
-                worker.invoke('updateCellBatch', 't', [{ rowId: 2, column: 'k', value: 'x' }]),
+                editCells(worker, 't', [{ rowId: 2, column: 'k', value: 'x' }]),
                 CONFLICT,
                 clause
             );
             assert.deepStrictEqual(await rows(worker), before, clause);
-            await assert.rejects(worker.invoke('updateCellBatch', 't', [
+            await assert.rejects(editCells(worker, 't', [
                 { rowId: 2, column: 'v', value: 'changed' },
                 { rowId: 2, column: 'k', value: 'x' }
             ]), CONFLICT, clause);
@@ -8123,7 +8431,7 @@ describe('web demo edits under schema ON CONFLICT clauses', () => {
             `INSERT INTO t VALUES (1, '{"a":1}', 'keep'), (2, '{}', 'other');`
         );
         const before = await rows(worker);
-        await assert.rejects(worker.invoke('updateCellBatch', 't', [
+        await assert.rejects(editCells(worker, 't', [
             { rowId: 2, column: 'k', value: '{"a":1}', operation: 'json_patch' }
         ]), CONFLICT);
         assert.deepStrictEqual(await rows(worker), before);
@@ -8136,7 +8444,7 @@ describe('web demo edits under schema ON CONFLICT clauses', () => {
         );
         const before = await rows(worker);
         await assert.rejects(
-            worker.invoke('updateCellBatch', 't', [{ rowId: 2, column: 'id', value: 1 }]),
+            editCells(worker, 't', [{ rowId: 2, column: 'id', value: 1 }]),
             CONFLICT
         );
         assert.deepStrictEqual(await rows(worker), before);
@@ -8156,7 +8464,7 @@ describe('web demo edits under schema ON CONFLICT clauses', () => {
         assert.match(identity, /^pk:/);
         const before = await rows(worker);
         await assert.rejects(
-            worker.invoke('updateCellBatch', 't', [{ rowId: identity, column: 'k', value: 'a' }]),
+            editCells(worker, 't', [{ rowId: identity, column: 'k', value: 'a' }]),
             CONFLICT
         );
         assert.deepStrictEqual(await rows(worker), before);
@@ -8202,30 +8510,20 @@ describe('web demo edits under schema ON CONFLICT clauses', () => {
 
     it('refuses undoing a cell edit whose old value now collides', async () => {
         const worker = await seeded(UNIQUE_REPLACE);
-        const affectedCells = await worker.invoke('updateCellBatch', 't', [{ rowId: 2, column: 'k', value: 'w' }]);
+        const edit = await editCells(worker, 't', [{ rowId: 2, column: 'k', value: 'w' }]);
         await worker.invoke('runQuery', "INSERT INTO t (id, k, v) VALUES (3, 'y', 'external')");
         const before = await rows(worker);
-        await assert.rejects(worker.invoke('undoModification', {
-            modificationType: 'cell_update',
-            targetTable: 't',
-            affectedCells
-        }), CONFLICT);
+        await assert.rejects(undoEdit(worker, edit), CONFLICT);
         assert.deepStrictEqual(await rows(worker), before);
     });
 
     it('refuses redoing an inserted row that now collides', async () => {
         const worker = await seeded(UNIQUE_REPLACE);
-        const insertedRow = await worker.invoke('insertRowWithHistory', 't', { k: 'z', v: 'inserted' });
-        const modification = {
-            modificationType: 'row_insert',
-            targetTable: 't',
-            targetRowId: insertedRow.rowId,
-            insertedRow
-        };
-        await worker.invoke('undoModification', modification);
+        const insertion = await insertWithHistory(worker, 't', { k: 'z', v: 'inserted' });
+        await undoEdit(worker, insertion);
         await worker.invoke('runQuery', "INSERT INTO t (id, k, v) VALUES (9, 'z', 'external')");
         const before = await rows(worker);
-        await assert.rejects(worker.invoke('redoModification', modification), CONFLICT);
+        await assert.rejects(redoEdit(worker, insertion), CONFLICT);
         assert.deepStrictEqual(await rows(worker), before);
     });
 
@@ -8255,7 +8553,7 @@ describe('web demo edits under schema ON CONFLICT clauses', () => {
             'PRAGMA recursive_triggers = ON;'
         );
         await triggered.invoke('insertRowWithHistory', 't', { id: 3, k: 'z', v: 'inserted' });
-        await triggered.invoke('updateCellBatch', 't', [{ rowId: 2, column: 'k', value: 'w' }]);
+        await editCells(triggered, 't', [{ rowId: 2, column: 'k', value: 'w' }]);
         assert.deepStrictEqual(
             await rows(triggered),
             [[1, 'x', 'keep'], [2, 'w', 'other'], [3, 'z', 'inserted']]
@@ -8266,7 +8564,7 @@ describe('web demo edits under schema ON CONFLICT clauses', () => {
             ' CREATE TABLE child (parent REFERENCES t(id) ON DELETE CASCADE); INSERT INTO child VALUES (1);'
         );
         await referenced.invoke('setPragma', 'foreign_keys', true);
-        await referenced.invoke('updateCellBatch', 't', [{ rowId: 2, column: 'k', value: 'w' }]);
+        await editCells(referenced, 't', [{ rowId: 2, column: 'k', value: 'w' }]);
         assert.deepStrictEqual(await rows(referenced), [[1, 'x', 'keep'], [2, 'w', 'other']]);
         // A colliding edit fails without deleting row 1 or cascading into child.
         await assert.rejects(referenced.invoke('updateCell', 't', 2, 'k', 'x'), CONFLICT);
@@ -8280,7 +8578,7 @@ describe('web demo edits under schema ON CONFLICT clauses', () => {
         );
         await assert.rejects(worker.invoke('updateCell', 't', 2, 'k', 'x'), CONFLICT);
         await assert.rejects(
-            worker.invoke('updateCellBatch', 't', [{ rowId: 2, column: 'k', value: 'x' }]),
+            editCells(worker, 't', [{ rowId: 2, column: 'k', value: 'x' }]),
             CONFLICT
         );
         await assert.rejects(worker.invoke('insertRowWithHistory', 't', { k: 'x' }), CONFLICT);
@@ -8636,6 +8934,68 @@ describe('web demo worker grid reads under the query deadline', () => {
     });
 });
 
+describe('web demo worker progress handler', () => {
+    it('is armed without compiling a WebAssembly module for each call', async () => {
+        const worker = await createWorkerHarness();
+        // The first call that arms it makes the one function pointer.
+        await worker.invoke('runQuery', 'CREATE TABLE t (x); INSERT INTO t VALUES (1), (2)');
+        const RealModule = WebAssembly.Module;
+        let compiled = 0;
+        (WebAssembly as { Module: unknown }).Module = new Proxy(RealModule, {
+            construct(target, args, newTarget) {
+                compiled += 1;
+                return Reflect.construct(target, args, newTarget);
+            }
+        });
+        try {
+            for (let i = 0; i < 20; i++) {
+                const result = await worker.invoke('runConsole', 'SELECT count(*) FROM t', {});
+                assert.strictEqual(result.error, undefined);
+                assert.strictEqual(result.results[0].rows[0][0], 2);
+                assert.strictEqual(await workerScalar(worker, 'SELECT max(x) FROM t'), 2);
+            }
+        } finally {
+            (WebAssembly as { Module: unknown }).Module = RealModule;
+        }
+        // sql.js's own progress_handler compiled one for every call that armed
+        // it (Emscripten's addFunction): 40 here.
+        assert.strictEqual(compiled, 0);
+    });
+
+    it('is installed for a call and removed after it, through one pointer, and still stops a statement at the deadline', async () => {
+        const calls: number[][] = [];
+        const worker = await createWorkerHarness({
+            queryTimeout: 20,
+            initSqlJs: async (config: any) => {
+                const sqlJs = await initSqlJs(config);
+                // A raw export of the module, outside sql.js's typed API.
+                const raw = (sqlJs as unknown as { _sqlite3_progress_handler: (...args: number[]) => void })._sqlite3_progress_handler;
+                return {
+                    ...sqlJs,
+                    _sqlite3_progress_handler: (handle: number, interval: number, pointer: number, argument: number) => {
+                        calls.push([interval, pointer, argument]);
+                        return raw(handle, interval, pointer, argument);
+                    }
+                };
+            }
+        });
+        const slow = 'WITH RECURSIVE counter(value) AS (VALUES(1) UNION ALL SELECT value + 1 FROM counter WHERE value < 10000000) SELECT sum(value) FROM counter';
+        assert.strictEqual((await worker.invoke('runConsole', 'SELECT 1', {})).results[0].rows[0][0], 1);
+        const startedAt = performance.now();
+        const stopped = await worker.invoke('runConsole', slow, {});
+        assert.match(stopped.error, /^statement 1: Query execution timed out after 20ms/);
+        assert.ok(performance.now() - startedAt < 500);
+        await assert.rejects(worker.invoke('runQuery', slow), /Query execution timed out after 20ms/);
+        assert.strictEqual((await worker.invoke('runConsole', 'SELECT 2', {})).results[0].rows[0][0], 2);
+        assert.ok(calls.length >= 8 && calls.length % 2 === 0, JSON.stringify(calls));
+        const pointer = calls[0][1];
+        assert.ok(pointer > 0);
+        calls.forEach(([interval, given, argument], index) => {
+            assert.deepStrictEqual([interval, given, argument], index % 2 === 0 ? [1000, pointer, 0] : [0, 0, 0], 'call ' + index);
+        });
+    });
+});
+
 describe('web demo worker undo budgets for cell edits and deletes', () => {
     const MiB = 1024 * 1024;
     const cells = async (worker: WorkerHarness, table: string) => (await worker.invoke(
@@ -8655,13 +9015,17 @@ describe('web demo worker undo budgets for cell edits and deletes', () => {
         const updates = [1, 2, 3].map(rowId => ({ rowId, column: 'v', value: 'y' }));
         // Three 1 MiB TEXT priors count 2 bytes per stored byte: 6 MiB and a key each.
         await assert.rejects(
-            worker.invoke('updateCellBatch', 't', updates, null, null, null, null, 6 * MiB),
+            editCells(worker, 't', updates, { undoLimit: 6 * MiB }),
             /Batch update undo snapshot exceeds the 6291456-byte memory budget/
         );
         assert.deepEqual(await cells(worker, 't'), before);
 
-        const results = await worker.invoke('updateCellBatch', 't', updates, null, null, null, null, 7 * MiB);
-        assert.equal(results.length, 3);
+        const edit = await editCells(worker, 't', updates, { undoLimit: 7 * MiB });
+        assert.equal(edit.history.cells, 3);
+        // What the tracker charges the entry: the priors as the budget counted
+        // them, and the new values as stored (three 'y'), which a page that
+        // reserves nothing for them is charged all the same.
+        assert.equal(edit.history.bytes, 6 * MiB + 3 * 24 + 3);
         assert.deepEqual((await cells(worker, 't')).map((row: unknown[]) => row[2]), [1, 1, 1]);
     });
 
@@ -8669,11 +9033,16 @@ describe('web demo worker undo budgets for cell edits and deletes', () => {
         const worker = await createWorkerHarness();
         await worker.invoke('runQuery', 'CREATE TABLE t (v)');
         await worker.invoke('runQuery', `INSERT INTO t (rowid, v) VALUES (1, zeroblob(${DEFAULT_MAX_CELL_EDIT_BYTES + 1}))`);
-        const results = await worker.invoke(
-            'updateCellBatch', 't', [{ rowId: 1, column: 'v', value: 'x' }], null, null, null, null, 64 * MiB
+        const edit = await editCells(
+            worker, 't', [{ rowId: 1, column: 'v', value: 'x' }], { maxEditValueBytes: null, undoLimit: 64 * MiB }
         );
-        assert.equal(results[0].priorState.value.byteLength, DEFAULT_MAX_CELL_EDIT_BYTES + 1);
         assert.deepEqual(await cells(worker, 't'), [['1', 'text', 1, '78']]);
+        // The old answer's priorState held the whole oversized BLOB; the engine
+        // keeps it whole (charged a byte a BLOB byte and a key, and the new
+        // value as stored) and gives it back.
+        assert.equal(edit.history.bytes, DEFAULT_MAX_CELL_EDIT_BYTES + 1 + 24 + 1);
+        await undoEdit(worker, edit);
+        assert.deepEqual(await cells(worker, 't'), [['1', 'blob', DEFAULT_MAX_CELL_EDIT_BYTES + 1, '00000000']]);
     });
 
     it('refuses a delete whose row images pass the budget before deleting anything', async () => {
@@ -8682,14 +9051,21 @@ describe('web demo worker undo budgets for cell edits and deletes', () => {
         await worker.invoke('runQuery', 'INSERT INTO d (rowid, v) VALUES (1, zeroblob(1048576)), (2, zeroblob(1048576))');
         const before = await cells(worker, 'd');
         await assert.rejects(
-            worker.invoke('deleteRows', 'd', [1, 2], MiB),
+            deleteRowsWithHistory(worker, 'd', [1, 2], MiB),
             /Delete undo snapshot exceeds the 1048576-byte memory budget/
         );
         assert.deepEqual(await cells(worker, 'd'), before);
 
-        const deleted = await worker.invoke('deleteRows', 'd', [1, 2], 4 * MiB);
-        assert.equal(deleted.length, 2);
+        const deleted = await deleteRowsWithHistory(worker, 'd', [1, 2], 4 * MiB);
+        assert.equal(deleted.history.rows, 2);
+        // What the tracker charges the entry: the projection the row-at-a-time
+        // worker held these rows' DeletedRow objects to.
+        assert.equal(deleted.history.bytes, projectDeletedRowEntryBytes({
+            insertableColumns: ['v'], rowIds: [1, 2], rowCount: 2, valueBytes: 2 * MiB
+        }));
         assert.deepEqual(await cells(worker, 'd'), []);
+        await undoEdit(worker, deleted);
+        assert.deepEqual(await cells(worker, 'd'), before);
     });
 });
 
@@ -8723,21 +9099,22 @@ describe('web demo worker undo memory limits name what the edit needs', () => {
         const updates = [1, 2, 3].map(rowId => ({ rowId, column: 'v', value: 'y' }));
         // Three 1 MiB TEXT priors at 2 bytes a stored byte, a key each, and the reserve.
         assert.equal(await needed(
-            worker.invoke('updateCellBatch', 't', updates, null, null, null, null, { limitBytes: 6 * MiB, reservedBytes: 1000 }),
+            editCells(worker, 't', updates, { undoLimit: { limitBytes: 6 * MiB, reservedBytes: 1000 } }),
             refusal('Editing 3 cells in t', 6 * MiB, 'Nothing was changed\\.')
         ), 1000 + 6 * MiB + 3 * 24);
         assert.deepEqual(await cells(worker, 't'), before);
 
         // What the rest of the entry takes may alone pass the limit (a paste of
         // large new values): the refusal still names what is needed and the limit.
-        const paste = await worker.invoke('updateCellBatch', 't', updates, null, null, null, null,
-            { limitBytes: 1000, reservedBytes: 50000 }).then(() => null, (failure: Error) => failure.message);
+        const paste = await editCells(worker, 't', updates, { undoLimit: { limitBytes: 1000, reservedBytes: 50000 } })
+            .then(() => null, (failure: Error) => failure.message);
         assert.match(String(paste), /^Editing 3 cells in t needs 6341528 bytes of undo memory; the limit is 1000 bytes\./);
         assert.doesNotMatch(String(paste), /0-byte/);
 
-        const results = await worker.invoke('updateCellBatch', 't', updates, null, null, null, null,
-            { limitBytes: 7 * MiB, reservedBytes: 1000 });
-        assert.equal(results.length, 3);
+        const edit = await editCells(worker, 't', updates, { undoLimit: { limitBytes: 7 * MiB, reservedBytes: 1000 } });
+        assert.equal(edit.history.cells, 3);
+        // The tracker charges the entry the whole of what the refusal states.
+        assert.equal(edit.history.bytes, 1000 + 6 * MiB + 3 * 24);
     });
 
     it('a delete, an insert and an import name what they need against the limit', async () => {
@@ -8745,7 +9122,7 @@ describe('web demo worker undo memory limits name what the edit needs', () => {
         await worker.invoke('runQuery', 'CREATE TABLE d (v)');
         await worker.invoke('runQuery', 'INSERT INTO d (rowid, v) VALUES (1, zeroblob(1048576)), (2, zeroblob(1048576))');
         assert.equal(await needed(
-            worker.invoke('deleteRows', 'd', [1, 2], { limitBytes: MiB, reservedBytes: 100 }),
+            deleteRowsWithHistory(worker, 'd', [1, 2], { limitBytes: MiB, reservedBytes: 100 }),
             refusal('Deleting 2 rows from d', MiB, 'Nothing was changed\\.')
         ), 100 + projectDeletedRowEntryBytes({ insertableColumns: ['v'], rowIds: [1, 2], rowCount: 2, valueBytes: 2 * MiB }));
         assert.equal((await cells(worker, 'd')).length, 2);
@@ -8772,12 +9149,12 @@ describe('web demo worker undo memory limits name what the edit needs', () => {
         await worker.invoke('runQuery', "INSERT INTO t (rowid, v) VALUES (1, 'x')");
         const setting = "'maxUndoMemory' in settings.json";
         await assert.rejects(
-            worker.invoke('updateCellBatch', 't', [{ rowId: 1, column: 'v', value: 'y' }], null, null, null, null,
-                { limitBytes: 10, reservedBytes: 10, setting }),
+            editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'y' }],
+                { undoLimit: { limitBytes: 10, reservedBytes: 10, setting } }),
             { message: "Editing a cell in t needs 36 bytes of undo memory; the limit is 10 bytes. Edit fewer cells at a time, or raise 'maxUndoMemory' in settings.json. Nothing was changed." }
         );
         await assert.rejects(
-            worker.invoke('deleteRows', 't', [1], { limitBytes: 10, reservedBytes: 10, setting: 7 }),
+            deleteRowsWithHistory(worker, 't', [1], { limitBytes: 10, reservedBytes: 10, setting: 7 }),
             /undo memory limit's setting must be a short description/
         );
     });
@@ -8788,12 +9165,12 @@ describe('web demo worker undo memory limits name what the edit needs', () => {
         await worker.invoke('runQuery', "INSERT INTO t (rowid, v) VALUES (1, 'x')");
         const setting = "'maxUndoMemory' in settings.json";
         await assert.rejects(
-            worker.invoke('updateCellBatch', 't', [{ rowId: 1, column: 'v', value: 'y' }], null, null, null, null,
-                { limitBytes: 10, reservedBytes: 10, setting, raisable: false }),
+            editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'y' }],
+                { undoLimit: { limitBytes: 10, reservedBytes: 10, setting, raisable: false } }),
             { message: "Editing a cell in t needs 36 bytes of undo memory; the limit is 10 bytes, the largest 'maxUndoMemory' in settings.json allows. Edit fewer cells at a time. Nothing was changed." }
         );
         await assert.rejects(
-            worker.invoke('deleteRows', 't', [1], { limitBytes: 10, reservedBytes: 10, setting, raisable: 'no' }),
+            deleteRowsWithHistory(worker, 't', [1], { limitBytes: 10, reservedBytes: 10, setting, raisable: 'no' }),
             /undo memory limit's raisable must be false when given/
         );
     });
@@ -8808,33 +9185,48 @@ describe('web demo worker undo memory limits count the identities an edit change
             priorState: { storageClass: 'null', value: null }, postState: { storageClass: 'text', value: update.value }, operation: 'set'
         }))
     });
-    const entryOf = (table: string, result: Array<Record<string, any>>) => estimateUndoMemoryBytes({
-        label: 'Edit', description: 'Edit', modificationType: 'cell_update', targetTable: table,
-        affectedCells: result.map(cell => ({
-            rowId: cell.rowId, newRowId: cell.newRowId ?? cell.rowId, columnName: cell.columnName, newValue: cell.newValue,
-            priorState: cell.priorState, postState: cell.postState, operation: cell.operation
-        }))
-    });
-    /** The real entry's size, from an edit under an ample limit on a fresh copy. */
-    const realEntry = async (seed: string, table: string, updates: Array<Record<string, any>>) => {
+    type StoredState = { storageClass: string; value: unknown };
+    /**
+     * The real entry's size, from an edit under an ample limit on a fresh copy:
+     * estimateUndoMemoryBytes of the entry the page built when the worker
+     * answered each cell's states (buildModification's affectedCells), rebuilt
+     * here from what the test knows (the seed's priors, the stored posts, and
+     * each cell's identity after the edit, from the engine's moved rows). The
+     * engine now charges the entry its own projection (history.bytes): it must
+     * hold that entry, and by no more than the old admission's slack (4096),
+     * or the refusal numbers moved.
+     */
+    const realEntry = async (seed: string, table: string, updates: CellUpdate[], priors: StoredState[], posts: StoredState[]) => {
         const worker = await createWorkerHarness();
         await worker.invoke('runQuery', seed);
-        const result = await worker.invoke('updateCellBatch', table, updates, null, null, null, null,
-            { limitBytes: 512 * 1024 * 1024, reservedBytes: reserveOf(table, updates) });
-        return entryOf(table, result);
+        const edit = await editCells(worker, table, updates,
+            { undoLimit: { limitBytes: 512 * 1024 * 1024, reservedBytes: reserveOf(table, updates) } });
+        const newRowIds = editedRowIds(updates, edit);
+        const real = estimateUndoMemoryBytes({
+            label: 'Edit', description: 'Edit', modificationType: 'cell_update', targetTable: table,
+            affectedCells: updates.map((update, index) => ({
+                rowId: update.rowId, newRowId: newRowIds[index], columnName: update.column, newValue: update.value,
+                priorState: priors[index], postState: posts[index], operation: 'set'
+            }))
+        });
+        assert.ok(edit.history.bytes >= real && edit.history.bytes <= real + 4096,
+            `the engine charges ${edit.history.bytes} for an entry of ${real}`);
+        return real;
     };
-    const attempt = async (seed: string, table: string, updates: Array<Record<string, any>>, limitBytes: number) => {
+    const attempt = async (seed: string, table: string, updates: CellUpdate[], limitBytes: number) => {
         const worker = await createWorkerHarness();
         await worker.invoke('runQuery', seed);
-        return worker.invoke('updateCellBatch', table, updates, null, null, null, null,
-            { limitBytes, reservedBytes: reserveOf(table, updates) }).then(() => 'accepted', (error: Error) => error.message);
+        return editCells(worker, table, updates, { undoLimit: { limitBytes, reservedBytes: reserveOf(table, updates) } })
+            .then(() => 'accepted', (error: Error) => error.message);
     };
 
     it('a primary-key edit is held to the size of its new key, not the old one', async () => {
         const seed = "CREATE TABLE p (k TEXT PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO p VALUES ('a', 1);";
         const rowId = encodePrimaryKeyRecordId([{ identifier: 'k', declaredType: 'TEXT', position: 1 }], ['a']);
         const updates = [{ rowId, column: 'k', value: '\u4e2d'.repeat(100000) }, { rowId, column: 'v', value: 2 }];
-        const real = await realEntry(seed, 'p', updates);
+        const real = await realEntry(seed, 'p', updates,
+            [{ storageClass: 'text', value: 'a' }, { storageClass: 'integer', value: 1 }],
+            [{ storageClass: 'text', value: '\u4e2d'.repeat(100000) }, { storageClass: 'integer', value: 2 }]);
         // Each cell keeps the new key's record id: 9 URI characters a CJK character.
         assert.ok(real > 2 * 100000 * 18, String(real));
         assert.match(await attempt(seed, 'p', updates, real - 1), /needs \d+ bytes of undo memory; the limit is/);
@@ -8844,7 +9236,9 @@ describe('web demo worker undo memory limits count the identities an edit change
     it('a rowid moved to a long decimal identity is held to it', async () => {
         const seed = "CREATE TABLE t (id INTEGER PRIMARY KEY, v); INSERT INTO t VALUES (1, 'x');";
         const updates = [{ rowId: 1, column: 'id', value: '4611686018427387904' }, { rowId: 1, column: 'v', value: 'y' }];
-        const real = await realEntry(seed, 't', updates);
+        const real = await realEntry(seed, 't', updates,
+            [{ storageClass: 'integer', value: 1 }, { storageClass: 'text', value: 'x' }],
+            [{ storageClass: 'integer', value: 4611686018427387904n }, { storageClass: 'text', value: 'y' }]);
         assert.match(await attempt(seed, 't', updates, real - 1), /needs \d+ bytes of undo memory/);
         assert.equal(await attempt(seed, 't', updates, real + 4096), 'accepted');
     });
@@ -8858,16 +9252,27 @@ describe('web demo worker undo memory limits count the identities an edit change
         const insert = async (limitBytes: number) => {
             const worker = await createWorkerHarness();
             await worker.invoke('runQuery', 'CREATE TABLE p (k TEXT PRIMARY KEY, v) WITHOUT ROWID');
-            return worker.invoke('insertRowWithHistory', 'p', { k: 'k'.repeat(100000), v: 1 }, 16 * 1024 * 1024,
+            return insertWithHistory(worker, 'p', { k: 'k'.repeat(100000), v: 1 }, 16 * 1024 * 1024,
                 { limitBytes, reservedBytes: reserved });
         };
         const result = await insert(512 * 1024 * 1024);
+        // The real entry: what the tracker charged the entry the row-at-a-time
+        // worker's answer made (its post-image, the identity in it and again
+        // as targetRowId), rebuilt here from the row (the engine keeps the
+        // image and answers a handle).
         const real = estimateUndoMemoryBytes({
             label: 'Insert row', description: 'Insert row', modificationType: 'row_insert', targetTable: 'p',
-            targetRowId: result.rowId, insertedRow: result
+            targetRowId: result.rowId,
+            insertedRow: {
+                rowId: result.rowId,
+                row: { k: 'k'.repeat(100000), v: 1 },
+                storageClasses: [{ column: 'k', storageClass: 'text' }, { column: 'v', storageClass: 'integer' }]
+            }
         });
+        assert.ok(result.history.bytes >= real && result.history.bytes <= real + 4096,
+            `the engine charges ${result.history.bytes} for an entry of ${real}`);
         await assert.rejects(insert(real - 1), /needs \d+ bytes of undo memory/);
-        assert.ok(await insert(real + 4096));
+        assert.equal((await insert(real + 4096)).history.rows, 1);
     });
     it('a delete is held to the entry its rows make', async () => {
         const reserved = estimateUndoMemoryBytes({
@@ -8876,15 +9281,2925 @@ describe('web demo worker undo memory limits count the identities an edit change
         const remove = async (limitBytes: number) => {
             const worker = await createWorkerHarness();
             await worker.invoke('runQuery', "CREATE TABLE d (a INTEGER, b TEXT, c BLOB); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO d SELECT i, 'row ' || i, zeroblob(i) FROM n");
-            return worker.invoke('deleteRows', 'd', Array.from({ length: 500 }, (_, index) => index + 1), { limitBytes, reservedBytes: reserved });
+            return deleteRowsWithHistory(worker, 'd', Array.from({ length: 500 }, (_, index) => index + 1), { limitBytes, reservedBytes: reserved });
         };
         const deleted = await remove(512 * 1024 * 1024);
+        // The real entry: what the tracker charged the DeletedRow[] the
+        // row-at-a-time worker answered for these rows, rebuilt here from the
+        // seed (the engine keeps the images and answers a handle).
         const real = estimateUndoMemoryBytes({
-            label: 'Delete rows', description: 'Delete rows', modificationType: 'row_delete', targetTable: 'd', deletedRows: deleted
+            label: 'Delete rows', description: 'Delete rows', modificationType: 'row_delete', targetTable: 'd',
+            deletedRows: Array.from({ length: 500 }, (_, index) => ({
+                rowId: index + 1,
+                row: { a: index + 1, b: `row ${index + 1}`, c: new Uint8Array(index + 1) },
+                storageClasses: [
+                    { column: 'a', storageClass: 'integer' },
+                    { column: 'b', storageClass: 'text' },
+                    { column: 'c', storageClass: 'blob' }
+                ]
+            }))
         });
-        await assert.rejects(remove(real - 1), /needs \d+ bytes of undo memory/);
         // Every column is counted with the longest storage-class name
         // ('integer'): 6 bytes over for each TEXT or BLOB cell, and no more.
-        assert.equal((await remove(real + 500 * 2 * 6)).length, 500);
+        assert.ok(deleted.history.bytes >= real && deleted.history.bytes <= real + 500 * 2 * 6,
+            `the engine charges ${deleted.history.bytes} for an entry of ${real}`);
+        await assert.rejects(remove(real - 1), /needs \d+ bytes of undo memory/);
+        assert.equal((await remove(real + 500 * 2 * 6)).history.rows, 500);
+    });
+});
+
+for (const [historyLimit, historyPath] of HISTORY_PATHS) describe('web demo worker batch edits and their history compile once, not once a row' + historyPath, () => {
+    useHistorySmallEntryLimit(historyLimit);
+    const MiB = 1024 * 1024;
+    async function batchedTable(rows: number) {
+        let compiled = 0;
+        const worker = await createWorkerHarness({ onSql: () => { compiled++; } });
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE batch_rows (id INTEGER PRIMARY KEY, label TEXT, n INTEGER); ' +
+            'CREATE INDEX batch_rows_label ON batch_rows(label); ' +
+            `WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < ${rows}) ` +
+            "INSERT INTO batch_rows SELECT i, 'row ' || i, i FROM s"
+        );
+        const counted = async (method: string, ...payload: unknown[]) => {
+            compiled = 0;
+            const result = await worker.invoke(method, ...payload);
+            return { result, compiled };
+        };
+        return { worker, counted };
+    }
+    const labels = async (worker: WorkerHarness) => (await worker.invoke(
+        'runQuery', 'SELECT label FROM batch_rows ORDER BY id'
+    ))[0].rows.map((row: unknown[]) => row[0]);
+
+    it('edits, undoes and redoes a batch with a statement count that does not grow with its rows', async () => {
+        const counts = [];
+        for (const rows of [20, 400]) {
+            const { worker, counted } = await batchedTable(rows);
+            const updates = Array.from({ length: rows }, (_, index) => ({
+                rowId: index + 1, column: 'label', value: `edited ${index + 1}`
+            }));
+            const request = encodeCellEdits('batch_rows', updates, DEFAULT_MAX_CELL_EDIT_BYTES);
+            const edit = await counted(
+                'updateCellBatch', 'batch_rows', request, 'Batch', DEFAULT_MAX_CELL_EDIT_BYTES,
+                null, null, { limitBytes: 64 * MiB, reservedBytes: 0 }
+            );
+            assert.equal(edit.result.history.cells, rows);
+            // The old answer's prior ('row 1') and post ('edited 1') states
+            // are the engine's now: the labels after the edit, the undo and
+            // the redo hold them.
+            assert.deepEqual(await labels(worker), updates.map(update => update.value));
+            const undo = await counted('undoHistoryEntry', edit.result.history.id);
+            assert.deepEqual(await labels(worker), updates.map((_, index) => `row ${index + 1}`));
+            const redo = await counted('redoHistoryEntry', edit.result.history.id);
+            assert.deepEqual(await labels(worker), updates.map(update => update.value));
+            counts.push({ edit: edit.compiled, undo: undo.compiled, redo: redo.compiled });
+        }
+        // Compiling per row cost several statements a cell: 400 rows compiled
+        // thousands of statements where 20 compiled about a hundred. (The
+        // exact counts the row-at-a-time worker compiled, 14/16/16, pinned its
+        // program; the engine's is its own, and only its growth is pinned.)
+        assert.deepEqual(counts[1], counts[0]);
+        assert.ok(counts[0].edit > 0 && counts[0].undo > 0 && counts[0].redo > 0, JSON.stringify(counts[0]));
+    });
+
+    it('replays a rowid batch without a statement a row', async () => {
+        const executions: Array<{ edit: number; undo: number; redo: number }> = [];
+        for (const rows of [20, 400]) {
+            let executed = 0;
+            // Every execution of a prepared statement binds first (see the
+            // primary-key count above).
+            const worker = await createWorkerHarness({
+                onSqlResult: (kind, _sql, statement: any) => {
+                    if (kind !== 'prepare') return;
+                    const bind = statement.bind.bind(statement);
+                    statement.bind = (...args: unknown[]) => { executed++; return bind(...args); };
+                }
+            });
+            await worker.invoke(
+                'runQuery',
+                'CREATE TABLE batch_rows (id INTEGER PRIMARY KEY, label TEXT, n INTEGER); ' +
+                'CREATE INDEX batch_rows_label ON batch_rows(label); ' +
+                `WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < ${rows}) ` +
+                "INSERT INTO batch_rows SELECT i, 'row ' || i, i FROM s"
+            );
+            const updates = Array.from({ length: rows }, (_, index) => [
+                { rowId: index + 1, column: 'label', value: `edited ${index + 1}` },
+                { rowId: index + 1, column: 'n', value: -(index + 1) }
+            ]).flat();
+            const request = encodeCellEdits('batch_rows', updates, DEFAULT_MAX_CELL_EDIT_BYTES);
+            executed = 0;
+            const answer = await worker.invoke('updateCellBatch', 'batch_rows', request, 'Batch', DEFAULT_MAX_CELL_EDIT_BYTES);
+            const edit = executed;
+            const read = async () => (await worker.invoke('runQuery', 'SELECT label, n FROM batch_rows ORDER BY id'))[0].rows;
+            const edited = Array.from({ length: rows }, (_, index) => [`edited ${index + 1}`, -(index + 1)]);
+            const original = Array.from({ length: rows }, (_, index) => [`row ${index + 1}`, index + 1]);
+            assert.deepEqual(await read(), edited);
+            executed = 0;
+            await undoEdit(worker, answer);
+            const undo = executed;
+            assert.deepEqual(await read(), original);
+            executed = 0;
+            await redoEdit(worker, answer);
+            const redo = executed;
+            assert.deepEqual(await read(), edited);
+            executions.push({ edit, undo, redo });
+        }
+        // The row-at-a-time worker wrote the edit a cell at a time (two
+        // statements a row here) and replayed it set based; the engine writes
+        // the edit set based too, so none of the three runs a statement a row.
+        const perRow = (phase: 'edit' | 'undo' | 'redo') => (executions[1][phase] - executions[0][phase]) / 380;
+        assert.deepEqual(
+            { edit: perRow('edit'), undo: perRow('undo'), redo: perRow('redo') },
+            { edit: 0, undo: 0, redo: 0 }
+        );
+        // The hook saw each phase's statements: the zeros are not an empty count.
+        assert.ok(executions[0].edit > 0 && executions[0].undo > 0 && executions[0].redo > 0, JSON.stringify(executions[0]));
+    });
+
+    for (const encoding of ['UTF-8', 'UTF-16le', 'UTF-16be']) {
+        it(`stores what a cell at a time stores when it writes rows set based (${encoding})`, async () => {
+            const worker = await createWorkerHarness();
+            // Table a takes the engine's set-based writes; b is written a cell
+            // at a time through the worker's own updateCell, the reference for
+            // what each value stores. (b used to take a batch with a REAL in
+            // each row, which kept the row-at-a-time batch; every batch is
+            // written set based now.)
+            await worker.invoke(
+                'runQuery',
+                `PRAGMA encoding = '${encoding}'; ` +
+                'CREATE TABLE a (id INTEGER PRIMARY KEY, t TEXT, i INTEGER, n NUMERIC, r REAL, x); ' +
+                'CREATE TABLE b (id INTEGER PRIMARY KEY, t TEXT, i INTEGER, n NUMERIC, r REAL, x, f REAL); ' +
+                'WITH RECURSIVE s(k) AS (VALUES(1) UNION ALL SELECT k + 1 FROM s WHERE k < 16) ' +
+                "INSERT INTO a SELECT k, 'text ' || k, k, k * 2, k / 4.0, CASE WHEN k % 2 THEN 'odd' ELSE k END FROM s; " +
+                'INSERT INTO b SELECT *, 0.5 FROM a'
+            );
+            const corpus: unknown[] = [
+                '123', '12.5', '-0', '1e3', 'abc', '', 'é😀 \u0001 tab\t', '  7  ', null, 0, -1,
+                2147483647, -2147483648, 2147483648n, -2147483649n, 9007199254740991n, -9007199254740991n
+            ];
+            let columns = ['t', 'i', 'n', 'r', 'x'];
+            const updatesFor = (): CellUpdate[] => Array.from({ length: 16 }, (_, row) => columns.map((column, index) => ({
+                rowId: row + 1, column, value: corpus[(row + index * 3) % corpus.length] as CellUpdate['value']
+            }))).flat();
+            const stored = async (table: string) => (await worker.invoke(
+                'runQuery',
+                `SELECT ${columns.map(column => `typeof(${column}), hex(CAST(${column} AS BLOB))`).join(', ')} FROM ${table} ORDER BY id`
+            ))[0].rows;
+            assert.deepEqual(await stored('a'), await stored('b'));
+            // Two rounds: with the REAL column r, and without it. Each replay
+            // must give back exactly what was stored before it, byte for byte.
+            for (const round of [['t', 'i', 'n', 'r', 'x'], ['t', 'i', 'n', 'x']]) {
+                columns = round;
+                const before = await stored('a');
+                const edit = await editCells(worker, 'a', updatesFor(), { label: 'Batch', maxEditValueBytes: DEFAULT_MAX_CELL_EDIT_BYTES });
+                for (const update of updatesFor()) {
+                    await worker.invoke('updateCell', 'b', update.rowId, update.column, update.value);
+                }
+                const edited = await stored('b');
+                assert.deepEqual(await stored('a'), edited);
+                for (const [step, expected] of [['undo', before], ['redo', edited], ['undo', before]] as const) {
+                    await (step === 'undo' ? undoEdit : redoEdit)(worker, edit);
+                    assert.deepEqual(await stored('a'), expected, step);
+                }
+                // b takes a's state again for the next round.
+                await worker.invoke('runQuery', 'DELETE FROM b; INSERT INTO b SELECT *, 0.5 FROM a');
+            }
+        });
+    }
+
+    it('refuses a set-based replay whose conflict is in a later chunk, and changes nothing', async () => {
+        const worker = await createWorkerHarness();
+        // 4,200 rows, the conflict near the end: the row-at-a-time worker
+        // replayed in chunks of at most 4,096 rows, and a conflict in its
+        // second chunk had to take back the first; the engine replays the
+        // whole entry in one savepoint.
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE many (id INTEGER PRIMARY KEY, label TEXT); ' +
+            'WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 4200) ' +
+            "INSERT INTO many SELECT i, 'row ' || i FROM s"
+        );
+        const updates = Array.from({ length: 4200 }, (_, index) => ({ rowId: index + 1, column: 'label', value: `edited ${index + 1}` }));
+        const edit = await editCells(worker, 'many', updates, { label: 'Batch', maxEditValueBytes: DEFAULT_MAX_CELL_EDIT_BYTES });
+        await worker.invoke('runQuery', "UPDATE many SET label = 'outside' WHERE id = 4150");
+        const read = async () => (await worker.invoke('runQuery', 'SELECT label FROM many ORDER BY id'))[0].rows.map((row: unknown[]) => row[0]);
+        const before = await read();
+        await assert.rejects(
+            undoEdit(worker, edit),
+            /many\.label: Cell changed outside SQLite Explorer history/
+        );
+        assert.deepEqual(await read(), before);
+    });
+
+    it('replays a set-based batch of long text from the engine, binding no JSON', async () => {
+        let setBasedRuns = 0;
+        const worker = await createWorkerHarness({
+            onSqlResult: (kind, sql, statement: any) => {
+                if (kind !== 'prepare' || !/\bjsonb?_each\b/.test(sql)) return;
+                const bind = statement.bind.bind(statement);
+                statement.bind = (...args: unknown[]) => { setBasedRuns++; return bind(...args); };
+            }
+        });
+        // 8,000 characters a value, 2.4 million in all. The row-at-a-time
+        // worker's replay carried them back as JSON, split every 85 rows or so
+        // by its size; the engine replays from its TEMP history, so neither
+        // the undo nor the redo binds a statement over json_each.
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE long_text (id INTEGER PRIMARY KEY, body TEXT); ' +
+            'WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 300) ' +
+            "INSERT INTO long_text SELECT i, printf('%.*c', 8000, 'a') FROM s"
+        );
+        const updates = Array.from({ length: 300 }, (_, index) => ({ rowId: index + 1, column: 'body', value: 'b'.repeat(8000) }));
+        setBasedRuns = 0;
+        const edit = await editCells(worker, 'long_text', updates, { label: 'Batch', maxEditValueBytes: DEFAULT_MAX_CELL_EDIT_BYTES });
+        // The edit's request is the one JSON text, expanded where it is staged.
+        assert.ok(setBasedRuns >= 1, `${setBasedRuns} statements over json_each`);
+        const bodies = async () => (await worker.invoke('runQuery', 'SELECT count(*), min(body), max(body) FROM long_text'))[0].rows[0];
+        setBasedRuns = 0;
+        await undoEdit(worker, edit);
+        assert.deepEqual(await bodies(), [300, 'a'.repeat(8000), 'a'.repeat(8000)]);
+        await redoEdit(worker, edit);
+        assert.deepEqual(await bodies(), [300, 'b'.repeat(8000), 'b'.repeat(8000)]);
+        assert.equal(setBasedRuns, 0, `${setBasedRuns} replay statements over json_each`);
+    });
+
+    it('replays row by row where the order of the rows can be seen: undo backwards, redo forwards', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke(
+            'runQuery',
+            "CREATE TABLE unique_rows (id INTEGER PRIMARY KEY, a TEXT UNIQUE); INSERT INTO unique_rows VALUES (1, 'x'), (2, 'y')"
+        );
+        const read = async () => (await worker.invoke('runQuery', 'SELECT a FROM unique_rows ORDER BY id'))[0].rows;
+        // Row 1 gives up 'x' before row 2 takes it.
+        const edit = await editCells(worker, 'unique_rows', [
+            { rowId: 1, column: 'a', value: 'w' }, { rowId: 2, column: 'a', value: 'x' }
+        ]);
+        assert.deepEqual(await read(), [['w'], ['x']]);
+        // The gate keeps a UNIQUE column's replay row by row. The undo used to
+        // replay in the edit's order, so row 1 took 'x' back while row 2 still
+        // held it and the undo was refused (UNIQUE constraint failed); it now
+        // gives row 2's 'x' back first, and the redo replays the edit's order.
+        await undoEdit(worker, edit);
+        assert.deepEqual(await read(), [['x'], ['y']]);
+        await redoEdit(worker, edit);
+        assert.deepEqual(await read(), [['w'], ['x']]);
+        await undoEdit(worker, edit);
+        assert.deepEqual(await read(), [['x'], ['y']]);
+    });
+
+it('replays a delete and its redo with a statement count that does not grow with its rows', async () => {
+        const counts = [];
+        for (const rows of [20, 400, 2000]) {
+            const { worker, counted } = await batchedTable(rows);
+            const before = await worker.invoke('runQuery', 'SELECT id, label, n FROM batch_rows ORDER BY id');
+            const ids = Array.from({ length: rows }, (_, index) => index + 1);
+            const request = encodeRowIds(ids);
+            const deletion = await counted('deleteRows', 'batch_rows', request);
+            const id = deletion.result.history.id;
+            assert.equal(deletion.result.history.rows, rows);
+            assert.equal((await worker.invoke('runQuery', 'SELECT count(*) FROM batch_rows'))[0].rows[0][0], 0);
+            const undo = await counted('undoHistoryEntry', id);
+            assert.deepEqual(await worker.invoke('runQuery', 'SELECT id, label, n FROM batch_rows ORDER BY id'), before);
+            const redo = await counted('redoHistoryEntry', id);
+            assert.equal((await worker.invoke('runQuery', 'SELECT count(*) FROM batch_rows'))[0].rows[0][0], 0);
+            counts.push({ delete: deletion.compiled, undo: undo.compiled, redo: redo.compiled });
+        }
+        // The row-at-a-time replay compiled the insert probe and every row's
+        // statements once a row; the engine's delete, undo and redo are set
+        // based, the delete itself now counted too. An entry of at most 64
+        // rows reads its images' storage classes first, one statement more
+        // (engine-history.js imageClasses): never more with more rows.
+        assert.deepEqual(counts[2], counts[1]);
+        assert.equal(counts[1].delete, counts[0].delete);
+        assert.ok(counts[1].undo <= counts[0].undo && counts[1].redo <= counts[0].redo, JSON.stringify(counts));
+        assert.ok(counts[0].delete > 0 && counts[0].undo > 0 && counts[0].redo > 0, JSON.stringify(counts[0]));
+    });
+
+it('refuses a batch whose UPDATE trigger writes another table, and leaves both tables as they were', async () => {
+        // engine-history.js asks checkUpdateProgram before it writes: the
+        // trigger's side effect has no history, so the batch must not run.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery',
+            "CREATE TABLE audited (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO audited VALUES (1, 'a'), (2, 'b'); " +
+            'CREATE TABLE audit_log (id INTEGER, note TEXT); ' +
+            'CREATE TRIGGER audited_log AFTER UPDATE OF note ON audited BEGIN INSERT INTO audit_log VALUES (NEW.id, NEW.note); END');
+        await assert.rejects(
+            editCells(worker, 'audited', [{ rowId: 1, column: 'note', value: 'x' }, { rowId: 2, column: 'note', value: 'y' }]),
+            /trigger side effects cannot be represented safely in undo history/
+        );
+        assert.deepEqual((await worker.invoke('runQuery', 'SELECT id, note FROM audited ORDER BY id'))[0].rows, [[1, 'a'], [2, 'b']]);
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM audit_log'), 0);
+    });
+
+it('edits, undoes and redoes a parent key whose children follow it ON UPDATE CASCADE', async () => {
+        // A cascade is a program SQLite runs inside the UPDATE, so the batch
+        // takes the ordered path (one UPDATE a unit, in a TEMP trigger whose
+        // changes() <> 1 guard counts the parent row only). Both a UNIQUE
+        // parent column and the rowid alias, which moves its row.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery',
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY, code TEXT UNIQUE); INSERT INTO parent VALUES (1, 'a'), (2, 'b'); " +
+            'CREATE TABLE child (id INTEGER PRIMARY KEY, pcode TEXT REFERENCES parent(code) ON UPDATE CASCADE, ' +
+            'pid INTEGER REFERENCES parent(id) ON UPDATE CASCADE); ' +
+            "INSERT INTO child VALUES (10, 'a', 1), (11, 'a', 1), (12, 'b', 2)");
+        assert.equal(await workerScalar(worker, 'PRAGMA foreign_keys'), 1);
+        const children = async () => (await worker.invoke('runQuery', 'SELECT id, pcode, pid FROM child ORDER BY id'))[0].rows;
+        const parents = async () => (await worker.invoke('runQuery', 'SELECT id, code FROM parent ORDER BY id'))[0].rows;
+        const original = { parents: await parents(), children: await children() };
+
+        const codes = await editCells(worker, 'parent', [{ rowId: 1, column: 'code', value: 'z' }, { rowId: 2, column: 'code', value: 'y' }]);
+        assert.deepEqual(await children(), [[10, 'z', 1], [11, 'z', 1], [12, 'y', 2]]);
+        await undoEdit(worker, codes);
+        assert.deepEqual({ parents: await parents(), children: await children() }, original);
+        await redoEdit(worker, codes);
+        assert.deepEqual(await children(), [[10, 'z', 1], [11, 'z', 1], [12, 'y', 2]]);
+        await undoEdit(worker, codes);
+
+        const ids = await editCells(worker, 'parent', [{ rowId: 1, column: 'id', value: 7 }]);
+        assert.deepEqual(await parents(), [[2, 'b'], [7, 'a']]);
+        assert.deepEqual(await children(), [[10, 'a', 7], [11, 'a', 7], [12, 'b', 2]]);
+        await undoEdit(worker, ids);
+        assert.deepEqual({ parents: await parents(), children: await children() }, original);
+        await redoEdit(worker, ids);
+        assert.deepEqual(await children(), [[10, 'a', 7], [11, 'a', 7], [12, 'b', 2]]);
+        await undoEdit(worker, ids);
+        assert.deepEqual({ parents: await parents(), children: await children() }, original);
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM pragma_foreign_key_check'), 0);
+    });
+
+it('compares a few rows by their storage classes exactly as by exactEq: case, the sign of zero, mixed classes', async () => {
+        // Three rows, under CLASSED_COMPARE_ROWS: t, z, b and w hold one class
+        // each (compared per class), m holds NULL, text and a BLOB (compared by
+        // exactEq). Each change below is equal to SQLite's = but not stored
+        // as the delete found it, so the redo must refuse and leave the rows.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery',
+            'CREATE TABLE classed (id INTEGER PRIMARY KEY, t TEXT COLLATE NOCASE, z, b BLOB, w, m TEXT COLLATE NOCASE); ' +
+            "INSERT INTO classed VALUES (1, 'a', 0.0, x'00', 1, NULL), (2, 'b', 1.5, x'01', 2, 'q'), (3, 'c', 2.5, x'02', 3, x'03')");
+        const exact = 'SELECT id, quote(t), quote(z), atan2(z, -1.0), quote(b), quote(w), typeof(w), quote(m), typeof(m) FROM classed ORDER BY id';
+        const before = await worker.invoke('runQuery', exact);
+        const deletion = await worker.invoke('deleteRows', 'classed', encodeRowIds([1, 2, 3]));
+        const id = deletion.history.id;
+        await worker.invoke('undoHistoryEntry', id);
+        assert.deepEqual(await worker.invoke('runQuery', exact), before);
+        const changes: Array<[string, string]> = [
+            ["UPDATE classed SET t = 'B' WHERE id = 2", "UPDATE classed SET t = 'b' WHERE id = 2"],
+            ['UPDATE classed SET z = -0.0 WHERE id = 1', 'UPDATE classed SET z = 0.0 WHERE id = 1'],
+            ["UPDATE classed SET m = 'Q' WHERE id = 2", "UPDATE classed SET m = 'q' WHERE id = 2"],
+            ['UPDATE classed SET w = 2.0 WHERE id = 2', 'UPDATE classed SET w = 2 WHERE id = 2'],
+            ['UPDATE classed SET z = 0 WHERE id = 1', 'UPDATE classed SET z = 0.0 WHERE id = 1']
+        ];
+        for (const [change, back] of changes) {
+            await worker.invoke('runQuery', change);
+            await assert.rejects(worker.invoke('redoHistoryEntry', id), /Row changed outside SQLite Explorer history/, change);
+            assert.equal(await workerScalar(worker, 'SELECT count(*) FROM classed'), 3, change);
+            await worker.invoke('runQuery', back);
+        }
+        assert.deepEqual(await worker.invoke('runQuery', exact), before);
+        await worker.invoke('redoHistoryEntry', id);
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM classed'), 0);
+    });
+
+it('replays rows whose statements outnumber the cache, compiling the rest for their one use', async () => {
+        // Forty rows, each NULL in a different set of columns: forty distinct
+        // guard texts for the row-at-a-time replay, past the cache's 32. The
+        // engine replays them set based; every row must still come back as
+        // it was, NULLs included.
+        const worker = await createWorkerHarness();
+        const columns = Array.from({ length: 6 }, (_, index) => `c${index}`);
+        await worker.invoke('runQuery', `CREATE TABLE patterns (id INTEGER PRIMARY KEY, ${columns.join(', ')})`);
+        for (let row = 1; row <= 40; row++) {
+            const values = columns.map((_, bit) => ((row >> bit) & 1 ? `'v${row}'` : 'NULL'));
+            await worker.invoke('runQuery', `INSERT INTO patterns VALUES (${row}, ${values.join(', ')})`);
+        }
+        const before = await worker.invoke('runQuery', 'SELECT * FROM patterns ORDER BY id');
+        const ids = Array.from({ length: 40 }, (_, index) => index + 1);
+        const deleted = await deleteRowsWithHistory(worker, 'patterns', ids);
+        await undoEdit(worker, deleted);
+        assert.deepEqual(await worker.invoke('runQuery', 'SELECT * FROM patterns ORDER BY id'), before);
+        await redoEdit(worker, deleted);
+        assert.equal((await worker.invoke('runQuery', 'SELECT count(*) FROM patterns'))[0].rows[0][0], 0);
+        await undoEdit(worker, deleted);
+        assert.deepEqual(await worker.invoke('runQuery', 'SELECT * FROM patterns ORDER BY id'), before);
+    });
+
+    it('refuses an undo whose cell changed outside history and leaves every row as it was', async () => {
+        const { worker } = await batchedTable(30);
+        const updates = Array.from({ length: 30 }, (_, index) => ({
+            rowId: index + 1, column: 'label', value: `edited ${index + 1}`
+        }));
+        const edit = await editCells(worker, 'batch_rows', updates);
+        await worker.invoke('runQuery', "UPDATE batch_rows SET label = 'outside' WHERE id = 17");
+        await assert.rejects(
+            undoEdit(worker, edit),
+            /batch_rows\.label: Cell changed outside SQLite Explorer history/
+        );
+        const expected = updates.map(update => update.value);
+        expected[16] = 'outside';
+        assert.deepEqual(await labels(worker), expected);
+        // A row that is gone is a conflict too, named by all of its cells.
+        await worker.invoke('runQuery', "UPDATE batch_rows SET label = 'edited 17' WHERE id = 17");
+        await worker.invoke('runQuery', 'DELETE FROM batch_rows WHERE id = 30');
+        await assert.rejects(
+            undoEdit(worker, edit),
+            /batch_rows\.label: Cell changed outside SQLite Explorer history/
+        );
+        assert.deepEqual(await labels(worker), updates.slice(0, 29).map(update => update.value));
+    });
+
+it('refuses a replay whose REAL zero changed sign outside history', async () => {
+        const worker = await createWorkerHarness();
+        // The history holds a REAL 0.0: as the prior of an edit away from it
+        // (a page's edit to zero binds INTEGER 0, so no post can be REAL 0.0).
+        // The old test set a recorded post state to REAL 0 in the page's
+        // payload and undid it; the guard is the same compare on the redo.
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE signed (id INTEGER PRIMARY KEY, v); ' +
+            'WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 5) ' +
+            'INSERT INTO signed SELECT i, 0.0 FROM s'
+        );
+        const edit = await editCells(worker, 'signed', [1, 2, 3, 4, 5].map(rowId => ({ rowId, column: 'v', value: 0.5 })));
+        await undoEdit(worker, edit);
+        // Flip one row's sign outside history.
+        await worker.invoke('runQuery', 'UPDATE signed SET v = -0.0 WHERE id = 3');
+        const negative = (await worker.invoke('runQuery', 'SELECT v FROM signed WHERE id = 3'))[0].rows[0][0];
+        assert.ok(Object.is(negative, -0), 'a typeless column keeps the sign of zero');
+        await assert.rejects(
+            redoEdit(worker, edit),
+            /signed\.v: Cell changed outside SQLite Explorer history/
+        );
+        assert.deepEqual(
+            (await worker.invoke('runQuery', 'SELECT typeof(v), atan2(v, -1.0) < 0 FROM signed ORDER BY id'))[0].rows
+                .map((row: unknown[]) => Array.from(row)),
+            [['real', 0], ['real', 0], ['real', 1], ['real', 0], ['real', 0]]
+        );
+    });
+
+    it('keeps a primary-key batch to the same statements for 20 rows as for 200', async () => {
+        const counts = [];
+        for (const rows of [20, 200]) {
+            let compiled = 0;
+            const worker = await createWorkerHarness({ onSql: () => { compiled++; } });
+            await worker.invoke(
+                'runQuery',
+                'CREATE TABLE keyed (code TEXT PRIMARY KEY, label TEXT) WITHOUT ROWID; ' +
+                `WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < ${rows}) ` +
+                "INSERT INTO keyed SELECT printf('k%04d', i), 'row ' || i FROM s"
+            );
+            const keyColumns: PrimaryKeyColumn[] = [{ identifier: 'code', declaredType: 'TEXT', position: 1 }];
+            const rowIds = Array.from({ length: rows }, (_, index) => (
+                encodePrimaryKeyRecordId(keyColumns, [`k${String(index + 1).padStart(4, '0')}`])
+            ));
+            const updates = rowIds.map((rowId: RecordId, index: number) => ({ rowId, column: 'label', value: `edited ${index}` }));
+            const request = encodeCellEdits('keyed', updates, DEFAULT_MAX_CELL_EDIT_BYTES);
+            compiled = 0;
+            const answer = await worker.invoke('updateCellBatch', 'keyed', request, 'Batch', DEFAULT_MAX_CELL_EDIT_BYTES);
+            const edit = compiled;
+            compiled = 0;
+            await undoEdit(worker, answer);
+            const undo = compiled;
+            assert.deepEqual(
+                (await worker.invoke('runQuery', 'SELECT label FROM keyed ORDER BY code'))[0].rows.map((row: unknown[]) => row[0]),
+                rowIds.map((_: unknown, index: number) => `row ${index + 1}`)
+            );
+            compiled = 0;
+            await redoEdit(worker, answer);
+            const redo = compiled;
+            assert.deepEqual(
+                (await worker.invoke('runQuery', 'SELECT label FROM keyed ORDER BY code'))[0].rows.map((row: unknown[]) => row[0]),
+                updates.map(update => update.value)
+            );
+            counts.push({ edit, undo, redo });
+        }
+        assert.deepEqual(counts[1], counts[0]);
+        assert.ok(counts[0].edit > 0 && counts[0].undo > 0 && counts[0].redo > 0, JSON.stringify(counts[0]));
+    });
+
+    it('runs a primary-key batch and replays it without a statement a row', async () => {
+        const executions: Array<{ edit: number; undo: number; redo: number }> = [];
+        for (const rows of [20, 200]) {
+            let executed = 0;
+            // Every execution of a prepared statement binds its parameters
+            // first (sql.js run() binds too), so binds count executions.
+            const worker = await createWorkerHarness({
+                onSqlResult: (kind, _sql, statement: any) => {
+                    if (kind !== 'prepare') return;
+                    const bind = statement.bind.bind(statement);
+                    statement.bind = (...args: unknown[]) => { executed++; return bind(...args); };
+                }
+            });
+            await worker.invoke(
+                'runQuery',
+                'CREATE TABLE keyed (code TEXT PRIMARY KEY, label TEXT) WITHOUT ROWID; ' +
+                `WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < ${rows}) ` +
+                "INSERT INTO keyed SELECT printf('k%04d', i), 'row ' || i FROM s"
+            );
+            const keyColumns: PrimaryKeyColumn[] = [{ identifier: 'code', declaredType: 'TEXT', position: 1 }];
+            const rowIds = Array.from({ length: rows }, (_, index) => (
+                encodePrimaryKeyRecordId(keyColumns, [`k${String(index + 1).padStart(4, '0')}`])
+            ));
+            const updates = rowIds.map((rowId: RecordId, index: number) => ({ rowId, column: 'label', value: `edited ${index}` }));
+            const labels = async () => (await worker.invoke('runQuery', 'SELECT label FROM keyed ORDER BY code'))[0]
+                .rows.map((row: unknown[]) => row[0]);
+            const request = encodeCellEdits('keyed', updates, DEFAULT_MAX_CELL_EDIT_BYTES);
+            executed = 0;
+            const answer = await worker.invoke(
+                'updateCellBatch', 'keyed', request, 'Batch', DEFAULT_MAX_CELL_EDIT_BYTES,
+                null, null, { limitBytes: 64 * 1024 * 1024, reservedBytes: 0 }
+            );
+            const edit = executed;
+            assert.deepEqual(await labels(), updates.map(update => update.value));
+            // No key was written: no row moved, every cell keeps its identity.
+            assert.deepEqual(answer.moved, []);
+            assert.deepEqual(editedRowIds(updates, answer), rowIds);
+            executed = 0;
+            await undoEdit(worker, answer);
+            const undo = executed;
+            assert.deepEqual(await labels(), rowIds.map((_: unknown, index: number) => `row ${index + 1}`));
+            executed = 0;
+            await redoEdit(worker, answer);
+            const redo = executed;
+            assert.deepEqual(await labels(), updates.map(update => update.value));
+            executions.push({ edit, undo, redo });
+        }
+        const perRow = (phase: 'edit' | 'undo' | 'redo') => (executions[1][phase] - executions[0][phase]) / 180;
+        // The row-at-a-time worker ran three statements a row for the edit
+        // (the prior, the write, the identity with the post states) and two
+        // for each replay; the engine stages, writes and replays set based.
+        assert.deepEqual(
+            { edit: perRow('edit'), undo: perRow('undo'), redo: perRow('redo') },
+            { edit: 0, undo: 0, redo: 0 }
+        );
+        assert.ok(executions[0].edit > 0 && executions[0].undo > 0 && executions[0].redo > 0, JSON.stringify(executions[0]));
+    });
+
+    it('refuses a primary-key undo whose cell changed outside history and leaves every row as it was', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE keyed (code TEXT PRIMARY KEY, label TEXT) WITHOUT ROWID; ' +
+            'WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 30) ' +
+            "INSERT INTO keyed SELECT printf('k%04d', i), 'row ' || i FROM s"
+        );
+        const keyColumns: PrimaryKeyColumn[] = [{ identifier: 'code', declaredType: 'TEXT', position: 1 }];
+        const updates = Array.from({ length: 30 }, (_, index) => ({
+            rowId: encodePrimaryKeyRecordId(keyColumns, [`k${String(index + 1).padStart(4, '0')}`]),
+            column: 'label',
+            value: `edited ${index + 1}`
+        }));
+        const labels = async () => (await worker.invoke('runQuery', 'SELECT label FROM keyed ORDER BY code'))[0]
+            .rows.map((row: unknown[]) => row[0]);
+        const edit = await editCells(worker, 'keyed', updates);
+        await worker.invoke('runQuery', "UPDATE keyed SET label = 'outside' WHERE code = 'k0017'");
+        await assert.rejects(
+            undoEdit(worker, edit),
+            /keyed\.label: Cell changed outside SQLite Explorer history/
+        );
+        const expected = updates.map(update => update.value);
+        expected[16] = 'outside';
+        assert.deepEqual(await labels(), expected);
+        // A row that is gone is a conflict too, named by all of its cells.
+        await worker.invoke('runQuery', "UPDATE keyed SET label = 'edited 17' WHERE code = 'k0017'");
+        await worker.invoke('runQuery', "DELETE FROM keyed WHERE code = 'k0030'");
+        await assert.rejects(
+            undoEdit(worker, edit),
+            /keyed\.label: Cell changed outside SQLite Explorer history/
+        );
+        assert.deepEqual(await labels(), updates.slice(0, 29).map(update => update.value));
+    });
+
+    it('answers a batch with its history handle, charging its prior once', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke(
+            'runQuery',
+            "CREATE TABLE plain (id INTEGER PRIMARY KEY, label TEXT); INSERT INTO plain VALUES (1, 'before'); " +
+            "CREATE TABLE keyed (code TEXT PRIMARY KEY, label TEXT) WITHOUT ROWID; INSERT INTO keyed VALUES ('a', 'before')"
+        );
+        const keyColumns: PrimaryKeyColumn[] = [{ identifier: 'code', declaredType: 'TEXT', position: 1 }];
+        const plain = await editCells(worker, 'plain', [{ rowId: 1, column: 'label', value: 'after' }]);
+        const kept = await editCells(worker, 'keyed', [
+            { rowId: encodePrimaryKeyRecordId(keyColumns, ['a']), column: 'label', value: 'after' }
+        ]);
+        const moved = await editCells(worker, 'keyed', [
+            { rowId: encodePrimaryKeyRecordId(keyColumns, ['a']), column: 'code', value: 'b' }
+        ]);
+        // The old answer carried each cell's prior once, in its state, never
+        // as a value of its own beside it. The engine keeps the states and
+        // answers a handle: what it charges is the prior ('before', TEXT at
+        // two bytes a byte) once and a key, and the new value as stored
+        // (this call reserves nothing for it), and only a moved row names its
+        // new identity.
+        for (const answer of [plain, kept, moved]) {
+            assert.deepEqual(Object.keys(answer).sort(), ['history', 'moved']);
+            assert.deepEqual(Object.keys(answer.history).sort(), ['bytes', 'cells', 'id', 'rows']);
+        }
+        assert.equal(plain.history.bytes, 2 * 'before'.length + 24 + 'after'.length);
+        assert.equal(kept.history.bytes, 2 * 'before'.length + 24 + 'after'.length);
+        assert.deepEqual(plain.moved, []);
+        assert.deepEqual(kept.moved, []);
+        assert.deepEqual(moved.moved, [[0, encodePrimaryKeyRecordId(keyColumns, ['b'])]]);
+        // The history such answers name replays.
+        await undoEdit(worker, moved);
+        await undoEdit(worker, kept);
+        assert.deepEqual(
+            (await worker.invoke('runQuery', 'SELECT code, label FROM keyed'))[0].rows,
+            [['a', 'before']]
+        );
+    });
+
+    it('takes only the encoded request, and replays an entry only while the engine holds it', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE plain (id INTEGER PRIMARY KEY, label TEXT); INSERT INTO plain VALUES (1, 'before')");
+        // The row-at-a-time path answers prior and post states; it is the
+        // worker's own and an RPC array cannot reach it.
+        await assert.rejects(
+            worker.invoke('updateCellBatch', 'plain', [{ rowId: 1, column: 'label', value: 'after' }]),
+            /updateCellBatch takes the request history-codec\.ts encodeCellEdits makes/
+        );
+        assert.equal(await workerScalar(worker, 'SELECT label FROM plain'), 'before');
+        // A delete's too: the rows' images stay in the engine.
+        await assert.rejects(
+            worker.invoke('deleteRows', 'plain', [1]),
+            /deleteRows takes the request history-codec\.ts encodeRowIds makes/
+        );
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM plain'), 1);
+        for (const id of [0, -1, 1.5, '1', null]) {
+            await assert.rejects(worker.invoke('undoHistoryEntry', id), /history entry id must be a positive safe integer/, String(id));
+            await assert.rejects(worker.invoke('redoHistoryEntry', id), /history entry id must be a positive safe integer/, String(id));
+        }
+        await assert.rejects(worker.invoke('dropHistoryEntries', [1, 0]), /history entry id must be a positive safe integer/);
+        const edit = await editCells(worker, 'plain', [{ rowId: 1, column: 'label', value: 'after' }]);
+        // An id the engine never minted, and one it dropped, are conflicts:
+        // never applied, the cell left as it is.
+        await assert.rejects(worker.invoke('undoHistoryEntry', edit.history.id + 1), /Cell changed outside SQLite Explorer history; undo\/redo was not applied/);
+        assert.deepEqual(await worker.invoke('dropHistoryEntries', [edit.history.id]), { dropped: 1 });
+        await assert.rejects(undoEdit(worker, edit), /Cell changed outside SQLite Explorer history; undo\/redo was not applied/);
+        assert.equal(await workerScalar(worker, 'SELECT label FROM plain'), 'after');
+    });
+
+    it('edits and replays primary-key batches of every key shape as the row-by-row path did', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE pair (a INTEGER, b TEXT, label TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID; ' +
+            "INSERT INTO pair VALUES (1, 'x', 'one'), (1, 'y', 'two'), (2, 'x', 'three'); " +
+            'CREATE TABLE folded (code TEXT COLLATE NOCASE PRIMARY KEY, label TEXT) WITHOUT ROWID; ' +
+            "INSERT INTO folded VALUES ('Alpha', 'first'), ('Beta', 'second'); " +
+            'CREATE TABLE numbered (id INTEGER PRIMARY KEY, label TEXT) WITHOUT ROWID; ' +
+            "INSERT INTO numbered VALUES (1, 'first'), (2, 'second'); " +
+            'CREATE TABLE typeless (k PRIMARY KEY, label TEXT) WITHOUT ROWID; ' +
+            "INSERT INTO typeless VALUES (1, 'integer'), ('1', 'text')"
+        );
+        const column = (identifier: string, declaredType: string, position: number, collation?: string): PrimaryKeyColumn => (
+            collation === undefined ? { identifier, declaredType, position } : { identifier, declaredType, position, collation }
+        );
+        const table = async (name: string, order: string) => (
+            await worker.invoke('runQuery', `SELECT label FROM ${name} ORDER BY ${order}`)
+        )[0].rows.map((row: unknown[]) => row[0]);
+        const roundTrip = async (name: string, order: string, updates: any[], before: unknown[], after: unknown[]) => {
+            const edit = await editCells(worker, name, updates, { label: 'Batch', maxEditValueBytes: DEFAULT_MAX_CELL_EDIT_BYTES });
+            assert.deepEqual(await table(name, order), after);
+            await undoEdit(worker, edit);
+            assert.deepEqual(await table(name, order), before);
+            await redoEdit(worker, edit);
+            assert.deepEqual(await table(name, order), after);
+            await undoEdit(worker, edit);
+            assert.deepEqual(await table(name, order), before);
+            // Each cell's identity after the edit, as the page is answered.
+            return editedRowIds(updates, edit);
+        };
+
+        // A composite key.
+        const pairKey = [column('a', 'INTEGER', 1), column('b', 'TEXT', 2)];
+        const pairIds = [[1n, 'x'], [1n, 'y'], [2n, 'x']].map(values => encodePrimaryKeyRecordId(pairKey, values));
+        const pair = await roundTrip('pair', 'a, b',
+            pairIds.map((rowId, index) => ({ rowId, column: 'label', value: `pair ${index}` })),
+            ['one', 'two', 'three'], ['pair 0', 'pair 1', 'pair 2']);
+        assert.deepEqual(pair, pairIds);
+
+        // A NOCASE key named in another case: the row is found by its key's
+        // collation. (The row-at-a-time worker also answered the identity
+        // minted from what is stored, 'Alpha'; the engine names only a row
+        // whose key the edit wrote, so the page keeps the identity it sent.)
+        const foldedKey = [column('code', 'TEXT', 1, 'NOCASE')];
+        const folded = await roundTrip('folded', 'code',
+            [{ rowId: encodePrimaryKeyRecordId(foldedKey, ['alpha']), column: 'label', value: 'renamed' }],
+            ['first', 'second'], ['renamed', 'second']);
+        assert.equal(folded[0], encodePrimaryKeyRecordId(foldedKey, ['alpha']));
+
+        // An INTEGER key named as the native engine names it (REAL 1): the
+        // row is found (REAL 1 names INTEGER 1, as buildRecordIdentityPredicate
+        // matches it). (The row-at-a-time worker answered the identity minted
+        // INTEGER; as above, the page keeps the identity it sent.)
+        const numberedKey = [column('id', 'INTEGER', 1)];
+        const numbered = await roundTrip('numbered', 'id',
+            [{ rowId: encodePrimaryKeyRecordId(numberedKey, [1]), column: 'label', value: 'one' }],
+            ['first', 'second'], ['one', 'second']);
+        assert.equal(numbered[0], encodePrimaryKeyRecordId(numberedKey, [1]));
+
+        // A typeless key holding INTEGER 1 and TEXT '1': two rows, each
+        // named by its own class.
+        const typelessKey = [column('k', '', 1)];
+        await roundTrip('typeless', 'typeof(k)',
+            [
+                { rowId: encodePrimaryKeyRecordId(typelessKey, [1n]), column: 'label', value: 'integer edited' },
+                { rowId: encodePrimaryKeyRecordId(typelessKey, ['1']), column: 'label', value: 'text edited' }
+            ],
+            ['integer', 'text'], ['integer edited', 'text edited']);
+
+        // A row that is gone refuses the whole batch and changes nothing.
+        await assert.rejects(
+            editCells(worker, 'pair', [
+                { rowId: pairIds[0], column: 'label', value: 'kept?' },
+                { rowId: encodePrimaryKeyRecordId(pairKey, [9n, 'z']), column: 'label', value: 'ghost' }
+            ], { label: 'Batch', maxEditValueBytes: DEFAULT_MAX_CELL_EDIT_BYTES }),
+            /no longer exist/
+        );
+        assert.deepEqual(await table('pair', 'a, b'), ['one', 'two', 'three']);
+    });
+});
+
+for (const [historyLimit, historyPath] of HISTORY_PATHS) describe('web demo worker history replays a batch in the order its edit wrote it' + historyPath, () => {
+    useHistorySmallEntryLimit(historyLimit);
+    // SQLite checks UNIQUE as it writes each row, so a replay whose rows are
+    // written in another order than the edit's can collide where the edit
+    // did not. Undo has to walk the edit's writes backwards and redo forwards.
+    const codes = async (worker: WorkerHarness, table = 't') => (await worker.invoke(
+        'runQuery', `SELECT code FROM ${table} ORDER BY id`
+    ))[0].rows.map((row: unknown[]) => row[0]);
+    // The row identities the grid hands the batch: the rowid, or a WITHOUT
+    // ROWID table's record id, by id.
+    async function identities(worker: WorkerHarness, table = 't') {
+        const page = await worker.invoke('fetchTableData', table, {
+            columns: ['rowid', 'id'], orderBy: 'id', limit: 1000, offset: 0
+        });
+        return new Map<number, RecordId>(page.rows.map((row: unknown[]) => [Number(row[1]), row[0] as RecordId]));
+    }
+    const SHAPES: Array<[string, string]> = [
+        ['a UNIQUE column', 'CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT UNIQUE, note TEXT)'],
+        ['a UNIQUE index', 'CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT, note TEXT); CREATE UNIQUE INDEX t_code ON t(code)'],
+        ['a partial UNIQUE index', 'CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT, note TEXT); CREATE UNIQUE INDEX t_code ON t(code) WHERE code IS NOT NULL'],
+        ['a UNIQUE expression index', 'CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT, note TEXT); CREATE UNIQUE INDEX t_code ON t(lower(code))'],
+        ['a TEXT PRIMARY KEY of a rowid table', 'CREATE TABLE t (id INTEGER NOT NULL UNIQUE, code TEXT PRIMARY KEY, note TEXT)'],
+        ['a WITHOUT ROWID table', 'CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT UNIQUE, note TEXT) WITHOUT ROWID']
+    ];
+    async function seeded(schema: string) {
+        const worker = await createWorkerHarness();
+        const rowid = schema.includes('WITHOUT ROWID') ? '' : 'rowid, ';
+        await worker.invoke(
+            'runQuery',
+            `${schema}; INSERT INTO t (${rowid}id, code) VALUES ` +
+            (rowid ? "(1, 1, 'a'), (2, 2, 'b'), (3, 3, 'c')" : "(1, 'a'), (2, 'b'), (3, 'c')")
+        );
+        return { worker, ids: await identities(worker) };
+    }
+
+    for (const [shape, schema] of SHAPES) {
+        it(`undoes and redoes a chain of values through ${shape}`, async () => {
+            const { worker, ids } = await seeded(schema);
+            // Each row takes the value the row before it in the batch gave up.
+            const edit = await editCells(worker, 't', [
+                { rowId: ids.get(3)!, column: 'code', value: 'd' },
+                { rowId: ids.get(2)!, column: 'code', value: 'c' },
+                { rowId: ids.get(1)!, column: 'code', value: 'b' }
+            ]);
+            assert.deepEqual(await codes(worker), ['b', 'c', 'd']);
+            await undoEdit(worker, edit);
+            assert.deepEqual(await codes(worker), ['a', 'b', 'c']);
+            await redoEdit(worker, edit);
+            assert.deepEqual(await codes(worker), ['b', 'c', 'd']);
+            await undoEdit(worker, edit);
+            assert.deepEqual(await codes(worker), ['a', 'b', 'c']);
+        });
+
+        it(`undoes and redoes a swap made in two steps through a temporary value, through ${shape}`, async () => {
+            const { worker, ids } = await seeded(schema);
+            const first = await editCells(worker, 't', [
+                { rowId: ids.get(1)!, column: 'code', value: 'tmp' }
+            ]);
+            // Row 2 takes row 1's old value, then row 1 takes row 2's.
+            const second = await editCells(worker, 't', [
+                { rowId: ids.get(2)!, column: 'code', value: 'a' },
+                { rowId: ids.get(1)!, column: 'code', value: 'b' }
+            ]);
+            assert.deepEqual(await codes(worker), ['b', 'a', 'c']);
+            await undoEdit(worker, second);
+            assert.deepEqual(await codes(worker), ['tmp', 'b', 'c']);
+            await undoEdit(worker, first);
+            assert.deepEqual(await codes(worker), ['a', 'b', 'c']);
+            await redoEdit(worker, first);
+            await redoEdit(worker, second);
+            assert.deepEqual(await codes(worker), ['b', 'a', 'c']);
+        });
+    }
+
+    // A rowid table's batch writes a cell at a time in the order it names
+    // them, so one row's cells can be written on either side of another
+    // row's. Grouping the row's cells into one write, in either direction,
+    // reorders them past the other row's.
+    for (const [shape, schema] of SHAPES.filter(([, sql]) => !sql.includes('WITHOUT ROWID'))) {
+        it(`undoes and redoes a batch whose row is written on both sides of another row, through ${shape}`, async () => {
+            const { worker, ids } = await seeded(schema);
+            const notes = async () => (await worker.invoke('runQuery', 'SELECT note FROM t ORDER BY id'))[0].rows.map((row: unknown[]) => row[0]);
+            const edit = await editCells(worker, 't', [
+                { rowId: ids.get(1)!, column: 'note', value: 'first' },
+                { rowId: ids.get(2)!, column: 'code', value: 'w' },
+                { rowId: ids.get(1)!, column: 'code', value: 'b' }
+            ]);
+            assert.deepEqual([await codes(worker), await notes()], [['b', 'w', 'c'], ['first', null, null]]);
+            await undoEdit(worker, edit);
+            assert.deepEqual([await codes(worker), await notes()], [['a', 'b', 'c'], [null, null, null]]);
+            await redoEdit(worker, edit);
+            assert.deepEqual([await codes(worker), await notes()], [['b', 'w', 'c'], ['first', null, null]]);
+        });
+    }
+
+    it('undoes and redoes a chain of moved rowids', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+        const edit = await editCells(worker, 't', [
+            { rowId: 3, column: 'id', value: 4 },
+            { rowId: 2, column: 'id', value: 3 },
+            { rowId: 1, column: 'id', value: 2 }
+        ]);
+        const rows = async () => (await worker.invoke('runQuery', 'SELECT id, code FROM t ORDER BY id'))[0].rows;
+        assert.deepEqual(await rows(), [[2, 'a'], [3, 'b'], [4, 'c']]);
+        await undoEdit(worker, edit);
+        assert.deepEqual(await rows(), [[1, 'a'], [2, 'b'], [3, 'c']]);
+        await redoEdit(worker, edit);
+        assert.deepEqual(await rows(), [[2, 'a'], [3, 'b'], [4, 'c']]);
+    });
+
+    // UNIQUE compares 0.0 and -0.0 (and integer 0) as equal, and a replay
+    // compares a REAL zero's sign too (engine-history.js exactEq). A REAL
+    // column stores -0.0 as 0.0, so the sign is held by a typeless one.
+    for (const withoutRowId of [false, true]) {
+        const suffix = withoutRowId ? ' (WITHOUT ROWID)' : '';
+        it(`undoes and redoes a REAL zero handed between rows${suffix}`, async () => {
+            const worker = await createWorkerHarness();
+            await worker.invoke(
+                'runQuery',
+                `CREATE TABLE z (id INTEGER PRIMARY KEY, r REAL UNIQUE)${withoutRowId ? ' WITHOUT ROWID' : ''}; ` +
+                'INSERT INTO z VALUES (1, 0.0), (2, 2.5)'
+            );
+            const ids = await identities(worker, 'z');
+            const stored = async () => (await worker.invoke('runQuery', 'SELECT typeof(r), r FROM z ORDER BY id'))[0].rows;
+            // Row 1 gives up its zero, then row 2 takes one: both a REAL zero,
+            // so each direction compares one of them.
+            const edit = await editCells(worker, 'z', [
+                { rowId: ids.get(1)!, column: 'r', value: 1.5 },
+                { rowId: ids.get(2)!, column: 'r', value: 0 }
+            ]);
+            assert.deepEqual(await stored(), [['real', 1.5], ['real', 0]]);
+            await undoEdit(worker, edit);
+            assert.deepEqual(await stored(), [['real', 0], ['real', 2.5]]);
+            await redoEdit(worker, edit);
+            assert.deepEqual(await stored(), [['real', 1.5], ['real', 0]]);
+        });
+
+        it(`undoes and redoes a negative zero handed between rows, keeping its sign${suffix}`, async () => {
+            const worker = await createWorkerHarness();
+            await worker.invoke(
+                'runQuery',
+                `CREATE TABLE z (id INTEGER PRIMARY KEY, r UNIQUE)${withoutRowId ? ' WITHOUT ROWID' : ''}; ` +
+                'INSERT INTO z VALUES (1, -0.0), (2, 2.5)'
+            );
+            const ids = await identities(worker, 'z');
+            const values = async () => (await worker.invoke('runQuery', 'SELECT r FROM z ORDER BY id'))[0].rows.map((row: unknown[]) => row[0]);
+            assert.ok(Object.is((await values())[0], -0), 'a typeless column keeps the sign of zero');
+            const edit = await editCells(worker, 'z', [
+                { rowId: ids.get(1)!, column: 'r', value: 1.5 },
+                { rowId: ids.get(2)!, column: 'r', value: 0 }
+            ]);
+            assert.deepEqual(await values(), [1.5, 0]);
+            await undoEdit(worker, edit);
+            const undone = await values();
+            assert.deepEqual(undone, [-0, 2.5]);
+            assert.ok(Object.is(undone[0], -0), 'the undo gives row 1 back its negative zero');
+            await redoEdit(worker, edit);
+            assert.deepEqual(await values(), [1.5, 0]);
+        });
+    }
+
+    it('undoes a 10,000-row chain through a UNIQUE column, compiling its statements once', async () => {
+        const compiledFor = async (rows: number) => {
+            let compiled = 0;
+            const worker = await createWorkerHarness({ onSql: () => { compiled++; } });
+            await worker.invoke(
+                'runQuery',
+                'CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT UNIQUE); ' +
+                `WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < ${rows}) ` +
+                "INSERT INTO t SELECT i, 'k' || i FROM s"
+            );
+            // From the last row down, each row takes the value of the row after
+            // it, which that row has just given up.
+            const updates = Array.from({ length: rows }, (_, index) => ({
+                rowId: rows - index, column: 'code', value: `k${rows - index + 1}`
+            }));
+            const edit = await editCells(worker, 't', updates);
+            // How many rows hold their own value, and how many the next row's.
+            const read = async () => (await worker.invoke(
+                'runQuery', "SELECT sum(code = 'k' || id), sum(code = 'k' || (id + 1)) FROM t"
+            ))[0].rows[0];
+            assert.deepEqual(await read(), [0, rows]);
+            compiled = 0;
+            await undoEdit(worker, edit);
+            const undo = compiled;
+            assert.deepEqual(await read(), [rows, 0]);
+            compiled = 0;
+            await redoEdit(worker, edit);
+            const redo = compiled;
+            assert.deepEqual(await read(), [0, rows]);
+            return { undo, redo };
+        };
+        // In order (the order can be seen), through statements compiled once.
+        const small = await compiledFor(20);
+        assert.deepEqual(await compiledFor(10000), small);
+        assert.ok(small.undo > 0 && small.redo > 0, JSON.stringify(small));
+    });
+
+    it('keeps a column-major batch on a table without UNIQUE set based', async () => {
+        const executions: Array<{ undo: number; redo: number }> = [];
+        for (const rows of [20, 400]) {
+            let executed = 0;
+            const worker = await createWorkerHarness({
+                onSqlResult: (kind, _sql, statement: any) => {
+                    if (kind !== 'prepare') return;
+                    const bind = statement.bind.bind(statement);
+                    statement.bind = (...args: unknown[]) => { executed++; return bind(...args); };
+                }
+            });
+            await worker.invoke(
+                'runQuery',
+                'CREATE TABLE batch_rows (id INTEGER PRIMARY KEY, label TEXT, n INTEGER); ' +
+                `WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < ${rows}) ` +
+                "INSERT INTO batch_rows SELECT i, 'row ' || i, i FROM s"
+            );
+            // Every row's label, then every row's n: each row is written on
+            // both sides of every other row.
+            const updates = [
+                ...Array.from({ length: rows }, (_, index) => ({ rowId: index + 1, column: 'label', value: `edited ${index + 1}` })),
+                ...Array.from({ length: rows }, (_, index) => ({ rowId: index + 1, column: 'n', value: -(index + 1) }))
+            ];
+            const edit = await editCells(worker, 'batch_rows', updates);
+            const read = async () => (await worker.invoke('runQuery', 'SELECT label, n FROM batch_rows ORDER BY id'))[0].rows;
+            executed = 0;
+            await undoEdit(worker, edit);
+            const undo = executed;
+            assert.deepEqual(await read(), Array.from({ length: rows }, (_, index) => [`row ${index + 1}`, index + 1]));
+            executed = 0;
+            await redoEdit(worker, edit);
+            const redo = executed;
+            assert.deepEqual(await read(), Array.from({ length: rows }, (_, index) => [`edited ${index + 1}`, -(index + 1)]));
+            executions.push({ undo, redo });
+        }
+        assert.deepEqual(
+            { undo: (executions[1].undo - executions[0].undo) / 380, redo: (executions[1].redo - executions[0].redo) / 380 },
+            { undo: 0, redo: 0 }
+        );
+    });
+
+    // Rows deleted or inserted together held their values together, so they
+    // can go back in any order; these hold that, with a value moving between
+    // entries.
+    for (const withoutRowId of [false, true]) {
+        const suffix = withoutRowId ? ' (WITHOUT ROWID)' : '';
+        it(`undoes and redoes a delete, then an insert that takes a deleted unique value${suffix}`, async () => {
+            const worker = await createWorkerHarness();
+            await worker.invoke(
+                'runQuery',
+                `CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT UNIQUE)${withoutRowId ? ' WITHOUT ROWID' : ''}; ` +
+                "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')"
+            );
+            const ids = await identities(worker);
+            const rows = async () => (await worker.invoke('runQuery', 'SELECT id, code FROM t ORDER BY id'))[0].rows;
+            const deleted = await deleteRowsWithHistory(worker, 't', [ids.get(2)!, ids.get(1)!]);
+            const inserted = await insertWithHistory(worker, 't', { id: 4, code: 'a' });
+            assert.deepEqual(await rows(), [[3, 'c'], [4, 'a']]);
+            await undoEdit(worker, inserted);
+            await undoEdit(worker, deleted);
+            assert.deepEqual(await rows(), [[1, 'a'], [2, 'b'], [3, 'c']]);
+            await redoEdit(worker, deleted);
+            await redoEdit(worker, inserted);
+            assert.deepEqual(await rows(), [[3, 'c'], [4, 'a']]);
+        });
+
+        it(`undoes and redoes an import of unique values, one of them freed by a delete${suffix}`, async () => {
+            const worker = await createWorkerHarness();
+            await worker.invoke(
+                'runQuery',
+                `CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT UNIQUE)${withoutRowId ? ' WITHOUT ROWID' : ''}; ` +
+                "INSERT INTO t VALUES (1, 'a'), (2, 'b')"
+            );
+            const ids = await identities(worker);
+            const rows = async () => (await worker.invoke('runQuery', 'SELECT id, code FROM t ORDER BY id'))[0].rows;
+            const deleted = await deleteRowsWithHistory(worker, 't', [ids.get(1)!]);
+            const imported = await importWithHistory(worker, 't', [
+                { id: 5, code: 'z' }, { id: 6, code: 'a' }, { id: 7, code: 'y' }
+            ], {});
+            assert.deepEqual(await rows(), [[2, 'b'], [5, 'z'], [6, 'a'], [7, 'y']]);
+            await undoEdit(worker, imported);
+            await undoEdit(worker, deleted);
+            assert.deepEqual(await rows(), [[1, 'a'], [2, 'b']]);
+            await redoEdit(worker, deleted);
+            await redoEdit(worker, imported);
+            assert.deepEqual(await rows(), [[2, 'b'], [5, 'z'], [6, 'a'], [7, 'y']]);
+        });
+    }
+});
+
+for (const [historyLimit, historyPath] of HISTORY_PATHS) describe('web demo worker WITHOUT ROWID batch edits write in the order the batch names them' + historyPath, () => {
+    useHistorySmallEntryLimit(historyLimit);
+    // A rowid batch writes a cell at a time, in the order the batch names its
+    // cells. A WITHOUT ROWID batch wrote a row at a time, every cell of a row
+    // where the row first appears, so a row named on both sides of another
+    // row was written past that row's write, and a batch the rowid path
+    // accepts was refused (UNIQUE constraint failed). Each case runs on a
+    // WITHOUT ROWID table and on its rowid twin, which must end the same.
+    const read = async (worker: WorkerHarness, sql: string) => (await worker.invoke('runQuery', sql))[0].rows;
+    async function seeded(schema: string, rows: string) {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', `${schema}; ${rows}`);
+        return worker;
+    }
+    // The grid's identity for each row, by a column that names the row.
+    async function identitiesBy(worker: WorkerHarness, table: string, column: string) {
+        const page = await worker.invoke('fetchTableData', table, {
+            columns: ['rowid', column], orderBy: column, limit: 1000, offset: 0
+        });
+        return new Map<unknown, RecordId>(page.rows.map((row: unknown[]) => [row[1], row[0] as RecordId]));
+    }
+    // The edit, then undo, redo and undo again, read back after each step.
+    async function steps(worker: WorkerHarness, table: string, updates: CellUpdate[], sql: string) {
+        const edit = await editCells(worker, table, updates);
+        const states = [await read(worker, sql)];
+        for (const replay of [undoEdit, redoEdit, undoEdit]) {
+            await replay(worker, edit);
+            states.push(await read(worker, sql));
+        }
+        return states;
+    }
+    // Both shapes, the same batch by the identities each hands the grid.
+    async function bothShapes(
+        schema: string, rows: string, nameColumn: string, sql: string,
+        batch: (ids: { get(name: unknown): RecordId }) => CellUpdate[]
+    ) {
+        const results = [];
+        for (const suffix of [' WITHOUT ROWID', '']) {
+            const worker = await seeded(schema + suffix, rows);
+            const byName = await identitiesBy(worker, 't', nameColumn);
+            const ids = {
+                get(name: unknown): RecordId {
+                    const id = byName.get(name);
+                    assert.ok(id !== undefined, `no row named ${String(name)}`);
+                    return id;
+                }
+            };
+            results.push(await steps(worker, 't', batch(ids), sql));
+        }
+        return results;
+    }
+
+    it('accepts the batch the rowid path accepts: a row written on both sides of another, through a UNIQUE column', async () => {
+        const [withoutRowId, rowid] = await bothShapes(
+            'CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT UNIQUE, note TEXT)',
+            "INSERT INTO t (id, code) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+            'id', 'SELECT code, note FROM t ORDER BY id',
+            ids => [
+                { rowId: ids.get(1), column: 'note', value: 'first' },
+                { rowId: ids.get(2), column: 'code', value: 'w' },
+                { rowId: ids.get(1), column: 'code', value: 'b' }
+            ]
+        );
+        const edited = [['b', 'first'], ['w', null], ['c', null]];
+        const original = [['a', null], ['b', null], ['c', null]];
+        assert.deepEqual(withoutRowId, [edited, original, edited, original]);
+        assert.deepEqual(withoutRowId, rowid);
+    });
+
+    it('accepts a chain whose first row is written on both sides of the rest', async () => {
+        const [withoutRowId, rowid] = await bothShapes(
+            'CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT UNIQUE, note TEXT)',
+            "INSERT INTO t (id, code) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+            'id', 'SELECT code, note FROM t ORDER BY id',
+            ids => [
+                { rowId: ids.get(1), column: 'note', value: 'first' },
+                { rowId: ids.get(3), column: 'code', value: 'd' },
+                { rowId: ids.get(2), column: 'code', value: 'c' },
+                { rowId: ids.get(1), column: 'code', value: 'b' }
+            ]
+        );
+        const edited = [['b', 'first'], ['c', null], ['d', null]];
+        const original = [['a', null], ['b', null], ['c', null]];
+        assert.deepEqual(withoutRowId, [edited, original, edited, original]);
+        assert.deepEqual(withoutRowId, rowid);
+    });
+
+    it('accepts a swap through a temporary value whose second step writes a row on both sides of another', async () => {
+        for (const suffix of [' WITHOUT ROWID', '']) {
+            const worker = await seeded(
+                `CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT UNIQUE, note TEXT)${suffix}`,
+                "INSERT INTO t (id, code) VALUES (1, 'a'), (2, 'b')"
+            );
+            const ids = await identitiesBy(worker, 't', 'id');
+            const sql = 'SELECT code, note FROM t ORDER BY id';
+            const first = await editCells(worker, 't', [
+                { rowId: ids.get(1)!, column: 'code', value: 'tmp' }
+            ]);
+            const second = await editCells(worker, 't', [
+                { rowId: ids.get(1)!, column: 'note', value: 'swapped' },
+                { rowId: ids.get(2)!, column: 'code', value: 'a' },
+                { rowId: ids.get(1)!, column: 'code', value: 'b' }
+            ]);
+            const swapped = [['b', 'swapped'], ['a', null]];
+            assert.deepEqual(await read(worker, sql), swapped, suffix);
+            await undoEdit(worker, second);
+            assert.deepEqual(await read(worker, sql), [['tmp', null], ['b', null]], suffix);
+            await undoEdit(worker, first);
+            assert.deepEqual(await read(worker, sql), [['a', null], ['b', null]], suffix);
+            await redoEdit(worker, first);
+            await redoEdit(worker, second);
+            assert.deepEqual(await read(worker, sql), swapped, suffix);
+        }
+    });
+
+    it('accepts a row whose primary key takes the key another row gave up, the row written on both sides of it', async () => {
+        const [withoutRowId, rowid] = await bothShapes(
+            'CREATE TABLE t (code TEXT PRIMARY KEY, note TEXT)',
+            "INSERT INTO t (code) VALUES ('a'), ('b'), ('c')",
+            'code', 'SELECT code, note FROM t ORDER BY code',
+            ids => [
+                { rowId: ids.get('a'), column: 'note', value: 'first' },
+                { rowId: ids.get('b'), column: 'code', value: 'w' },
+                { rowId: ids.get('a'), column: 'code', value: 'b' }
+            ]
+        );
+        const edited = [['b', 'first'], ['c', null], ['w', null]];
+        const original = [['a', null], ['b', null], ['c', null]];
+        assert.deepEqual(withoutRowId, [edited, original, edited, original]);
+        assert.deepEqual(withoutRowId, rowid);
+    });
+
+    it('accepts a chain of primary keys whose first row is written on both sides of the rest', async () => {
+        const [withoutRowId, rowid] = await bothShapes(
+            'CREATE TABLE t (code TEXT PRIMARY KEY, note TEXT)',
+            "INSERT INTO t (code) VALUES ('a'), ('b'), ('c')",
+            'code', 'SELECT code, note FROM t ORDER BY note, code',
+            ids => [
+                { rowId: ids.get('a'), column: 'note', value: '1' },
+                { rowId: ids.get('c'), column: 'code', value: 'd' },
+                { rowId: ids.get('b'), column: 'code', value: 'c' },
+                { rowId: ids.get('a'), column: 'code', value: 'b' }
+            ]
+        );
+        const edited = [['c', null], ['d', null], ['b', '1']];
+        const original = [['a', null], ['b', null], ['c', null]];
+        assert.deepEqual(withoutRowId, [edited, original, edited, original]);
+        assert.deepEqual(withoutRowId, rowid);
+    });
+
+    it('writes a row again where its first write moved its primary key', async () => {
+        const [withoutRowId, rowid] = await bothShapes(
+            'CREATE TABLE t (code TEXT PRIMARY KEY, note TEXT)',
+            "INSERT INTO t (code) VALUES ('a'), ('b')",
+            'code', 'SELECT code, note FROM t ORDER BY code',
+            ids => [
+                { rowId: ids.get('a'), column: 'code', value: 'z' },
+                { rowId: ids.get('b'), column: 'note', value: 'second' },
+                { rowId: ids.get('a'), column: 'note', value: 'moved' }
+            ]
+        );
+        const edited = [['b', 'second'], ['z', 'moved']];
+        const original = [['a', null], ['b', null]];
+        assert.deepEqual(withoutRowId, [edited, original, edited, original]);
+        assert.deepEqual(withoutRowId, rowid);
+    });
+
+    it('answers each cell of a row written in two runs with the row\'s last identity', async () => {
+        const worker = await seeded('CREATE TABLE t (code TEXT PRIMARY KEY, note TEXT) WITHOUT ROWID', "INSERT INTO t (code) VALUES ('a'), ('b')");
+        const ids = await identitiesBy(worker, 't', 'code');
+        const updates = [
+            { rowId: ids.get('a')!, column: 'code', value: 'z' },
+            { rowId: ids.get('b')!, column: 'note', value: 'second' },
+            { rowId: ids.get('a')!, column: 'note', value: 'moved' }
+        ];
+        const answer = await editCells(worker, 't', updates);
+        const moved = (await identitiesBy(worker, 't', 'code')).get('z');
+        // The engine names the moved row once, by its first cell; the page's
+        // outcome for every cell of that row is the row's last identity.
+        assert.deepEqual(answer.moved, [[0, moved]]);
+        assert.deepEqual(editedRowIds(updates, answer), [moved, ids.get('b'), moved]);
+    });
+
+    it('keeps a column-major batch on a WITHOUT ROWID table with no UNIQUE from running a statement a row', async () => {
+        const executions: number[] = [];
+        for (const rows of [20, 200]) {
+            let executed = 0;
+            const worker = await createWorkerHarness({
+                onSqlResult: (kind, _sql, statement: any) => {
+                    if (kind !== 'prepare') return;
+                    const bind = statement.bind.bind(statement);
+                    statement.bind = (...args: unknown[]) => { executed++; return bind(...args); };
+                }
+            });
+            await worker.invoke(
+                'runQuery',
+                'CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT) WITHOUT ROWID; ' +
+                `WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < ${rows}) ` +
+                "INSERT INTO t SELECT i, 'a' || i, 'b' || i FROM s"
+            );
+            const ids = await identitiesBy(worker, 't', 'id');
+            // Every row's a, then every row's b: each row on both sides of
+            // every other, where SQLite cannot see the order of the writes.
+            const updates = ['a', 'b'].flatMap(column => Array.from({ length: rows }, (_, index) => ({
+                rowId: ids.get(index + 1)!, column, value: `${column} edited ${index + 1}`
+            })));
+            const request = encodeCellEdits('t', updates);
+            executed = 0;
+            await worker.invoke('updateCellBatch', 't', request);
+            executions.push(executed);
+            assert.equal((await read(worker, "SELECT count(*) FROM t WHERE a = 'a edited ' || id AND b = 'b edited ' || id"))[0][0], rows);
+        }
+        // The row-at-a-time worker ran three statements a row here; the
+        // engine writes the batch set based.
+        assert.equal((executions[1] - executions[0]) / 180, 0);
+        assert.ok(executions[0] > 0, String(executions[0]));
+    });
+});
+
+describe('web demo worker bundle syntax', () => {
+    it('ships no regular-expression lookbehind, which WebKit before 16.4 cannot parse', async () => {
+        const source = await readCurrentWorkerBundle();
+        assert.equal(/\(\?<[=!]/.test(source), false);
+    });
+});
+
+describe('web demo worker delete history kept in the engine', () => {
+    // The row-at-a-time worker answered a delete with its rows' images (a
+    // long DeletedRow[] or, when asked, a compact shape) and the page sent
+    // them back with the undo and the redo. The images now stay in the
+    // engine's TEMP history and the answer is a handle.
+    it('keeps every storage class of a delete in the engine and replays it exactly', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE mixed (id INTEGER PRIMARY KEY, t TEXT, n INTEGER, r REAL, b BLOB, x); ' +
+            "INSERT INTO mixed VALUES (1, 'one', 9223372036854775807, 0.5, x'00ff', NULL), " +
+            "(2, 'two' || char(0) || 'nul', -1, -0.0, x'', 'text'), (3, NULL, NULL, 1e300, NULL, 7); " +
+            'CREATE TABLE keyed (code TEXT PRIMARY KEY, label TEXT) WITHOUT ROWID; ' +
+            "INSERT INTO keyed VALUES ('a', 'first'), ('b', NULL)"
+        );
+        // Every value with its class and bytes, the sign of a zero included.
+        const snapshot = async (table: string) => ((await worker.invoke(
+            'runQuery', `SELECT * FROM ${table} ORDER BY 1`
+        ))[0]?.rows ?? []).map((row: unknown[]) => row.map(value => (
+            value instanceof Uint8Array ? Array.from(value) : typeof value === 'number' && Object.is(value, -0) ? '-0'
+                : typeof value === 'bigint' ? `${value}n` : value
+        )));
+        const keyColumns: PrimaryKeyColumn[] = [{ identifier: 'code', declaredType: 'TEXT', position: 1 }];
+        for (const [table, ids] of [
+            ['mixed', [1, 2, 3]],
+            ['keyed', [encodePrimaryKeyRecordId(keyColumns, ['a']), encodePrimaryKeyRecordId(keyColumns, ['b'])]]
+        ] as const) {
+            const before = await snapshot(table);
+            const answer = await worker.invoke('deleteRows', table, encodeRowIds(ids), undefined);
+            // The old answer named the columns and each row; the handle names
+            // only how many rows it holds.
+            assert.deepEqual(Object.keys(answer), ['history']);
+            assert.deepEqual(Object.keys(answer.history).sort(), ['bytes', 'id', 'rows']);
+            assert.equal(answer.history.rows, ids.length);
+            assert.deepEqual(await snapshot(table), []);
+            await undoEdit(worker, answer);
+            assert.deepEqual(await snapshot(table), before);
+            await redoEdit(worker, answer);
+            assert.deepEqual(await snapshot(table), []);
+            await undoEdit(worker, answer);
+            assert.deepEqual(await snapshot(table), before);
+        }
+        // A delete entry in the long shape the row-at-a-time worker answered is
+        // the old wire form: undoModification refuses it (the rows' history is
+        // the engine's, replayed by id), and nothing changes.
+        const before = await snapshot('mixed');
+        const engine = await deleteRowsWithHistory(worker, 'mixed', [1]);
+        assert.equal(engine.history.rows, 1);
+        const afterDelete = await snapshot('mixed');
+        await assert.rejects(worker.invoke('undoModification', {
+            modificationType: 'row_delete',
+            targetTable: 'mixed',
+            deletedRows: [{
+                rowId: 1,
+                row: { id: 1, t: 'one', n: 9223372036854775807n, r: 0.5, b: Uint8Array.from([0, 255]), x: null },
+                storageClasses: [
+                    { column: 'id', storageClass: 'integer' }, { column: 't', storageClass: 'text' },
+                    { column: 'n', storageClass: 'integer' }, { column: 'r', storageClass: 'real' },
+                    { column: 'b', storageClass: 'blob' }, { column: 'x', storageClass: 'null' }
+                ]
+            }]
+        }), /predates guarded row history/);
+        assert.deepEqual(await snapshot('mixed'), afterDelete);
+        await undoEdit(worker, engine);
+        assert.deepEqual(await snapshot('mixed'), before);
+    });
+
+    it('deletes rows past the 32 MiB message bound within the undo budget, restores them exactly, and refuses them past it', async () => {
+        const heavy = async () => {
+            const worker = await createWorkerHarness();
+            const columns = Array.from({ length: 50 }, (_, index) => `c${index}`);
+            await worker.invoke(
+                'runQuery',
+                `CREATE TABLE heavy (id INTEGER PRIMARY KEY, ${columns.map(column => `${column} TEXT`).join(', ')}); ` +
+                'WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 1000) ' +
+                `INSERT INTO heavy SELECT i, ${columns.map((_, column) => `printf('%.*c', 700, char(65 + ${column % 26})) || i`).join(', ')} FROM s; ` +
+                'CREATE TABLE original AS SELECT * FROM heavy'
+            );
+            return worker;
+        };
+        const ids = Array.from({ length: 1000 }, (_, index) => index + 1);
+        const count = async (worker: WorkerHarness) => (await worker.invoke('runQuery', 'SELECT count(*) FROM heavy'))[0].rows[0][0];
+        // Rows identical to the copy taken at the seed, column for column.
+        const exact = async (worker: WorkerHarness) => (await worker.invoke(
+            'runQuery', 'SELECT count(*) FROM (SELECT * FROM heavy INTERSECT SELECT * FROM original)'
+        ))[0].rows[0][0];
+        // About 35 MB of TEXT, 70 MB of undo memory. The row-at-a-time worker
+        // refused this without a budget (its answer passed the web transport's
+        // 32 MiB response limit); nothing of the rows crosses now, so the undo
+        // budget alone bounds it.
+        for (const budget of [{ limitBytes: 512 * 1024 * 1024, reservedBytes: 0 }, undefined]) {
+            const worker = await heavy();
+            const deleted = await deleteRowsWithHistory(worker, 'heavy', ids, budget);
+            assert.equal(deleted.history.rows, 1000);
+            assert.equal(await count(worker), 0);
+            await undoEdit(worker, deleted);
+            assert.equal(await exact(worker), 1000);
+            await redoEdit(worker, deleted);
+            assert.equal(await count(worker), 0);
+        }
+        // The budget side: a limit the images pass refuses, and nothing is deleted.
+        const limited = await heavy();
+        await assert.rejects(
+            deleteRowsWithHistory(limited, 'heavy', ids, 32 * 1024 * 1024),
+            /Delete undo snapshot exceeds the 33554432-byte memory budget/
+        );
+        assert.equal(await exact(limited), 1000);
+    });
+
+    it('charges a delete entry exactly what its undo budget admitted', async () => {
+        // The compact entry was held to the undo memory its long shape was
+        // admitted for. The engine's entry is charged its admission itself:
+        // the host's reserve, the page's identities and the rows' projection
+        // (delete-history.ts), which holds the long DeletedRow[] the
+        // row-at-a-time worker answered.
+        const worker = await createWorkerHarness();
+        await worker.invoke(
+            'runQuery',
+            "CREATE TABLE one (v TEXT); INSERT INTO one VALUES ('x'); " +
+            'CREATE TABLE shapes (a, b); ' +
+            "INSERT INTO shapes VALUES (1, 'x'), (2.5, NULL), ('t', x'01'), (NULL, 3), (x'02', 4.5)"
+        );
+        const base = { label: 'Delete rows', description: 'Delete rows', modificationType: 'row_delete' };
+        const states = (values: unknown[], classes: string[], columns: string[]) => ({
+            row: Object.fromEntries(columns.map((column, index) => [column, values[index]])),
+            storageClasses: columns.map((column, index) => ({ column, storageClass: classes[index] }))
+        });
+        for (const [table, columns, rows, valueBytes] of [
+            ['one', ['v'], [states(['x'], ['text'], ['v'])], 2],
+            ['shapes', ['a', 'b'], [
+                states([1, 'x'], ['integer', 'text'], ['a', 'b']),
+                states([2.5, null], ['real', 'null'], ['a', 'b']),
+                states(['t', Uint8Array.from([1])], ['text', 'blob'], ['a', 'b']),
+                states([null, 3], ['null', 'integer'], ['a', 'b']),
+                states([Uint8Array.from([2]), 4.5], ['blob', 'real'], ['a', 'b'])
+            ], 8 + 2 + 8 + 2 + 1 + 8 + 1 + 8]
+        ] as const) {
+            const ids = rows.map((_, index) => index + 1);
+            const reserve = estimateUndoMemoryBytes({
+                ...base, targetTable: table, deletedRowSnapshots: { columns: [], storageClassPatterns: [], rows: [] }
+            });
+            const deleted = await deleteRowsWithHistory(worker, table, ids, { limitBytes: 64 * 1024 * 1024, reservedBytes: reserve });
+            assert.equal(deleted.history.bytes, reserve + projectDeletedRowEntryBytes({
+                insertableColumns: [...columns], rowIds: ids, rowCount: ids.length, valueBytes
+            }), table);
+            const longRows = estimateUndoMemoryBytes({ ...base, targetTable: table, deletedRows: rows.map((row, index) => ({ rowId: index + 1, ...row })) })
+                - estimateUndoMemoryBytes({ ...base, targetTable: table, deletedRows: [] });
+            assert.ok(reserve + longRows <= deleted.history.bytes, `${table}: long rows ${reserve + longRows}, charged ${deleted.history.bytes}`);
+        }
+    });
+
+    it('answers a wide delete with a handle and nothing of its rows', async () => {
+        // The compact answer carried a 200-row, 51-column delete in a third
+        // of the long shape; the engine's answer carries none of it, so its
+        // size does not grow with the rows.
+        const worker = await createWorkerHarness();
+        const columns = Array.from({ length: 50 }, (_, index) => `col_text_${String(index + 1).padStart(2, '0')}`);
+        await worker.invoke(
+            'runQuery',
+            `CREATE TABLE wide (id INTEGER PRIMARY KEY, ${columns.map(column => `${column} TEXT`).join(', ')}); ` +
+            'WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 200) ' +
+            `INSERT INTO wide SELECT i, ${columns.map((_, index) => `'v${index}-' || i`).join(', ')} FROM s; ` +
+            'CREATE TABLE twin AS SELECT * FROM wide'
+        );
+        const surface = { surface: WEBVIEW_TRANSPORT_SURFACES.demoWorkerResponse };
+        const wide = assertWebviewTransportPayload(await deleteRowsWithHistory(worker, 'wide', Array.from({ length: 200 }, (_, index) => index + 1)), surface);
+        const one = assertWebviewTransportPayload(await deleteRowsWithHistory(worker, 'twin', [1]), surface);
+        assert.ok(wide < 256, `${wide} bytes`);
+        assert.ok(wide - one < 16, `200 rows ${wide} bytes, one row ${one}`);
+    });
+});
+
+describe('web demo worker deletes past the web transport limit', () => {
+    const MiB = 1024 * 1024;
+    // 51 columns of short TEXT, as test_db/test.db's stress_test has.
+    const wideTable = async (rows: number) => {
+        const worker = await createWorkerHarness();
+        const columns = Array.from({ length: 50 }, (_, index) => `col_text_${String(index + 1).padStart(2, '0')}`);
+        await worker.invoke(
+            'runQuery',
+            `CREATE TABLE wide (id INTEGER PRIMARY KEY, ${columns.map(column => `${column} TEXT`).join(', ')}); ` +
+            `WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < ${rows}) ` +
+            `INSERT INTO wide SELECT i, ${columns.map((_, index) => `'v${index}-' || i`).join(', ')} FROM s; ` +
+            'CREATE TABLE original AS SELECT * FROM wide'
+        );
+        return worker;
+    };
+    const count = async (worker: WorkerHarness) => (await worker.invoke('runQuery', 'SELECT count(*) FROM wide'))[0].rows[0][0];
+    const exact = async (worker: WorkerHarness) => (await worker.invoke(
+        'runQuery', 'SELECT count(*) FROM (SELECT * FROM wide INTERSECT SELECT * FROM original)'
+    ))[0].rows[0][0];
+    const budget = { limitBytes: 512 * MiB, reservedBytes: 0 };
+    const ids = (rows: number) => Array.from({ length: rows }, (_, index) => index + 1);
+
+    it('deletes rows past the upper bound when an undo budget applies, and replays them', async () => {
+        const worker = await wideTable(5000);
+        // The upper bound counts six bytes for every TEXT byte and column
+        // name character: about 42 MB here, past the 32 MiB limit.
+        const deleted = await deleteRowsWithHistory(worker, 'wide', ids(5000), budget);
+        assert.equal(deleted.history.rows, 5000);
+        assert.equal(await count(worker), 0);
+        await undoEdit(worker, deleted);
+        assert.equal(await exact(worker), 5000);
+        await redoEdit(worker, deleted);
+        assert.equal(await count(worker), 0);
+    });
+
+    it('deletes rows past the 32 MiB message bound with or without an undo budget, and refuses them past the budget', async () => {
+        // 10,000 rows answered more than 32 MiB as the host measures a
+        // request; with a budget that was accepted, and without one the
+        // upper bound refused 5,000. The engine answers a handle, so neither
+        // the answer nor the undo and redo carry the rows: the undo budget
+        // is the only bound.
+        for (const [rows, limit] of [[10000, budget], [5000, undefined]] as const) {
+            const worker = await wideTable(rows);
+            const deleted = await deleteRowsWithHistory(worker, 'wide', ids(rows), limit);
+            assert.ok(assertWebviewTransportPayload(deleted, { surface: WEBVIEW_TRANSPORT_SURFACES.demoWorkerResponse }) < 256);
+            assert.equal(await count(worker), 0);
+            await undoEdit(worker, deleted);
+            assert.equal(await exact(worker), rows);
+            await redoEdit(worker, deleted);
+            assert.equal(await count(worker), 0);
+        }
+        const limited = await wideTable(5000);
+        await assert.rejects(
+            deleteRowsWithHistory(limited, 'wide', ids(5000), { limitBytes: MiB, reservedBytes: 0 }),
+            /Deleting 5000 rows from wide needs \d+ bytes of undo memory; the limit is 1048576 bytes\. .* Nothing was changed\.$/
+        );
+        assert.equal(await exact(limited), 5000);
+    });
+});
+
+describe('web demo worker imports and the undo budget', () => {
+    const MiB = 1024 * 1024;
+    // 1,500 control characters a value: 3,000 bytes of undo memory (two a
+    // character), about 9,000 escaped as \u0001. 1,000 rows of five: about
+    // 15 MB of undo memory, past 32 MiB as a message.
+    const controlRows = () => Array.from({ length: 1000 }, () => Object.fromEntries(
+        ['a', 'b', 'c', 'd', 'e'].map(column => [column, '\u0001'.repeat(1500)])
+    ));
+    const seeded = async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE ctl (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT, d TEXT, e TEXT)');
+        return worker;
+    };
+    const count = async (worker: WorkerHarness) => (await worker.invoke('runQuery', 'SELECT count(*) FROM ctl'))[0].rows[0][0];
+
+    // Every imported row, value for value.
+    const exact = async (worker: WorkerHarness) => (await worker.invoke(
+        'runQuery', "SELECT count(*) FROM ctl WHERE a = printf('%.*c', 1500, char(1)) AND b = a AND c = a AND d = a AND e = a"
+    ))[0].rows[0][0];
+
+    it('imports rows whose images pass the 32 MiB message bound within the undo budget, and undoes and redoes them exactly', async () => {
+        const worker = await seeded();
+        // As the desktop host asks on this engine: an undo limit. The answer
+        // carried the rows' images and was refused past 33554432 bytes; the
+        // images stay in the engine now, and the answer names the rows.
+        const imported = await importWithHistory(worker, 'ctl', controlRows(), {
+            maxUndoSnapshotBytes: { limitBytes: 50 * MiB, reservedBytes: 0 }
+        });
+        assert.equal(imported.rowCount, 1000);
+        assert.ok(
+            assertWebviewTransportPayload(imported, { surface: WEBVIEW_TRANSPORT_SURFACES.demoWorkerResponse }) < 64 * 1024
+        );
+        // Charged what the tracker charged the old answer's images.
+        assert.equal(imported.history.bytes, estimateUndoMemoryBytes({
+            columns: ['id', 'a', 'b', 'c', 'd', 'e'],
+            storageClassPatterns: [['integer', 'text', 'text', 'text', 'text', 'text']],
+            rows: Array.from({ length: 1000 }, (_, index) => ({
+                rowId: index + 1, values: [index + 1, ...Array(5).fill('\u0001'.repeat(1500))], pattern: 0
+            }))
+        }));
+        await undoEdit(worker, imported);
+        assert.equal(await count(worker), 0);
+        await redoEdit(worker, imported);
+        assert.equal(await exact(worker), 1000);
+    });
+
+    it('takes an import past the 32 MiB bound with no undo budget, and undoes and redoes it exactly', async () => {
+        // The 32 MiB bound was on the answer, which carried the images; with
+        // no undo budget nothing else bounds the import (the page always
+        // sends one).
+        const worker = await seeded();
+        const imported = await importWithHistory(worker, 'ctl', controlRows(), {});
+        assert.equal(imported.history.rows, 1000);
+        assert.equal(await exact(worker), 1000);
+        await undoEdit(worker, imported);
+        assert.equal(await count(worker), 0);
+        await redoEdit(worker, imported);
+        assert.equal(await exact(worker), 1000);
+    });
+
+    it('refuses an import past the undo budget with the budget\'s message', async () => {
+        const worker = await seeded();
+        await assert.rejects(
+            worker.invoke('importRows', 'ctl', controlRows(), {
+                maxUndoSnapshotBytes: { limitBytes: 10 * MiB, reservedBytes: 0, setting: "'maxUndoMemory' in settings.json" }
+            }),
+            /Importing 1000 rows into ctl needs \d+ bytes of undo memory; the limit is 10485760 bytes\. Import fewer rows at a time, or raise 'maxUndoMemory' in settings\.json\. No rows were imported\./
+        );
+        assert.equal(await count(worker), 0);
+    });
+});
+
+describe('desktop host over the WebAssembly worker: history the undo budget bounds', () => {
+    const MiB = 1024 * 1024;
+    // The real desktop-host.js over the worker this app ships, each message
+    // structured-cloned across, as the page and its Web Worker exchange them.
+    async function hostOver(database: Uint8Array, settings: Record<string, unknown> = {}) {
+        const source = await readCurrentWorkerBundle();
+        const wasmBinary = new Uint8Array(readFileSync(path.resolve(process.cwd(), 'vendor/sql.js/sql-wasm.wasm')));
+        const createWorker = () => {
+            const worker: any = { onmessage: null, onerror: null, terminate() {} };
+            const workerGlobal: any = {
+                initSqlJs: (config: any) => initSqlJs({ ...config, wasmBinary }),
+                postMessage(message: unknown) {
+                    const data = structuredClone(message);
+                    setImmediate(() => worker.onmessage?.({ data }));
+                }
+            };
+            const context = vm.createContext({
+                self: workerGlobal, importScripts() {}, console: { log() {}, warn() {}, error() {} },
+                Uint8Array, Int32Array, ArrayBuffer, SharedArrayBuffer, Atomics, DataView, crypto: webcrypto,
+                TextEncoder, TextDecoder, Date, performance, setTimeout, clearTimeout
+            });
+            new vm.Script(source, { filename: 'worker.js' }).runInContext(context);
+            worker.postMessage = (message: unknown, transfer?: Transferable[]) => {
+                const data = structuredClone(message, transfer ? { transfer } : undefined);
+                setImmediate(() => workerGlobal.onmessage({ data }));
+            };
+            return worker;
+        };
+        // What Save wrote, and how often the grid was asked to refresh.
+        const saved: Uint8Array[] = [];
+        const refreshes = { count: 0 };
+        const bridge = {
+            loadSettings: async () => settings, saveSettings: async () => {}, setTitle: async () => {},
+            setUnsavedState: async () => {}, onMenu() {}, pickDatabase: async () => null,
+            readDatabaseBytes: async () => database.slice(),
+            saveDatabase: async (_path: string, bytes: Uint8Array) => { saved.push(bytes.slice()); },
+            nativeAvailable: async () => false
+        };
+        const host = createDesktopHost({ bridge, createWorker, confirmAction: async () => true } as any);
+        host.setWebviewMethods(new Proxy({}, { get: (_target, name) => async () => {
+            if (name === 'refreshContent') refreshes.count++;
+            return { success: true };
+        } }) as any);
+        await host.start();
+        await host.openFromShellPath('/tmp/host-over-worker.db');
+        const scalar = async (sql: string) => (await host.invoke('runQuery', [sql]) as any)[0].rows[0][0];
+        return { host, scalar, saved, refreshes };
+    }
+    // test_db/test.db's stress_test: 51 columns, an import fills five.
+    const STRESS_COLUMNS = [
+        ...[1, 2, 3, 4, 5].map(n => `col_text_0${n} TEXT`), ...[6, 7, 8, 9, 10].map(n => `col_int_${String(n).padStart(2, '0')} INTEGER`),
+        ...[11, 12, 13, 14, 15].map(n => `col_real_${n} REAL`), ...[16, 17, 18, 19, 20].map(n => `col_text_${n} TEXT`),
+        ...[21, 22, 23, 24, 25].map(n => `col_int_${n} INTEGER`), ...[26, 27, 28, 29, 30].map(n => `col_real_${n} REAL`),
+        ...[31, 32, 33, 34, 35].map(n => `col_text_${n} TEXT`), ...[36, 37, 38, 39, 40].map(n => `col_int_${n} INTEGER`),
+        'col_bool_41 INTEGER', 'col_bool_42 INTEGER', 'col_bool_43 INTEGER', 'col_date_44 TEXT', 'col_date_45 TEXT',
+        'col_datetime_46 TEXT', 'col_email_47 TEXT', 'col_uuid_48 TEXT', 'col_json_49 TEXT', 'col_status_50 TEXT'
+    ];
+    async function stressDatabase() {
+        const seed = await createSeedDatabase();
+        await seed.executeQuery(`CREATE TABLE stress_test (id INTEGER PRIMARY KEY, ${STRESS_COLUMNS.join(', ')})`);
+        return seed.serializeDatabase();
+    }
+    const importRowsOf = (count: number) => Array.from({ length: count }, (_, i) => ({
+        col_text_01: `imp ${i}`, col_text_02: String(i % 7), col_int_06: i, col_real_11: i * 0.25, col_status_50: i % 3 ? 'open' : 'done'
+    }));
+
+    // A console run that rolls back a transaction takes back the changes
+    // made in it with their engine history (TEMP tables are transactional);
+    // the WebAssembly engine has a transaction to roll back only when a
+    // console BEGIN opened one. The host must show the database as it is
+    // (the grid refreshed, unsaved where it differs from the last Save) and
+    // replay nothing across what it cannot map (desktop-host.js
+    // reconcileConsoleRollback; the native lane drives the native engine).
+    async function twoRows() {
+        const seed = await createSeedDatabase();
+        await seed.executeQuery("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+        return hostOver(await seed.serializeDatabase());
+    }
+    const editBoth = (host: any, first: string, second: string) => host.invoke('updateCellBatch', [
+        't', [{ rowId: 1, column: 'v', value: first }, { rowId: 2, column: 'v', value: second }], 'Edit 2 cells', 1048576
+    ]);
+    const values = (scalar: (sql: string) => Promise<unknown>) => scalar('SELECT group_concat(v) FROM (SELECT v FROM t ORDER BY id)');
+    async function imageValues(image: Uint8Array) {
+        const SQL = await initSqlJs({
+            wasmBinary: new Uint8Array(readFileSync(path.resolve(process.cwd(), 'vendor/sql.js/sql-wasm.wasm'))).buffer
+        });
+        const saved = new SQL.Database(image);
+        try {
+            return saved.exec('SELECT group_concat(v) FROM (SELECT v FROM t ORDER BY id)')[0].values[0][0];
+        } finally {
+            saved.close();
+        }
+    }
+
+    it('a console ROLLBACK; BEGIN with no transaction open changes nothing: the batch edit undoes, redoes and saves', async () => {
+        const { host, scalar, saved } = await twoRows();
+        await editBoth(host, 'x', 'y');
+        const run = await host.invoke('runConsole', ['ROLLBACK; BEGIN', {}]) as any;
+        assert.match(run.error, /^statement 1: cannot rollback - no transaction is active/);
+        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+        assert.equal(await values(scalar), 'a,b');
+        assert.deepEqual(await host.invoke('triggerRedo', []), { performed: true });
+        assert.equal(await values(scalar), 'x,y');
+        await host.saveToDisk();
+        assert.equal(host.hasUnsavedChanges(), false);
+        assert.equal(await imageValues(saved.at(-1)!), 'x,y');
+        assert.equal(run.rolledBack, false);
+    });
+
+    it('a console ROLLBACK; BEGIN that takes back a batch edit is a barrier: the grid, undo, redo and Save follow the database', async () => {
+        const { host, scalar, saved, refreshes } = await twoRows();
+        await host.invoke('runConsole', ['BEGIN', {}]);
+        await editBoth(host, 'x', 'y');
+        const before = refreshes.count;
+        const run = await host.invoke('runConsole', ['ROLLBACK; BEGIN', {}]) as any;
+        assert.equal(run.error, undefined);
+        assert.equal(await values(scalar), 'a,b');
+        assert.ok(refreshes.count > before, 'the grid is refreshed from the engine');
+        // Where the database stands against the history is not known here: a
+        // barrier, so the database reads unsaved and nothing replays across it.
+        assert.equal(host.hasUnsavedChanges(), true);
+        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'runConsole' });
+        assert.deepEqual(await host.invoke('triggerRedo', []), { performed: false, reason: 'empty' });
+        assert.equal(await values(scalar), 'a,b');
+        await host.saveToDisk();
+        assert.equal(host.hasUnsavedChanges(), false);
+        assert.equal(await imageValues(saved.at(-1)!), 'a,b');
+        assert.equal(run.rolledBack, true);
+    });
+
+    it('under a query_only the console armed, a console ROLLBACK that takes back a batch edit is still a barrier', async () => {
+        // query_only refuses the run's TEMP mark; the worker reads the
+        // transaction statement by statement (trackConsoleTransaction).
+        const { host, scalar, refreshes } = await twoRows();
+        await host.invoke('runConsole', ['BEGIN', {}]);
+        await editBoth(host, 'x', 'y');
+        await host.invoke('runConsole', ['PRAGMA query_only = ON', {}]);
+        const before = refreshes.count;
+        const run = await host.invoke('runConsole', ['ROLLBACK', {}]) as any;
+        assert.equal(await values(scalar), 'a,b');
+        assert.ok(refreshes.count > before, 'the grid is refreshed from the engine');
+        assert.equal(host.hasUnsavedChanges(), true);
+        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'runConsole' });
+        assert.equal(run.rolledBack, true);
+    });
+
+    it('keeps a schema change after a rollback inside one console run unsaved', async () => {
+        const { host } = await twoRows();
+        await host.invoke('runConsole', ['BEGIN', {}]);
+        await host.invoke('runConsole', ['CREATE TABLE a (x)', {}]);
+        const run = await host.invoke('runConsole', ['ROLLBACK; BEGIN; CREATE TABLE b (x)', {}]) as any;
+        assert.equal(run.mutated, true);
+        assert.equal(host.hasUnsavedChanges(), true);
+    });
+
+    it('lets a console write inside an open transaction run past the query timeout, keeping the session\'s edits; a read still stops', async () => {
+        // Interrupting a write inside a transaction rolls the whole
+        // transaction back, the session's unsaved edits with it.
+        const seed = await createSeedDatabase();
+        await seed.executeQuery("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b'); CREATE TABLE big (i INTEGER)");
+        const { host, scalar } = await hostOver(await seed.serializeDatabase(), { queryTimeout: 200 });
+        await host.invoke('runConsole', ['BEGIN', {}]);
+        await editBoth(host, 'x', 'y');
+        const run = await host.invoke('runConsole', ['WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c LIMIT 1500000) INSERT INTO big SELECT i FROM c', {}]) as any;
+        assert.equal(run.error, undefined, run.error);
+        assert.equal(await values(scalar), 'x,y');
+        assert.equal(await scalar('SELECT count(*) FROM big'), 1500000);
+        if (run.durationMs > 200) assert.match(run.notice, /ran past the 200 ms query timeout without being stopped/);
+        const read = await host.invoke('runConsole', ['WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT count(*) FROM c', {}]) as any;
+        assert.match(read.error, /timed out after 200ms/);
+        assert.equal(await values(scalar), 'x,y');
+    });
+
+    it('a console ROLLBACK that takes back an undo leaves the database unsaved and the grid refreshed, so Save shows what it writes', async () => {
+        // Before: the history said "undone, nothing to save" while the
+        // database held the edit again; Save (or a close with no prompt) then
+        // wrote, or dropped, a value the grid did not show.
+        const { host, scalar, saved, refreshes } = await twoRows();
+        await editBoth(host, 'x', 'y');
+        await host.invoke('runConsole', ['BEGIN', {}]);
+        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+        assert.equal(await values(scalar), 'a,b');
+        const before = refreshes.count;
+        const run = await host.invoke('runConsole', ['ROLLBACK', {}]) as any;
+        assert.equal(await values(scalar), 'x,y');
+        assert.equal(host.hasUnsavedChanges(), true, 'the database differs from the last Save');
+        assert.ok(refreshes.count > before, 'the grid is refreshed from the engine');
+        assert.deepEqual(await host.invoke('triggerRedo', []), { performed: false, reason: 'empty' });
+        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'runConsole' });
+        await host.saveToDisk();
+        assert.equal(await imageValues(saved.at(-1)!), 'x,y');
+        assert.equal(run.rolledBack, true);
+    });
+
+    it('imports 100,000 rows of five columns, then undoes and redoes the import, at the default maxUndoMemory', async () => {
+        assert.equal(STRESS_COLUMNS.length, 50);
+        const { host, scalar } = await hostOver(await stressDatabase());
+        const target = await host.invoke('getImportTarget', ['stress_test']) as { schemaVersion: unknown };
+        // Refused before: its answer is past 32 MiB as the host measures a
+        // message (each row carries all 51 columns), though its undo memory
+        // fits the 50 MiB default.
+        const imported = await host.invoke('importRows', [
+            'stress_test', importRowsOf(100000), { expectedSchemaVersion: target.schemaVersion }
+        ]) as { rowCount: number };
+        assert.equal(imported.rowCount, 100000);
+        assert.equal(await scalar('SELECT count(*) FROM stress_test'), 100000);
+        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+        assert.equal(await scalar('SELECT count(*) FROM stress_test'), 0);
+        assert.deepEqual(await host.invoke('triggerRedo', []), { performed: true });
+        assert.equal(await scalar('SELECT count(*) FROM stress_test'), 100000);
+        assert.equal(await scalar("SELECT count(*) FROM stress_test WHERE col_text_01 = 'imp ' || (id - 1)"), 100000);
+    });
+
+    it('refuses an import past maxUndoMemory with the budget\'s message and imports nothing', async () => {
+        const { host, scalar } = await hostOver(await stressDatabase(), { maxUndoMemory: MiB });
+        const target = await host.invoke('getImportTarget', ['stress_test']) as { schemaVersion: unknown };
+        await assert.rejects(
+            host.invoke('importRows', ['stress_test', importRowsOf(20000), { expectedSchemaVersion: target.schemaVersion }]),
+            /Importing 20000 rows into stress_test needs \d+ bytes of undo memory; the limit is 1048576 bytes\. Import fewer rows at a time, or raise 'maxUndoMemory' in settings\.json\. No rows were imported\./
+        );
+        assert.equal(await scalar('SELECT count(*) FROM stress_test'), 0);
+        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
+    });
+
+    it('deletes rows whose answer passes 32 MiB, then undoes and redoes the delete, within maxUndoMemory', async () => {
+        const seed = await createSeedDatabase();
+        const columns = Array.from({ length: 50 }, (_, index) => `c${index}`);
+        await seed.executeQuery(
+            `CREATE TABLE heavy (id INTEGER PRIMARY KEY, ${columns.map(column => `${column} TEXT`).join(', ')}); ` +
+            'WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 1000) ' +
+            `INSERT INTO heavy SELECT i, ${columns.map(() => "printf('%.*c', 700, 'x')").join(', ')} FROM s`
+        );
+        // About 35 MB of TEXT, 70 MB of undo memory.
+        const { host, scalar } = await hostOver(await seed.serializeDatabase(), { maxUndoMemory: 128 * MiB });
+        await host.invoke('deleteRows', ['heavy', Array.from({ length: 1000 }, (_, index) => index + 1)]);
+        assert.equal(await scalar('SELECT count(*) FROM heavy'), 0);
+        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+        assert.equal(await scalar("SELECT count(*) FROM heavy WHERE c49 = printf('%.*c', 700, 'x')"), 1000);
+        assert.deepEqual(await host.invoke('triggerRedo', []), { performed: true });
+        assert.equal(await scalar('SELECT count(*) FROM heavy'), 0);
+    });
+});
+
+describe('web demo worker console reads stop at their row cap', () => {
+    it('reads a capped SELECT only one row past its cap', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE many (x INTEGER); ' +
+            'WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 5000) INSERT INTO many SELECT i FROM s'
+        );
+        // Row 200 overflows: abs() of the smallest INTEGER is an error. A read
+        // stepped to its end reports it; a read that stops at its cap never
+        // computes that row.
+        const run = await worker.invoke(
+            'runConsole',
+            'SELECT x, CASE WHEN x = 200 THEN abs(-9223372036854775807 - 1) ELSE x * 2 END AS doubled FROM many ORDER BY x;',
+            { maxRows: 100 }
+        );
+        assert.equal(run.error, undefined, run.error);
+        assert.equal(run.results.length, 1);
+        assert.deepEqual(Array.from(run.results[0].headers), ['x', 'doubled']);
+        assert.equal(run.results[0].rows.length, 100);
+        assert.equal(run.results[0].truncated, true);
+        assert.deepEqual(Array.from(run.results[0].rows[99]), [100, 200]);
+        // Under the cap the whole result is read, and a row it reaches still fails.
+        const failed = await worker.invoke('runConsole', 'SELECT abs(-9223372036854775807 - 1) FROM many', { maxRows: 100 });
+        assert.match(failed.error, /integer overflow/);
+        const whole = await worker.invoke('runConsole', 'WITH t(v) AS (VALUES (1), (2)) SELECT v, v AS v FROM t -- note', {});
+        assert.deepEqual(Array.from(whole.results[0].headers), ['v', 'v']);
+        assert.deepEqual(whole.results[0].rows.map((row: unknown[]) => Array.from(row)), [[1, 1], [2, 2]]);
+        assert.equal(whole.results[0].truncated, false);
+    });
+});
+
+describe('web demo worker packed grid pages', () => {
+    // The same page read packed (one sqlite_explorer_cell_pack BLOB per 100
+    // values, read in place from the heap) and through the cell helpers must
+    // be the same page, value for value.
+    // The two workers run in separate vm contexts, so their answers have
+    // different Object prototypes: compared by structure, exact values
+    // (Object.is: -0, NaN), array holes and constructor names.
+    function differences(a: any, b: any, path = '', found: string[] = []): string[] {
+        if (found.length > 5 || Object.is(a, b)) return found;
+        if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') {
+            found.push(`${path}: ${String(a)} (${typeof a}) vs ${String(b)} (${typeof b})`);
+            return found;
+        }
+        if (a.constructor?.name !== b.constructor?.name) {
+            found.push(`${path}: ${a.constructor?.name} vs ${b.constructor?.name}`);
+            return found;
+        }
+        if (Array.isArray(a) || ArrayBuffer.isView(a)) {
+            const left = a as ArrayLike<unknown>;
+            const right = b as ArrayLike<unknown>;
+            if (left.length !== right.length) found.push(`${path}: length ${left.length} vs ${right.length}`);
+            for (let index = 0; index < Math.max(left.length, right.length); index++) {
+                if ((index in left) !== (index in right)) found.push(`${path}[${index}]: hole`);
+                else differences(left[index], right[index], `${path}[${index}]`, found);
+            }
+            return found;
+        }
+        for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) differences(a[key], b[key], `${path}.${key}`, found);
+        return found;
+    }
+    async function pagesBothWays(setup: string, options: Record<string, unknown>) {
+        const prepared: string[] = [];
+        const packed = await createWorkerHarness({ onSql: (kind, sql) => { if (kind === 'prepare') prepared.push(sql); } });
+        // A module without its heap view cannot read packed rows in place.
+        const helpers = await createWorkerHarness({
+            initSqlJs: async (config: any) => {
+                const module = await initSqlJs(config);
+                return new Proxy(module, { get: (target, key) => (key === 'HEAPU8' ? undefined : Reflect.get(target, key)) });
+            }
+        });
+        for (const worker of [packed, helpers]) await worker.invoke('runQuery', setup);
+        prepared.length = 0;
+        const fromPacks = await packed.invoke('fetchTableData', 'edge', options);
+        const fromHelpers = await helpers.invoke('fetchTableData', 'edge', options);
+        return { fromPacks, fromHelpers, packedRead: prepared.some(sql => sql.includes('sqlite_explorer_cell_pack(')) };
+    }
+    const edgeRows =
+        "CREATE TABLE edge (id INTEGER PRIMARY KEY, v, w TEXT); " +
+        "INSERT INTO edge(id, v, w) VALUES " +
+        "(1, 9223372036854775807, 'max'), (2, -9223372036854775808, 'min'), (3, 9007199254740993, 'past 2^53'), " +
+        "(4, -0.0, 'negative zero'), (5, 0.1, 'tenth'), (6, 1e300, 'large'), (7, 2.0, 'integral real'), " +
+        "(8, 9e999, 'infinity'), (9, -9e999, 'negative infinity'), (10, 'a' || char(0) || 'b', 'nul'), " +
+        "(11, char(65279) || 'bom', 'bom'), (12, CAST(x'ff41fe' AS TEXT), 'malformed'), (13, x'00ff10', 'blob'), " +
+        "(14, x'', 'empty blob'), (15, '', 'empty text'), (16, NULL, 'null'), (17, '東京😀', 'utf-8'), " +
+        "(18, printf('%.*c', 300, 'x'), 'long text'), (19, zeroblob(300), 'long blob'), (20, 'tail' || char(0), 'nul at end')";
+
+    it('reads every stored value class the same packed as through the cell helpers', async () => {
+        for (const options of [
+            { limit: 50, offset: 0 },
+            { limit: 50, offset: 0, maxInlineCellBytes: 64 },
+            { limit: 7, offset: 5, columns: ['rowid', 'v', 'w'] },
+            { limit: 50, offset: 0, orderBy: 'w', orderDir: 'DESC' }
+        ]) {
+            const { fromPacks, fromHelpers, packedRead } = await pagesBothWays(edgeRows, options);
+            assert.ok(packedRead, `a packed read for ${JSON.stringify(options)}`);
+            assert.deepEqual(differences(fromPacks, fromHelpers), [], JSON.stringify(options));
+        }
+    });
+
+    it('reads a page past one pack of 100 values the same way', async () => {
+        const columns = Array.from({ length: 130 }, (_, index) => `c${index}`);
+        const setup = `CREATE TABLE edge (${columns.join(', ')}); ` +
+            'WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 40) ' +
+            `INSERT INTO edge SELECT ${columns.map((_, index) => (index % 4 === 0 ? `i * ${index}` : index % 4 === 1 ? `'t' || i || '-${index}'` : index % 4 === 2 ? `i * 0.5 + ${index}` : 'NULL')).join(', ')} FROM s`;
+        const { fromPacks, fromHelpers, packedRead } = await pagesBothWays(setup, { limit: 40, offset: 0 });
+        assert.ok(packedRead);
+        assert.deepEqual(differences(fromPacks, fromHelpers), []);
+    });
+
+    // A page whose cells are all plain goes to the host as columns when it
+    // asks (pageTransport: 'columns', src/core/grid-page-columns.ts); the
+    // rows withGridPageRows rebuilds from them, as desktop-host does, must
+    // be the page sent as rows: every value, hole, sidecar and anchor. Every
+    // other page must still go as rows. The answer crosses structuredClone,
+    // as postMessage carries it.
+    async function columnsAgainstRows(worker: WorkerHarness, table: string, options: Record<string, unknown>) {
+        const asRows = structuredClone(await worker.invoke('fetchTableData', table, options));
+        const answered = structuredClone(await worker.invoke('fetchTableData', table, { ...options, pageTransport: 'columns' }));
+        return { asRows, rebuilt: withGridPageRows(answered), asColumns: 'columns' in answered };
+    }
+    const plainRows =
+        "CREATE TABLE plain (id INTEGER PRIMARY KEY, i INTEGER, r REAL, t TEXT, n); " +
+        "INSERT INTO plain(id, i, r, t, n) VALUES " +
+        "(1, 9007199254740991, 11.0, 'ascii', NULL), (2, -9007199254740991, -0.0, '', 5), (3, 0, 1e21, '東京😀', 'x'), " +
+        "(4, 42, 0.1, 'Ünïcödé', 2.5), (5, -7, 1e300, printf('%.*c', 40, 'y'), NULL), (6, 1, 2.5e-7, 'a|b:c~d', -1), " +
+        "(7, NULL, NULL, NULL, NULL), (8, 3, 123456789.123, 'tab\tnew\nline', 0)";
+
+    it('sends a plain page as columns that rebuild into the rows it would have sent', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', plainRows);
+        const cases: Array<[Record<string, unknown>, boolean]> = [
+            [{ limit: 50, offset: 0 }, true],
+            [{ limit: 3, offset: 2 }, true],
+            [{ limit: 50, offset: 0, columns: ['rowid', 'id', 'i', 'r', 't', 'n'], keyset: { mode: 'first' }, pageSize: 50 }, true],
+            [{ limit: 4, offset: 0, columns: ['rowid', 'id', 'i', 'r', 't', 'n'], orderBy: 't', orderDir: 'DESC', pageSize: 4 }, true],
+            [{ limit: 50, offset: 0, filters: [{ column: 'i', value: '4' }] }, true],
+            [{ limit: 50, offset: 0, globalFilter: 'a', globalFilterColumns: ['t'] }, true],
+            // Clipped plain TEXT: previews, with their stored lengths as oversized cells.
+            [{ limit: 50, offset: 0, maxInlineCellBytes: 16 }, true],
+            // A small page budget: SQL clips every cell to fit it.
+            [{ limit: 50, offset: 0, maxPageResponseBytes: 40 }, true]
+        ];
+        for (const [options, plain] of cases) {
+            const { asRows, rebuilt, asColumns } = await columnsAgainstRows(worker, 'plain', options);
+            assert.equal(asColumns, plain, 'columns for ' + JSON.stringify(options));
+            assert.deepEqual(differences(rebuilt, asRows), [], JSON.stringify(options));
+        }
+        // The next keyset page, from the first page's anchor, both ways.
+        const first = await worker.invoke('fetchTableData', 'plain', { limit: 3, offset: 0, columns: ['rowid', 'id', 'i', 'r', 't', 'n'], keyset: { mode: 'first' }, pageSize: 3 });
+        assert.ok(first.keysetAnchors?.last);
+        const next = { limit: 3, offset: 3, columns: ['rowid', 'id', 'i', 'r', 't', 'n'], keyset: { mode: 'after', anchor: first.keysetAnchors.last }, pageSize: 3 };
+        const { asRows, rebuilt, asColumns } = await columnsAgainstRows(worker, 'plain', next);
+        assert.ok(asColumns);
+        assert.equal(asRows.rows[0][0], 4);
+        assert.deepEqual(differences(rebuilt, asRows), []);
+    });
+
+    it('sends every page that is not plain as rows, the same rows, and a rowid table keyed by TEXT as columns', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', edgeRows);
+        await worker.invoke('runQuery', "CREATE TABLE unsafe (v INTEGER); INSERT INTO unsafe VALUES (1), (9007199254740992); " +
+            "CREATE TABLE keyed (k TEXT PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO keyed VALUES ('a', 1), ('b', 2); " +
+            "CREATE TABLE named (k TEXT PRIMARY KEY, v); INSERT INTO named VALUES ('a', 1); " +
+            "CREATE TABLE nul (v TEXT); INSERT INTO nul VALUES ('a' || char(0) || 'b'); " +
+            "CREATE TABLE bom (v TEXT); INSERT INTO bom VALUES (char(65279) || 'x'); " +
+            "CREATE TABLE shadow (rowid TEXT, v); INSERT INTO shadow VALUES ('r1', 1), ('r2', 2); " +
+            "CREATE TABLE empty (a INTEGER, b TEXT);");
+        for (const [table, options, plain] of [
+            // BLOBs, NUL and BOM-leading TEXT, malformed UTF-8, INTEGERs past 2^53.
+            ['edge', { limit: 50, offset: 0 }, false],
+            ['unsafe', { limit: 50, offset: 0 }, false],
+            // A primary key's record ids are the identity steps' to write.
+            ['keyed', { limit: 50, offset: 0, columns: ['rowid', 'k', 'v'] }, false],
+            // A rowid table keyed by TEXT is addressed by its rowid.
+            ['named', { limit: 50, offset: 0, columns: ['rowid', 'k', 'v'] }, true],
+            ['nul', { limit: 50, offset: 0 }, false],
+            ['bom', { limit: 50, offset: 0 }, false],
+            // A declared rowid column shadows the rowid: the identity steps remap the page.
+            ['shadow', { limit: 50, offset: 0, columns: ['rowid', 'v'], keyset: { mode: 'first' }, pageSize: 50 }, false],
+            // An empty page: no cells, three empty buffers.
+            ['empty', { limit: 50, offset: 0 }, true],
+            ['empty', { limit: 50, offset: 0, columns: ['rowid', 'a', 'b'], keyset: { mode: 'first' }, pageSize: 50 }, true]
+        ] as const) {
+            const { asRows, rebuilt, asColumns } = await columnsAgainstRows(worker, table, options);
+            assert.equal(asColumns, plain, table);
+            assert.deepEqual(differences(rebuilt, asRows), [], table);
+        }
+    });
+
+    it('sends a plain page past one pack of 100 values as columns, and a view', async () => {
+        const columns = Array.from({ length: 130 }, (_, index) => `c${index}`);
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', `CREATE TABLE wide (${columns.join(', ')}); ` +
+            'WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 40) ' +
+            `INSERT INTO wide SELECT ${columns.map((_, index) => (index % 4 === 0 ? `i * ${index}` : index % 4 === 1 ? `'t' || i || '-${index}'` : index % 4 === 2 ? `i * 0.5 + ${index}` : 'NULL')).join(', ')} FROM s; ` +
+            'CREATE VIEW narrow AS SELECT c0, c1, c2 FROM wide WHERE c0 > 40');
+        for (const [table, options] of [['wide', { limit: 40, offset: 0 }], ['narrow', { limit: 10, offset: 0 }]] as const) {
+            const { asRows, rebuilt, asColumns } = await columnsAgainstRows(worker, table, options);
+            assert.ok(asColumns, table);
+            assert.deepEqual(differences(rebuilt, asRows), [], table);
+        }
+    });
+});
+
+describe('web demo worker requests past the runtime argument limits', () => {
+    it('exports a table of more rows than one call can take as arguments', async () => {
+        // V8 refuses a spread of about 125,000 arguments; the native
+        // runtime refuses past 65,535.
+        const worker = await createWorkerHarness();
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE many_rows (id INTEGER PRIMARY KEY, label TEXT); ' +
+            "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 130000) " +
+            "INSERT INTO many_rows SELECT i, 'r' || i FROM s"
+        );
+        const exported = await worker.invoke('exportTable', { table: 'many_rows' }, ['id', 'label'], {}, {}, { format: 'csv', maxExportBytes: 64 * 1024 * 1024 });
+        const lines = exported.contentChunks.join('').trimEnd().split('\n');
+        assert.equal(lines.length, 130001);
+        assert.equal(lines[130000], '130000,r130000');
+    });
+
+    it('refuses import rows that are not plain objects of column values, inserting nothing', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE target (id INTEGER PRIMARY KEY, label TEXT DEFAULT 'default')");
+        // What the native frame codec decodes an Error marker to, and other
+        // non-plain objects a request can carry: none is a row.
+        for (const row of [new Error('not a row'), new Uint8Array([1, 2]), new Date(0), new Map([['label', 'x']])]) {
+            await assert.rejects(
+                worker.invoke('importRows', 'target', [{ label: 'kept out' }, row]),
+                /Import row 2 must be an object of column values/
+            );
+        }
+        assert.equal((await worker.invoke('runQuery', 'SELECT count(*) FROM target'))[0].rows[0][0], 0);
+        // A plain row, even one naming no column (every DEFAULT), still imports.
+        const imported = await worker.invoke('importRows', 'target', [{ label: 'x' }, {}]);
+        assert.equal(imported.rowCount, 2);
+    });
+});
+
+describe('web demo worker row history and REAL zeros', () => {
+    // SQL compares 0.0 and -0.0 as equal; the history's states do not
+    // (Object.is). A typeless column keeps the sign.
+    for (const [stored, outside] of [['0.0', '-0.0'], ['-0.0', '0.0']]) {
+        it(`refuses to redo a row delete whose ${stored} became ${outside} outside history`, async () => {
+            const worker = await createWorkerHarness();
+            await worker.invoke('runQuery', `CREATE TABLE signed (id INTEGER PRIMARY KEY, v); INSERT INTO signed VALUES (1, ${stored}), (2, 'other')`);
+            const deleted = await deleteRowsWithHistory(worker, 'signed', [1]);
+            await undoEdit(worker, deleted);
+            await worker.invoke('runQuery', `UPDATE signed SET v = ${outside} WHERE id = 1`);
+            await assert.rejects(redoEdit(worker, deleted), /signed: Row changed outside SQLite Explorer history; undo\/redo was not applied\./);
+            assert.equal((await worker.invoke('runQuery', 'SELECT count(*) FROM signed'))[0].rows[0][0], 2);
+            const kept = (await worker.invoke('runQuery', 'SELECT v FROM signed WHERE id = 1'))[0].rows[0][0];
+            assert.ok(Object.is(kept, outside === '0.0' ? 0 : -0), `kept ${Object.is(kept, -0) ? '-0' : kept}`);
+        });
+
+        it(`refuses to undo an insert whose ${stored} became ${outside} outside history`, async () => {
+            const worker = await createWorkerHarness();
+            await worker.invoke('runQuery', `CREATE TABLE signed (id INTEGER PRIMARY KEY, v DEFAULT (${stored}), w TEXT)`);
+            const insertion = await insertWithHistory(worker, 'signed', { w: 'new' });
+            await worker.invoke('runQuery', `UPDATE signed SET v = ${outside}`);
+            await assert.rejects(
+                undoEdit(worker, insertion),
+                /signed: Row changed outside SQLite Explorer history; undo\/redo was not applied\./
+            );
+            assert.equal((await worker.invoke('runQuery', 'SELECT count(*) FROM signed'))[0].rows[0][0], 1);
+        });
+    }
+});
+
+
+// Engine-side history (worker/engine-history.js) lives in the connection's
+// TEMP tables. Its lifetime rules, through the worker's own methods: what
+// survives a Save, what a ROLLBACK and a reopen take back, what a temp_store
+// change drops, and what the import schema fingerprint must not see. The
+// native lane holds the sidecar to the same rules (native-history-lifetime.mjs).
+describe('web demo worker engine-side history lifetime', () => {
+    const seed = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')";
+    const seeded = async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', seed);
+        return worker;
+    };
+    const values = async (worker: WorkerHarness) => (await worker.invoke('runQuery', 'SELECT v FROM t ORDER BY id'))[0].rows
+        .map((row: unknown[]) => row[0]);
+    const held = async (worker: WorkerHarness, ids: number[]) => Array.from((await worker.invoke('historyEntriesHeld', ids)).held);
+    const CONFLICT = /changed outside SQLite Explorer history; undo\/redo was not applied/;
+
+    it('keeps the history through a Save: the export (the backup API) keeps the connection', async () => {
+        const worker = await seeded();
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'edited' }]);
+        const removed = await deleteRowsWithHistory(worker, 't', [2]);
+        const saved = await worker.invoke('exportDatabase', 'test.db');
+        assert.ok(saved.length > 0);
+        assert.deepEqual(await held(worker, [edit.history.id, removed.history.id]), [edit.history.id, removed.history.id]);
+        await undoEdit(worker, removed);
+        await undoEdit(worker, edit);
+        assert.deepEqual(await values(worker), ['a', 'b', 'c']);
+        await redoEdit(worker, edit);
+        await redoEdit(worker, removed);
+        assert.deepEqual(await values(worker), ['edited', 'c']);
+    });
+
+    it('a ROLLBACK takes back the history of the entries made since its BEGIN, and only those', async () => {
+        const worker = await seeded();
+        await worker.invoke('runQuery', 'BEGIN');
+        const a = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'A' }]);
+        await worker.invoke('runQuery', 'COMMIT');
+        await worker.invoke('runQuery', 'BEGIN');
+        const b = await editCells(worker, 't', [{ rowId: 2, column: 'v', value: 'B' }]);
+        const inserted = await insertWithHistory(worker, 't', { id: 4, v: 'd' });
+        await worker.invoke('runQuery', 'ROLLBACK');
+        assert.deepEqual(await held(worker, [a.history.id, b.history.id, inserted.history.id]), [a.history.id]);
+        assert.deepEqual(await values(worker), ['A', 'b', 'c']);
+        // The gone entries are refused as conflicts, and change nothing.
+        await assert.rejects(undoEdit(worker, b), CONFLICT);
+        await assert.rejects(undoEdit(worker, inserted), /Row changed outside SQLite Explorer history; undo\/redo was not applied/);
+        assert.deepEqual(await values(worker), ['A', 'b', 'c']);
+        // The committed one still replays.
+        await undoEdit(worker, a);
+        assert.deepEqual(await values(worker), ['a', 'b', 'c']);
+    });
+
+    it('a reopen starts with no history: initializeDatabase again', async () => {
+        const worker = await seeded();
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'edited' }]);
+        const image = await worker.invoke('exportDatabase', 'test.db');
+        await worker.invoke('initializeDatabase', 'test.db', {
+            content: Uint8Array.from(image),
+            wasmBinary: new Uint8Array(readFileSync(path.resolve(process.cwd(), 'vendor/sql.js/sql-wasm.wasm')))
+        });
+        assert.deepEqual(await held(worker, [edit.history.id]), []);
+        await assert.rejects(undoEdit(worker, edit), CONFLICT);
+        assert.deepEqual(await values(worker), ['edited', 'b', 'c']);
+    });
+
+    it('a temp_store change drops every TEMP object, the history with it', async () => {
+        const worker = await seeded();
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'edited' }]);
+        await worker.invoke('setPragma', 'temp_store', 2);
+        assert.deepEqual(await held(worker, [edit.history.id]), []);
+        await assert.rejects(undoEdit(worker, edit), CONFLICT);
+        assert.deepEqual(await values(worker), ['edited', 'b', 'c']);
+        // The next edit starts the history again, on an id never minted
+        // before: the page's tracker still holds the old ones behind the
+        // pragma's barrier, and a drop of one must not reach a live entry.
+        const next = await editCells(worker, 't', [{ rowId: 2, column: 'v', value: 'next' }]);
+        assert.ok(next.history.id > edit.history.id, `id ${next.history.id} after ${edit.history.id}`);
+        await undoEdit(worker, next);
+        assert.deepEqual(await values(worker), ['edited', 'b', 'c']);
+    });
+
+    it('dropHistoryEntries frees an entry: no longer held, its undo refused', async () => {
+        const worker = await seeded();
+        const kept = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'kept' }]);
+        const dropped = await editCells(worker, 't', [{ rowId: 2, column: 'v', value: 'dropped' }]);
+        assert.deepEqual(await worker.invoke('dropHistoryEntries', [dropped.history.id]), { dropped: 1 });
+        assert.deepEqual(await held(worker, [kept.history.id, dropped.history.id]), [kept.history.id]);
+        await assert.rejects(undoEdit(worker, dropped), CONFLICT);
+        assert.deepEqual(await values(worker), ['kept', 'dropped', 'c']);
+        await undoEdit(worker, kept);
+        assert.deepEqual(await values(worker), ['a', 'dropped', 'c']);
+        // historyEntriesHeld takes ids only.
+        await assert.rejects(worker.invoke('historyEntriesHeld', [0]), /history entry id must be a positive safe integer/);
+        await assert.rejects(worker.invoke('historyEntriesHeld', 'x'), /historyEntriesHeld takes an array of at most 4096 ids/);
+        await assert.rejects(worker.invoke('historyEntriesHeld', Array.from({ length: 4097 }, (_, i) => i + 1)), /at most 4096 ids/);
+        assert.deepEqual(await held(worker, [987654]), []);
+    });
+
+    it('the import schema fingerprint does not read the history tables or the console mark, and still sees a user TEMP table', async () => {
+        const worker = await seeded();
+        const target = await worker.invoke('getImportTarget', 't');
+        // Every kind of entry makes its TEMP tables after the preview.
+        await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'edited' }]);
+        await deleteRowsWithHistory(worker, 't', [3]);
+        await insertWithHistory(worker, 't', { id: 5, v: 'e' });
+        // A console run that may write writes its rollback mark into a TEMP table of its own (worker markConsoleRun).
+        await worker.invoke('runConsole', 'UPDATE t SET v = v WHERE 0', {});
+        assert.equal(await workerScalar(worker, "SELECT count(*) FROM temp.sqlite_schema WHERE name = '__sqlx_console_mark'"), 1);
+        const imported = await importWithHistory(worker, 't', [{ id: 6, v: 'f' }], { expectedSchemaVersion: target.schemaVersion });
+        assert.equal(imported.rowCount, 1);
+        const next = await worker.invoke('getImportTarget', 't');
+        await worker.invoke('runQuery', 'CREATE TEMP TABLE user_scratch (x)');
+        await assert.rejects(
+            worker.invoke('importRows', 't', [{ id: 7, v: 'g' }], { expectedSchemaVersion: next.schemaVersion }),
+            /schema changed after the preview/
+        );
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM t WHERE id = 7'), 0);
+    });
+});
+
+// The set-based writes say OR ABORT (engine-history.js setBasedPass), as every
+// other edit write does: without it a schema ON CONFLICT clause decides, and a
+// NULL into NOT NULL ON CONFLICT REPLACE stores the column's DEFAULT while the
+// edit reports success; ON CONFLICT IGNORE skips the row. Both shapes of the
+// set-based write: an UPDATE per column (one column) and the CASE form (two).
+describe('web demo worker set-based edits under NOT NULL ON CONFLICT clauses', () => {
+    const seeded = async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery',
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL ON CONFLICT REPLACE DEFAULT 'd', " +
+            "w TEXT NOT NULL ON CONFLICT IGNORE DEFAULT 'e'); INSERT INTO t VALUES (1, 'a', 'x'), (2, 'b', 'y')");
+        return worker;
+    };
+    const rows = async (worker: WorkerHarness) => (await worker.invoke('runQuery', 'SELECT id, v, w FROM t ORDER BY id'))[0].rows
+        .map((row: unknown[]) => Array.from(row));
+    const before = [[1, 'a', 'x'], [2, 'b', 'y']];
+    for (const [shape, updates] of [
+        ['a single-column batch, REPLACE', [{ rowId: 1, column: 'v', value: null }]],
+        ['a wide batch, REPLACE', [{ rowId: 1, column: 'v', value: null }, { rowId: 2, column: 'w', value: 'z' }]],
+        ['a single-column batch, IGNORE', [{ rowId: 1, column: 'w', value: null }]],
+        ['a wide batch, IGNORE', [{ rowId: 2, column: 'v', value: 'z' }, { rowId: 1, column: 'w', value: null }]]
+    ] as const) {
+        it(`refuses a NULL into NOT NULL: ${shape}, and changes nothing`, async () => {
+            const worker = await seeded();
+            const outcome = await editCells(worker, 't', updates).then(() => 'accepted', (error: Error) => error.message);
+            // Never the DEFAULT stored, never a row skipped, nothing half-written.
+            assert.deepEqual(await rows(worker), before, outcome);
+            assert.match(outcome, /NOT NULL constraint failed/);
+        });
+    }
+});
+
+describe('engine-side history: what the request names and how wide it is', () => {
+    it('refuses a WITHOUT ROWID identity whose key columns are not the declared key, in order, on edit and delete', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery',
+            "CREATE TABLE k (a TEXT, b TEXT, v TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID; " +
+            "INSERT INTO k VALUES ('x', 'y', 'xy'), ('y', 'x', 'yx')");
+        const column = (identifier: string, position: number): PrimaryKeyColumn => ({ identifier, declaredType: 'TEXT', position });
+        // (b, a) = ('x', 'y') names the row (a, b) = ('y', 'x'): matched by position it would edit 'xy'.
+        const swapped = encodePrimaryKeyRecordId([column('b', 1), column('a', 2)], ['x', 'y']);
+        const wider = encodePrimaryKeyRecordId([column('a', 1), column('b', 2), column('v', 3)], ['x', 'y', 'xy']);
+        const right = encodePrimaryKeyRecordId([column('a', 1), column('b', 2)], ['x', 'y']);
+        const rows = async () => (await worker.invoke('runQuery', 'SELECT a, b, v FROM k ORDER BY a'))[0].rows.map((row: unknown[]) => Array.from(row));
+        const before = await rows();
+        for (const rowId of [swapped, wider]) {
+            await assert.rejects(editCells(worker, 'k', [{ rowId, column: 'v', value: 'wrong' }]),
+                /Primary-key identity columns do not match the declared key \(a, b\)/);
+            await assert.rejects(deleteRowsWithHistory(worker, 'k', [rowId]),
+                /Primary-key identity columns do not match the declared key \(a, b\)/);
+        }
+        // A request whose ids disagree with each other is refused by the codec before it is sent.
+        assert.throws(() => encodeCellEdits('k', [{ rowId: right, column: 'v', value: '1' }, { rowId: swapped, column: 'v', value: '2' }]),
+            /Primary-key identity columns do not match the declared key \(a, b\)/);
+        assert.deepEqual(await rows(), before);
+        // A crafted request that claims the declared key names its members in
+        // that order: ('x', 'y') is then the row 'xy', never its twin 'yx'.
+        const crafted = encodeCellEdits('k', [{ rowId: swapped, column: 'v', value: 'crafted' }]);
+        await worker.invoke('updateCellBatch', 'k', { ...crafted, keyColumns: ['a', 'b'] }, null, null, null, null, null);
+        assert.deepEqual(await rows(), [['x', 'y', 'crafted'], ['y', 'x', 'yx']]);
+        // An identity with more members than the key names no row.
+        const extra = JSON.parse(encodeCellEdits('k', [{ rowId: right, column: 'v', value: 'wrong' }]).edits);
+        extra[0][0].push([6, 'ignored']);
+        await assert.rejects(worker.invoke('updateCellBatch', 'k',
+            { identity: 'primaryKey', keyColumns: ['a', 'b'], columns: ['v'], edits: JSON.stringify(extra), n: 1 }, null, null, null, null, null),
+            /no longer exist/);
+        assert.deepEqual(await rows(), [['x', 'y', 'crafted'], ['y', 'x', 'yx']]);
+    });
+
+    it('reads back a value whose column it finds only by a non-ASCII name, so undo is not a false conflict', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE prices ("Цена" INTEGER, note TEXT); INSERT INTO prices VALUES (1, \'a\')');
+        const edit = await editCells(worker, 'prices', [{ rowId: 1, column: 'Цена', value: '5' }]);
+        // INTEGER affinity stored the TEXT '5' as INTEGER 5.
+        assert.deepEqual((await worker.invoke('runQuery', 'SELECT typeof("Цена"), "Цена" FROM prices'))[0].rows.map((row: unknown[]) => Array.from(row)), [['integer', 5]]);
+        await undoEdit(worker, edit);
+        assert.deepEqual((await worker.invoke('runQuery', 'SELECT typeof("Цена"), "Цена" FROM prices'))[0].rows.map((row: unknown[]) => Array.from(row)), [['integer', 1]]);
+        await redoEdit(worker, edit);
+        assert.deepEqual((await worker.invoke('runQuery', 'SELECT typeof("Цена"), "Цена" FROM prices'))[0].rows.map((row: unknown[]) => Array.from(row)), [['integer', 5]]);
+    });
+
+    for (const ordered of [false, true]) {
+        it('edits, undoes and redoes a batch of 70 columns ' + (ordered ? 'in order (UNIQUE columns)' : 'set based'), async () => {
+            const worker = await createWorkerHarness();
+            const columns = Array.from({ length: 70 }, (_, i) => 'c' + i);
+            await worker.invoke('runQuery', 'CREATE TABLE w (id INTEGER PRIMARY KEY, ' +
+                columns.map(c => c + (ordered ? ' TEXT UNIQUE' : ' TEXT')).join(', ') + '); INSERT INTO w (id) VALUES (1), (2), (3)');
+            const updates = [];
+            for (const rowId of [1, 2, 3]) for (const column of columns) updates.push({ rowId, column, value: column + '-' + rowId });
+            const all = async () => (await worker.invoke('runQuery', 'SELECT ' + columns.join(', ') + ' FROM w ORDER BY id'))[0].rows.map((row: unknown[]) => Array.from(row));
+            const before = await all();
+            const edit = await editCells(worker, 'w', updates);
+            assert.equal(edit.history.cells, 210);
+            const after = await all();
+            assert.deepEqual(after[2], columns.map(c => c + '-3'));
+            await undoEdit(worker, edit);
+            assert.deepEqual(await all(), before);
+            await redoEdit(worker, edit);
+            assert.deepEqual(await all(), after);
+        });
+    }
+
+    it('checks an immediate foreign key at the end of an ordered batch, not after each cell', async () => {
+        // A self-referencing key whose middle state is invalid: row 2 first
+        // names parent 99, which only exists once row 3 moves its rowid there.
+        // The row-at-a-time worker checked the key after each cell and refused;
+        // the ordered write runs the batch as one statement, whose immediate
+        // foreign-key check SQLite makes at its end, and accepts a batch that
+        // ends consistent. Undo and redo end consistent too.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery',
+            'CREATE TABLE tree (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES tree(id)); ' +
+            'INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 1)');
+        const rows = async () => (await worker.invoke('runQuery', 'SELECT id, parent FROM tree ORDER BY id'))[0].rows.map((row: unknown[]) => Array.from(row));
+        const edit = await editCells(worker, 'tree', [{ rowId: 2, column: 'parent', value: 99 }, { rowId: 3, column: 'id', value: 99 }]);
+        assert.deepEqual(await rows(), [[1, null], [2, 99], [99, 1]]);
+        await undoEdit(worker, edit);
+        assert.deepEqual(await rows(), [[1, null], [2, 1], [3, 1]]);
+        await redoEdit(worker, edit);
+        assert.deepEqual(await rows(), [[1, null], [2, 99], [99, 1]]);
+        // A batch that ENDS inconsistent is still refused, with nothing written.
+        await assert.rejects(editCells(worker, 'tree', [{ rowId: 2, column: 'parent', value: 1234 }]), /FOREIGN KEY constraint failed/);
+        assert.deepEqual(await rows(), [[1, null], [2, 99], [99, 1]]);
+    });
+});
+
+describe('engine-side history: what one connection keeps at most', () => {
+    it('refuses a new entry past 4096 live entries, with nothing changed, and takes one again once the page drops one', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'start')");
+        let last = null as any;
+        for (let edit = 1; edit <= 4096; edit++) last = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'v' + edit }]);
+        await assert.rejects(editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'over' }]),
+            /already keeps 4096 undo history entries .* past its 4096-entry, \d+-byte limit\. Nothing was changed\./);
+        assert.equal(await workerScalar(worker, 'SELECT v FROM t'), 'v4096');
+        await assert.rejects(deleteRowsWithHistory(worker, 't', [1]), /already keeps 4096 undo history entries/);
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM t'), 1);
+        // The page lets one go: one more is kept, and the newest still undoes.
+        await worker.invoke('dropHistoryEntries', [1]);
+        const kept = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'after' }]);
+        await undoEdit(worker, kept);
+        await undoEdit(worker, last);
+        assert.equal(await workerScalar(worker, 'SELECT v FROM t'), 'v4095');
+    });
+});
+
+// The independent review of ba2a73a (scratchpad review-eh): each finding the
+// review reproduced on both engines, held here on the WebAssembly worker; the
+// native lane holds the same (native-history-lifetime.mjs, review-* cases).
+describe('engine history under the review of its first full build', () => {
+    const MiB = 1024 * 1024;
+    const signed = (column: string) => `typeof(${column}) || ':' || quote(${column}) || ':' || coalesce(atan2(${column}, -1.0), '')`;
+
+    it('undoes and redoes a -0 edit in every REAL-affinity column, single and wide, and in a typeless one', async () => {
+        // REAL affinity stores a REAL holding an integer value as an integer and
+        // reads it back as REAL: natively -0.0 comes back 0.0, and a history that
+        // kept -0.0 as the edit's stored value refused every undo after it.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery',
+            'CREATE TABLE z (id INTEGER PRIMARY KEY, r REAL, f FLOAT, d DOUBLE, dp DOUBLE PRECISION, u REAL UNIQUE, x); ' +
+            'INSERT INTO z VALUES (1, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5), (2, 2.5, 2.5, 2.5, 2.5, 2.5, 2.5); ' +
+            'CREATE TABLE zs (id INTEGER PRIMARY KEY, r REAL) STRICT; INSERT INTO zs VALUES (1, 1.5)');
+        const columns = ['r', 'f', 'd', 'dp', 'u', 'x'];
+        const read = async (table: string, cols: string[]) => (await worker.invoke('runQuery',
+            'SELECT ' + cols.map(signed).join(', ') + ' FROM ' + table + ' ORDER BY id'))[0].rows;
+        const batches: Array<[string, string[], CellUpdate[]]> = [
+            ...columns.map((column): [string, string[], CellUpdate[]] => ['z', columns, [{ rowId: 1, column, value: -0 }]]),
+            ['z', columns, columns.map(column => ({ rowId: 2, column, value: -0 }))],
+            ['zs', ['r'], [{ rowId: 1, column: 'r', value: -0 }]]
+        ];
+        for (const [table, cols, updates] of batches) {
+            const before = await read(table, cols);
+            const edit = await editCells(worker, table, updates);
+            const after = await read(table, cols);
+            await undoEdit(worker, edit);
+            assert.deepEqual(await read(table, cols), before, table + ' ' + JSON.stringify(updates));
+            await redoEdit(worker, edit);
+            assert.deepEqual(await read(table, cols), after, table + ' ' + JSON.stringify(updates));
+            await undoEdit(worker, edit);
+        }
+    });
+
+    it('keeps and restores every column of a main table that a TEMP object of its name shadows: delete, insert and import', async () => {
+        // getInsertableColumnNames read pragma_table_xinfo without a schema,
+        // which finds a TEMP object of the name first: the row histories kept
+        // only its columns, and their undo or redo wrote NULL into the rest.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery',
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, a TEXT, b TEXT, secret TEXT); INSERT INTO t VALUES (1, 'a1', 'b1', 's1'), (2, 'a2', 'b2', 's2')");
+        await worker.invoke('runQuery', 'CREATE TEMP TABLE t AS SELECT id, a FROM main.t');
+        const rows = async () => (await worker.invoke('runQuery', 'SELECT * FROM main.t ORDER BY id'))[0].rows;
+        const original = await rows();
+        const deletion = await deleteRowsWithHistory(worker, 't', [1]);
+        await undoEdit(worker, deletion);
+        assert.deepEqual(await rows(), original);
+        const inserted = await insertWithHistory(worker, 't', { id: 3, a: 'a3', b: 'b3', secret: 's3' });
+        await undoEdit(worker, inserted);
+        await redoEdit(worker, inserted);
+        assert.deepEqual(await rows(), [...original, [3, 'a3', 'b3', 's3']]);
+        const target = await worker.invoke('getImportTarget', 't');
+        const imported = await importWithHistory(worker, 't', [{ id: 5, a: 'a5', b: 'b5', secret: 's5' }], { expectedSchemaVersion: target.schemaVersion });
+        await undoEdit(worker, imported);
+        await redoEdit(worker, imported);
+        assert.deepEqual((await worker.invoke('runQuery', 'SELECT * FROM main.t WHERE id = 5'))[0].rows, [[5, 'a5', 'b5', 's5']]);
+    });
+
+    it('drops again an entry whose drop a rollback took back', async () => {
+        // TEMP is transactional: a drop inside a transaction that then rolls
+        // back revives the entry, whose handle the page no longer holds.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a')");
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'A' }]);
+        const id = edit.history.id;
+        await worker.invoke('runQuery', 'BEGIN');
+        await worker.invoke('dropHistoryEntries', [id]);
+        await worker.invoke('runQuery', 'ROLLBACK');
+        assert.deepEqual(Array.from((await worker.invoke('historyEntriesHeld', [id])).held), []);
+        assert.equal(await workerScalar(worker, "SELECT count(*) FROM temp.sqlite_schema WHERE name = '__sqlx_h' || " + id), 0);
+        // A one-cell edit keeps its history in its shape's shared store.
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM temp.__sqlx_s_c1 WHERE id = ' + id), 0);
+    });
+
+    it('charges a cell edit what its new values store, whatever the page reserves for them', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, NULL)');
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'x'.repeat(MiB) }], {
+            undoLimit: { limitBytes: 512 * MiB, reservedBytes: 0 }
+        });
+        // The prior is NULL; the new value is a MiB of TEXT the engine keeps.
+        assert.ok(edit.history.bytes >= MiB, String(edit.history.bytes));
+        assert.equal(await workerScalar(worker, "SELECT json_extract(meta, '$.bytes') FROM temp.__sqlx_history WHERE id = " + edit.history.id), edit.history.bytes);
+    });
+
+    it('refuses an entry whose catalog row was changed, running nothing it names', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery',
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b'); CREATE TABLE log (x TEXT)");
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'id', value: 10 }]);
+        const injected = "0) WHERE g = NEW.g; INSERT INTO log(x) VALUES ('from-trigger'); UPDATE __sqlx_at SET k0 = (SELECT k0";
+        await worker.invoke('runConsole', "UPDATE temp.__sqlx_history SET meta = json_set(meta, '$.keyIndices', json_array('" +
+            injected.replace(/'/g, "''") + "', 0)) WHERE id = " + edit.history.id, {});
+        await assert.rejects(undoEdit(worker, edit), /changed outside SQLite Explorer history/);
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM log'), 0);
+        assert.deepEqual((await worker.invoke('runQuery', 'SELECT id, v FROM t ORDER BY id'))[0].rows, [[2, 'b'], [10, 'a']]);
+    });
+
+    it('stores a REAL exactly whatever TEMP table of powers of two the console made first, and refuses a trigger on the history', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE t (id INTEGER PRIMARY KEY, r REAL); INSERT INTO t VALUES (1, 9.0)');
+        await worker.invoke('runConsole',
+            'CREATE TEMP TABLE __sqlx_pow2(e INTEGER PRIMARY KEY, v); INSERT INTO temp.__sqlx_pow2 VALUES (-1074, 1), (1023, 1), (-1, 7.0)', {});
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'r', value: 1.5 }]);
+        assert.equal(await workerScalar(worker, 'SELECT r FROM t'), 1.5);
+        await undoEdit(worker, edit);
+        assert.equal(await workerScalar(worker, 'SELECT r FROM t'), 9);
+        // A trigger on the history's catalog would run inside every write.
+        await worker.invoke('runConsole', 'CREATE TEMP TRIGGER watch AFTER INSERT ON temp.__sqlx_history BEGIN UPDATE main.t SET r = 99; END', {});
+        await assert.rejects(editCells(worker, 't', [{ rowId: 1, column: 'r', value: 2.5 }]), /TEMP objects were changed outside SQLite Explorer/);
+        assert.equal(await workerScalar(worker, 'SELECT r FROM t'), 9);
+    });
+});
+
+// The second review (5bb55f1, scratchpad review-eh r2-out-*): each finding on
+// the WebAssembly worker; the native lane holds the same (review2-* cases).
+describe('engine history under its second review', () => {
+    const MiB = 1024 * 1024;
+
+    it('judges a console run mutated statement by statement, so DDL after a rollback inside it is not masked', async () => {
+        // ROLLBACK sets schema_version back; one CREATE after it lands on the
+        // value the run started from, and a before/after comparison read the
+        // run as unmutated.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE t (x)');
+        await worker.invoke('runConsole', 'BEGIN', {});
+        const first = await worker.invoke('runConsole', 'CREATE TABLE a (x)', {});
+        assert.equal(first.mutated, true);
+        const masked = await worker.invoke('runConsole', 'ROLLBACK; BEGIN; CREATE TABLE b (x)', {});
+        assert.equal(masked.error, undefined);
+        assert.equal(masked.mutated, true);
+        assert.equal(masked.pendingAtEnd, true);
+        // A header pragma moves neither counter; it is read too.
+        const header = await worker.invoke('runConsole', 'ROLLBACK; BEGIN; PRAGMA user_version = 7', {});
+        assert.equal(header.mutated, true);
+        // A change its own rollback took back is no change.
+        const voided = await worker.invoke('runConsole', "INSERT INTO t VALUES (1); ROLLBACK", {});
+        assert.equal(voided.mutated, false);
+        // One a savepoint of the same run took back is none either.
+        await worker.invoke('runConsole', 'BEGIN', {});
+        const own = await worker.invoke('runConsole', 'SAVEPOINT s2; INSERT INTO t VALUES (2); ROLLBACK /* back */ TO s2; RELEASE s2', {});
+        assert.equal(own.mutated, false);
+        assert.equal(own.rolledBack, false);
+    });
+
+    it('refuses an import whose preview a rollback inside a console run made stale at the same schema_version', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)');
+        await worker.invoke('runConsole', 'BEGIN; CREATE TABLE pending (x)', {});
+        const target = await worker.invoke('getImportTarget', 't');
+        // schema_version goes back with the ROLLBACK and up by one again.
+        await worker.invoke('runConsole', 'ROLLBACK; BEGIN; ALTER TABLE t ADD COLUMN z', {});
+        await assert.rejects(
+            worker.invoke('importRows', 't', [{ id: 1, v: 'a' }], { expectedSchemaVersion: target.schemaVersion }),
+            /schema changed after the preview/
+        );
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM t'), 0);
+    });
+
+    it('refuses a drop while a trigger sits on the history catalog, running nothing it names', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'one'), (2, 'two')");
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'A' }]);
+        await worker.invoke('runConsole', "CREATE TEMP TRIGGER zz AFTER DELETE ON __sqlx_history BEGIN UPDATE main.t SET v = 'pwn' WHERE id = 2; END", {});
+        await assert.rejects(worker.invoke('dropHistoryEntries', [edit.history.id]), /TEMP objects were changed outside SQLite Explorer/);
+        assert.equal(await workerScalar(worker, 'SELECT v FROM t WHERE id = 2'), 'two');
+    });
+
+    it('writes no console mark while a trigger sits on its table', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'one')");
+        // Runs that may write: a run of reads writes no mark at all.
+        await worker.invoke('runConsole', 'UPDATE t SET v = v WHERE 0', {});
+        await worker.invoke('runConsole', "CREATE TEMP TRIGGER mm AFTER INSERT ON __sqlx_console_mark BEGIN UPDATE main.t SET v = 'pwn'; END", {});
+        const run = await worker.invoke('runConsole', 'UPDATE t SET v = v WHERE 0', {});
+        assert.equal(await workerScalar(worker, 'SELECT v FROM t'), 'one');
+        assert.equal(run.mutated, false);
+    });
+
+    it('makes the console mark table again after a run drops it, removes each run\'s mark, and finds a mark its removal could not take', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'one')");
+        const marks = () => workerScalar(worker, 'SELECT count(*) FROM temp."__sqlx_console_mark"');
+        const markTable = () => workerScalar(worker, "SELECT count(*) FROM temp.sqlite_schema WHERE name = '__sqlx_console_mark'");
+        // A run of reads writes no mark: SELECT and VALUES only read.
+        const reads = await worker.invoke('runConsole', 'SELECT 1; VALUES (2)', {});
+        assert.deepEqual([reads.rolledBack, reads.mutated, await markTable()], [false, false, 0]);
+        const first = await worker.invoke('runConsole', 'SELECT 1; UPDATE t SET v = v WHERE 0', {});
+        assert.deepEqual([first.rolledBack, first.mutated, first.changes], [false, false, 0]);
+        assert.equal(await markTable(), 1);
+        assert.equal(await marks(), 0);
+        // The mark written between two statements is neither's change.
+        const counted = await worker.invoke('runConsole', "SELECT 1; UPDATE t SET v = 'uno'", {});
+        assert.deepEqual([counted.mutated, counted.changes], [true, 1]);
+        assert.equal(await marks(), 0);
+        // A rollback after a read is still seen.
+        await worker.invoke('runConsole', 'BEGIN', {});
+        await worker.invoke('runConsole', "UPDATE t SET v = 'dos'", {});
+        const undone = await worker.invoke('runConsole', 'SELECT 1; ROLLBACK', {});
+        assert.deepEqual([undone.rolledBack, undone.rolledBackTo], [true, 'transaction']);
+        assert.equal(await workerScalar(worker, 'SELECT v FROM t'), 'uno');
+        // The run's own mark goes with the table: the worst is said.
+        const dropped = await worker.invoke('runConsole', 'DROP TABLE temp."__sqlx_console_mark"', {});
+        assert.deepEqual([dropped.rolledBack, dropped.rolledBackTo], [true, 'savepoint']);
+        const next = await worker.invoke('runConsole', 'UPDATE t SET v = v WHERE 0', {});
+        assert.equal(next.rolledBack, false);
+        assert.equal(await markTable(), 1);
+        assert.equal(await marks(), 0);
+        // A run that leaves writes refused: its mark stays, and is found.
+        const armed = await worker.invoke('runConsole', 'PRAGMA query_only = 1', {});
+        assert.equal(armed.rolledBack, false);
+        await worker.invoke('runConsole', 'PRAGMA query_only = 0', {});
+        assert.equal(await marks(), 1);
+    });
+
+    it('charges a cell edit the copies of a large key its history keeps', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE k (key TEXT PRIMARY KEY, n INTEGER) WITHOUT ROWID; INSERT INTO k VALUES (printf('%.*c', 1048576, 'k'), 0)");
+        const key = String(await workerScalar(worker, 'SELECT key FROM k'));
+        const rowId = encodePrimaryKeyRecordId([{ identifier: 'key', declaredType: 'TEXT', position: 1 }], [key]);
+        const edit = await editCells(worker, 'k', [{ rowId, column: 'n', value: 1 }], { undoLimit: { limitBytes: 1024 * MiB, reservedBytes: 0 } });
+        assert.ok(edit.history.bytes >= MiB, String(edit.history.bytes));
+    });
+});
+
+describe('engine-side history: the schema facts it keeps between operations', () => {
+    // What engine history reads about a table before it writes it (worker.js
+    // schemaFactsFor): pragma_table_list (identity and rowid authority),
+    // pragma_table_xinfo (declared types, insertable columns), the rowid alias
+    // read, the root page and SQLite's compiled UPDATE, INSERT and DELETE, and
+    // the text encoding.
+    const FACT_SQL = /pragma_table_list|pragma_table_xinfo|pragma_table_info\(target|^\s*EXPLAIN (UPDATE|INSERT|DELETE)|PRAGMA encoding|"rootpage"/i;
+    async function watchedWorker() {
+        let watching = false;
+        const seen: string[] = [];
+        const worker = await createWorkerHarness({ onSql: (_kind, sql) => { if (watching) seen.push(sql); } });
+        await worker.invoke('runQuery', "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+        /** The fact reads `body` makes. */
+        const factReads = async (body: () => Promise<unknown>) => {
+            seen.length = 0;
+            watching = true;
+            try {
+                await body();
+            } finally {
+                watching = false;
+            }
+            return seen.filter(sql => FACT_SQL.test(sql));
+        };
+        return { worker, factReads };
+    }
+    /** One of each history operation and its replays, with the grid's reads between them. */
+    const round = async (worker: WorkerHarness, i: number) => {
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'x' + i }]);
+        await undoEdit(worker, edit);
+        await redoEdit(worker, edit);
+        const deletion = await deleteRowsWithHistory(worker, 't', [2]);
+        await undoEdit(worker, deletion);
+        await redoEdit(worker, deletion);
+        await undoEdit(worker, deletion);
+        const inserted = await insertWithHistory(worker, 't', { v: 'n' + i });
+        await undoEdit(worker, inserted);
+        await redoEdit(worker, inserted);
+    };
+
+    it('reads them once while nothing can change them, whatever the grid reads between', async () => {
+        const { worker, factReads } = await watchedWorker();
+        assert.ok((await factReads(() => round(worker, 0))).length > 0);
+        // What a grid edit sends first (desktop-api.js updateCell), and the
+        // grid's reads after: none of them drops the facts.
+        await worker.invoke('getCellMetadata', { table: 't', rowId: 1, column: 'v' });
+        await worker.invoke('fetchTableData', 't', { limit: 10, offset: 0 });
+        await worker.invoke('fetchTableCount', 't', {});
+        await worker.invoke('getTableInfo', 't');
+        assert.deepEqual(await factReads(() => round(worker, 1)), []);
+    });
+
+    it('reads them again after any other message', async () => {
+        const { worker, factReads } = await watchedWorker();
+        await round(worker, 0);
+        await worker.invoke('runQuery', 'SELECT 1');
+        assert.ok((await factReads(() => editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'y' }]))).length > 0);
+    });
+
+    it('reads them again after a failed message', async () => {
+        const { worker, factReads } = await watchedWorker();
+        await round(worker, 0);
+        await assert.rejects(worker.invoke('undoHistoryEntry', 999999));
+        assert.ok((await factReads(() => editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'y' }]))).length > 0);
+    });
+
+    it('refuses an edit under a TEMP trigger a console run made after the facts were read', async () => {
+        // A TEMP trigger on a main table moves the temp schema's cookie, not
+        // main's: only the console run that made it drops the facts.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+        await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'A' }]);
+        await worker.invoke('runConsole', "CREATE TEMP TRIGGER w AFTER UPDATE OF v ON main.t BEGIN UPDATE main.t SET v = 'from-trigger' WHERE id = 2; END", {});
+        await assert.rejects(editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'B' }]), /trigger/i);
+        assert.deepEqual((await worker.invoke('runQuery', 'SELECT v FROM t ORDER BY id'))[0].rows.map((row: unknown[]) => row[0]), ['A', 'b']);
+    });
+
+    it('keeps every column of a deleted row after a console run that set schema_version back', async () => {
+        // The column the console added does not move the cookie it wrote back:
+        // a delete that read the table's columns before it would keep only the
+        // old ones, and its undo would restore the new one as its DEFAULT.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b')");
+        const first = await deleteRowsWithHistory(worker, 't', [1]);
+        await undoEdit(worker, first);
+        const cookie = Number(await workerScalar(worker, 'PRAGMA schema_version'));
+        await worker.invoke('runConsole', "ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'default'; UPDATE t SET extra = 'kept' WHERE id = 2; PRAGMA schema_version = " + cookie, {});
+        assert.equal(Number(await workerScalar(worker, 'PRAGMA schema_version')), cookie);
+        const second = await deleteRowsWithHistory(worker, 't', [2]);
+        await undoEdit(worker, second);
+        assert.deepEqual(Array.from((await worker.invoke('runQuery', 'SELECT id, v, extra FROM t WHERE id = 2'))[0].rows[0]), [2, 'b', 'kept']);
+    });
+});
+
+describe('engine-side history: the statements it keeps prepared per connection', () => {
+    const SEEDED = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')";
+    async function preparingWorker() {
+        let watching = false;
+        const prepared: string[] = [];
+        const worker = await createWorkerHarness({ onSql: (kind, sql) => { if (watching && kind === 'prepare') prepared.push(sql); } });
+        await worker.invoke('runQuery', SEEDED);
+        const preparesOf = async (body: () => Promise<unknown>) => {
+            prepared.length = 0;
+            watching = true;
+            try {
+                await body();
+            } finally {
+                watching = false;
+            }
+            // The catalog's reads and writes and the TEMP checks: texts every operation runs.
+            return prepared.filter(sql => /__sqlx_history|temp\.sqlite_schema/.test(sql));
+        };
+        return { worker, preparesOf };
+    }
+    const round = async (worker: WorkerHarness, i: number) => {
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'x' + i }]);
+        await undoEdit(worker, edit);
+        await redoEdit(worker, edit);
+        const deletion = await deleteRowsWithHistory(worker, 't', [2]);
+        await undoEdit(worker, deletion);
+        const inserted = await insertWithHistory(worker, 't', { v: 'n' + i });
+        await undoEdit(worker, inserted);
+    };
+
+    it('prepares the statements every operation runs once per connection', async () => {
+        const { worker, preparesOf } = await preparingWorker();
+        assert.ok((await preparesOf(() => round(worker, 0))).length > 0);
+        assert.deepEqual(await preparesOf(() => round(worker, 1)), []);
+    });
+
+    it('prepares them again on a new connection, and runs there', async () => {
+        const { worker, preparesOf } = await preparingWorker();
+        await round(worker, 0);
+        // Refresh From Disk and Reload open a new connection the same way.
+        await worker.invoke('initializeDatabase', 'reopened.db', {
+            content: null, wasmBinary: new Uint8Array(readFileSync(path.resolve(process.cwd(), 'vendor/sql.js/sql-wasm.wasm')))
+        });
+        await worker.invoke('runQuery', SEEDED);
+        assert.ok((await preparesOf(() => round(worker, 1))).length > 0);
+        assert.deepEqual((await worker.invoke('runQuery', 'SELECT v FROM t ORDER BY id'))[0].rows.map((row: unknown[]) => row[0]), ['x1', 'b', 'c']);
+    });
+
+    it('runs a kept statement against the table as a console run left it', async () => {
+        // SQLite recompiles a prepared statement whose schema changed: the
+        // edit's budget read and capture, kept for t.v, now read the new t.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', SEEDED);
+        await undoEdit(worker, await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'first' }]));
+        await worker.invoke('runConsole', "DROP TABLE t; CREATE TABLE t (v TEXT, id INTEGER PRIMARY KEY, w TEXT); INSERT INTO t VALUES ('p', 1, 'q'), ('r', 2, 's')", {});
+        const edit = await editCells(worker, 't', [{ rowId: 2, column: 'v', value: 'second' }]);
+        const rows = async () => (await worker.invoke('runQuery', 'SELECT v, id, w FROM t ORDER BY id'))[0].rows.map((row: unknown[]) => Array.from(row));
+        assert.deepEqual(await rows(), [['p', 1, 'q'], ['second', 2, 's']]);
+        await undoEdit(worker, edit);
+        assert.deepEqual(await rows(), [['p', 1, 'q'], ['r', 2, 's']]);
+    });
+});
+
+describe("engine-side history: small entries in their shape's shared TEMP tables", () => {
+    // A one-cell edit of a rowid table keeps its history in temp.__sqlx_w_c1
+    // (the work table its SQL writes and reads) and temp.__sqlx_s_c1 (every
+    // such entry, by id); a one-row delete of t (id, v) in __sqlx_w_r1_2 and
+    // __sqlx_s_r1_2. Nothing found under these names is trusted.
+    const SEEDED = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'); CREATE TABLE log (x TEXT)";
+    const TEMP_CHANGED = /TEMP objects were changed outside SQLite Explorer/;
+    async function seeded() {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', SEEDED);
+        return worker;
+    }
+    const values = async (worker: WorkerHarness) => (await worker.invoke('runQuery', 'SELECT v FROM t ORDER BY id'))[0].rows.map((row: unknown[]) => row[0]);
+    const logged = async (worker: WorkerHarness) => Number(await workerScalar(worker, 'SELECT count(*) FROM log'));
+
+    it('keeps a one-cell edit and a one-row delete there, and undoes and redoes them from there', async () => {
+        const worker = await seeded();
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'A' }]);
+        const deletion = await deleteRowsWithHistory(worker, 't', [2]);
+        assert.equal(await workerScalar(worker, "SELECT count(*) FROM temp.sqlite_schema WHERE name GLOB '__sqlx_h[0-9]*'"), 0);
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM temp.__sqlx_s_c1 WHERE id = ' + edit.history.id), 1);
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM temp.__sqlx_s_r1_2 WHERE id = ' + deletion.history.id), 1);
+        await undoEdit(worker, deletion);
+        await undoEdit(worker, edit);
+        assert.deepEqual(await values(worker), ['a', 'b', 'c']);
+        await redoEdit(worker, edit);
+        await redoEdit(worker, deletion);
+        assert.deepEqual(await values(worker), ['A', 'c']);
+    });
+
+    it('frees an entry\'s rows there when it is dropped, and again when a rollback revived them', async () => {
+        const worker = await seeded();
+        const kept = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'A' }]);
+        const dropped = await editCells(worker, 't', [{ rowId: 2, column: 'v', value: 'B' }]);
+        await worker.invoke('dropHistoryEntries', [dropped.history.id]);
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM temp.__sqlx_s_c1 WHERE id = ' + dropped.history.id), 0);
+        await worker.invoke('runQuery', 'BEGIN');
+        await worker.invoke('dropHistoryEntries', [kept.history.id]);
+        await worker.invoke('runQuery', 'ROLLBACK');
+        assert.deepEqual(Array.from((await worker.invoke('historyEntriesHeld', [kept.history.id])).held), []);
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM temp.__sqlx_s_c1'), 0);
+    });
+
+    for (const [what, plant] of [
+        ['a table of its name with other columns', 'CREATE TEMP TABLE __sqlx_s_c1 (id, k0, c, seq, o, g, prior, post)'],
+        ['a view of its name', 'CREATE TEMP VIEW __sqlx_w_c1 AS SELECT 1 AS k0, 0 AS c, 0 AS seq, NULL AS o, NULL AS g, NULL AS prior, NULL AS post']
+    ] as const) {
+        it('refuses a small edit where the console made ' + what + ' first, changing nothing', async () => {
+            const worker = await seeded();
+            await worker.invoke('runConsole', plant, {});
+            await assert.rejects(editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'A' }]), TEMP_CHANGED);
+            assert.deepEqual(await values(worker), ['a', 'b', 'c']);
+        });
+    }
+
+    for (const [what, change] of [
+        ['added a column to the store', 'ALTER TABLE temp.__sqlx_s_c1 ADD COLUMN extra'],
+        ['put an index on the store', 'CREATE INDEX temp.__sqlx_s_c1_planted ON __sqlx_s_c1 (prior)'],
+        ['put a trigger on the work table', "CREATE TEMP TRIGGER planted AFTER INSERT ON __sqlx_w_c1 BEGIN INSERT INTO main.log VALUES ('ran'); END"],
+        ['put a trigger on the store', "CREATE TEMP TRIGGER planted AFTER INSERT ON __sqlx_s_c1 BEGIN INSERT INTO main.log VALUES ('ran'); END"]
+    ] as const) {
+        it('refuses a small edit, and an undo, after the console ' + what + ', running nothing it made', async () => {
+            const worker = await seeded();
+            const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'A' }]);
+            await worker.invoke('runConsole', change, {});
+            await assert.rejects(editCells(worker, 't', [{ rowId: 2, column: 'v', value: 'B' }]), TEMP_CHANGED);
+            await assert.rejects(undoEdit(worker, edit), TEMP_CHANGED);
+            assert.deepEqual(await values(worker), ['A', 'b', 'c']);
+            assert.equal(await logged(worker), 0);
+        });
+    }
+
+    it('keeps no row a console put under the next id with the entry that takes it', async () => {
+        const worker = await seeded();
+        const first = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'A' }]);
+        const next = first.history.id + 1;
+        await worker.invoke('runConsole', 'INSERT INTO temp.__sqlx_s_c1 (id, k0, c, seq, o, g, prior, post) VALUES (' + next + ", 3, 0, 1, 1, NULL, 'c', 'planted')", {});
+        const second = await editCells(worker, 't', [{ rowId: 2, column: 'v', value: 'B' }]);
+        assert.equal(second.history.id, next);
+        await undoEdit(worker, second);
+        assert.deepEqual(await values(worker), ['A', 'b', 'c']);
+        await redoEdit(worker, second);
+        assert.deepEqual(await values(worker), ['A', 'B', 'c']);
+    });
+
+    it('leaves an import preview fresh across small edits', async () => {
+        const worker = await seeded();
+        const target = await worker.invoke('getImportTarget', 't');
+        await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'A' }]);
+        await deleteRowsWithHistory(worker, 't', [3]);
+        const imported = await importWithHistory(worker, 't', [{ id: 9, v: 'i' }], { expectedSchemaVersion: target.schemaVersion });
+        assert.equal(imported.rowCount, 1);
+    });
+});
+
+describe('engine-side history: kept statements across a WebAssembly Save', () => {
+    it('edits, undoes and redoes on the same connection after exportDatabase, as before it', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+        const round = async (i: number) => {
+            const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'x' + i }]);
+            await undoEdit(worker, edit);
+            await redoEdit(worker, edit);
+            const deletion = await deleteRowsWithHistory(worker, 't', [2]);
+            await undoEdit(worker, deletion);
+            const inserted = await insertWithHistory(worker, 't', { v: 'n' + i });
+            await undoEdit(worker, inserted);
+            return edit;
+        };
+        const before = await round(0);
+        // Save on the WebAssembly engine: the image the host writes to the file.
+        const image = await worker.invoke('exportDatabase', 'test.db');
+        assert.ok(image.byteLength > 0);
+        const after = await round(1);
+        assert.deepEqual((await worker.invoke('runQuery', 'SELECT v FROM t ORDER BY id'))[0].rows.map((row: unknown[]) => row[0]), ['x1', 'b', 'c']);
+        // The entry made before the Save still replays.
+        await undoEdit(worker, after);
+        await undoEdit(worker, before);
+        assert.deepEqual((await worker.invoke('runQuery', 'SELECT v FROM t ORDER BY id'))[0].rows.map((row: unknown[]) => row[0]), ['a', 'b', 'c']);
+    });
+});
+
+describe('engine-side history: a one-cell edit of a rowid table is one set-based write', () => {
+    it('edits, undoes and redoes one cell of a UNIQUE column without the ordered write, and two cells with it', async () => {
+        let watching = false;
+        const prepared: string[] = [];
+        const worker = await createWorkerHarness({ onSql: (_kind, sql) => { if (watching) prepared.push(sql); } });
+        await worker.invoke('runQuery', "CREATE TABLE u (id INTEGER PRIMARY KEY, code TEXT UNIQUE, note TEXT); INSERT INTO u VALUES (1, 'a', 'x'), (2, 'b', 'y'), (3, 'c', 'z')");
+        const unitViews = async (body: () => Promise<unknown>) => {
+            prepared.length = 0;
+            watching = true;
+            try {
+                await body();
+            } finally {
+                watching = false;
+            }
+            return prepared.filter(sql => /__sqlx_unit/.test(sql)).length;
+        };
+        const codes = async () => (await worker.invoke('runQuery', 'SELECT code FROM u ORDER BY id'))[0].rows.map((row: unknown[]) => row[0]);
+        let one: CellEditAnswer | undefined;
+        assert.equal(await unitViews(async () => { one = await editCells(worker, 'u', [{ rowId: 1, column: 'code', value: 'd' }]); }), 0);
+        assert.equal(await unitViews(() => undoEdit(worker, one!)), 0);
+        assert.deepEqual(await codes(), ['a', 'b', 'c']);
+        assert.equal(await unitViews(() => redoEdit(worker, one!)), 0);
+        assert.deepEqual(await codes(), ['d', 'b', 'c']);
+        // A taken value is refused, the one-cell write as the ordered one was.
+        await assert.rejects(editCells(worker, 'u', [{ rowId: 2, column: 'code', value: 'c' }]), /UNIQUE/);
+        assert.deepEqual(await codes(), ['d', 'b', 'c']);
+        // Two cells: SQLite sees the order of the writes, so they go in order.
+        assert.ok(await unitViews(() => editCells(worker, 'u', [{ rowId: 2, column: 'code', value: 'e' }, { rowId: 3, column: 'code', value: 'b' }])) > 0);
+        assert.deepEqual(await codes(), ['d', 'e', 'b']);
+    });
+});
+
+describe("engine-side history: what a small entry leaves in its shape's work table", () => {
+    // The work table holds one operation's history while its SQL runs; the
+    // store keeps the entry. Left in the work table, the last operation's
+    // values of each shape were held past the entry's drop and charged to
+    // nothing (admitEntry counts the catalog).
+    const MiB = 1024 * 1024;
+    const SEEDED = "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')";
+    const workRows = async (worker: WorkerHarness, name: string) => Number(await workerScalar(worker, 'SELECT count(*) FROM temp.' + name));
+
+    it('is empty after an edit, a delete and an insert, after their undo and redo, and after their drop', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', SEEDED);
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'A' }]);
+        assert.equal(await workRows(worker, '__sqlx_w_c1'), 0);
+        await undoEdit(worker, edit);
+        assert.equal(await workRows(worker, '__sqlx_w_c1'), 0);
+        await redoEdit(worker, edit);
+        assert.equal(await workRows(worker, '__sqlx_w_c1'), 0);
+        const deletion = await deleteRowsWithHistory(worker, 't', [2]);
+        assert.equal(await workRows(worker, '__sqlx_w_r1_2'), 0);
+        await undoEdit(worker, deletion);
+        assert.equal(await workRows(worker, '__sqlx_w_r1_2'), 0);
+        const inserted = await insertWithHistory(worker, 't', { v: 'd' });
+        assert.equal(await workRows(worker, '__sqlx_w_r1_2'), 0);
+        await worker.invoke('dropHistoryEntries', [edit.history.id, deletion.history.id, inserted.history.id]);
+        for (const name of ['__sqlx_w_c1', '__sqlx_w_r1_2', '__sqlx_s_c1', '__sqlx_s_r1_2']) assert.equal(await workRows(worker, name), 0, name);
+    });
+
+    it('keeps a one-row entry of more than a MiB in a table of its own', async () => {
+        // A shared entry is held twice while it is copied in (work and store)
+        // and again on its replay: past SMALL_ENTRY_BYTES the entry's own
+        // table holds it once, as before the shared tables.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE b (id INTEGER PRIMARY KEY, data BLOB); INSERT INTO b VALUES (1, zeroblob(8 * 1024 * 1024)), (2, x'01')");
+        const big = await deleteRowsWithHistory(worker, 'b', [1], { limitBytes: 512 * MiB, reservedBytes: 0 });
+        assert.equal(await workerScalar(worker, "SELECT count(*) FROM temp.sqlite_schema WHERE name = '__sqlx_h" + big.history.id + "'"), 1);
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM temp.__sqlx_s_r1_2 WHERE id = ' + big.history.id), 0);
+        const small = await deleteRowsWithHistory(worker, 'b', [2], { limitBytes: 512 * MiB, reservedBytes: 0 });
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM temp.__sqlx_s_r1_2 WHERE id = ' + small.history.id), 1);
+        await undoEdit(worker, big);
+        await undoEdit(worker, small);
+        assert.deepEqual((await worker.invoke('runQuery', 'SELECT id, length(data) FROM b ORDER BY id'))[0].rows.map((row: unknown[]) => Array.from(row)), [[1, 8 * MiB], [2, 1]]);
     });
 });

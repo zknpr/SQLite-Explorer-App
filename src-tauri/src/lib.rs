@@ -28,6 +28,10 @@ mod gtk_dialog;
 mod windows_file_info;
 #[cfg(windows)]
 mod windows_session;
+/// The in-app IPC and operation bench; see the module's comment. Measurement
+/// builds only.
+#[cfg(feature = "qa-ipc-bench")]
+mod qa_ipc_bench;
 
 /// The other half of quit. The `quit-app` menu item covers ⌘Q; this covers the
 /// quits macOS starts itself (Dock ▸ Quit, an `aevt`/`quit` Apple Event,
@@ -602,9 +606,10 @@ pub(crate) fn move_atomically(source: &Path, dest: &Path) -> Result<(), String> 
 /// - tokio's dedicated BLOCKING pool, which exists for precisely this and
 ///   grows threads on demand instead of competing with the scheduler.
 ///
-/// This is the third. The only body that does not use it is `native_rpc`,
-/// whose wait is genuinely unbounded and is therefore awaited rather than run
-/// anywhere (see `native::rpc_awaited`).
+/// This is the third. The bodies that do not hand it everything are
+/// `native_rpc` and `native_read_page`, whose wait is genuinely unbounded and
+/// is therefore awaited rather than run anywhere (see `native::rpc_awaited`;
+/// `native::page_awaited` hands its gate and identity stats to this first).
 pub(crate) async fn blocking<T, F>(body: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String> + Send + 'static,
@@ -680,13 +685,37 @@ fn read_regular_file(path: &Path) -> Result<Vec<u8>, String> {
 /// the snapshot back would silently discard whatever another writer put there. Recorded
 /// by `read_database_bytes` (from the descriptor it read) and by the Save As adoption,
 /// compared by `save_database` immediately before the write, re-recorded after it. Same
-/// rule as the VS Code host's WASM save guard (atomicDatabaseWrite.ts `FileFingerprint`).
+/// rule as the VS Code host's WASM save guard (atomicDatabaseWrite.ts `FileFingerprint`),
+/// its exception included: the change time also moves on a change to the metadata alone
+/// (an extended attribute: LaunchServices writes `com.apple.lastuseddate#PS` on each open
+/// it delivers, so Finder or `open` handing the app a file it already holds; a permission;
+/// a Windows attribute bit), so a generation that differs in it alone is still the recorded
+/// one when the file holds the bytes the record's digest was taken of (`ContentDigest`,
+/// `unchanged_but_change_time`).
+/// Residual on every volume: a rewrite that keeps the size and lands within one tick of the
+/// clock the volume stamps times with, after the recorded generation (about 1 ms measured on
+/// a Linux guest; APFS stamps nanoseconds), leaves the generation exact and is not seen; the
+/// VS Code host's fingerprint has the same blind spot.
 /// Residual on FAT32 and exFAT (Windows): the volume keeps no change time (it reads 0);
 /// it records the last write to 2 seconds on FAT32 and to 10 ms on exFAT; and its file
 /// index belongs to a folder entry, which a file created after a delete can take over
 /// (`windows_file_info::identity_from`). So a rewrite that keeps the size within that
 /// resolution of the recorded generation, or a delete and re-create of the same size
 /// that lands in the freed entry within it, is not seen there.
+/// One of a window's generation records (`WindowState::generations`): the generation,
+/// and, when a read made it, the path as the page spelled it for that read. A Save, or
+/// a Save As that adopts the path, records the generation it wrote with no spelling:
+/// the bytes it describes are the ones the page sent, not ones a read handed it.
+/// Each record also carries the digest of the bytes its generation describes
+/// (`ContentDigest`), for a change to the change time alone; none where the read could
+/// not show the bytes are that generation's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GenerationRecord {
+    generation: WasmGeneration,
+    read_as: Option<String>,
+    digest: Option<ContentDigest>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WasmGeneration {
     dev: u64,
@@ -720,13 +749,114 @@ impl WasmGeneration {
 
     /// `stat` on the path (following symlinks, like the read that recorded it).
     pub(crate) fn of_path(path: &Path) -> Result<Self, String> {
+        Self::opened(path).map(|(_, generation)| generation)
+    }
+
+    /// The path opened as the read opens it, with its descriptor's generation.
+    fn opened(path: &Path) -> Result<(File, Self), String> {
         let file = regular_read_options().open(path).map_err(|e| e.to_string())?;
         let meta = file.metadata().map_err(|e| e.to_string())?;
         if !meta.is_file() {
             return Err(format!("{} is not a regular file", path.display()));
         }
-        Self::of_file(&file, &meta)
+        let generation = Self::of_file(&file, &meta)?;
+        Ok((file, generation))
     }
+
+    /// Equal in everything a write to the bytes changes: all but the change time.
+    fn same_but_change_time(&self, other: &Self) -> bool {
+        (self.dev, self.ino, self.len, self.mtime) == (other.dev, other.ino, other.len, other.mtime)
+    }
+}
+
+/// A content digest's piece, and the most threads one digest takes.
+const DIGEST_PIECE: usize = 1 << 20;
+const DIGEST_THREADS: usize = 8;
+
+/// The SHA-256 of the bytes a generation record describes, for a change to the change time
+/// alone: the VS Code host's `contentSha256` (atomicDatabaseWrite.ts
+/// `captureDatabaseFileGeneration`), taken as it takes it, of the very bytes the read handed
+/// the page or the save wrote, never of the file afterwards (a change to the metadata, or a
+/// write within one tick of the file's clock, can come between). It hashes 1 MiB pieces on
+/// up to `DIGEST_THREADS` threads, then the length and the pieces' digests: 2.7 ms for
+/// 57 MiB on this M-series Mac where one SHA-256 pass takes 18 ms, and it runs in the read's
+/// and the save's own blocking body.
+pub(crate) type ContentDigest = [u8; 32];
+
+fn content_digest(bytes: &[u8]) -> ContentDigest {
+    let pieces: Vec<&[u8]> = bytes.chunks(DIGEST_PIECE).collect();
+    let mut digests = vec![[0u8; 32]; pieces.len()];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(DIGEST_THREADS).min(pieces.len());
+    let spread = threads > 1 && {
+        let per = pieces.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            digests.chunks_mut(per).zip(pieces.chunks(per)).all(|(slots, work)| {
+                std::thread::Builder::new().spawn_scoped(scope, move || hash_pieces(slots, work)).is_ok()
+            })
+        })
+    };
+    // No thread to be had: the same digest on this one.
+    if !spread {
+        hash_pieces(&mut digests, &pieces);
+    }
+    digest_of_pieces(bytes.len() as u64, &digests)
+}
+
+fn hash_pieces(slots: &mut [[u8; 32]], pieces: &[&[u8]]) {
+    for (slot, piece) in slots.iter_mut().zip(pieces) {
+        slot.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, piece).as_ref());
+    }
+}
+
+fn digest_of_pieces(len: u64, digests: &[[u8; 32]]) -> ContentDigest {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(&len.to_le_bytes());
+    for digest in digests {
+        context.update(digest);
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(context.finish().as_ref());
+    out
+}
+
+/// `content_digest` of the file behind `file`, read from its start a piece at a time.
+fn file_digest(file: &File) -> std::io::Result<ContentDigest> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut reader = file;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut piece = vec![0u8; DIGEST_PIECE];
+    let mut digests = Vec::new();
+    let mut len = 0u64;
+    loop {
+        let mut filled = 0;
+        while filled < piece.len() {
+            match reader.read(&mut piece[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        let mut digest = [0u8; 32];
+        hash_pieces(std::slice::from_mut(&mut digest), &[&piece[..filled]]);
+        digests.push(digest);
+        len += filled as u64;
+        if filled < piece.len() {
+            break;
+        }
+    }
+    Ok(digest_of_pieces(len, &digests))
+}
+
+/// Whether the descriptor still has `generation`, change time included.
+fn still_generation(file: &File, generation: &WasmGeneration) -> bool {
+    file.metadata()
+        .ok()
+        .and_then(|meta| WasmGeneration::of_file(file, &meta).ok())
+        .is_some_and(|now| now == *generation)
 }
 
 /// The sentence the page shows (desktop-host.js strips the code): both remedies are
@@ -747,11 +877,19 @@ fn file_changed_error() -> String {
 /// it all, then refuse"; a file that grows past it during the read is caught by the
 /// bounded read), and the descriptor's generation is returned so the caller can record
 /// what the bytes describe.
+/// (The commands run its two halves apart, behind their gate: `read_database`.)
+#[cfg(test)]
 fn read_regular_file_bounded(
     path: &Path,
     max_bytes: Option<u64>,
 ) -> Result<(Vec<u8>, WasmGeneration), String> {
-    use std::io::Read;
+    let (file, generation) = open_database_bounded(path, max_bytes)?;
+    Ok((read_opened_bounded(&file, &generation, max_bytes)?, generation))
+}
+
+/// The descriptor half of `read_regular_file_bounded`: the open, the regular-file check
+/// and the size bound on the descriptor, and the generation the read will describe.
+fn open_database_bounded(path: &Path, max_bytes: Option<u64>) -> Result<(File, WasmGeneration), String> {
     let options = regular_read_options();
     let file = options.open(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
@@ -763,7 +901,13 @@ fn read_regular_file_bounded(
     }
     assert_within_size_limit(meta.len(), max_bytes)?;
     let generation = WasmGeneration::of_file(&file, &meta)?;
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    Ok((file, generation))
+}
+
+/// The bytes of a file `open_database_bounded` opened, still bounded by `max_bytes`.
+fn read_opened_bounded(file: &File, generation: &WasmGeneration, max_bytes: Option<u64>) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(generation.len as usize);
     match max_bytes {
         Some(max) if max > 0 => {
             // One byte past the bound is the evidence the file grew under the read.
@@ -771,10 +915,10 @@ fn read_regular_file_bounded(
             assert_within_size_limit(bytes.len() as u64, max_bytes)?;
         }
         _ => {
-            (&file).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            (&*file).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         }
     }
-    Ok((bytes, generation))
+    Ok(bytes)
 }
 
 /// What `fs::canonicalize` answered for a path a guard is keyed by: the canonical path,
@@ -1034,10 +1178,73 @@ fn answer_on(
     rfd_dialog()
 }
 
-/// Records what this window just read (or wrote) at `path`. Keyed by the canonical path,
-/// like every other per-file registry here; a path that cannot be resolved any more
-/// (raced by a delete) records nothing, and the next in-place save then fails closed.
+/// A record of `generation` with no digest of its bytes: a change to its change time
+/// alone refuses.
+#[cfg(test)]
 fn record_generation(state: &WindowState, path: &Path, generation: Option<WasmGeneration>) {
+    record(state, path, generation.map(|generation| GenerationRecord { generation, read_as: None, digest: None }));
+}
+
+/// Records what this window's own write left at `path` (a Save, a Save As that adopts
+/// it): the generation there now, with no spelling, and the digest of the bytes it wrote.
+/// Keyed by the canonical path, like every other per-file registry here; a file the stat
+/// cannot describe, or a path that cannot be resolved any more (raced by a delete),
+/// drops the record, and the next in-place save then fails closed.
+fn record_written(state: &WindowState, path: &Path, written: &[u8]) {
+    let entry = WasmGeneration::of_path(path).ok().map(|generation| GenerationRecord {
+        generation,
+        read_as: None,
+        digest: (generation.len == written.len() as u64).then(|| content_digest(written)),
+    });
+    record(state, path, entry);
+}
+
+/// Records what this window's WebAssembly read of `path` took: its generation, the path
+/// exactly as the page asked for it (`requested`), which `database_unchanged` answers
+/// for and nothing else does, and the digest of the bytes it handed the page.
+fn record_read(state: &WindowState, path: &Path, requested: &str, generation: WasmGeneration, digest: Option<ContentDigest>) {
+    record(state, path, Some(GenerationRecord { generation, read_as: Some(requested.to_string()), digest }));
+}
+
+/// The VS Code host's rule for a change time that moved alone
+/// (atomicDatabaseWrite.ts `assertDatabaseFileGenerationCurrent`): the file at
+/// `canonical` is still `recorded`'s when everything a write changes is as recorded and
+/// its bytes hash to the record's digest, through one descriptor whose generation held
+/// around the hash and which the path still names after it. The record then takes the
+/// generation the file has now, so the next check is the exact comparison; only the
+/// record that was checked, and `false` if it was replaced meanwhile. Called with the
+/// record lock released: the hash reads the whole file.
+fn unchanged_but_change_time(state: &WindowState, canonical: &Path, recorded: &GenerationRecord) -> bool {
+    let Some(expected) = recorded.digest else {
+        return false;
+    };
+    let Ok((file, now)) = WasmGeneration::opened(canonical) else {
+        return false;
+    };
+    if now == recorded.generation || !now.same_but_change_time(&recorded.generation) {
+        return false;
+    }
+    let actual = match file_digest(&file) {
+        Ok(actual) => actual,
+        Err(e) => {
+            eprintln!("cannot check the contents of {}: {e}", canonical.display());
+            return false;
+        }
+    };
+    if actual != expected || !still_generation(&file, &now) || WasmGeneration::of_path(canonical).ok() != Some(now) {
+        return false;
+    }
+    let mut generations = state.generations.lock().unwrap();
+    match generations.get_mut(canonical) {
+        Some(entry) if entry == recorded => {
+            entry.generation = now;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn record(state: &WindowState, path: &Path, entry: Option<GenerationRecord>) {
     // The next in-place save then says why it is refused (`assert_generation_current`).
     let canonical = match fs::canonicalize(path) {
         Ok(canonical) => canonical,
@@ -1047,9 +1254,9 @@ fn record_generation(state: &WindowState, path: &Path, generation: Option<WasmGe
         }
     };
     let mut generations = state.generations.lock().unwrap();
-    match generation {
-        Some(generation) => {
-            generations.insert(canonical, generation);
+    match entry {
+        Some(entry) => {
+            generations.insert(canonical, entry);
         }
         None => {
             generations.remove(&canonical);
@@ -1058,7 +1265,8 @@ fn record_generation(state: &WindowState, path: &Path, generation: Option<WasmGe
 }
 
 /// The stale-image guard of an in-place WASM save: refuses unless the file at `path` is
-/// exactly the generation this window last read or wrote there. Runs in the same blocking
+/// exactly the generation this window last read or wrote there, or that generation with only
+/// its change time moved and still the same bytes (`unchanged_but_change_time`). Runs in the same blocking
 /// body as the write that follows it, so check and rename share one turn; the remaining
 /// race between them is the deferred F3 residue, not something this adds.
 fn assert_generation_current(state: &WindowState, path: &Path) -> Result<(), String> {
@@ -1083,7 +1291,7 @@ fn assert_generation_current(state: &WindowState, path: &Path) -> Result<(), Str
             ))
         }
     };
-    let recorded = state.generations.lock().unwrap().get(&canonical).copied();
+    let recorded = state.generations.lock().unwrap().get(&canonical).cloned();
     let Some(recorded) = recorded else {
         // No record means this window never read the file (or the record was dropped
         // after an unverifiable write): an in-place save cannot prove it is unchanged.
@@ -1095,7 +1303,7 @@ fn assert_generation_current(state: &WindowState, path: &Path) -> Result<(), Str
         );
     };
     let current = WasmGeneration::of_path(&canonical).map_err(|_| file_changed_error())?;
-    if current != recorded {
+    if current != recorded.generation && !unchanged_but_change_time(state, &canonical, &recorded) {
         return Err(file_changed_error());
     }
     Ok(())
@@ -1753,21 +1961,7 @@ async fn read_database_bytes(
     // is unbounded, and neither belongs on the main thread or on one of
     // tauri's shared runtime workers (BUG-1/BUG-2).
     let bytes = crate::blocking(move || {
-        let path = PathBuf::from(path);
-        assert_allowlisted(&app.state::<SessionAllowlist>(), &path)?;
-        // The WASM half of the cross-window guard, and — in a build with no
-        // native artifacts at all — the ONLY half. The page-side host falls
-        // back to the WASM engine whenever a native open fails, INCLUDING
-        // when it failed because another window already has the file, and
-        // the WASM engine's save writes the whole image; an unguarded
-        // fallback would hand the user exactly the silent-overwrite pair the
-        // refusal was for. Same window is fine: that is a refresh, or a
-        // re-open the host dedupes. The gate also refuses a file with a log
-        // beside it, which this engine cannot read with the file.
-        native::admit_wasm_read(&app.state::<OpenFiles>(), &path, &label)?;
-        let (bytes, generation) = read_regular_file_bounded(&path, max_bytes)?;
-        record_generation(&state, &path, Some(generation));
-        Ok(bytes)
+        read_database(&app.state::<SessionAllowlist>(), &app.state::<OpenFiles>(), &state, &label, &path, max_bytes)
     })
     .await?;
     Ok(tauri::ipc::Response::new(bytes))
@@ -1775,7 +1969,8 @@ async fn read_database_bytes(
 
 /// The WASM lane's in-place save. Besides the allowlist, the write is refused
 /// (`ERR_FILE_CHANGED`) unless the file is still the generation this window last read or
-/// wrote there — see `WasmGeneration`. The native lane never comes here: its saves are the
+/// wrote there, or differs from it in its change time alone with the same bytes — see
+/// `WasmGeneration`. The native lane never comes here: its saves are the
 /// sidecar's own COMMIT, guarded by the identity pin in native.rs.
 #[tauri::command]
 async fn save_database(
@@ -1811,7 +2006,7 @@ async fn save_database(
         // The rename made a new inode at the path: what is there NOW is what this
         // window's image describes. An unverifiable post-write stat drops the record, so
         // the next save fails closed rather than trusting a stale one.
-        record_generation(&state, &path, WasmGeneration::of_path(&path).ok());
+        record_written(&state, &path, &bytes);
         Ok(())
     })
     .await
@@ -1883,7 +2078,7 @@ async fn save_file_as(
                 .insert(path.clone());
             // The adopted file is now this database's home: every later ⌘S is an in-place
             // `save_database`, whose stale-image guard needs the generation just written.
-            record_generation(&state, &path, WasmGeneration::of_path(&path).ok());
+            record_written(&state, &path, &bytes);
         }
         Ok(Some(path.to_string_lossy().into_owned()))
     })
@@ -1935,6 +2130,106 @@ fn urlencoding_decode(s: &str) -> Result<String, String> {
         }
     }
     String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+/// Every check a WebAssembly read of a database runs before it looks at the file's
+/// contents, in this order: layer 1, the session allowlist; then the app-global gate
+/// (`admit_wasm_read`: another window's hold, a log beside the file, a location the
+/// volume will not resolve, and this window's provisional hold); then the descriptor
+/// open, the regular-file check and the page's size bound (`open_database_bounded`).
+/// `read_database_bytes` and `database_unchanged` both go through it, so neither can
+/// admit a file the other refuses, nor answer before the hold is taken.
+///
+/// The cross-window half is the WASM half of the one-editable-copy guard, and in a
+/// build with no native artifacts at all the ONLY half. The page-side host falls back
+/// to the WASM engine whenever a native open fails, INCLUDING when it failed because
+/// another window already has the file, and the WASM engine's save writes the whole
+/// image; an unguarded fallback would hand the user exactly the silent-overwrite pair
+/// the refusal was for. Same window is fine: that is a refresh, or a re-open the host
+/// dedupes. The gate also refuses a file with a log beside it, which this engine cannot
+/// read with the file.
+fn admit_database_read(
+    allowlist: &SessionAllowlist,
+    files: &OpenFiles,
+    window: &str,
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> Result<(File, WasmGeneration), String> {
+    assert_allowlisted(allowlist, path)?;
+    native::admit_wasm_read(files, path, window)?;
+    open_database_bounded(path, max_bytes)
+}
+
+/// `read_database_bytes`'s body: the gate, the bounded read, and the record of what
+/// it read under the spelling the page asked for.
+fn read_database(
+    allowlist: &SessionAllowlist,
+    files: &OpenFiles,
+    state: &WindowState,
+    window: &str,
+    requested: &str,
+    max_bytes: Option<u64>,
+) -> Result<Vec<u8>, String> {
+    let path = PathBuf::from(requested);
+    let (file, generation) = admit_database_read(allowlist, files, window, &path, max_bytes)?;
+    let bytes = read_opened_bounded(&file, &generation, max_bytes)?;
+    // The bytes are that generation's only if the descriptor still has it after the read
+    // (the VS Code host checks the same before it trusts its hash).
+    let digest = still_generation(&file, &generation).then(|| content_digest(&bytes));
+    record_read(state, &path, requested, generation, digest);
+    Ok(bytes)
+}
+
+/// `database_unchanged`'s body: the read's gate, then whether this window's record of
+/// the file is a read of `requested`, spelled exactly so, at the generation the file
+/// has now. A Save or a Save As adoption since (they record what they wrote, with no
+/// spelling), a read through another spelling of the same file (the page keys what it
+/// keeps by the spelling it read), no record at all (this window never read it, or it
+/// is a new window: the record dies with `WindowState`), or a generation that moved
+/// (another program, another window's save) is `false`, and the page reads the file; a
+/// generation whose change time alone moved is still the read's when the file holds the
+/// bytes the read handed the page (`unchanged_but_change_time`).
+fn database_still_read(
+    allowlist: &SessionAllowlist,
+    files: &OpenFiles,
+    state: &WindowState,
+    window: &str,
+    requested: &str,
+    max_bytes: Option<u64>,
+) -> Result<bool, String> {
+    let path = PathBuf::from(requested);
+    let (_file, current) = admit_database_read(allowlist, files, window, &path, max_bytes)?;
+    let Ok(canonical) = fs::canonicalize(&path) else {
+        return Ok(false);
+    };
+    let recorded = state.generations.lock().unwrap().get(&canonical).cloned();
+    Ok(recorded.is_some_and(|entry| {
+        entry.read_as.as_deref() == Some(requested)
+            && (entry.generation == current || unchanged_but_change_time(state, &canonical, &entry))
+    }))
+}
+
+/// Whether the file at `path` is still exactly what this window's last read of it,
+/// spelled so, took (`database_still_read`): `true` lets the page open the image it
+/// kept from that read (desktop-host.js `keptImages`) instead of reading the file
+/// again; on `false` it calls `read_database_bytes` as it always did. The read's own
+/// gate runs first (`admit_database_read`), so a file the read would refuse is refused
+/// here with the same sentence and takes the same provisional hold. It returns one bit,
+/// which the read already gives the page (the bytes it returns are the bytes this
+/// answer says the page holds): no contents, no generation, no other path.
+#[tauri::command]
+async fn database_unchanged(
+    app: AppHandle,
+    window: tauri::Window,
+    path: String,
+    max_bytes: Option<u64>,
+) -> Result<bool, String> {
+    let label = window.label().to_string();
+    let state = window_state(&window.state::<Windows>(), &label);
+    crate::blocking(move || {
+        database_still_read(&app.state::<SessionAllowlist>(), &app.state::<OpenFiles>(), &state, &label, &path, max_bytes)
+    })
+    .await
 }
 
 /// Settings parsing is total: unreadable, non-UTF-8, malformed, or valid-but-not-an-object
@@ -2383,7 +2678,7 @@ pub(crate) struct WindowState {
     /// WASM engine (or adopted through Save As), by canonical path — what
     /// `save_database` compares against before writing an image back. Shell-owned:
     /// the page never sees or names a generation, it only reads and saves paths.
-    generations: Mutex<HashMap<PathBuf, WasmGeneration>>,
+    generations: Mutex<HashMap<PathBuf, GenerationRecord>>,
     /// The paths this window's page reported open that could not be resolved, and so
     /// are not guarded, which the user has been told about (once per path).
     unguarded_told: Mutex<HashSet<PathBuf>>,
@@ -3660,7 +3955,67 @@ fn viewer_ready(app: AppHandle, window: tauri::Window, windows: State<Windows>) 
     }
 }
 
+/// The app's commands. A function so the handler closure takes its type from
+/// the signature: `generate_handler!` bound to a `let` cannot infer it, and the
+/// measurement build (`qa_ipc_bench::with_commands`) wraps this list.
+fn app_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        pick_database,
+        read_database_bytes,
+        database_unchanged,
+        pick_import_source,
+        read_import_text,
+        save_database,
+        save_file_as,
+        load_settings,
+        save_settings,
+        set_title,
+        adjust_zoom,
+        set_unsaved_state,
+        viewer_ready,
+        native::native_available,
+        native::native_open,
+        native::native_rpc,
+        native::native_read_page,
+        native::native_stop_console,
+        native::native_close,
+        native::native_export_database,
+        native::native_export_table
+    ]
+}
+
+/// The JavaScriptCore option WebKitGTK's web process reads from its environment.
+#[cfg(target_os = "linux")]
+pub(crate) const JSC_SHARED_ARRAY_BUFFER: &str = "JSC_useSharedArrayBuffer";
+
+/// Linux: JavaScriptCore's SharedArrayBuffer for the web processes WebKitGTK
+/// starts, which inherit this process's environment. On WebKitGTK the app's
+/// tauri:// page is never cross-origin isolated, whatever COOP and COEP arrive
+/// (wry registers the scheme secure but not CORS-enabled, and webkit2gtk 2.0.2
+/// binds no API that changes it), and without this option the page cannot post
+/// shared memory to a worker ("The object can not be cloned."), so the
+/// WebAssembly console had no Stop (measured on WebKitGTK 2.52.6). The page
+/// still offers Stop only once its worker showed the memory reaches it shared
+/// (console-stop.ts `SHARED_WORDS_PROBE`), so a value the user set, 0 included,
+/// is left as it is. First in `run`: `set_var` is sound only while no other
+/// thread reads the environment. No child the shell starts itself inherits it:
+/// a sidecar's environment is `SPAWN_ENV_ALLOWLIST`, and `install_with_dpkg`
+/// removes it. What it gives a page is in CLAUDE.md, "Cross-origin isolation".
+#[cfg(target_os = "linux")]
+fn share_memory_with_web_workers() {
+    if std::env::var_os(JSC_SHARED_ARRAY_BUFFER).is_none() {
+        std::env::set_var(JSC_SHARED_ARRAY_BUFFER, "1");
+    }
+}
+
 pub fn run() {
+    // Before anything else, while this is the only thread (Linux).
+    #[cfg(target_os = "linux")]
+    share_memory_with_web_workers();
+    // Read first: a bench build without its run directory stops here, before
+    // anything starts.
+    #[cfg(feature = "qa-ipc-bench")]
+    let bench = qa_ipc_bench::Bench::from_env();
     // SECURITY: `navigation_pin` keeps every webview on the viewer's own origin; see
     // `is_app_navigation` for the exfiltration channel it closes.
     //
@@ -3700,7 +4055,7 @@ pub fn run() {
     // `shell_keys`. After the pin, so a webview gets its request pin first.
     #[cfg(windows)]
     let builder = builder.plugin(shell_keys::plugin());
-    builder
+    let builder = builder
         .plugin(tauri_plugin_dialog::init())
         // Driven from Rust only (`updater`): the capability set grants the page none
         // of its commands.
@@ -3836,28 +4191,25 @@ pub fn run() {
         // `})()` and no terminating semicolon, so appending an IIFE directly after it
         // parses as `(...)()(function(){...})()` — a call on `undefined` that throws and
         // aborts the rest of the init script (IPC survives, the bridge never gets defined).
-        .append_invoke_initialization_script(format!(";\n{}", include_str!("../bridge.js")))
-        .invoke_handler(tauri::generate_handler![
-            pick_database,
-            read_database_bytes,
-            pick_import_source,
-            read_import_text,
-            save_database,
-            save_file_as,
-            load_settings,
-            save_settings,
-            set_title,
-            adjust_zoom,
-            set_unsaved_state,
-            viewer_ready,
-            native::native_available,
-            native::native_open,
-            native::native_rpc,
-            native::native_close,
-            native::native_export_database,
-            native::native_export_table
-        ])
+        .append_invoke_initialization_script(format!(";\n{}", include_str!("../bridge.js")));
+    // The in-app bench (`qa_ipc_bench`, never in a release): its page script after
+    // the bridge, its own identifier, hidden window and assets, its commands in
+    // front of the app's.
+    #[cfg(feature = "qa-ipc-bench")]
+    let builder = builder.append_invoke_initialization_script(bench.page_script());
+    let context = tauri::generate_context!();
+    #[cfg(feature = "qa-ipc-bench")]
+    let context = qa_ipc_bench::prepare_context(context, &bench);
+    #[cfg(feature = "qa-ipc-bench")]
+    let builder = builder.manage(bench);
+    let commands = app_commands();
+    #[cfg(feature = "qa-ipc-bench")]
+    let commands = qa_ipc_bench::with_commands(commands);
+    builder
+        .invoke_handler(commands)
         .setup(|app| {
+            #[cfg(feature = "qa-ipc-bench")]
+            qa_ipc_bench::setup(app);
             #[cfg(target_os = "linux")]
             if let Err(e) = linux_session::install(app.handle()) {
                 eprintln!("could not install Linux session-end guard: {e}");
@@ -4051,7 +4403,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building SQLite Explorer")
         // `RunEvent::Opened` is how macOS delivers Finder file associations: a
         // double-click, "Open With", or drag onto the dock icon — for an already-running
@@ -4270,6 +4622,45 @@ mod tests {
         let asked = code.find("if let Some(refusal) = adoption_refusal(&path) {").expect("asked, in code");
         let written = code.find("write_atomically(&path, &bytes)?;").expect("written, in code");
         assert!(asked < written, "the adoption is checked before the write");
+    }
+
+    /// Every file the shell publishes by rename is synced before the rename and its
+    /// folder after: a Save As or a WASM save through write_atomically, a native export
+    /// through move_atomically. The native sidecar no longer syncs its export file
+    /// itself (native-host.js writeChunksToPath), so this sync is the export's only
+    /// one: without it a crash after the rename could leave a torn or empty file. On
+    /// macOS File::sync_all is fcntl(F_FULLFSYNC). Read from the code with comments
+    /// removed, as a crash cannot be staged in a unit test.
+    #[test]
+    fn the_shell_syncs_what_it_renames_into_place() {
+        let strip = |source: &'static str| {
+            let live = &source[..source.find("#[cfg(test)]\nmod tests").expect("tests module")];
+            live.lines().map(|line| line.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n")
+        };
+        let lib = strip(include_str!("lib.rs"));
+        let body = |name: &str| {
+            let rest = lib.split(name).nth(1).unwrap_or_else(|| panic!("{name}"));
+            rest[..rest.find("\n}\n").expect("end of fn")].to_string()
+        };
+        for (name, rename) in [
+            ("fn write_atomically_to(", "fs::rename(tmp, target)"),
+            ("fn move_atomically(", "fs::rename(source, dest)"),
+        ] {
+            let code = body(name);
+            let synced = code.find("file.sync_all()").unwrap_or_else(|| panic!("{name} syncs the file"));
+            let renamed = code.find(rename).unwrap_or_else(|| panic!("{name} renames"));
+            let folder = code.find("dir_handle.sync_all()").unwrap_or_else(|| panic!("{name} syncs the folder"));
+            assert!(synced < renamed && renamed < folder, "{name}: file sync, rename, folder sync, in that order");
+            assert!(
+                code.contains(".map_err(") && code[synced..renamed].contains('?'),
+                "{name}: a failed file sync fails the write before the rename"
+            );
+        }
+        let native = strip(include_str!("native.rs"));
+        let export = native.split("pub(crate) fn export_to_dest(").nth(1).expect("export_to_dest");
+        let export = &export[..export.find("\n}\n").expect("end of export_to_dest")];
+        assert!(export.contains("crate::move_atomically(&target, dest)"), "a native export is published by move_atomically");
+        assert!(!export.contains("fs::rename("), "a native export is renamed by move_atomically alone");
     }
 
     /// A link whose target is gone: a Save As over it writes a new file in place of the
@@ -4750,7 +5141,13 @@ mod tests {
         // The log check runs inside the read's gate, whose own order (another
         // window's hold, then the log, then this window's hold) is pinned
         // beside it in native.rs.
-        assert!(read.find("admit_wasm_read").expect("gated") < read.find("read_regular_file_bounded").expect("read"));
+        assert!(read.contains("read_database("), "the read goes through its gate");
+        let gate = source.split("fn admit_database_read(").nth(1).expect("admit_database_read");
+        let gate = &gate[..gate.find("fn read_database(").expect("read_database follows")];
+        assert!(gate.find("admit_wasm_read").expect("gated") < gate.find("open_database_bounded").expect("opened"));
+        let body = source.split("fn read_database(").nth(1).expect("read_database");
+        let body = &body[..body.find("fn database_still_read(").expect("database_still_read follows")];
+        assert!(body.find("admit_database_read").expect("gated") < body.find("read_opened_bounded").expect("read"));
         // A WAL writer never changes the main file's generation until it
         // checkpoints, so the stale-image guard alone cannot see one.
         let save = source.split("async fn save_database").nth(1).expect("save_database");
@@ -5963,6 +6360,126 @@ mod tests {
         assert_eq!(csp["script-src"], "'self'", "scripts stay eval-free and inline-free");
     }
 
+    /// The page is cross-origin isolated: the console's Stop shares memory
+    /// with the WebAssembly worker (src/core/console-stop.ts), which crosses
+    /// postMessage only on an isolated page (measured in WKWebView: without
+    /// these headers `crossOriginIsolated` is false and the shared buffer
+    /// fails to clone; with them it crosses and both sides see each other's
+    /// writes). Exactly these two, so nothing else rides along: COOP
+    /// same-origin severs any opener, COEP require-corp refuses any
+    /// cross-origin subresource without CORS or CORP, and the page loads none
+    /// (`default-src 'none'`, everything else `'self'`; the IPC answers with
+    /// `Access-Control-Allow-Origin`).
+    #[test]
+    fn the_page_is_cross_origin_isolated_and_nothing_more() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("tauri.conf.json parses");
+        assert_eq!(
+            conf["app"]["security"]["headers"],
+            serde_json::json!({
+                "Cross-Origin-Opener-Policy": "same-origin",
+                "Cross-Origin-Embedder-Policy": "require-corp"
+            })
+        );
+        // The test:gui server serves the viewer with the same two.
+        let gui = include_str!("../../scripts/qa/port-regressions.mjs");
+        assert!(gui.contains("'Cross-Origin-Opener-Policy': 'same-origin'"), "test:gui drifted from the app's headers");
+        assert!(gui.contains("'Cross-Origin-Embedder-Policy': 'require-corp'"), "test:gui drifted from the app's headers");
+    }
+
+    /// Linux turns on JavaScriptCore's SharedArrayBuffer for WebKitGTK's web
+    /// processes (`share_memory_with_web_workers`). Held here: on Linux alone; as
+    /// the first statement of `run`, with nothing before `run` in `main`, so no
+    /// thread or Tauri builder exists yet (`set_var` is sound only then, and the
+    /// web process inherits what is set when WebKit spawns it); never over a
+    /// value already set; and kept from every child the shell starts itself:
+    /// the sidecar (an allowlisted environment) and pkexec. A Tauri restart
+    /// relaunches the app itself, which then finds the value set. Read from the
+    /// code with comments and test-only items removed, since the effect needs a
+    /// fresh process.
+    #[test]
+    fn linux_shares_memory_with_web_workers_first_and_keeps_it_from_the_shells_children() {
+        // The source without comments or top-level `#[cfg(test)]` items: a
+        // one-line item, or one that ends at the next column-0 closing brace.
+        let live = |source: &'static str| {
+            let code: String = source.lines().map(|line| line.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+            let marker = "\n#[cfg(test)]\n";
+            let mut kept = String::new();
+            let mut rest = code.as_str();
+            while let Some(at) = rest.find(marker) {
+                kept.push_str(&rest[..=at]);
+                let item = &rest[at + marker.len()..];
+                let first = item.find('\n').unwrap_or(item.len());
+                let end = if item[..first].trim_end().ends_with(';') { first } else { item.find("\n}\n").map_or(item.len(), |end| end + 2) };
+                rest = &item[end..];
+            }
+            kept.push_str(rest);
+            kept
+        };
+        let body = |code: &str, head: &str| -> String {
+            let rest = code.split(head).nth(1).unwrap_or_else(|| panic!("{head}"));
+            // main.rs ends at its closing brace, with no newline after it.
+            let end = rest.find("\n}\n").or_else(|| rest.trim_end().strip_suffix('}').map(|body| body.len()));
+            rest[..end.unwrap_or_else(|| panic!("end of {head}"))].to_string()
+        };
+        let statements = |code: &str| code.lines().map(str::trim).filter(|line| !line.is_empty()).map(String::from).collect::<Vec<_>>();
+
+        assert_eq!(statements(&body(&live(include_str!("main.rs")), "fn main() {")), ["sqlite_explorer_desktop_lib::run();"]);
+        let lib = live(include_str!("lib.rs"));
+        let run = body(&lib, "pub fn run() {");
+        assert_eq!(statements(&run)[..2], ["#[cfg(target_os = \"linux\")]", "share_memory_with_web_workers();"], "first in run, Linux only");
+        assert_eq!(lib.matches("share_memory_with_web_workers(").count(), 2, "one definition, one call");
+        let defined = lib.find("fn share_memory_with_web_workers() {").expect("the definition");
+        assert!(statements(&lib[..defined]).last().is_some_and(|line| line == "#[cfg(target_os = \"linux\")]"), "defined on Linux only");
+        let constant = lib.find("pub(crate) const JSC_SHARED_ARRAY_BUFFER: &str = \"JSC_useSharedArrayBuffer\";").expect("the option's name");
+        assert!(statements(&lib[..constant]).last().is_some_and(|line| line == "#[cfg(target_os = \"linux\")]"));
+        let setter = body(&lib, "fn share_memory_with_web_workers() {");
+        assert_eq!(
+            statements(&setter),
+            ["if std::env::var_os(JSC_SHARED_ARRAY_BUFFER).is_none() {", "std::env::set_var(JSC_SHARED_ARRAY_BUFFER, \"1\");", "}"],
+            "set only where the environment has no value"
+        );
+
+        // Every process the shell starts itself, and what each is given.
+        let native = live(include_str!("native.rs"));
+        let updater = live(include_str!("updater.rs"));
+        let mut spawns = Vec::new();
+        for (name, code) in [
+            ("main.rs", live(include_str!("main.rs"))),
+            ("lib.rs", lib.clone()),
+            ("native.rs", native.clone()),
+            ("updater.rs", updater.clone()),
+            ("gtk_dialog.rs", live(include_str!("gtk_dialog.rs"))),
+            ("linux_session.rs", live(include_str!("linux_session.rs"))),
+            ("windows_session.rs", live(include_str!("windows_session.rs"))),
+            ("terminate.rs", live(include_str!("terminate.rs"))),
+            ("shell_keys.rs", live(include_str!("shell_keys.rs"))),
+            ("request_pin.rs", live(include_str!("request_pin.rs"))),
+            ("windows_file_info.rs", live(include_str!("windows_file_info.rs"))),
+            ("qa_ipc_bench.rs", live(include_str!("qa_ipc_bench.rs"))),
+        ] {
+            for (at, _) in code.match_indices("Command::new(") {
+                spawns.push(format!("{name}: {}", &code[at..code[at..].find(')').map_or(code.len(), |end| at + end + 1)]));
+            }
+        }
+        assert_eq!(spawns, ["native.rs: Command::new(&binary)", "updater.rs: Command::new(\"pkexec\")"], "a new child needs its line here");
+        // Every sidecar's command is built in one place, bound by its argv or
+        // started unbound for its window's next open.
+        for spawner in ["fn spawn_sidecar(", "fn spawn_unbound("] {
+            assert!(body(&native, spawner).contains("spawn_with(paths, "), "{spawner} builds its command through spawn_with");
+        }
+        let sidecar = body(&native, "fn spawn_with(");
+        assert!(sidecar.contains(".env_clear()") && sidecar.find(".env_clear()") < sidecar.find(".spawn()"));
+        assert_eq!(sidecar.matches(".env(").count(), 1, "the sidecar gets the allowlist and nothing else");
+        assert!(sidecar.contains("for key in SPAWN_ENV_ALLOWLIST {"));
+        let allowlists: Vec<&str> = native.lines().filter(|line| line.contains("const SPAWN_ENV_ALLOWLIST")).collect();
+        assert_eq!(allowlists.len(), 2, "Unix and Windows");
+        assert!(allowlists.iter().all(|line| !line.contains("JSC_")), "{allowlists:?}");
+        let dpkg = body(&updater, "fn install_with_dpkg(");
+        let removed = dpkg.find(".env_remove(crate::JSC_SHARED_ARRAY_BUFFER)").expect("pkexec does not get the option");
+        assert!(removed < dpkg.find("install.status()").expect("the install"));
+    }
+
     /// The pin admits the served origin — reloads, a query string, the page's own
     /// blobs — and nothing that merely resembles it.
     #[test]
@@ -6998,6 +7515,7 @@ mod tests {
         for (file, source) in [
             ("lib.rs", include_str!("lib.rs")),
             ("native.rs", include_str!("native.rs")),
+            ("qa_ipc_bench.rs", include_str!("qa_ipc_bench.rs")),
         ] {
             // The needle is assembled, and matched only where an ATTRIBUTE
             // can start: written out literally and searched for anywhere it
@@ -7027,16 +7545,25 @@ mod tests {
         // needle above.
         let attribute = format!("#[tauri::{}]", "command");
         let mut seen = 0;
+        // The measurement build's own commands (`qa_ipc_bench`), counted apart
+        // from the shipped surface: they are held to the same dispatch rule
+        // because their round trip is what stands in for `native_call`'s.
+        let mut bench = 0;
         for (file, source) in [
             ("lib.rs", include_str!("lib.rs")),
             ("native.rs", include_str!("native.rs")),
+            ("qa_ipc_bench.rs", include_str!("qa_ipc_bench.rs")),
         ] {
             let lines: Vec<&str> = source.lines().collect();
             for (i, line) in lines.iter().enumerate() {
                 if line.trim_start() != attribute {
                     continue;
                 }
-                seen += 1;
+                if file == "qa_ipc_bench.rs" {
+                    bench += 1;
+                } else {
+                    seen += 1;
+                }
                 let signature = lines[i + 1..]
                     .iter()
                     .find(|l| l.contains("fn "))
@@ -7054,13 +7581,15 @@ mod tests {
         }
         // Every command in `generate_handler!` is accounted for; a new one
         // added without an annotation would drop this count.
-        assert_eq!(seen, 18, "the command surface changed size");
+        assert_eq!(seen, 21, "the command surface changed size");
+        assert_eq!(bench, 3, "the bench build's command surface changed size");
 
         // …and the file-I/O commands: the two the review named specifically,
         // plus the import read that joined them.
         let source = include_str!("lib.rs");
         for command in [
             "async fn read_database_bytes",
+            "async fn database_unchanged",
             "async fn save_database",
             "async fn read_import_text",
         ] {
@@ -7078,6 +7607,96 @@ mod tests {
             .expect("native_rpc");
         let rpc = &rpc[..rpc.len().min(600)];
         assert!(rpc.contains("rpc_awaited"), "native_rpc must await, not block");
+        // native_read_page awaits its answer too, and hands its gate and both
+        // identity stats to the blocking pool.
+        let source = include_str!("native.rs");
+        let page = source.split("pub(crate) async fn native_read_page").nth(1).expect("native_read_page");
+        assert!(page[..page.len().min(600)].contains("page_awaited"), "native_read_page must await, not block");
+        // native_stop_console awaits its bounded answer: no thread parks on it.
+        let stop = source.split("pub(crate) async fn native_stop_console").nth(1).expect("native_stop_console");
+        assert!(stop[..stop.len().min(600)].contains("stop_console_awaited"), "native_stop_console must await, not block");
+        let body = source.split("async fn stop_console_awaited").nth(1).expect("stop_console_awaited");
+        let body = &body[..body.find("\n}\n").expect("stop_console_awaited ends")];
+        assert!(body.contains("tokio::time::timeout(timeout, rx).await"), "the stop's answer is awaited, bounded");
+        assert!(!body.contains("crate::blocking(") && !body.contains("recv_timeout"), "nothing in the stop blocks a thread");
+        let body = source.split("async fn page_awaited").nth(1).expect("page_awaited");
+        let body = &body[..body.find("\n}\n").expect("page_awaited ends")];
+        assert_eq!(body.matches("crate::blocking(").count(), 2, "the gate and the identity stats go to the blocking pool");
+        assert!(body.contains("tokio::time::timeout(RPC_TIMEOUT, rx).await"), "the answer is awaited, bounded by RPC_TIMEOUT");
+        let gate = body.find("gate_page_envelope").expect("gated");
+        let before = body.find("assert_file_current").expect("checked before");
+        let submit = body.find("submit_awaited_page").expect("submitted");
+        assert!(gate < submit && before < submit, "gate and identity before the sidecar sees it");
+        assert!(body.rfind("assert_file_current").expect("checked after") > submit, "identity after the answer");
+    }
+
+    /// bridge.js reaches the page route by name, with the dbId and the
+    /// envelope and nothing else.
+    #[test]
+    fn the_bridge_asks_whether_a_database_is_unchanged_by_name() {
+        let bridge = include_str!("../bridge.js");
+        assert!(bridge.contains("invoke('database_unchanged', {\n        path,"), "{bridge}");
+    }
+
+    #[test]
+    fn the_bridge_calls_the_page_command_by_name() {
+        let bridge = include_str!("../bridge.js");
+        assert!(bridge.contains("invoke('native_read_page', { dbId, envelope: envelopeJson })"), "{bridge}");
+        assert_eq!(bridge.matches("native_read_page").count(), 1, "one call site");
+    }
+
+    /// bridge.js reaches the console stop by name, with the dbId, the run's
+    /// messageId and the flag, and nothing else.
+    #[test]
+    fn the_bridge_calls_the_console_stop_by_name() {
+        let bridge = include_str!("../bridge.js");
+        assert!(bridge.contains("invoke('native_stop_console', { dbId, run, force: force === true })"), "{bridge}");
+        assert_eq!(bridge.matches("native_stop_console").count(), 1, "one call site");
+    }
+
+    /// The in-app bench (`qa_ipc_bench`) is a measurement build: the hidden
+    /// window, the pre-granted fixture and the asset overlay it carries must
+    /// never reach a user. Three locks, the first one the compiler's: the module
+    /// refuses to compile without `debug_assertions`, so no release profile can
+    /// carry it; no default feature names it; no workflow builds with it. And
+    /// nothing in the shell reaches it except under its own `cfg`.
+    #[test]
+    fn the_ipc_bench_is_never_in_a_release_build() {
+        let module = include_str!("qa_ipc_bench.rs");
+        assert!(
+            module.contains("#[cfg(not(debug_assertions))]\ncompile_error!("),
+            "the bench must refuse a release profile at compile time"
+        );
+        let manifest = include_str!("../Cargo.toml");
+        assert!(manifest.lines().any(|line| line.trim() == "qa-ipc-bench = []"));
+        let default = manifest
+            .lines()
+            .find(|line| line.trim_start().starts_with("default"))
+            .unwrap_or("");
+        assert!(!default.contains("qa-ipc-bench"), "qa-ipc-bench is a default feature");
+        for workflow in [
+            include_str!("../../.github/workflows/release.yml"),
+            include_str!("../../.github/workflows/ci.yml"),
+        ] {
+            assert!(!workflow.contains("qa-ipc-bench"), "a workflow enables the qa-ipc-bench feature");
+            assert!(!workflow.contains("--all-features"), "a workflow enables every feature");
+        }
+        let source = include_str!("lib.rs");
+        let shell = &source[..source.find("\nmod tests {").expect("the tests module")];
+        let lines: Vec<&str> = shell.lines().collect();
+        let gate = format!("#[cfg(feature = \"{}\")]", "qa-ipc-bench");
+        let mut uses = 0;
+        for (i, line) in lines.iter().enumerate() {
+            let code = line.trim_start();
+            if code.starts_with("//") {
+                continue;
+            }
+            if code.contains("qa_ipc_bench::") || code.starts_with("mod qa_ipc_bench") {
+                uses += 1;
+                assert_eq!(lines[i - 1].trim(), gate, "lib.rs:{}: {line} is outside the bench's cfg", i + 1);
+            }
+        }
+        assert!(uses >= 5, "the bench's wiring moved; re-check this pin");
     }
 
     /// BUG-2. `read_database_bytes` used to be `fs::read` on the MAIN thread.
@@ -7178,27 +7797,39 @@ mod tests {
             .nth(1)
             .expect("read_database_bytes");
         let body = &body[..body.find("async fn save_database").unwrap_or(body.len())];
-        let allowlisted = body
+        // Both WebAssembly reads of a database (the bytes, and whether the bytes
+        // the page kept are still the file) go through one gate.
+        let gate = source.split("fn admit_database_read(").nth(1).expect("admit_database_read");
+        let gate = &gate[..gate.find("fn read_database(").expect("read_database follows")];
+        let allowlisted = gate
             .find("assert_allowlisted")
             .expect("the allowlist is still layer 1");
-        let guard = body
+        let guard = gate
             .find("admit_wasm_read")
             .expect("the read must pass the app-global cross-window gate");
-        let read = body
-            .find("read_regular_file")
+        let read = gate
+            .find("open_database_bounded")
             .expect("the read must go through the regular-file gate");
         assert!(
             allowlisted < guard && guard < read,
             "order: allowlist, then the cross-window guard, then the read"
         );
-        assert!(
-            body.contains("window.label()"),
-            "the guard must be taken for THIS window, or a refresh refuses itself"
-        );
-        assert!(
-            body.contains("crate::blocking("),
-            "the read must not run on the main thread or on a shared runtime worker"
-        );
+        let unchanged = source.split("async fn database_unchanged").nth(1).expect("database_unchanged");
+        let unchanged = &unchanged[..unchanged.find("fn parse_settings").expect("parse_settings follows")];
+        for (name, command) in [("read_database_bytes", body), ("database_unchanged", unchanged)] {
+            assert!(
+                command.contains("window.label()"),
+                "{name}: the guard must be taken for THIS window, or a refresh refuses itself"
+            );
+            assert!(
+                command.contains("crate::blocking("),
+                "{name}: the read must not run on the main thread or on a shared runtime worker"
+            );
+        }
+        assert!(body.contains("read_database("), "the read goes through its gate");
+        let still = source.split("fn database_still_read(").nth(1).expect("database_still_read");
+        assert!(still[..still.find("async fn database_unchanged").expect("the command follows")].contains("admit_database_read("));
+        assert!(unchanged.contains("database_still_read("), "the answer goes through the gate");
     }
 
     // -- maxFileSize (shell-enforced, both lanes) ---------------------------
@@ -7282,6 +7913,234 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A change to the file's metadata alone moves its change time and nothing a write
+    /// to the bytes changes: an extended attribute (LaunchServices writes
+    /// `com.apple.lastuseddate#PS` on each open it delivers, so Finder or `open`
+    /// handing the app a file it already holds), a permission or attribute bit. The
+    /// bytes this window read are still the file's, which the content check shows, so
+    /// its save goes through and its reopen takes the bytes it kept.
+    #[test]
+    fn a_metadata_only_change_keeps_the_save_and_the_reopen() {
+        use std::io::Write;
+        let dir = scratch_dir("metadata-only");
+        let db = dir.join("meta.db");
+        fs::write(&db, b"SQLite format 3\0meta").unwrap();
+        let spelled = db.to_str().unwrap().to_string();
+        let allowlist = SessionAllowlist::default();
+        allowlist.0.lock().unwrap().insert(db.clone());
+        let files = native::OpenFiles::default();
+        let state = WindowState::default();
+        assert_eq!(read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap(), b"SQLite format 3\0meta");
+        let read = WasmGeneration::of_path(&db).unwrap();
+        let before = fs::metadata(&db).unwrap();
+        let changed = change_time_of(&db);
+
+        // The control: the change time moves (retried, since a coarse clock can give
+        // the same tick), and the size, modification time and identity do not.
+        let mut moved = false;
+        for _ in 0..200 {
+            change_metadata_only(&db);
+            if change_time_of(&db) != changed {
+                moved = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(moved, "a metadata change moved the change time");
+        let after = fs::metadata(&db).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        }
+
+        assert_ne!(WasmGeneration::of_path(&db).unwrap(), read, "the change time is part of the generation");
+        assert_generation_current(&state, &db).expect("the save goes through");
+        let canonical = fs::canonicalize(&db).unwrap();
+        assert_eq!(
+            state.generations.lock().unwrap().get(&canonical).unwrap().generation,
+            WasmGeneration::of_path(&db).unwrap(),
+            "the generation the content check passed is the one recorded now"
+        );
+        assert!(
+            database_still_read(&allowlist, &files, &state, "main", &spelled, None).unwrap(),
+            "the reopen takes the kept bytes"
+        );
+
+        // A write still refuses both.
+        let mut file = fs::OpenOptions::new().append(true).open(&db).unwrap();
+        file.write_all(b" theirs").unwrap();
+        drop(file);
+        assert!(assert_generation_current(&state, &db).unwrap_err().starts_with("ERR_FILE_CHANGED: "));
+        assert!(!database_still_read(&allowlist, &files, &state, "main", &spelled, None).unwrap());
+        native::forget_window_holds(&files, "main");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The writer the change time is kept for: the same size, other bytes, and the
+    /// modification time put back (`touch -r`, `utimes`). The change time moved and the
+    /// bytes are not the ones this window read, so its save and its reopen refuse.
+    #[test]
+    fn a_same_size_rewrite_with_its_modification_time_put_back_is_refused() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = scratch_dir("mtime-put-back");
+        let db = dir.join("forged.db");
+        fs::write(&db, b"SQLite format 3\0mine").unwrap();
+        let spelled = db.to_str().unwrap().to_string();
+        let allowlist = SessionAllowlist::default();
+        allowlist.0.lock().unwrap().insert(db.clone());
+        let files = native::OpenFiles::default();
+        let state = WindowState::default();
+        read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap();
+        let before = fs::metadata(&db).unwrap();
+        let modified = before.modified().unwrap();
+        let changed = change_time_of(&db);
+
+        let mut file = fs::OpenOptions::new().write(true).open(&db).unwrap();
+        let mut moved = false;
+        for _ in 0..200 {
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.write_all(b"SQLite format 3\0your").unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(modified)).unwrap();
+            if change_time_of(&db) != changed {
+                moved = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(file);
+        assert!(moved, "the rewrite moved the change time");
+        let after = fs::metadata(&db).unwrap();
+        assert_eq!((after.len(), after.modified().unwrap()), (before.len(), modified));
+        assert_eq!(fs::read(&db).unwrap(), b"SQLite format 3\0your");
+
+        let refused = assert_generation_current(&state, &db).unwrap_err();
+        assert_eq!(refused, format!("ERR_FILE_CHANGED: {FILE_CHANGED_SENTENCE}"));
+        assert!(!database_still_read(&allowlist, &files, &state, "main", &spelled, None).unwrap());
+        native::forget_window_holds(&files, "main");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// After this window's own Save (and a Save As adoption, which records through the
+    /// same `record_written`), a change to the file's metadata alone keeps the next save:
+    /// the digest is taken of what the save wrote.
+    #[test]
+    fn a_metadata_only_change_after_the_apps_own_save_keeps_the_next_save() {
+        let dir = scratch_dir("metadata-after-save");
+        let db = dir.join("saved.db");
+        fs::write(&db, b"SQLite format 3\0read").unwrap();
+        let state = WindowState::default();
+        let (_bytes, generation) = read_regular_file_bounded(&db, None).unwrap();
+        record_generation(&state, &db, Some(generation));
+        write_atomically(&db, b"SQLite format 3\0saved").unwrap();
+        record_written(&state, &db, b"SQLite format 3\0saved");
+        assert!(move_change_time_only(&db), "a metadata change moved the change time");
+        assert_generation_current(&state, &db).expect("the next save goes through");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With no digest of the recorded bytes (never taken, or the generation moved while it
+    /// was being taken), a change to the change time alone refuses, as any change does.
+    #[test]
+    fn a_change_time_change_with_no_digest_refuses() {
+        let dir = scratch_dir("no-digest");
+        let db = dir.join("unhashed.db");
+        fs::write(&db, b"SQLite format 3\0").unwrap();
+        let state = WindowState::default();
+        let (_bytes, generation) = read_regular_file_bounded(&db, None).unwrap();
+        record_generation(&state, &db, Some(generation));
+        assert!(move_change_time_only(&db), "a metadata change moved the change time");
+        assert_eq!(assert_generation_current(&state, &db).unwrap_err(), format!("ERR_FILE_CHANGED: {FILE_CHANGED_SENTENCE}"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The digest of bytes in memory (the read's, the save's) and of the same bytes read
+    /// back from a file agree at every piece boundary, and one changed byte changes it.
+    #[test]
+    fn the_content_digest_of_bytes_and_of_their_file_agree() {
+        let dir = scratch_dir("content-digest");
+        let db = dir.join("hashed.db");
+        let sizes = [0, 1, DIGEST_PIECE - 1, DIGEST_PIECE, DIGEST_PIECE + 1, 9 * DIGEST_PIECE + 5];
+        for size in sizes {
+            let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            fs::write(&db, &bytes).unwrap();
+            let (file, _) = WasmGeneration::opened(&db).unwrap();
+            assert_eq!(file_digest(&file).unwrap(), content_digest(&bytes), "size {size}");
+            if size > 0 {
+                let mut other = bytes.clone();
+                other[size / 2] ^= 1;
+                assert_ne!(content_digest(&other), content_digest(&bytes), "size {size}");
+            }
+        }
+        // The length is part of it: trailing zeros are not the same bytes.
+        assert_ne!(content_digest(&[0u8; 3]), content_digest(&[0u8; 4]));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Changes `path`'s metadata until its change time moves (a coarse clock can give the
+    /// same tick), and says whether it did.
+    fn move_change_time_only(path: &Path) -> bool {
+        let changed = change_time_of(path);
+        for _ in 0..200 {
+            change_metadata_only(path);
+            if change_time_of(path) != changed {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// The file's change time as the system reports it.
+    fn change_time_of(path: &Path) -> (i64, i64) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(path).unwrap();
+            (meta.ctime(), meta.ctime_nsec())
+        }
+        #[cfg(windows)]
+        {
+            (windows_file_info::change_time(&fs::File::open(path).unwrap()).unwrap(), 0)
+        }
+    }
+
+    /// One change to `path`'s metadata and not its bytes: on macOS the extended
+    /// attribute LaunchServices writes, elsewhere on Unix a chmod to the mode it has
+    /// (POSIX marks the change time on any chmod), on Windows the read-only attribute
+    /// set and cleared.
+    fn change_metadata_only(path: &Path) {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let target = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let name = std::ffi::CString::new("com.apple.lastuseddate#PS").unwrap();
+            let value = [7u8; 16];
+            // Both strings are NUL-terminated and live across the call; the value's
+            // length is its own.
+            let status = unsafe { libc::setxattr(target.as_ptr(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0, 0) };
+            assert_eq!(status, 0, "setxattr: {}", std::io::Error::last_os_error());
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path).unwrap().permissions().mode();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(path, permissions.clone()).unwrap();
+            // On Windows this clears the read-only attribute and nothing else.
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions).unwrap();
+        }
+    }
+
     /// The guard as `save_database` runs it: a save is refused until this window
     /// has read the file, allowed while the file is exactly what it read, refused
     /// after an external in-place write or a replacement, and allowed again once
@@ -7323,7 +8182,7 @@ mod tests {
             assert_generation_current(&state, &db).is_err(),
             "the rename made a new inode; without re-recording the next save would refuse"
         );
-        record_generation(&state, &db, WasmGeneration::of_path(&db).ok());
+        record_written(&state, &db, b"SQLite format 3\0mine");
         assert_generation_current(&state, &db).unwrap();
 
         // Replaced outside the app (mv over it): refused; deleted: refused.
@@ -7346,17 +8205,165 @@ mod tests {
         let allowlisted = save.find("assert_allowlisted").expect("layer 1");
         let guard = save.find("assert_generation_current").expect("the stale-image guard");
         let write = save.find("write_atomically").expect("the write");
-        let rerecord = save.find("record_generation").expect("re-record after the rename");
+        let rerecord = save.find("record_written").expect("re-record after the rename");
         assert!(allowlisted < guard && guard < write && write < rerecord, "order: allowlist, guard, write, re-record");
         assert!(save.contains("crate::blocking("), "the guard and the write share one blocking body");
         let read = source.split("async fn read_database_bytes").nth(1).expect("read_database_bytes");
         let read = &read[..read.find("async fn save_database").expect("save follows")];
-        assert!(read.find("read_regular_file_bounded").unwrap() < read.find("record_generation").unwrap());
         assert!(read.contains("max_bytes"), "the read enforces the page's bound");
+        let body = source.split("fn read_database(").nth(1).expect("read_database");
+        let body = &body[..body.find("fn database_still_read(").expect("database_still_read follows")];
+        assert!(body.find("read_opened_bounded").unwrap() < body.find("record_read").unwrap(), "the read records what it read");
         let save_as = source.split("async fn save_file_as").nth(1).expect("save_file_as");
         let save_as = &save_as[..save_as.find("fn urlencoding_decode").expect("decoder follows")];
         let adopt = save_as.find("if adopt {").expect("the adoption branch");
-        assert!(save_as[adopt..].contains("record_generation"), "an adopted path must be saveable in place");
+        assert!(save_as[adopt..].contains("record_written"), "an adopted path must be saveable in place");
+    }
+
+    /// `database_unchanged` (its body, `database_still_read`) refuses every file the
+    /// WebAssembly read refuses, with the read's own sentence, because both go through
+    /// one gate (`admit_database_read`); and asking takes this window's provisional
+    /// hold, as the read does, so another window's read is refused after it.
+    #[cfg(unix)]
+    #[test]
+    fn whether_a_database_is_unchanged_is_asked_behind_the_reads_own_gate() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("unchanged-gate");
+        let db = dir.join("kept.db");
+        fs::write(&db, b"SQLite format 3\0kept").unwrap();
+        let allowlist = SessionAllowlist::default();
+        let files = native::OpenFiles::default();
+        let both = |allowlist: &SessionAllowlist, path: &Path, max: Option<u64>| {
+            let spelled = path.to_str().unwrap();
+            let read = read_database(allowlist, &files, &WindowState::default(), "main", spelled, max).map(|_| ());
+            let asked = database_still_read(allowlist, &files, &WindowState::default(), "main", spelled, max).map(|_| ());
+            (read, asked)
+        };
+        let mut wrong = Vec::new();
+        let mut expect = |case: &str, (read, asked): (Result<(), String>, Result<(), String>), refusal: &dyn Fn(&str) -> bool| {
+            if !(read.as_ref().is_err_and(|e| refusal(e)) && read == asked) {
+                wrong.push(format!("{case}: read {read:?}, asked {asked:?}"));
+            }
+        };
+
+        expect("not picked", both(&allowlist, &db, None), &|e| e.starts_with("path not allowlisted: "));
+        allowlist.0.lock().unwrap().insert(db.clone());
+        expect("over the page's size bound", both(&allowlist, &db, Some(4)), &|e| e.starts_with("ERR_FILE_TOO_LARGE: "));
+
+        // Another window's read holds it (as its open does until its page reports it).
+        // The refusals above held it for this window first (the hold comes before the
+        // descriptor's checks, for both): let it go, as this window's close would.
+        native::forget_window_holds(&files, "main");
+        native::admit_wasm_read(&files, &db, "other").unwrap();
+        expect("open in another window", both(&allowlist, &db, None), &|e| e.contains("kept.db") && e.contains("already open"));
+        native::forget_window_holds(&files, "other");
+
+        let journal = dir.join("kept.db-journal");
+        let mut hot = JOURNAL_MAGIC.to_vec();
+        hot.resize(512, 0);
+        fs::write(&journal, &hot).unwrap();
+        expect("a rollback journal beside it", both(&allowlist, &db, None), &|e| e.starts_with("ERR_DATABASE_HAS_JOURNAL: "));
+        fs::remove_file(&journal).unwrap();
+
+        let folder = dir.join("folder.db");
+        fs::create_dir(&folder).unwrap();
+        allowlist.0.lock().unwrap().insert(folder.clone());
+        expect("a folder at the picked path", both(&allowlist, &folder, None), &|e| e.contains("not a regular file"));
+
+        let gone = dir.join("gone.db");
+        allowlist.0.lock().unwrap().insert(gone.clone());
+        expect("gone from its name", both(&allowlist, &gone, None), &|e| !e.is_empty());
+
+        let locked = dir.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("x.db"), b"SQLite format 3\0").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let hidden = locked.join("x.db");
+        allowlist.0.lock().unwrap().insert(hidden.clone());
+        let unresolvable = both(&allowlist, &hidden, None);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        expect("a location the volume will not resolve", unresolvable, &|e| e.starts_with("ERR_FILE_UNRESOLVABLE: "));
+
+        // Asking holds the file for this window, as the read does.
+        let state = WindowState::default();
+        database_still_read(&allowlist, &files, &state, "main", db.to_str().unwrap(), None).unwrap();
+        let elsewhere = read_database(&allowlist, &files, &WindowState::default(), "other", db.to_str().unwrap(), None);
+        if !elsewhere.as_ref().is_err_and(|e| e.contains("already open")) {
+            wrong.push(format!("the question took no hold: another window read {elsewhere:?}"));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// `database_unchanged`'s answer: true only while this window's record of the file
+    /// is its read of it under the same spelling, at the generation the file still has.
+    /// No record (never read here, or a new window: the record dies with
+    /// `WindowState`), another spelling, a write by another program or another window,
+    /// a replacement, and this window's own Save or Save As adoption are all false.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_is_unchanged_only_for_this_windows_read_of_it_under_the_same_spelling() {
+        use std::io::Write;
+        let dir = scratch_dir("unchanged-answer");
+        let db = dir.join("kept.db");
+        fs::write(&db, b"SQLite format 3\0kept").unwrap();
+        let spelled = db.to_str().unwrap().to_string();
+        std::os::unix::fs::symlink(&dir, dir.join("alias")).unwrap();
+        let alias = dir.join("alias").join("kept.db").to_str().unwrap().to_string();
+        let allowlist = SessionAllowlist::default();
+        allowlist.0.lock().unwrap().extend([db.clone(), PathBuf::from(&alias)]);
+        let files = native::OpenFiles::default();
+        let state = WindowState::default();
+        let ask = |path: &str| database_still_read(&allowlist, &files, &state, "main", path, None).unwrap();
+        let read = |path: &str| read_database(&allowlist, &files, &state, "main", path, None).unwrap();
+
+        assert!(!ask(&spelled), "never read in this window");
+        assert_eq!(read(&spelled), b"SQLite format 3\0kept");
+        assert!(ask(&spelled), "untouched since this window's read");
+        assert!(ask(&spelled), "asking changes nothing");
+        assert!(!ask(&alias), "another spelling of the same file");
+        read(&alias);
+        assert!(ask(&alias) && !ask(&spelled), "the last read is the one under the other spelling");
+        read(&spelled);
+
+        // Another program's in-place write.
+        let mut file = fs::OpenOptions::new().append(true).open(&db).unwrap();
+        file.write_all(b" theirs").unwrap();
+        drop(file);
+        assert!(!ask(&spelled), "written since the read");
+        read(&spelled);
+        assert!(ask(&spelled));
+
+        // Replaced by a file of the same bytes: a new inode.
+        let replacement = dir.join("replacement.db");
+        fs::write(&replacement, fs::read(&db).unwrap()).unwrap();
+        fs::rename(&replacement, &db).unwrap();
+        assert!(!ask(&spelled), "replaced since the read");
+        read(&spelled);
+
+        // This window's own Save, and a Save As that adopts the path: each records the
+        // generation it wrote, with no spelling.
+        write_atomically(&db, b"SQLite format 3\0saved").unwrap();
+        record_written(&state, &db, b"SQLite format 3\0saved");
+        assert!(!ask(&spelled), "saved since the read");
+        read(&spelled);
+        assert!(ask(&spelled));
+
+        // A window that closed took its record with it: a new window has none.
+        native::forget_window_holds(&files, "main");
+        let new_window = WindowState::default();
+        assert!(!database_still_read(&allowlist, &files, &new_window, "db-1", &spelled, None).unwrap());
+        native::forget_window_holds(&files, "db-1");
+
+        // A second window opens the file: this window's question is refused as its
+        // read would be; once that window wrote it and let it go, the answer is false.
+        native::admit_wasm_read(&files, &db, "db-1").unwrap();
+        let held = database_still_read(&allowlist, &files, &state, "main", &spelled, None);
+        assert!(held.as_ref().is_err_and(|e| e.contains("already open")), "{held:?}");
+        write_atomically(&db, b"SQLite format 3\0db-1").unwrap();
+        native::forget_window_holds(&files, "db-1");
+        assert!(!ask(&spelled), "written by the other window");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The other end of the same mechanism: the push has to actually be

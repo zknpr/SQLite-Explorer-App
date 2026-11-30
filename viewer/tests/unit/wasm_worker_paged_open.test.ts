@@ -17,6 +17,7 @@ import {
     isWalMarkedHeader
 } from '../../src/core/paged-open';
 import { MAX_WEBVIEW_BINARY_VALUE_BYTES } from '../../src/core/webview-transport';
+import { encodeRowIds } from '../../src/core/history-codec';
 
 /**
  * Decision-ladder coverage for the WASM worker's paged-vs-buffer database
@@ -207,6 +208,7 @@ async function createPagedHarness(options: {
         TextEncoder,
         TextDecoder,
         Date,
+        performance,
         setTimeout,
         clearTimeout
     });
@@ -515,7 +517,8 @@ describe('WASM worker File opens', () => {
 
         await harness.invoke('updateCell', 'fixtures', 1, 'label', 'updated');
         await harness.invoke('insertRow', 'fixtures', { id: 65, label: 'inserted' });
-        await harness.invoke('deleteRows', 'fixtures', [2]);
+        // As the page sends a delete (desktop-host.js): the encoded identities.
+        await harness.invoke('deleteRows', 'fixtures', encodeRowIds([2]));
         const queryResult = await harness.invoke('executeReadQuery', 'SELECT label FROM fixtures WHERE id = ?', '[1]') as { rows: string[][] };
         assert.strictEqual(queryResult.rows[0][0], 'updated', 'the SQL editor must read the current editable connection');
         assert.deepStrictEqual(plainDbBytes, originalBase, 'the uploaded File base must stay immutable');

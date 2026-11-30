@@ -82,7 +82,22 @@ const mutations = [
     'cell->real, "%!.*g", 15, real);'],
   ['pack formats a REAL into less room than its check assumes',
     'sqlite3_snprintf(PACK_REAL_TEXT_ROOM, cell->real,',
-    'sqlite3_snprintf(12, cell->real,']
+    'sqlite3_snprintf(12, cell->real,'],
+  ['console row writes 2^53 unmarked',
+    'if (integer >= -9007199254740991LL && integer <= 9007199254740991LL) {',
+    'if (integer >= -9007199254740991LL && integer <= 9007199254740992LL) {'],
+  ['console row hex buffer flushes one pair late',
+    'if (used == (int) sizeof buffer) {',
+    'if (used > (int) sizeof buffer) {'],
+  ['console row reads a REAL text back a power of ten off',
+    'double value = (double) mantissa / console_powers_of_ten[fraction];',
+    'double value = (double) mantissa / console_powers_of_ten[fraction > 0 ? fraction - 1 : 0];'],
+  ['console row drops the tilde before a text that starts with one',
+    "if (length > 0 && text[0] == '~') sqlite3_str_appendchar(out, 1, '~');",
+    ''],
+  ['console row writes -0 as 0',
+    'int negative_zero = real == 0.0 && (number.bits >> 63) != 0;',
+    'int negative_zero = 0;']
 ];
 
 function parseArguments(argv) {

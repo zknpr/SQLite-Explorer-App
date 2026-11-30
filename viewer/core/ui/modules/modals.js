@@ -208,10 +208,12 @@ export function closeAllModals() {
  * `closeModal`, and the close handler registered below turns every one of them
  * into a plain `false` rather than a promise nobody ever settles.
  *
- * @param {{title?: string, message: string, confirmLabel?: string}} options
+ * `cancelLabel` names the safe answer, which keeps the focus.
+ *
+ * @param {{title?: string, message: string, confirmLabel?: string, cancelLabel?: string}} options
  * @returns {Promise<boolean>} true only if the user activated the confirm button
  */
-export function confirmDestructiveAction({ title = 'Confirm', message, confirmLabel = 'Continue' }) {
+export function confirmDestructiveAction({ title = 'Confirm', message, confirmLabel = 'Continue', cancelLabel = 'Cancel' }) {
     if (typeof message !== 'string' || message.length === 0) {
         throw new Error('confirmDestructiveAction requires a message to show the user');
     }
@@ -227,6 +229,7 @@ export function confirmDestructiveAction({ title = 'Confirm', message, confirmLa
     const dialog = ensureConfirmDialog();
     dialog.title.textContent = title;
     dialog.confirmButton.textContent = confirmLabel;
+    dialog.cancelButton.textContent = cancelLabel;
     // One paragraph per line: the callers compose plain-text warnings with
     // newlines (they were written for `window.confirm`), and HTML would
     // otherwise collapse every one of them into a single run-on sentence.
@@ -240,8 +243,8 @@ export function confirmDestructiveAction({ title = 'Confirm', message, confirmLa
         dialog.body.appendChild(paragraph);
     }
 
-    return new Promise((resolve) => {
-        pendingConfirmation = { resolve };
+    const answer = new Promise((resolve) => {
+        pendingConfirmation = { resolve, answer: null };
         try {
             previouslyFocused = document.activeElement ?? null;
             openModal(CONFIRM_MODAL_ID);
@@ -255,6 +258,18 @@ export function confirmDestructiveAction({ title = 'Confirm', message, confirmLa
             throw error; // rejects this promise — the operation must not proceed
         }
     });
+    if (pendingConfirmation) pendingConfirmation.answer = answer;
+    return answer;
+}
+
+/**
+ * Answer "no" to the confirmation `answer` (the promise
+ * confirmDestructiveAction returned) when it is the one on screen: its
+ * question no longer applies (the console's Stop question, once the run it
+ * asks about has ended). Any other confirmation is left alone.
+ */
+export function dismissDestructiveConfirmation(answer) {
+    if (pendingConfirmation && pendingConfirmation.answer === answer) settleConfirmation(false);
 }
 
 /**

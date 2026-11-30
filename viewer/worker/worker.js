@@ -13,6 +13,24 @@
 
 import { createCellTextDecoder } from '../src/core/cell-text-decoder.ts';
 import {
+  ANSWER_CONFIRM,
+  ANSWER_STOPPED,
+  CONSOLE_STOP_WORDS,
+  STATEMENT_NONE,
+  STATEMENT_READ,
+  STATEMENT_WRITE,
+  STATEMENT_WRITE_DISCARDS,
+  STOP_IF_SAFE,
+  STOP_NONE,
+  WORD_ANSWER,
+  WORD_REQUEST,
+  WORD_STATEMENT,
+  answerSharedWordsProbe,
+  decideConsoleStop,
+  isSharedInt32Array
+} from '../src/core/console-stop.ts';
+import { answerFileImage } from '../src/core/file-image.ts';
+import {
   assertViewDefinitionSnapshotCurrent,
   assertViewDefinitionStateCurrent,
   assertViewDefinitionIntent,
@@ -52,6 +70,14 @@ import {
   encodeSqlExportCell
 } from '../src/core/export-encoding.ts';
 import {
+  csvExportLineSql,
+  jsonExportKeys,
+  jsonExportLineSql,
+  resolveSlowExportCells,
+  SLOW_EXPORT_CELL_START,
+  sqlExportValuesSql
+} from '../src/core/export-lines.ts';
+import {
   decodeQueryPlan,
   queryPlanRequest,
   prepareReadQuery,
@@ -84,29 +110,25 @@ import {
   LegacyCellHistoryError
 } from '../src/core/cell-history.ts';
 import {
-  buildRowHistoryPredicate,
-  buildRowHistoryWrites,
-  rowHistoryStates,
   LegacyRowHistoryError,
   RowHistoryConflictError
 } from '../src/core/row-history.ts';
 import {
-  assertDeleteSnapshotFitsUndoBudget,
-  buildDeleteSnapshotSizeQuery,
-  deleteSnapshotValueColumns,
-  parseDeleteSnapshotSizeRow,
-  projectDeletedRowEntryBytes
+  projectDeleteSnapshotBytes,
+  projectDeletedRowEntryBytes,
+  undoSnapshotBudgetError
 } from '../src/core/delete-history.ts';
 import {
   assertBatchHistoryFitsUndoBudget,
+  assertBatchPriorLimitResult,
   buildBatchHistorySizePreflight,
+  buildBatchPriorLimitQueries,
   projectBatchHistoryBytes
 } from '../src/core/batch-update.ts';
 import {
   assertMutableRecordId,
   assertNoApplicableUpdateTriggerTargetWrites,
   assertNoUntrackedMutationPrograms,
-  assertOneRowPerIdentity,
   buildInsertTriggerProbeSql,
   buildRecordIdentityPredicateChunks,
   buildRecordIdentityPredicate,
@@ -147,7 +169,9 @@ import {
   DEFAULT_MAX_PAGE_RESPONSE_BYTES,
   encodeByteFaithfulPrimaryKeyRecordId,
   findUnrepresentableTextRows,
+  HELPER_METADATA_CHUNK_COLUMNS,
   mergeCellContainmentMetadataRows,
+  plainPageFitsContainment,
   prependCellContainmentColumn,
   remapPrimaryKeyContainment,
   remapShadowedRowIdContainment,
@@ -195,10 +219,6 @@ import {
   SQLITE_HEADER_PROBE_BYTES
 } from '../src/core/paged-open.ts';
 import {
-  MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES,
-  MAX_WEBVIEW_BINARY_VALUE_BYTES
-} from '../src/core/webview-transport.ts';
-import {
   buildCappedCountProbeSql,
   buildCountUpperBoundSql,
   PAGED_COUNT_PROBE_MAX_ROWS,
@@ -210,6 +230,19 @@ import {
   shouldAnswerCountWithUpperBound
 } from '../src/core/paged-count.ts';
 import { createChunkedReadCache } from '../src/core/chunked-read-cache.ts';
+import {
+  buildCellPackWrappedQuery,
+  cellPackApplies,
+  CellPackDecoder
+} from '../src/core/cell-pack.ts';
+import { plainPageAnswer } from '../src/core/plain-page-answer.ts';
+import { moduleCandidatesSql, WASM_ONLY_VIRTUAL_TABLE_MODULES } from '../src/core/virtual-table-modules.ts';
+import {
+  MAX_PACKED_PAGE_HEAD_BYTES,
+  NATIVE_PACKED_PAGE_MAX_CELLS,
+  PACKED_PAGE_PREFIX_BYTES,
+  packedPageBodyBytes
+} from '../core/native/packed-page-frame.js';
 // The bulk-import contract shared with the page (parse/map limits) and the
 // exact memory estimate the host's ModificationTracker charges an entry — so
 // importRows refuses an undo image the tracker could not hold BEFORE the rows
@@ -220,6 +253,8 @@ import {
   IMPORT_MAX_ROWS
 } from '../src/core/bulk-import.ts';
 import { estimateUndoMemoryBytes } from '../src/core/undo-history.ts';
+import { encodeRowIds, HISTORY_VALUE_TAG } from '../src/core/history-codec.ts';
+import { assertHistoryId, createEngineHistory, HistoryEntryGoneError } from './engine-history.js';
 
 // ============================================================================
 // Configuration
@@ -249,6 +284,12 @@ const HISTORY_REPLAY_EDIT_TOKEN = Symbol('history-replay-edit');
  * crosses the transport. A Symbol cannot arrive in an RPC payload.
  */
 const ANSWER_STAYS_IN_WORKER = Symbol('answer-stays-in-worker');
+/**
+ * Passed by engine history's JSON merge path (updateCellBatchWithEngineHistory):
+ * the row-at-a-time edit's per-cell states are kept in the engine's TEMP history
+ * and never answered to the page.
+ */
+const HISTORY_STATES_STAY_IN_WORKER = Symbol('history-states-stay-in-worker');
 
 // ============================================================================
 // State
@@ -290,6 +331,12 @@ let measureEngineReply = null;
  * not fit the frame (offerFrameContainment). Set by initializeDatabase.
  */
 let frameCellWire = null;
+/**
+ * The native engine's stop channel for the console run in its frame
+ * (core/native/native-host.js consoleStop), null on WebAssembly, whose
+ * channel is the run's shared words. Set by initializeDatabase.
+ */
+let engineConsoleStop = null;
 let queryTimeout = DEFAULT_QUERY_TIMEOUT_MS;
 let readOnlyMode = false;
 /** User-facing explanation when safety policy forces a read-only open. */
@@ -339,6 +386,92 @@ async function loadSqlJs() {
   // Initialize sql.js with WASM binary
   // The WASM file will be provided via initializeDatabase call
   return null;
+}
+
+/**
+ * The sql.js module: its glue imported, then the module instantiated from
+ * `wasmBinary` when given, else from the self-hosted file.
+ */
+async function loadSqlJsModule(wasmBinary) {
+  // Load sql.js script
+  importScripts(SQL_JS_GLUE_URL);
+
+  // Initialize with WASM binary if provided
+  const sqlConfig = {};
+  if (wasmBinary) {
+    sqlConfig.wasmBinary = wasmBinary;
+  } else {
+    sqlConfig.locateFile = () => SQL_JS_WASM_URL;
+    // Read here and handed to sql.js as bytes, from the same self-hosted
+    // file. Given only its URL, sql.js compiles the module from the
+    // response as it streams in (WebAssembly.instantiateStreaming), which
+    // in the app's WebKit, from the app's own asset protocol, took 15-16
+    // ms; reading the same 837 KB and instantiating from the bytes took
+    // about 3 (in the app, fresh processes). A WebAssembly open waits on
+    // it: it was most of what an open spent past the shell's read. Only
+    // in a worker with a location to resolve the file against: a host
+    // that runs worker.js without one (the V8 bench harness, the unit
+    // tests' vm) keeps sql.js's own loading.
+    // A read that fails leaves the loading to sql.js too, which reads
+    // the file itself, falls back on its own, and fails the open if it
+    // cannot: this is a faster path, never a new way for an open to fail.
+    if (typeof fetch === 'function' && typeof self.location?.href === 'string') {
+      try {
+        const response = await fetch(new URL(SQL_JS_WASM_URL, self.location.href));
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        sqlConfig.wasmBinary = new Uint8Array(await response.arrayBuffer());
+      } catch (error) {
+        console.warn(`[Worker] Could not read ${SQL_JS_WASM_URL} (${getErrorMessage(error)}); sql.js loads it itself.`);
+      }
+    }
+  }
+
+  return self.initSqlJs(sqlConfig);
+}
+
+/**
+ * The module's load as this worker starts, for its first initializeDatabase
+ * to take (null once taken). The page starts a WebAssembly open's worker
+ * while the shell reads the file (desktop-host.js openEngineFor), so the
+ * worker's script, sql.js's glue, the module's read and its instantiation
+ * (11-12 ms of a 60 MB open in the app, all after the shell's 21 ms read)
+ * start during the read instead. In the app the module's read still waits
+ * for the delivery of a large file's bytes, which come through the same
+ * scheme handler. Only where loadSqlJsModule reads the module itself: a
+ * worker with a location and fetch. A load that fails is
+ * initializeDatabase's to report, as when it loaded the module itself.
+ */
+let sqlJsLoad = null;
+/** Set as initializeDatabase starts: the warm-up below then spares nobody a wait. */
+let initializeDatabaseStarted = false;
+/**
+ * The bytes the open database was made from, exactly as the shell read them, when the
+ * page asked to keep them (config.keepImage); null otherwise. Handed back on the page's
+ * take when the database closes, let go on its drop (src/core/file-image.ts).
+ */
+let fileImage = null;
+
+function startSqlJsLoad() {
+  if (typeof fetch !== 'function' || typeof self.location?.href !== 'string') return;
+  sqlJsLoad = loadSqlJsModule(undefined).then((module) => {
+    // A worker the page starts ahead with no database (desktop-host.js
+    // spareWorker) waits here: the module's first connection costs it about
+    // 4 ms more than the next (JavaScriptCore compiling the code an open runs
+    // as it first runs it; jsc shell, a 9 MB and a 60 MB database), spent now
+    // on an empty connection, closed at once, while nothing waits for this
+    // worker. Not once a database is waiting: the bytes of an open started
+    // with its worker usually arrive first.
+    if (!initializeDatabaseStarted) {
+      try {
+        new module.Database().close();
+      } catch {
+        // Only a head start: the open itself is unchanged.
+      }
+    }
+    return module;
+  });
+  // Reported by the initializeDatabase that takes it, not as an unhandled rejection.
+  sqlJsLoad.catch(() => {});
 }
 
 // ============================================================================
@@ -422,6 +555,178 @@ function runSingleStatement(sql) {
   } finally {
     statement.free();
   }
+}
+
+/**
+ * Append items one push at a time. A spread makes them one call's arguments,
+ * which the runtimes cap: V8 near 125,000, the native runtime at 65,535.
+ */
+function appendAll(target, items) {
+  for (const item of items) target.push(item);
+  return target;
+}
+
+/** Statements one batched call keeps prepared (createStatementCache). */
+const MAX_CACHED_STATEMENTS = 32;
+
+/** Engine-history statements a connection keeps prepared between operations (keptHistoryStatements). */
+const MAX_KEPT_HISTORY_STATEMENTS = 64;
+/**
+ * Texts that name what one operation makes and drops (an entry's own TEMP
+ * table, the ordered write's view and position table) or a savepoint minted
+ * for one operation: used once, never kept.
+ */
+const ONE_USE_HISTORY_SQL = /__sqlx_h\d|__sqlx_unit|__sqlx_at\b|^\s*(?:SAVEPOINT|RELEASE|ROLLBACK)\b/i;
+/** @type {null | {db: object, statements: Array<{sql: string, statement: object}>}} */
+let keptHistoryStatementsState = null;
+
+/**
+ * Engine history's statements, prepared once per connection: the TEMP checks,
+ * the catalog's reads and writes, an edit's budget read and a row's capture
+ * for one table and column list. Prepared afresh, every one-cell edit, delete,
+ * insert and replay compiled them all again, and on the native engine each
+ * new statement also paid the shim's column probe (a TEMP VIEW made, read and
+ * dropped), which the history's own TEMP tables made miss on every operation.
+ *
+ * What makes a kept statement safe to run later: SQLite recompiles a prepared
+ * statement whenever the schema it was compiled against has changed (both
+ * engines prepare with sqlite3_prepare_v2 semantics; the native fork measured
+ * so), so it always runs against the schema as it is. Nothing a statement
+ * checks is skipped: each still runs, every operation. The texts name no
+ * value: a value is bound, and unbound again (reset) before the statement is
+ * kept. A kept statement that fails is freed, not reset and reused. The
+ * statements belong to their connection: another `db` starts an empty set,
+ * and closing a connection frees the ones it prepared. Bounded: past
+ * MAX_KEPT_HISTORY_STATEMENTS the oldest is freed.
+ */
+function keptHistoryStatements() {
+  // An array searched with ===, not a Map keyed by the text. In the native
+  // engine's QuickJS a Map lookup missed the long texts a wide table's
+  // operations build: a traced sidecar showed has(sql) false before
+  // db.prepare(sql) and true after it, for the same value, so every one-row
+  // delete of a 51-column table recompiled its budget read and its capture,
+  // and the statement each replaced was never freed. Why the lookup missed is
+  // not known (three standalone tjs scripts did not reproduce it).
+  if (keptHistoryStatementsState?.db !== db) keptHistoryStatementsState = { db, statements: [] };
+  const { statements } = keptHistoryStatementsState;
+  const indexOf = (sql) => {
+    for (let index = statements.length - 1; index >= 0; index--) {
+      if (statements[index].sql === sql) return index;
+    }
+    return -1;
+  };
+  return {
+    take(sql) {
+      const index = indexOf(sql);
+      if (index < 0) return undefined;
+      // Most recently used last, so the bound frees the oldest.
+      const [entry] = statements.splice(index, 1);
+      statements.push(entry);
+      return entry.statement;
+    },
+    keep(sql, statement) {
+      if (ONE_USE_HISTORY_SQL.test(sql)) return false;
+      if (statements.length >= MAX_KEPT_HISTORY_STATEMENTS) {
+        const [oldest] = statements.splice(0, 1);
+        try {
+          oldest.statement.free();
+        } catch (error) {
+          console.warn('[Worker] Failed to free a kept statement:', getErrorMessage(error));
+        }
+      }
+      statements.push({ sql, statement });
+      return true;
+    },
+    drop(sql, statement) {
+      const index = indexOf(sql);
+      if (index < 0 || statements[index].statement !== statement) return;
+      statements.splice(index, 1);
+      try {
+        statement.free();
+      } catch {
+        // Its failure is the one being reported.
+      }
+    }
+  };
+}
+
+/** createStatementCache over the connection's kept history statements: what engine-history.js uses. */
+function createHistoryStatementCache() {
+  return createStatementCache(keptHistoryStatements());
+}
+
+/**
+ * Statements prepared once for one batched call and reused for every row.
+ *
+ * A batch edit or a history replay runs the same few generated statements
+ * once per row, and compiling each one per row was most of the call's time on
+ * both engines. On the native engine every `db.exec` also paid the shim's
+ * column-name probe (a TEMP VIEW created and dropped, core/native/sqljs-shim.js),
+ * which a reused statement pays once. Keyed by SQL text and bounded: generated
+ * SQL differs only by the storage classes a row binds, so a few texts recur,
+ * and past the bound a statement is compiled for its one use. Valid for the
+ * whole call because no caller changes the schema while it holds one; the
+ * caller frees it (`free`) before it ends its savepoint.
+ */
+function createStatementCache(kept = null) {
+  // An array searched with ===, not a Map: each row builds its SQL afresh, a
+  // Map hashes every new text, and comparing it with the few cached texts
+  // costs a fraction of that (the extension's engines measured the same).
+  const statements = [];
+  const acquire = (sql) => {
+    const keptStatement = kept?.take(sql);
+    if (keptStatement) return { statement: keptStatement, owned: false, kept: true };
+    for (const entry of statements) {
+      if (entry.sql === sql) return { statement: entry.statement, owned: false };
+    }
+    const statement = db.prepare(sql);
+    if (kept?.keep(sql, statement)) return { statement, owned: false, kept: true };
+    if (statements.length >= MAX_CACHED_STATEMENTS) return { statement, owned: true };
+    statements.push({ sql, statement });
+    return { statement, owned: false };
+  };
+  return {
+    /** Execute a statement that returns no rows. */
+    run(sql, params) {
+      const acquired = acquire(sql);
+      try {
+        acquired.statement.run(params);
+      } catch (error) {
+        // A kept statement that failed is not trusted to be reset: dropped.
+        if (acquired.kept) kept.drop(sql, acquired.statement);
+        throw error;
+      } finally {
+        if (acquired.owned) acquired.statement.free();
+      }
+    },
+    /** Every row's values: what `db.exec(sql, params, config)[0]?.values` holds, or []. */
+    rows(sql, params, config) {
+      const acquired = acquire(sql);
+      const { statement } = acquired;
+      let failed = true;
+      try {
+        statement.bind(params);
+        const rows = [];
+        while (statement.step()) rows.push(statement.get(null, config));
+        failed = false;
+        return rows;
+      } finally {
+        if (acquired.owned) statement.free();
+        else if (failed && acquired.kept) kept.drop(sql, statement);
+        else statement.reset();
+      }
+    },
+    free() {
+      for (const { statement } of statements) {
+        try {
+          statement.free();
+        } catch (error) {
+          console.warn('[Worker] Failed to free a cached statement:', getErrorMessage(error));
+        }
+      }
+      statements.length = 0;
+    }
+  };
 }
 
 /**
@@ -514,13 +819,59 @@ function compileSingleStatement(sql) {
   statement.free();
 }
 
-function executeWithProgressHandler(operation, cancellationFlag) {
+/**
+ * Run `operation` under the query deadline (and the cancellation flag).
+ * `control`, when given, gets suspendDeadline() and resumeDeadline(): the
+ * console lifts the deadline around a write that runs inside an open
+ * transaction, because SQLite rolls the whole transaction back when such a
+ * write is interrupted (sqlite3_interrupt: "If the interrupted SQL statement
+ * is an INSERT, UPDATE, or DELETE that is inside an explicit transaction,
+ * then the entire transaction will be rolled back automatically"), and with
+ * it every unsaved edit of the session. resumeDeadline starts a fresh budget.
+ */
+function executeWithProgressHandler(operation, cancellationFlag, control) {
+  const watch = watchProgress(cancellationFlag, control, null);
+  try {
+    return operation();
+  } catch (error) {
+    watch.fail(error);
+  } finally {
+    watch.end();
+  }
+}
+
+/**
+ * executeWithProgressHandler for an operation that awaits: the console's, whose
+ * statements run on the native runtime's thread pool so its stop can reach it
+ * (consoleStopControl). `stop`, when given, is consulted before the deadline:
+ * by the progress handler on the WebAssembly engine, and for the reason an
+ * operation failed on both, so an interrupt the user asked for never reads as
+ * a timeout (a write past its suspended deadline answers errno 9 too).
+ */
+async function executeWithProgressHandlerAsync(operation, cancellationFlag, control, stop) {
+  const watch = watchProgress(cancellationFlag, control, stop);
+  try {
+    return await operation();
+  } catch (error) {
+    watch.fail(error);
+  } finally {
+    watch.end();
+  }
+}
+
+/**
+ * Arm the query deadline (and the cancellation flag, and a console run's stop)
+ * for the two runners above. `fail(error)` rethrows an operation's failure as
+ * the reason it stopped; `end()` disarms.
+ */
+function watchProgress(cancellationFlag, control, stop) {
   if (cancellationFlag !== undefined) {
-    const hasSharedBuffer = typeof SharedArrayBuffer === 'function' &&
-      cancellationFlag instanceof Int32Array &&
-      cancellationFlag.length > 0 &&
-      cancellationFlag.buffer instanceof SharedArrayBuffer;
-    if (!hasSharedBuffer) throw new Error('Invalid query cancellation flag');
+    // The buffer's own tag (isSharedInt32Array), not `instanceof
+    // SharedArrayBuffer`: WKWebView keeps that global undefined on an
+    // isolated page whose shared memory still crosses to this worker.
+    if (!isSharedInt32Array(cancellationFlag) || cancellationFlag.length === 0) {
+      throw new Error('Invalid query cancellation flag');
+    }
   }
   const isCancelled = () => cancellationFlag !== undefined &&
     Atomics.load(cancellationFlag, 0) !== 0;
@@ -531,32 +882,103 @@ function executeWithProgressHandler(operation, cancellationFlag) {
   };
   if (isCancelled()) throwCancellation();
 
-  const deadline = Date.now() + queryTimeout;
+  let deadline = Date.now() + queryTimeout;
+  // Read before the handler below arms the native engine's own deadline, and
+  // on the clock that deadline is timed on (monotonic): on Windows the
+  // runtime's Date.now() follows the system clock tick, so at the native
+  // interrupt it still read up to 2 ms before `deadline` in 8 of 100 measured
+  // deadline interrupts, each at least 200.13 ms into a 200 ms deadline.
+  let monotonicDeadline = performance.now() + queryTimeout;
   let termination;
-  db.progress_handler(PROGRESS_HANDLER_INTERVAL, () => {
+  let suspended = false;
+  const handler = () => {
+    if (stop?.poll() === true) {
+      termination = 'stopped';
+      return true;
+    }
     if (isCancelled()) {
       termination = 'cancelled';
       return true;
     }
-    if (Date.now() < deadline) return false;
+    if (suspended || Date.now() < deadline) return false;
     termination = 'timeout';
     return true;
-  });
-
-  try {
-    return operation();
-  } catch (error) {
-    // The native engine enforces the same deadline in C (native-host.js) and
-    // answers SQLite's interrupt, which no JavaScript callback saw.
-    const interruptedAtDeadline = error?.errno === 9 && Date.now() >= deadline;
-    if (termination === 'timeout' || interruptedAtDeadline) {
-      throw new Error(`Query execution timed out after ${queryTimeout}ms`);
-    }
-    if (termination === 'cancelled' || isCancelled()) throwCancellation();
-    throw error;
-  } finally {
-    db.progress_handler(null);
+  };
+  setProgressHandler(handler);
+  if (control) {
+    control.suspendDeadline = () => {
+      suspended = true;
+      // The native engine's deadline is its own (native-host.js arms it with
+      // the handler): lift it too.
+      if (typeof db.clearQueryDeadline === 'function') db.clearQueryDeadline();
+    };
+    control.resumeDeadline = () => {
+      suspended = false;
+      deadline = Date.now() + queryTimeout;
+      monotonicDeadline = performance.now() + queryTimeout;
+      setProgressHandler(handler);
+    };
   }
+
+  return {
+    fail(error) {
+      if (termination === 'stopped' || stop?.stopped === true) {
+        throw error?.name === 'ConsoleStoppedError' ? error : consoleStoppedError();
+      }
+      // The native engine enforces the same deadline in C (native-host.js) and
+      // answers SQLite's interrupt, which no JavaScript callback saw.
+      const interruptedAtDeadline = error?.errno === 9 && performance.now() >= monotonicDeadline;
+      if (termination === 'timeout' || interruptedAtDeadline) {
+        throw new Error(`Query execution timed out after ${queryTimeout}ms`);
+      }
+      if (termination === 'cancelled' || isCancelled()) throwCancellation();
+      throw error;
+    },
+    end() {
+      setProgressHandler(null);
+    }
+  };
+}
+
+/**
+ * The handler SQLite calls every PROGRESS_HANDLER_INTERVAL VM instructions on
+ * the open connection (watchProgress), or none (null).
+ *
+ * On sql.js it goes through one function pointer per module, made once, whose
+ * callback calls the handler armed now, and is installed and removed with
+ * sqlite3_progress_handler itself. sql.js's own Database.progress_handler puts
+ * each callback in the WebAssembly table with Emscripten's addFunction, which
+ * cannot store a JavaScript function there and so compiles and instantiates a
+ * one-function WebAssembly module for it, and removes it on the next call: two
+ * of those a console run were about half of a COUNT(*) in JavaScriptCore (62 of
+ * 127 us, jsc shell, warm). The callback answers as sql.js's wrapper does: 1
+ * (interrupt) when the handler returns true or throws, else 0.
+ *
+ * The native engine's shim has its own progress_handler (native-host.js arms
+ * the runtime's deadline from it) and keeps it.
+ */
+let progressHandlerNow = null;
+let progressHandlerPointer = 0;
+let progressHandlerModule = null;
+function setProgressHandler(handler) {
+  if (typeof SQL?._sqlite3_progress_handler !== 'function' || typeof SQL.addFunction !== 'function' || typeof db?.db !== 'number') {
+    if (handler === null) db.progress_handler(null);
+    else db.progress_handler(PROGRESS_HANDLER_INTERVAL, handler);
+    return;
+  }
+  if (progressHandlerModule !== SQL) {
+    progressHandlerModule = SQL;
+    progressHandlerPointer = SQL.addFunction(() => {
+      try {
+        return progressHandlerNow?.() ? 1 : 0;
+      } catch {
+        return 1;
+      }
+    }, 'ii');
+  }
+  progressHandlerNow = handler;
+  if (handler === null) SQL._sqlite3_progress_handler(db.db, 0, 0, 0);
+  else SQL._sqlite3_progress_handler(db.db, PROGRESS_HANDLER_INTERVAL, progressHandlerPointer, 0);
 }
 
 /**
@@ -576,6 +998,73 @@ function readRefusingWrites(read) {
   } finally {
     if (!queryOnly) db.exec('PRAGMA query_only = OFF');
   }
+}
+
+/** readRefusingWrites for a read that awaits (the console's): the boundary holds until it settles. */
+async function readRefusingWritesAsync(read) {
+  if (typeof db.readRefusingWritesAsync === 'function') return db.readRefusingWritesAsync(read);
+  const queryOnly = Number(db.exec('PRAGMA query_only')[0]?.values[0]?.[0]) === 1;
+  if (!queryOnly) db.exec('PRAGMA query_only = ON');
+  try {
+    return await read();
+  } finally {
+    if (!queryOnly) db.exec('PRAGMA query_only = OFF');
+  }
+}
+
+/**
+ * What a stopped console run reports; consoleStopControl's `stopped` says it
+ * was the user's. `before`: the statement the run stopped ahead of, when it
+ * stopped between two statements and interrupted nothing.
+ */
+function consoleStoppedError(before) {
+  const error = new Error(before === undefined ? 'Stopped' : `Stopped before statement ${before}`);
+  error.name = 'ConsoleStoppedError';
+  if (before !== undefined) error.before = before;
+  return error;
+}
+
+/**
+ * The console run's stop channel (src/core/console-stop.ts), or null when it
+ * has none. Natively it is the sidecar's (core/native/native-host.js): the
+ * statement runs on the runtime's thread pool with `signal`, and the sidecar
+ * decides a stop out of band, as the request arrives, from what `publish`
+ * said of the statement. On WebAssembly it is the run's shared words: sql.js
+ * blocks this worker while a statement steps, so the progress handler polls
+ * them (`poll`) and decides here. Either way `stopped` is true once a stop was
+ * granted, and the run ends at the next check, before any further statement.
+ */
+function consoleStopControl(cancellationFlag) {
+  const native = engineConsoleStop?.() ?? null;
+  if (native) return native;
+  if (!isSharedInt32Array(cancellationFlag) || cancellationFlag.length < CONSOLE_STOP_WORDS) return null;
+  const words = cancellationFlag;
+  let statement = STATEMENT_NONE;
+  let stopped = false;
+  return {
+    signal: undefined,
+    get stopped() { return stopped; },
+    /** A stop was asked for (and not yet answered with a question) or granted. */
+    pending() { return stopped || Atomics.load(words, WORD_REQUEST) !== STOP_NONE; },
+    publish(statementClass) {
+      statement = statementClass;
+      Atomics.store(words, WORD_STATEMENT, statementClass);
+    },
+    poll() {
+      if (stopped) return true;
+      const decision = decideConsoleStop(Atomics.load(words, WORD_REQUEST), statement);
+      if (decision === 'stop') {
+        stopped = true;
+        Atomics.store(words, WORD_ANSWER, ANSWER_STOPPED);
+        return true;
+      }
+      // Answered once per request: the page's next request is the user's.
+      if (decision === 'confirm' && Atomics.compareExchange(words, WORD_REQUEST, STOP_IF_SAFE, STOP_NONE) === STOP_IF_SAFE) {
+        Atomics.store(words, WORD_ANSWER, ANSWER_CONFIRM);
+      }
+      return false;
+    }
+  };
 }
 
 function querySingleStatement(sql, cancellationFlag) {
@@ -725,6 +1214,115 @@ function getCellTextEncoding() {
 
 /** Per open database: whether the runtime's cell helpers are callable. */
 const cellHelperDatabases = new WeakMap();
+/** Per open database: the heap packed grid rows are read from, or false. */
+const gridRowPackHeaps = new WeakMap();
+
+/**
+ * The sql.js heap and C column readers that packed grid rows are read through
+ * in place (readPackedRows), when this engine has them: the WebAssembly
+ * runtime exports its heap view and a statement pointer accessor, as the
+ * extension's engine reads them. The native engine has neither, and decoding
+ * the packed bytes in its interpreter measured no faster than its binding
+ * building the helper rows (116 against 101 ms for a 5,000-row, 51-column
+ * page), so its pages keep the helper transport.
+ */
+function gridRowPackHeap() {
+  let heap = gridRowPackHeaps.get(db);
+  if (heap === undefined) {
+    heap = probeGridRowPack();
+    gridRowPackHeaps.set(db, heap);
+  }
+  return heap || undefined;
+}
+
+function probeGridRowPack() {
+  const module = SQL;
+  if (
+    !(module?.HEAPU8 instanceof Uint8Array)
+    || ['_sqlite3_column_count', '_sqlite3_column_type', '_sqlite3_column_blob', '_sqlite3_column_bytes', '_sqlite3_sql', 'UTF8ToString']
+      .some(name => typeof module[name] !== 'function')
+  ) {
+    return false;
+  }
+  const sql = 'SELECT sqlite_explorer_cell_pack(1, 1, 2)';
+  let probe;
+  try {
+    probe = db.prepare(sql);
+    const pointer = probe.sqliteExplorerPointer?.();
+    if (typeof pointer !== 'number' || module.UTF8ToString(module._sqlite3_sql(pointer)) !== sql) return false;
+    // SQLITE_BLOB
+    if (!probe.step() || module._sqlite3_column_type(pointer, 0) !== 4) return false;
+    return { module };
+  } catch (error) {
+    console.warn('[Worker] Packed grid pages are unavailable; table pages use the cell helpers:', getErrorMessage(error));
+    return false;
+  } finally {
+    probe?.free();
+  }
+}
+
+/**
+ * Step a packed page statement and decode each row from the heap while its
+ * column BLOBs are still valid, so no row gets a copied backing store.
+ *
+ * With `plainPage`, rows are read as a plain page instead (cell-pack.ts
+ * readPlainRow: their cells into columns, a copy of their bytes kept) for as
+ * long as every one is plain. Returns `{ page }` when all were, with the
+ * decoder still holding the copies (decodeKeptRows gives the rows if the
+ * caller declines the page), and `{ rows }` otherwise: from the first row
+ * that is not, every row is decodeRow's, the rows before it from their
+ * copies.
+ */
+function readPackedRows(sql, params, heap, decoder, plainPage = false) {
+  const { module } = heap;
+  const statement = db.prepare(sql, params);
+  try {
+    const pointer = statement.sqliteExplorerPointer?.();
+    if (typeof pointer !== 'number' || module.UTF8ToString(module._sqlite3_sql(pointer)) !== sql) {
+      throw new Error('Packed page statement pointer does not name the prepared page statement');
+    }
+    if (module._sqlite3_column_count(pointer) !== decoder.chunkCount) {
+      throw new Error('Packed page statement does not have one column per value chunk');
+    }
+    const starts = new Array(decoder.chunkCount);
+    const lengths = new Array(decoder.chunkCount);
+    let bytes = module.HEAPU8;
+    let view = new DataView(bytes.buffer);
+    const rows = [];
+    let plain = plainPage;
+    if (plain) decoder.startPlainPage();
+    while (statement.step()) {
+      for (let chunk = 0; chunk < decoder.chunkCount; chunk++) {
+        // SQLITE_BLOB; sqlite3_column_blob before sqlite3_column_bytes.
+        if (module._sqlite3_column_type(pointer, chunk) !== 4) {
+          throw new Error(`Packed page row ${rows.length}, chunk ${chunk} is not a BLOB`);
+        }
+        starts[chunk] = module._sqlite3_column_blob(pointer, chunk) >>> 0;
+        lengths[chunk] = module._sqlite3_column_bytes(pointer, chunk);
+      }
+      // A step can grow the memory, which detaches the previous view's
+      // buffer; the glue then exports a view of the new one.
+      if (module.HEAPU8 !== bytes) {
+        bytes = module.HEAPU8;
+        view = new DataView(bytes.buffer);
+      }
+      if (plain) {
+        if (decoder.readPlainRow(bytes, view, starts, lengths)) continue;
+        appendAll(rows, decoder.decodeKeptRows());
+        plain = false;
+      }
+      rows.push(decoder.decodeRow(bytes, view, starts, lengths, rows.length));
+    }
+    if (plain) {
+      const page = decoder.finishPlainPage();
+      if (page) return { page };
+      appendAll(rows, decoder.decodeKeptRows());
+    }
+    return { rows };
+  } finally {
+    statement.free();
+  }
+}
 /** Per open database: whether the runtime has sqlite_explorer_like_any. */
 const likeAnyDatabases = new WeakMap();
 
@@ -912,6 +1510,12 @@ function assertCellReadSessionAllowsMethod(targetMethod) {
   }
 }
 
+if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
+  // native-host.js runConsoleInFrame meets this guard before the console's
+  // session BEGIN, as the host's own BEGIN (a runQuery) met it.
+  self.__sqliteExplorerAssertMethodAllowed = assertCellReadSessionAllowsMethod;
+}
+
 // ============================================================================
 // Database Operations
 // ============================================================================
@@ -1032,6 +1636,9 @@ function getErrorMessage(error) {
  * @returns {Promise<Object>} Database handle info
  */
 async function initializeDatabase(filename, config) {
+  initializeDatabaseStarted = true;
+  // A new connection keeps only the image it is opened from, and only if asked.
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE) fileImage = null;
   // Close existing database
   closeActiveCellReadSession();
   if (db) {
@@ -1075,28 +1682,24 @@ async function initializeDatabase(filename, config) {
   // produced.
   measureEngineReply = null;
   frameCellWire = null;
+  engineConsoleStop = null;
   if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
     let measureReply;
     let engineCellWire;
-    ({ SQL, db, measureReply, cellWire: engineCellWire } = await __desktopNativeCreateEngine(config));
+    let consoleStop;
+    ({ SQL, db, measureReply, cellWire: engineCellWire, consoleStop } = await __desktopNativeCreateEngine(config));
     measureEngineReply = typeof measureReply === 'function' ? measureReply : null;
     frameCellWire = engineCellWire ?? null;
+    engineConsoleStop = typeof consoleStop === 'function' ? consoleStop : null;
     queryPlanReaderActive = SQL.queryPlanReaderActive === true;
   } else {
     // Initialize sql.js with WASM
     if (!SQL) {
-      // Load sql.js script
-      importScripts(SQL_JS_GLUE_URL);
-
-      // Initialize with WASM binary if provided
-      const sqlConfig = {};
-      if (config.wasmBinary) {
-        sqlConfig.wasmBinary = config.wasmBinary;
-      } else {
-        sqlConfig.locateFile = () => SQL_JS_WASM_URL;
-      }
-
-      SQL = await self.initSqlJs(sqlConfig);
+      // The load this worker started as it started (startSqlJsLoad), once;
+      // a module given here, or a load that failed before, loads now.
+      const started = config.wasmBinary ? null : sqlJsLoad;
+      sqlJsLoad = null;
+      SQL = await (started ?? loadSqlJsModule(config.wasmBinary));
       // Before the first connection: the reader installs itself as an
       // auto-extension, which only reaches connections opened AFTER this call
       // (the buffer open below and the paged open ladder alike).
@@ -1110,6 +1713,9 @@ async function initializeDatabase(filename, config) {
       storageMode = openDatabaseFromFile(config.file, resolveOpenLimits(config));
     } else if (config.content && config.content.length > 0) {
       db = new SQL.Database(config.content);
+      // sql.js copied the bytes into its own file; these stay exactly what the
+      // shell read, for a reopen of the unchanged file (src/core/file-image.ts).
+      if (config.keepImage === true && config.content instanceof Uint8Array) fileImage = config.content;
     } else {
       // Create empty database
       db = new SQL.Database();
@@ -1133,6 +1739,13 @@ async function initializeDatabase(filename, config) {
   // Set BEFORE query_only: this is a connection flag, not a write, but ordering
   // it first keeps it independent of how each engine enforces read-only.
   db.run('PRAGMA foreign_keys = ON');
+  // A new connection holds none of the old one's history (engine-history.js).
+  engineHistory.reset();
+  // The native engine's TEMP tables otherwise spill to an unlinked file in
+  // TMPDIR; they hold the undo history (prior values included), which is kept
+  // in memory as the WebAssembly engine keeps it (sql.js's filesystem is
+  // memory). A connection flag, not a write: set before read-only is armed.
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE) db.run('PRAGMA temp_store = MEMORY');
 
   if (!readOnlyMode) {
     // A file the process cannot write (mode 0444, a read-only mount, a
@@ -1167,12 +1780,31 @@ async function initializeDatabase(filename, config) {
     else db.run('PRAGMA query_only = ON');
   }
 
+  // Natively, whether a table of the file might use a module only the
+  // WebAssembly engine has: the query the page's check starts with
+  // (desktop-host.js wasmOnlyTables), read here with the open so that a file
+  // with no such table (an ordinary database) needs no second round trip.
+  // Left out when it cannot be read; the page then runs its check in full.
+  const moduleCandidates = import.meta.env.DESKTOP_NATIVE_ENGINE ? countModuleCandidates() : null;
+
   return {
     operations: {},
     isReadOnly: readOnlyMode,
     storage: storageMode,
-    ...(readOnlyReason ? { readOnlyReason } : {})
+    ...(readOnlyReason ? { readOnlyReason } : {}),
+    ...(moduleCandidates !== null ? { moduleCandidates } : {})
   };
+}
+
+/** The rows moduleCandidatesSql reads on this connection (0 to MAX_MODULE_CHECK_TABLES + 1), or null when it cannot be read. */
+function countModuleCandidates() {
+  try {
+    const [count] = readFirstColumnValues(`SELECT count(*) FROM (${moduleCandidatesSql(WASM_ONLY_VIRTUAL_TABLE_MODULES)})`);
+    const value = Number(count);
+    return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 /** SQLite primary result code for "attempt to write a readonly database". */
@@ -1371,6 +2003,32 @@ async function runQuery(sql, params = [], cancellationFlag) {
     }));
   } catch (error) {
     throw error;
+  } finally {
+    // The host's COMMIT, ROLLBACK and BEGIN come this way.
+    settleHistoryDrops('runQuery');
+  }
+}
+
+/**
+ * Whether a transaction is open on the connection: the native shim's flag, or
+ * sql.js's sqlite3_get_autocommit; null where neither says. No statement runs,
+ * so it answers under query_only too.
+ */
+function connectionInTransaction() {
+  if (!db) return null;
+  if (typeof db.inTransaction === 'boolean') return db.inTransaction;
+  if (typeof SQL?._sqlite3_get_autocommit === 'function' && typeof db.db === 'number') {
+    return SQL._sqlite3_get_autocommit(db.db) === 0;
+  }
+  return null;
+}
+
+/** engine-history.js settleDrops, after a call that may have ended a transaction; logged, never thrown. */
+function settleHistoryDrops(context) {
+  try {
+    engineHistory.settleDrops();
+  } catch (error) {
+    console.warn('[Worker] settling dropped history after ' + context + ' failed:', getErrorMessage(error));
   }
 }
 
@@ -1653,11 +2311,31 @@ function bindConsoleParams(statement, params) {
   try {
     statement.bind(params);
   } catch (error) {
-    throw new Error(
-      `cannot bind ${params.length} positional parameter${params.length === 1 ? '' : 's'}: `
-      + getErrorMessage(error)
-    );
+    throw new Error(consoleBindMessage(params, error));
   }
+}
+
+function consoleBindMessage(params, error) {
+  return `cannot bind ${params.length} positional parameter${params.length === 1 ? '' : 's'}: `
+    + getErrorMessage(error);
+}
+
+/** SQLite's answer to a value with no placeholder to land in. */
+const SQLITE_RANGE = 25;
+
+/**
+ * The same naming for the native engine, whose statements bind when they run
+ * (sqljs-shim.js bind() keeps the values and the runtime binds them with the
+ * run), so SQLite's refusal arrives from the run, past bindConsoleParams. It is
+ * the bind's: no step answers SQLITE_RANGE, which comes from sqlite3_bind_*
+ * and from column reads the runtime makes only in range. The code stays on the
+ * error, so nothing that reads it classes the failure differently.
+ */
+function namingBindFailure(error, params) {
+  if (params.length === 0 || error?.errno !== SQLITE_RANGE) return error;
+  const named = new Error(consoleBindMessage(params, error), { cause: error });
+  Object.defineProperty(named, 'errno', { value: error.errno, configurable: true, writable: true });
+  return named;
 }
 
 /**
@@ -1833,6 +2511,8 @@ function readQueryPlanBuiltin(sql, params) {
       rows.push(row);
     }
     return toPlanResultSet(rows);
+  } catch (error) {
+    throw namingBindFailure(error, params);
   } finally {
     statement.free();
   }
@@ -1875,6 +2555,8 @@ function readQueryPlan(sql, params) {
 
 /** The leading keywords of a statement SQLite compiles as a SELECT (see isReadStatement). */
 const READ_STATEMENT_KEYWORDS = new Set(['SELECT', 'VALUES', 'WITH']);
+/** Of those, the ones that lead nothing but a read (a WITH can lead a write). */
+const PURE_READ_KEYWORDS = new Set(['SELECT', 'VALUES']);
 
 /**
  * Where the next statement in `sql` starts, read as SQLite's next prepare
@@ -1935,6 +2617,332 @@ function readOnlyConsoleRefusal(keyword, compiled = false) {
 }
 
 /**
+ * Whether a console run rolled back work done before it started. Engine
+ * history lives in TEMP tables written in the same transaction as the changes
+ * it records (engine-history.js), so a script that rolls that transaction back
+ * (ROLLBACK, also when a BEGIN follows it; ROLLBACK TO a savepoint an earlier
+ * run made; a trigger's RAISE(ROLLBACK)) takes back changes the page's undo
+ * history still lists, with their history. A row the run writes into a TEMP
+ * table before its first statement, inside whatever transaction is open, is
+ * gone afterwards exactly when that happened, whatever the script's text; the
+ * host reconciles its history from it (desktop-host.js, runConsole). With no
+ * transaction open the row commits at once and nothing before the run can be
+ * rolled back. The row and its table are not the database's: the import
+ * fingerprint skips them (HISTORY_TEMP_OBJECTS_SQL).
+ */
+const CONSOLE_MARK_TABLE = 'temp."__sqlx_console_mark"';
+let consoleMarkRun = 0;
+/**
+ * What a console run did, statement by statement: to the transaction open
+ * when it started, and to the database. connectionInTransaction runs no
+ * statement and writes nothing, so this works where the mark cannot be
+ * written (query_only); it is the primary signal, the mark (markConsoleRun)
+ * the cross-check.
+ *
+ * The transaction. The first statement after which the transaction open at
+ * the start is no longer open ended it: committed when it was a COMMIT, END
+ * or RELEASE that succeeded, rolled back otherwise (a ROLLBACK, or a failure
+ * SQLite rolled the transaction back for: an abort-class error, a trigger's
+ * RAISE(ROLLBACK), ON CONFLICT ROLLBACK). A ROLLBACK TO that succeeds while
+ * it is open rolled part of it back, past the run's start unless the
+ * savepoint is one this run made and still holds.
+ *
+ * The database. Before and after each statement the counters are read
+ * (total_changes(), main's schema_version, user_version and application_id:
+ * MUTATION_COUNTERS_SQL), so each statement is judged by
+ * its own change: compared across the whole run, a rollback inside it sets
+ * schema_version back and DDL after it lands on the starting value again
+ * (`ROLLBACK; BEGIN; CREATE TABLE b(x)` read as unmutated). A change is kept
+ * when it ran outside a transaction or its transaction committed, void when
+ * its transaction rolled back (or the savepoint it followed did), and
+ * pending while its transaction is open. `mutated` is kept or pending;
+ * `pendingAtEnd` the run's changes still uncommitted in the transaction
+ * open at its end.
+ */
+function trackConsoleTransaction(countersAtStart = readConsoleCounters()) {
+  const atStart = connectionInTransaction();
+  let startLive = atStart === true;
+  let inTxn = atStart;
+  // Savepoints this run made and still holds, oldest first, each with the
+  // pending state it was made in (SQLite names compare ASCII-case-
+  // insensitively, the most recent of a name first).
+  const made = [];
+  let kept = false;
+  let pending = false;
+  // The counters as they stood before the next statement: read once at the
+  // start (the caller's baseline when it read them just before, with nothing
+  // run since) and then after each statement (nothing runs between two of them).
+  let counters = countersAtStart;
+  const state = { known: atStart !== null, ended: null, partial: false };
+  const lastIndexOf = (name) => {
+    for (let index = made.length - 1; index >= 0; index--) if (made[index].name === name) return index;
+    return -1;
+  };
+  return {
+    state,
+    get mutated() { return kept || pending; },
+    /** The counters as the last statement left them (null when unreadable): nothing runs after it before the run answers. */
+    get lastCounters() { return counters; },
+    /** The counters after the run's own write between two statements (its mark), which is no statement's change. */
+    rebase(now) { counters = now; },
+    get pendingAtEnd() { return pending && connectionInTransaction() === true; },
+    /** Before a statement runs (its counters, unless the last statement's are still current). */
+    before() {
+      if (counters === null) counters = readConsoleCounters();
+    },
+    /**
+     * After a statement (its text from its first token) ran: to completion
+     * (succeeded) or not. `refusedWrites`: it ran with SQLite refusing every
+     * write (a read, under query_only), so none of the counters can have moved
+     * and they are not read again; a read that failed may have ended the
+     * transaction, and they are.
+     */
+    after(rawText, succeeded, refusedWrites = false) {
+      const text = stripSqlComments(rawText);
+      const keyword = String(nextStatementKeyword(text) ?? '').toUpperCase();
+      const now = connectionInTransaction();
+      const ended = inTxn === true && now === false;
+      const rollbackTo = succeeded && keyword === 'ROLLBACK' && /^ROLLBACK(\s+TRANSACTION)?\s+TO\b/i.test(text);
+      const undoing = keyword === 'ROLLBACK' || (ended && !succeeded);
+      const after = refusedWrites && succeeded && counters !== null ? counters : readConsoleCounters();
+      // The statement's own change, unless it took changes back.
+      // Statements that write pages no counter sees (statistics, rebuilt
+      // indexes) count as changes when they succeed.
+      const writesUncounted = succeeded && (keyword === 'ANALYZE' || keyword === 'REINDEX'
+        || (keyword === 'PRAGMA' && /^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?(?:optimize|incremental_vacuum)\b/i.test(text)));
+      const changed = counters === null || after === null
+        ? !undoing
+        : !undoing && (writesUncounted || after.changes > counters.changes || after.schema !== counters.schema || after.header !== counters.header);
+      counters = after;
+      if (changed) {
+        if (now === true) pending = true;
+        else kept = true;
+      }
+      if (succeeded && keyword === 'SAVEPOINT') {
+        const name = savepointNameAfter(text, /^SAVEPOINT\s+/i);
+        if (name !== null) made.push({ name, pending });
+      } else if (succeeded && keyword === 'RELEASE') {
+        const name = savepointNameAfter(text, /^RELEASE(\s+SAVEPOINT)?\s+/i);
+        const at = name === null ? -1 : lastIndexOf(name);
+        made.length = at < 0 ? 0 : at;
+      }
+      if (ended) {
+        const committed = succeeded && (keyword === 'COMMIT' || keyword === 'END' || keyword === 'RELEASE');
+        if (committed) kept = kept || pending;
+        pending = false;
+        made.length = 0;
+        if (startLive) {
+          startLive = false;
+          state.ended = committed ? 'commit' : 'rollback';
+        }
+      } else if (rollbackTo) {
+        const name = savepointNameAfter(text, /^ROLLBACK(\s+TRANSACTION)?\s+TO(\s+SAVEPOINT)?\s+/i);
+        const at = name === null ? -1 : lastIndexOf(name);
+        if (at < 0) {
+          // A savepoint from before the run, or one this cannot read: the
+          // worst for the history, and whatever this run changed may stand.
+          if (startLive) state.partial = true;
+          made.length = 0;
+        } else {
+          pending = made[at].pending;
+          made.length = at + 1;
+        }
+      }
+      if (now === null) {
+        state.known = false;
+        startLive = false;
+      }
+      inTxn = now;
+    }
+  };
+}
+
+/** readCounters' counters; null when unreadable. */
+function readConsoleCounters() {
+  try {
+    return readCounters();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The first column of every row `sql` returns. Natively it is read without
+ * the shim's column-name probe (sqljs-shim.js readFirstColumn, which compiles
+ * through the same chokepoint and refuses any other column count): any other
+ * read of a row pays the probe's stamp, a statement of its own, and the
+ * console's bookkeeping makes several such reads a run. sql.js steps it as
+ * any statement.
+ */
+function readFirstColumnValues(sql, params) {
+  if (typeof db.readFirstColumn === 'function') return db.readFirstColumn(sql, params ?? null);
+  const statement = db.prepare(sql);
+  try {
+    if (params !== undefined) statement.bind(params);
+    const values = [];
+    while (statement.step()) values.push(statement.get()[0]);
+    return values;
+  } finally {
+    statement.free();
+  }
+}
+
+/**
+ * `text` with its comments made spaces, outside string literals and quoted
+ * identifiers, for reading a statement's words (`ROLLBACK /*x*\/ TO s`).
+ */
+function stripSqlComments(text) {
+  const source = String(text ?? '');
+  let out = '';
+  let index = 0;
+  while (index < source.length) {
+    const ch = source[index];
+    if (ch === "'" || ch === '"' || ch === '`' || ch === '[') {
+      const close = ch === '[' ? ']' : ch;
+      let end = index + 1;
+      for (;;) {
+        const found = source.indexOf(close, end);
+        if (found < 0) { end = source.length; break; }
+        if (close !== ']' && source[found + 1] === close) { end = found + 2; continue; }
+        end = found + 1;
+        break;
+      }
+      out += source.slice(index, end);
+      index = end;
+    } else if (ch === '-' && source[index + 1] === '-') {
+      const end = source.indexOf('\n', index);
+      out += ' ';
+      index = end < 0 ? source.length : end;
+    } else if (ch === '/' && source[index + 1] === '*') {
+      const end = source.indexOf('*/', index + 2);
+      out += ' ';
+      index = end < 0 ? source.length : end + 2;
+    } else {
+      out += ch;
+      index += 1;
+    }
+  }
+  return out.replace(/^\s+/, '');
+}
+
+/**
+ * The savepoint name a statement gives after `prefix`, as SQLite compares it
+ * (unquoted, ASCII case folded), or null when the text is not one this reads:
+ * the caller then assumes the worst.
+ */
+function savepointNameAfter(text, prefix) {
+  const match = prefix.exec(text);
+  if (!match) return null;
+  const rest = text.slice(match[0].length);
+  const token = /^(?:"((?:[^"]|"")*)"|\[([^\]]*)\]|`((?:[^`]|``)*)`|'((?:[^']|'')*)'|([A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*))/.exec(rest);
+  if (!token) return null;
+  const name = token[1] !== undefined ? token[1].replace(/""/g, '"')
+    : token[2] !== undefined ? token[2]
+      : token[3] !== undefined ? token[3].replace(/``/g, '`')
+        : token[4] !== undefined ? token[4].replace(/''/g, "'")
+          : token[5];
+  return name.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
+}
+
+/**
+ * Whether the run changed the database, from its statements one by one
+ * (trackConsoleTransaction), and whether its changes still wait uncommitted.
+ * Wins over the whole-run counter comparison (mutationMetadata), which a
+ * rollback inside the run can mask.
+ */
+function consoleMutation(tracked) {
+  return { mutated: tracked.mutated, pendingAtEnd: tracked.pendingAtEnd };
+}
+
+/** The console's note for a write that ran past the query timeout untimed. */
+function untimedWriteNotice(pastMs) {
+  if (!(pastMs > 0)) return {};
+  return {
+    notice: 'A statement that writes ran past the ' + queryTimeout + ' ms query timeout without being stopped: ' +
+      'inside the open transaction, stopping a write would also discard every unsaved change.'
+  };
+}
+
+/** The run's rollback and commit, from its transaction's statements first and its mark second. */
+function consoleRollbackAnswer(tracked, markGone) {
+  const committed = tracked.known && tracked.ended === 'commit';
+  if (tracked.known) {
+    if (tracked.ended === 'rollback') return { rolledBack: true, rolledBackTo: 'transaction', committed: false };
+    if (tracked.partial) return { rolledBack: true, rolledBackTo: 'savepoint', committed };
+    // Gone with no statement to say how (the script deleted it, say): the worst.
+    if (markGone === true && !committed) return { rolledBack: true, rolledBackTo: 'savepoint', committed };
+    return { rolledBack: false, committed };
+  }
+  if (markGone === true) return { rolledBack: true, rolledBackTo: 'savepoint', committed: false };
+  return { rolledBack: markGone, committed: false };
+}
+
+/**
+ * What the console's mark meets in TEMP, from one read of its schema: whether
+ * a trigger sits on a TEMP object named __sqlx_* (GLOB: _ is literal), and
+ * whether the mark's table is there (named as SQLite compares names). A
+ * trigger on the mark's table would run its own statements, unmeasured, each
+ * time the mark is written or removed (engine-history.js ensureTemp refuses
+ * the same for the history's objects). The table is looked up rather than
+ * written to blind: a statement naming a table that is not there fails to
+ * compile only after SQLite has read every schema cookie from the file, which
+ * waits out another connection's lock without the refusal that ends the
+ * request's one wait (native-host.js restoreLockWait). Null when unreadable.
+ */
+function consoleMarkState() {
+  try {
+    const [line] = readFirstColumnValues("SELECT (SELECT count(*) FROM temp.sqlite_schema WHERE type = 'trigger' AND tbl_name GLOB '__sqlx_*') || ',' || " +
+      "(SELECT count(*) FROM temp.sqlite_schema WHERE type = 'table' AND name = '__sqlx_console_mark' COLLATE NOCASE)");
+    const [triggers, tables] = String(line).split(',');
+    if (tables === undefined) return null;
+    return { triggers: Number(triggers) !== 0, table: Number(tables) !== 0 };
+  } catch {
+    return null;
+  }
+}
+
+/** The run's mark, or null when it cannot be written (query_only refuses TEMP writes too) or a trigger sits on it. */
+function markConsoleRun() {
+  const state = consoleMarkState();
+  if (state === null || state.triggers) return null;
+  try {
+    consoleMarkRun += 1;
+    // The CREATE only where the table is not there (a connection's first run).
+    if (!state.table) db.run('CREATE TEMP TABLE IF NOT EXISTS "__sqlx_console_mark"(run INTEGER PRIMARY KEY)');
+    db.run('INSERT INTO ' + CONSOLE_MARK_TABLE + '(run) VALUES (?)', [consoleMarkRun]);
+    return consoleMarkRun;
+  } catch {
+    return null;
+  }
+}
+
+/** true when the mark of run `run` is gone (rolled back), false when it is there (and removes it), null when unmarked. */
+function consoleRunRolledBack(run) {
+  if (run === null) return null;
+  const state = consoleMarkState();
+  // The table itself is gone: the rollback took back its creation too.
+  if (state !== null && !state.table) return true;
+  // Removed and found in one statement: the row it removed is the mark. Not
+  // under a trigger the run itself may have made on its table.
+  if (state !== null && !state.triggers) {
+    try {
+      return readFirstColumnValues('DELETE FROM ' + CONSOLE_MARK_TABLE + ' WHERE run = ? RETURNING 1', [run]).length !== 1;
+    } catch {
+      // Refused (query_only): looked for below, and the mark that stays is
+      // left for the connection's TEMP to drop on reopen.
+    }
+  }
+  let present;
+  try {
+    present = Number(readFirstColumnValues('SELECT count(*) FROM ' + CONSOLE_MARK_TABLE + ' WHERE run = ?', [run])[0]) === 1;
+  } catch {
+    // The table itself is gone: the rollback took back its creation too.
+    return true;
+  }
+  return !present;
+}
+
+/**
  * Execute an ad hoc, possibly multi-statement SQL script typed into a
  * console/scratchpad. Unlike runQuery (a single compiled statement plus
  * bound params), this compiles and steps every semicolon-separated
@@ -1989,14 +2997,45 @@ function readOnlyConsoleRefusal(keyword, compiled = false) {
  *   statementsSkipped?: boolean,
  *   explain?: boolean,
  *   error?: string,
- *   multiStatement?: boolean
- * }>} `statementsSkipped` means the statement cap left part of the script
+ *   multiStatement?: boolean,
+ *   rolledBack?: boolean | null,
+ *   rolledBackTo?: 'transaction' | 'savepoint',
+ *   committed?: boolean,
+ *   pendingAtEnd?: boolean,
+ *   notice?: string
+ * }>} `mutated` is judged statement by statement (trackConsoleTransaction);
+ *   `pendingAtEnd` says the run's changes still wait uncommitted in the
+ *   transaction open after it; `notice` is a line for the user (a write that
+ *   ran past the query timeout untimed). `rolledBack` says the run rolled back work done before it started
+ *   (trackConsoleTransaction, markConsoleRun), null when it could not tell;
+ *   `rolledBackTo` how far: the whole transaction open at its start, or to a
+ *   savepoint; `committed` that the run committed that transaction.
+ *   `statementsSkipped` means the statement cap left part of the script
  *   unexecuted. It is exact when the tail was drained, and conservatively
  *   `true` when the tail contained a pragma and so was left untouched -- in
  *   that case statements really were skipped, they just were not counted, so
  *   a tail of `-- pragma note` reports `true` while any other comment-only
  *   tail reports `false`.
  */
+/**
+ * total_changes() and the schema cookie (what PRAGMA schema_version reads),
+ * in one statement: on the native engine every statement the console runs
+ * for itself costs a compile and a binding round of its own, and these two
+ * were most of a COUNT(*)'s. One column of their decimal texts, which
+ * readFirstColumnValues reads without the native shim's column-name probe.
+ */
+const MUTATION_COUNTERS_SQL = "SELECT total_changes() || ',' || (SELECT schema_version FROM pragma_schema_version) || ',' || " +
+  // Header fields a PRAGMA writes with neither counter moving.
+  "(SELECT user_version FROM pragma_user_version) || ',' || (SELECT application_id FROM pragma_application_id)";
+
+/** The counters MUTATION_COUNTERS_SQL reads; throws when they cannot be read. */
+function readCounters() {
+  const [line] = readFirstColumnValues(MUTATION_COUNTERS_SQL);
+  const [changes, schema, user, application] = String(line).split(',');
+  if (application === undefined) throw new Error('Internal error: the mutation counters read as ' + String(line));
+  return { changes: Number(changes), schema: Number(schema), header: user + ':' + application };
+}
+
 async function runConsole(sql, options = {}, cancellationFlag) {
   if (!db) throw new Error('No database initialized');
 
@@ -2023,15 +3062,20 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   const maxRows = clampConsoleMaxRows(options.maxRows);
   const maxStatements = clampConsoleMaxStatements(options.maxStatements);
   const startedAt = Date.now();
-  const changesBefore = db.exec('SELECT total_changes()')[0].values[0][0];
-  const schemaBefore = db.exec('PRAGMA schema_version')[0].values[0][0];
+  // The run's mark (markConsoleRun) goes in before its first statement that
+  // may write (the loop below); a run that only reads needs none.
+  let mark = null;
+  let markDue = options.explain !== true && !readOnlyMode;
+  const countersBefore = readCounters();
+  let { changes: changesBefore } = countersBefore;
+  const { schema: schemaBefore } = countersBefore;
 
   // Read AFTER execution on both the success and the failure path, from the
   // before-values captured above: a script that failed halfway still changed
   // whatever its earlier statements changed.
-  const mutationMetadata = () => {
-    const changesAfter = db.exec('SELECT total_changes()')[0].values[0][0];
-    const schemaAfter = db.exec('PRAGMA schema_version')[0].values[0][0];
+  // `countersNow`: counters read since the last statement ran, if any.
+  const mutationMetadata = (countersNow = null) => {
+    const { changes: changesAfter, schema: schemaAfter } = countersNow ?? readCounters();
     return {
       mutated: changesAfter - changesBefore > 0 || schemaAfter !== schemaBefore,
       changes: changesAfter - changesBefore,
@@ -2082,8 +3126,37 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   let statementIndex = 0;
   let statementsSkipped = false;
   let results;
+  // The run's stop channel (consoleStopControl); a legacy one-word flag still
+  // cancels as it did.
+  const stop = consoleStopControl(cancellationFlag);
+  const transactionAtStart = connectionInTransaction() === true;
+  // The baseline just read, with nothing run since.
+  const consoleTransaction = trackConsoleTransaction(countersBefore);
+  // The mark's write is not the run's change: the baseline and the tracker
+  // move past it. (A TEMP table's CREATE leaves main's schema_version.)
+  const markRun = () => {
+    markDue = false;
+    mark = markConsoleRun();
+    if (mark === null) return;
+    const was = consoleTransaction.lastCounters;
+    const now = readConsoleCounters();
+    if (was !== null && now !== null) changesBefore += now.changes - was.changes;
+    consoleTransaction.rebase(now);
+  };
+  // The statement running, for the transaction tracker when it fails.
+  let currentStatementText = null;
+  // Writes run inside an open transaction without the query deadline
+  // (executeWithProgressHandler): the time the longest of them took past it.
+  const deadline = {};
+  let untimedPastDeadlineMs = 0;
+  // Natively a statement runs on the runtime's thread pool, where the stop can
+  // interrupt it and the sidecar can read the stop meanwhile; sql.js steps it
+  // right here, under the progress handler.
+  const settle = (statement) => stop?.signal !== undefined && typeof statement.materializeAsync === 'function'
+    ? statement.materializeAsync(stop.signal)
+    : undefined;
   try {
-    results = executeWithProgressHandler(() => {
+    results = await executeWithProgressHandlerAsync(async () => {
       const collected = [];
       const iterator = db.iterateStatements(typed.sql);
       let capped = false;
@@ -2097,7 +3170,23 @@ async function runConsole(sql, options = {}, cancellationFlag) {
         // statementIndex is incremented immediately before every next(), so at
         // the top of an iteration it is exactly the number of statements
         // already executed -- no second counter needed.
+        // A stop asked for between two statements ends the run before the
+        // next one, and nothing is interrupted: the statements so far ran and
+        // stay. With no statement left the run simply completes.
+        if (stop?.pending() === true && nextStatementKeyword(iterator.getRemainingSQL()) !== '' && stop.poll() === true) {
+          throw consoleStoppedError(statementIndex + 1);
+        }
         if (statementIndex >= maxStatements) { capped = true; break; }
+        // The mark before the first statement that may write, and before it
+        // compiles (a pragma acts while it is prepared). SELECT and VALUES
+        // only read, under query_only (readRefusingWritesAsync), and a read
+        // takes nothing back without the transaction saying so
+        // (trackConsoleTransaction), so a run of them needs no mark: its two
+        // TEMP reads and two writes were a third of a native COUNT(*)'s.
+        if (markDue) {
+          const keyword = nextStatementKeyword(iterator.getRemainingSQL());
+          if (keyword !== '' && !PURE_READ_KEYWORDS.has(String(keyword ?? '').toUpperCase())) markRun();
+        }
         statementIndex++;
         // READ-ONLY: a statement that is not a read is refused BEFORE it is
         // compiled, from the text where SQLite starts its next prepare. Refusing
@@ -2121,7 +3210,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
         // the connection, as the extension's query console does since 1.9.0:
         // the console stays a read-write console for everything else, except
         // on a read-only database, where it runs reads only.
-        const runStatement = () => {
+        const stepStatement = async () => {
           if (typed.params.length > 0) bindConsoleParams(statement, typed.params);
           // Zero columns BEFORE the first step is authoritative on sql.js --
           // sqlite3_column_count is known at prepare time, so it really does
@@ -2137,6 +3226,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           let probed = false;
           let hasRow = false;
           if (headers.length === 0) {
+            await settle(statement);
             hasRow = statement.step();
             probed = true;
             if (hasRow) headers = statement.getColumnNames();
@@ -2152,7 +3242,15 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           } else {
             const rows = [];
             let truncated = false;
-            if (!probed) hasRow = statement.step();
+            const bounded = read && !probed ? await readConsoleRowsBounded(boundedReadText, headers.length) : null;
+            if (bounded) {
+              collected.push({ headers: headers.map(header => restoreConsoleHeader(header, typed.renames)), ...bounded });
+              return;
+            }
+            if (!probed) {
+              await settle(statement);
+              hasRow = statement.step();
+            }
             while (hasRow) {
               // Keep stepping past the cap without collecting: a capped
               // statement may still be mutating rows (e.g. UPDATE ...
@@ -2165,21 +3263,107 @@ async function runConsole(sql, options = {}, cancellationFlag) {
             collected.push({ headers: headers.map(header => restoreConsoleHeader(header, typed.renames)), rows, truncated });
           }
         };
+        const runStatement = async () => {
+          try {
+            await stepStatement();
+          } catch (error) {
+            throw namingBindFailure(error, typed.params);
+          }
+        };
+        // A read cannot change anything (it steps under query_only), so it is
+        // read only as far as the cap needs, one row past it to say it was
+        // cut. Stepping it to the end, as a write must be, ran SELECT * over a
+        // 7,000,000-row table to its last row: on the native engine, whose
+        // binding materialises a statement's whole result at its first step,
+        // that held every row in memory and took 15 s to show 5,000.
+        let read = false;
+        let boundedReadText = '';
+        const readConsoleRowsBounded = async (text, columnCount) => {
+          let body;
+          try {
+            body = normalizeViewSelectSql(text);
+          } catch {
+            return null;
+          }
+          // The native engine reads the rows as SQLite's JSON lines where it
+          // can (its SQL.consoleLines, core/native/console-json-rows.js), on the
+          // thread pool with the run's stop signal as any console statement
+          // runs; whatever that read cannot answer is read below, as before.
+          // Both are reads under the same boundary, and a stopped line read
+          // ends the run rather than being read again.
+          if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
+            const lines = (await SQL?.consoleLines?.(body, columnCount, maxRows, typed.params, stop?.signal)) ?? null;
+            if (lines !== null) return lines;
+          }
+          let bounded;
+          try {
+            bounded = db.prepare(`SELECT * FROM (\n${body}\n) LIMIT ${maxRows + 1}`);
+          } catch {
+            return null;
+          }
+          try {
+            if (typed.params.length > 0) bindConsoleParams(bounded, typed.params);
+            const rows = [];
+            let truncated = false;
+            await settle(bounded);
+            while (bounded.step()) {
+              const row = bounded.get();
+              // The subquery is the statement's own columns; anything else is
+              // not the statement this reads for.
+              if (row.length !== columnCount) return null;
+              if (rows.length < maxRows) rows.push(row);
+              else truncated = true;
+            }
+            return { rows, truncated };
+          } finally {
+            bounded.free();
+          }
+        };
         try {
           // Classified from its own first token: the compiled text also holds
           // the empty `;` statements before it (`SELECT 1;; SELECT 2`), which
           // isReadStatement does not read as a read, so the read would step
           // without the boundary.
           const text = statement.getSQL();
-          const read = isReadStatement(text.slice(statementStart(text)));
+          boundedReadText = text.slice(statementStart(text));
+          read = isReadStatement(boundedReadText);
+          currentStatementText = boundedReadText;
           // Compiled (it starts as a read can) but never stepped: a WITH that
           // leads into a write. isReadStatement is not the boundary itself --
           // it can read a write as a read -- query_only is: on a read-only
           // database it is armed for the whole session, so a misread write
           // still steps with SQLite refusing it.
           if (readOnlyMode && !read) throw readOnlyConsoleRefusal(nextStatementKeyword(text), true);
-          if (read) readRefusingWrites(runStatement);
-          else runStatement();
+          // The class a stop is decided by (src/core/console-stop.ts), from the
+          // engine's state: a write discards unsaved work when the transaction
+          // open at the run's start, which the page says holds unsaved edits,
+          // is still the one open. On the WebAssembly engine that transaction
+          // is a console BEGIN's, natively the session's.
+          stop?.publish(read ? STATEMENT_READ
+            : transactionAtStart && consoleTransaction.state.ended === null && options.unsavedEdits === true
+              && connectionInTransaction() === true ? STATEMENT_WRITE_DISCARDS : STATEMENT_WRITE);
+          consoleTransaction.before();
+          if (read) {
+            await readRefusingWritesAsync(runStatement);
+          } else if (connectionInTransaction() === true) {
+            // Interrupting a write inside a transaction rolls the whole
+            // transaction back, the session's unsaved edits with it, and the
+            // query deadline was the one thing that interrupted console
+            // writes: it does not reach this one.
+            const started = Date.now();
+            deadline.suspendDeadline();
+            try {
+              await runStatement();
+            } finally {
+              deadline.resumeDeadline();
+              untimedPastDeadlineMs = Math.max(untimedPastDeadlineMs, Date.now() - started - queryTimeout);
+            }
+          } else {
+            await runStatement();
+          }
+          // A read ran under query_only (readRefusingWritesAsync): it changed nothing.
+          consoleTransaction.after(currentStatementText, true, read);
+          currentStatementText = null;
         } finally {
           // iterateStatements()'s own next() frees the previous statement
           // lazily, right before preparing the next one -- but only on the
@@ -2192,6 +3376,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           // a documented no-op -- sqlite3_finalize(NULL) is safe, and the
           // wrapper's own sentinel guards the JS-level bookkeeping.
           statement.free();
+          stop?.publish(STATEMENT_NONE);
         }
       }
       if (capped) {
@@ -2267,7 +3452,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
       // on both engines. The CAPPED path above still inspects the tail, and is
       // safe to: it holds a live iterator.
       return collected;
-    }, cancellationFlag);
+    }, stop === null ? cancellationFlag : undefined, deadline, stop);
   } catch (error) {
     // Resolve, don't reject: see the header. The caller gets the failure AND
     // the mutation metadata for whatever ran before it.
@@ -2277,11 +3462,21 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     // harness is not this worker's own realm, so a strict instanceof check
     // silently misses and double-wraps via String(error). Built BEFORE the
     // metadata read so a second failure there cannot lose the real one.
-    const message = `statement ${statementIndex}: ${getErrorMessage(error)}`;
-    const metadata = mutationMetadataAfterFailure();
+    const message = error?.name === 'ConsoleStoppedError' && error.before !== undefined
+      ? getErrorMessage(error)
+      : `statement ${statementIndex}: ${getErrorMessage(error)}`;
+    // A statement that ran and failed; one that failed to prepare changed nothing.
+    if (currentStatementText !== null) consoleTransaction.after(currentStatementText, false);
+    const metadata = { ...mutationMetadataAfterFailure(), ...consoleMutation(consoleTransaction) };
+    const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
+    settleHistoryDrops('runConsole');
     return {
       results: [],
       error: message,
+      // The user stopped the run (consoleStopControl).
+      ...(stop?.stopped === true ? { stopped: true } : {}),
+      ...untimedWriteNotice(untimedPastDeadlineMs),
+      ...rollback,
       // Computed here rather than guessed by the caller from a `;` scan: the
       // worker knows how far it actually got, so the renderer's "statements
       // before the error were applied" note is only shown when statements
@@ -2292,7 +3487,13 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     };
   }
 
-  return fitConsoleAnswer({ results, statementsSkipped, ...mutationMetadata() });
+  // The counters the tracker read after the last statement: the drain of a
+  // capped run's tail compiles and runs nothing (a tail that may hold a
+  // pragma is left alone), so they are still the database's.
+  const metadata = { ...mutationMetadata(consoleTransaction.lastCounters), ...consoleMutation(consoleTransaction) };
+  const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
+  settleHistoryDrops('runConsole');
+  return fitConsoleAnswer({ results, statementsSkipped, ...metadata, ...untimedWriteNotice(untimedPastDeadlineMs), ...rollback });
 }
 
 /**
@@ -2402,7 +3603,8 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
     header = true,
     includeTableName = true,
     rowIds = null,
-    maxExportBytes
+    maxExportBytes,
+    utf8Chunks: utf8ChunksRequested
   } = exportOptions;
   if (!['csv', 'json', 'sql', 'excel'].includes(format)) {
     throw new Error(`Unsupported export format: ${format}`);
@@ -2442,27 +3644,32 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
     throw new Error(`Cannot export more than ${SQLITE_MAX_RESULT_COLUMNS} columns`);
   }
   const includeBlobBytes = format !== 'csv' && format !== 'excel';
-  // One ASCII envelope per source column stays within SQLite's 2,000-result-
-  // column ceiling while preserving exact INTEGER and raw TEXT/BLOB bytes.
-  const projection = selectedColumns.map((column, index) => {
-    const identifier = escapeIdentifier(column);
-    const storageClass = `typeof(${identifier})`;
-    const byteLength = `octet_length(${identifier})`;
-    return (
-      `CASE ${storageClass} ` +
-      `WHEN 'null' THEN 'n:0:' ` +
-      `WHEN 'integer' THEN 'i:0:' || CAST(${identifier} AS TEXT) ` +
-      `WHEN 'real' THEN 'r:0:' || printf('%!.17g', ${identifier}) ` +
-      `WHEN 'text' THEN 't:' || CAST(${byteLength} AS TEXT) || ':' || ` +
-      `hex(CAST(${identifier} AS BLOB)) ` +
-      `WHEN 'blob' THEN 'b:' || CAST(${byteLength} AS TEXT) || ':' || ` +
-      (includeBlobBytes ? `hex(${identifier}) ` : `'' `) +
-      `END AS ${escapeIdentifier(`__export_cell_${index}`)}`
-    );
-  }).join(', ');
+  const textEncoding = normalizeCellTextEncoding(
+    db.exec('PRAGMA encoding')[0]?.values?.[0]?.[0]
+  );
+  // Each row's CSV record, JSON object or INSERT values are written by SQLite
+  // (export-lines.ts), a slow cell left packed in its line.
+  const lineFormat = format === 'excel' ? 'csv' : format;
+  // UTF-8 chunks (the native engine's file route, native-host.js) take each
+  // line's bytes from SQLite as they are, with no string to encode again; a
+  // line's bytes are its UTF-8 only in a UTF-8 database.
+  const utf8Chunks = utf8ChunksRequested === true && textEncoding === 'utf-8';
+  const jsonKeys = lineFormat === 'json' ? jsonExportKeys(selectedColumns) : null;
+  const jsonFixedText = jsonKeys ? jsonExportLineSql(selectedColumns, jsonKeys).fixedText : null;
+  // One line per row stays within SQLite's 2,000-result-column ceiling;
+  // UTF-8 lines may also carry TEXT as its own bytes (rawText, export-lines.ts).
+  const lineSqlFor = (rawText) => lineFormat === 'json'
+    ? jsonExportLineSql(selectedColumns, jsonKeys, { rawText }).sql
+    : lineFormat === 'sql'
+      ? sqlExportValuesSql(selectedColumns, { rawText })
+      : csvExportLineSql(selectedColumns, { rawText });
+  const projectionFor = (rawText) =>
+    `${utf8Chunks ? 'CAST(' : ''}${lineSqlFor(rawText)}${utf8Chunks ? ' AS BLOB)' : ''} ` +
+    `AS ${escapeIdentifier('__export_line')}`;
   const savepointName = createViewSavepointName('sp_export_rows');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   let rawRows = [];
+  let checkedLines = null;
   try {
     let estimatedBytes = 1024;
     for (const predicate of predicateChunks) {
@@ -2479,15 +3686,38 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
         throw exportLimitError(exportCapBytes);
       }
     }
-    for (const predicate of predicateChunks) {
-      const whereSql = predicate.sql ? ` WHERE ${predicate.sql}` : '';
-      const results = readRefusingWrites(() => db.exec(
-        `SELECT ${projection} FROM ${escapeMainIdentifier(table)}${whereSql}`,
-        predicate.params
-      ));
-      if (results.length > 0) {
-        rawRows.push(...results[0].values);
+    const readRows = (rawText) => {
+      const rows = [];
+      for (const predicate of predicateChunks) {
+        const whereSql = predicate.sql ? ` WHERE ${predicate.sql}` : '';
+        const from = `FROM ${escapeMainIdentifier(table)}${whereSql}`;
+        // Raw TEXT tokens leave SQLite unmarked: each line is read with its
+        // U+0003 marks removed and its length with them, so a marked line is
+        // told by its length alone (checkRawTextLines) and its bytes need no
+        // JavaScript pass but validation. The OFFSET keeps SQLite from
+        // flattening the subquery, which would build each line twice; it runs
+        // as a co-routine instead, a row at a time, where a MATERIALIZED CTE
+        // copied the whole export into a temp table that spilled to a file in
+        // TMPDIR past the 16 MiB cache.
+        const sql = rawText
+          ? `SELECT CAST(replace(l, char(3), '') AS BLOB) AS ${escapeIdentifier('__export_line')}, ` +
+            `octet_length(l) AS ${escapeIdentifier('__export_marked')} ` +
+            `FROM (SELECT ${lineSqlFor(true)} AS l ${from} LIMIT -1 OFFSET 0)`
+          : `SELECT ${projectionFor(false)} ${from}`;
+        const results = readRefusingWrites(() => db.exec(sql, predicate.params));
+        // One push per row: spreading a chunk's rows made them the arguments
+        // of one call, which V8 refuses past about 125,000 and the native
+        // runtime past 65,535.
+        for (const row of results[0]?.values ?? []) rows.push(row);
       }
+      return rows;
+    };
+    rawRows = readRows(utf8Chunks);
+    if (utf8Chunks) {
+      checkedLines = checkRawTextLines(rawRows);
+      // Some TEXT SQLite wrote as its own bytes is not valid UTF-8: read the
+      // export again, in the same snapshot, with every such cell a slow one.
+      if (checkedLines === null) rawRows = readRows(false);
     }
     runSingleStatement(`RELEASE ${savepointName}`);
   } catch (error) {
@@ -2496,45 +3726,42 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
   }
 
   const headers = selectedColumns;
-  const textEncoding = normalizeCellTextEncoding(
-    db.exec('PRAGMA encoding')[0]?.values?.[0]?.[0]
+  const parseCell = (index, packed) => parseWebDemoExportCell(
+    table,
+    selectedColumns[index],
+    packed,
+    includeBlobBytes,
+    textEncoding
   );
-  const rows = rawRows.map((row, rowIndex) => {
-    if (row.length !== selectedColumns.length) {
-      throw new Error(
-        `SQLite returned ${row.length} packed export cells for row ${rowIndex}; ` +
-        `expected ${selectedColumns.length}`
-      );
+  const lines = checkedLines ?? rawRows.map((row, rowIndex) => {
+    if (row.length !== 1 || !(utf8Chunks ? row[0] instanceof Uint8Array : typeof row[0] === 'string')) {
+      throw new Error(`SQLite returned an invalid export line for row ${rowIndex}`);
     }
-    return selectedColumns.map((column, index) => parseWebDemoExportCell(
-      table,
-      column,
-      row[index],
-      includeBlobBytes,
-      textEncoding
-    ));
+    return row[0];
   });
 
-  const output = new WebDemoExportChunkCollector(exportCapBytes);
+  const output = utf8Chunks
+    ? new Utf8ExportChunkCollector(exportCapBytes)
+    : new WebDemoExportChunkCollector(exportCapBytes);
   let mimeType = 'text/plain';
   let filename = `${table}.${format}`;
 
   switch (format) {
     case 'csv':
-      exportToCsv(headers, rows, header, output);
+      exportLinesToCsv(headers, lines, header, output, parseCell);
       mimeType = 'text/csv';
       break;
     case 'json':
-      exportToJson(headers, rows, output);
+      exportLinesToJson(lines, jsonFixedText, output, parseCell);
       mimeType = 'application/json';
       break;
     case 'sql':
-      exportToSql(table, headers, rows, includeTableName, output);
+      exportLinesToSql(table, headers, lines, includeTableName, output, parseCell);
       mimeType = 'text/sql';
       break;
     case 'excel':
       // For Excel, just use CSV format (Excel can open CSV)
-      exportToCsv(headers, rows, header, output);
+      exportLinesToCsv(headers, lines, header, output, parseCell);
       mimeType = 'text/csv';
       filename = `${table}.csv`;
       break;
@@ -2592,9 +3819,19 @@ async function withoutGeneratedColumns(table, columns) {
 }
 
 function decodeWebDemoExportHex(payload, expectedBytes, context) {
-  if (payload.length !== expectedBytes * 2 || /[^0-9a-f]/i.test(payload)) {
-    throw new Error(`SQLite returned invalid packed bytes for ${context}`);
+  const invalid = () => new Error(`SQLite returned invalid packed bytes for ${context}`);
+  if (payload.length !== expectedBytes * 2) throw invalid();
+  // Uint8Array.fromHex, where the engine has it (QuickJS and JavaScriptCore
+  // do), decodes in C, 14x the loop below in QuickJS; it takes exactly the
+  // hex digits of either case, which is what the test below admits.
+  if (typeof Uint8Array.fromHex === 'function') {
+    try {
+      return Uint8Array.fromHex(payload);
+    } catch {
+      throw invalid();
+    }
   }
+  if (/[^0-9a-f]/i.test(payload)) throw invalid();
   const bytes = new Uint8Array(expectedBytes);
   for (let index = 0; index < expectedBytes; index++) {
     bytes[index] = Number.parseInt(payload.slice(index * 2, index * 2 + 2), 16);
@@ -2770,7 +4007,12 @@ class WebDemoExportChunkCollector {
   }
 
   append(value) {
-    this.outputBytes += utf8ByteLength(value);
+    this.appendCounted(value, utf8ByteLength(value));
+  }
+
+  /** Appends `value`, whose UTF-8 length the caller has counted already. */
+  appendCounted(value, utf8Bytes) {
+    this.outputBytes += utf8Bytes;
     if (!Number.isSafeInteger(this.outputBytes) || this.outputBytes > this.capBytes) {
       throw exportLimitError(this.capBytes);
     }
@@ -2815,69 +4057,187 @@ class WebDemoExportChunkCollector {
   }
 }
 
+/** Bytes buffered before a UTF-8 export chunk is cut. */
+const UTF8_EXPORT_CHUNK_BYTES = 1024 * 1024;
+
 /**
- * Convert data to CSV format.
+ * WebDemoExportChunkCollector's counterpart for UTF-8 chunks (Uint8Array),
+ * which only the native engine's file route asks for: it writes the chunks
+ * to its file in turn, so a chunk may hold any part of a character.
  */
-function exportToCsv(headers, rows, includeHeader, output) {
+class Utf8ExportChunkCollector {
+  constructor(capBytes) {
+    this.chunks = [];
+    this.buffer = new Uint8Array(UTF8_EXPORT_CHUNK_BYTES);
+    this.used = 0;
+    this.outputBytes = 0;
+    this.capBytes = capBytes;
+    this.encoder = new TextEncoder();
+  }
+
+  append(value) {
+    this.appendBytes(this.encoder.encode(value));
+  }
+
+  // Counts by encoding: a line with TEXT SQLite wrote as its own bytes holds
+  // characters past ASCII that the caller's count leaves out.
+  appendCounted(value, _utf8Bytes) {
+    this.append(value);
+  }
+
+  appendBytes(bytes) {
+    this.outputBytes += bytes.length;
+    if (!Number.isSafeInteger(this.outputBytes) || this.outputBytes > this.capBytes) {
+      throw exportLimitError(this.capBytes);
+    }
+    if (bytes.length > this.buffer.length - this.used) {
+      this.flush();
+      if (bytes.length >= this.buffer.length) {
+        this.chunks.push(bytes);
+        return;
+      }
+    }
+    this.buffer.set(bytes, this.used);
+    this.used += bytes.length;
+  }
+
+  flush() {
+    if (this.used > 0) {
+      this.chunks.push(this.buffer.slice(0, this.used));
+      this.used = 0;
+    }
+  }
+
+  finish() {
+    this.flush();
+    return this.chunks;
+  }
+}
+
+/**
+ * The lines of a UTF-8 export that may hold TEXT written as its own bytes
+ * (export-lines.ts rawText), read as [line less its marks, marked length]:
+ * a line whose marks made it longer is validated with a fatal decoder. Null
+ * when one is not valid UTF-8, which the export reads again without those
+ * tokens.
+ */
+function checkRawTextLines(rows) {
+  const lines = new Array(rows.length);
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+    const row = rows[rowIndex];
+    if (row.length !== 2 || !(row[0] instanceof Uint8Array) || !Number.isSafeInteger(row[1])) {
+      throw new Error(`SQLite returned an invalid export line for row ${rowIndex}`);
+    }
+    const line = row[0];
+    if (row[1] !== line.length) {
+      try {
+        utf8ExportDecoder.decode(line);
+      } catch {
+        return null;
+      }
+    }
+    lines[rowIndex] = line;
+  }
+  return lines;
+}
+
+/**
+ * A line as SQLite wrote it, or with its slow cells encoded by `encode`
+ * (export-lines.ts). `asciiTokens`: every value token in it is SQLite's own,
+ * which are ASCII, so its UTF-8 length needs no count. A line read as UTF-8
+ * bytes with no slow cell stays `bytes`.
+ */
+function resolveExportLine(line, encode) {
+  if (line instanceof Uint8Array) {
+    // U+0001 starts a slow cell and is never part of a token or a key.
+    if (line.indexOf(1) === -1) return { bytes: line };
+    line = utf8ExportDecoder.decode(line);
+  }
+  return line.indexOf(SLOW_EXPORT_CELL_START) === -1
+    ? { text: line, asciiTokens: true }
+    : { text: resolveSlowExportCells(line, encode), asciiTokens: false };
+}
+
+const utf8ExportDecoder = new TextDecoder('utf-8', { fatal: true });
+
+/**
+ * Write CSV records: the header, then each row's line.
+ */
+function exportLinesToCsv(headers, lines, includeHeader, output, parseCell) {
   let wroteLine = false;
-  const writeLine = cells => {
-    if (wroteLine) output.append('\n');
+  const writeLine = (text, utf8Bytes) => {
+    if (wroteLine) output.appendCounted('\n', 1);
     // A record of one empty field is written as "": as a blank line it would
     // be no record at all to CSV readers at the end of the file, and to many
     // readers anywhere.
-    output.append(cells.join(',') || '""');
+    if (text === '') output.appendCounted('""', 2);
+    else if (utf8Bytes === undefined) output.append(text);
+    else output.appendCounted(text, utf8Bytes);
     wroteLine = true;
   };
   if (includeHeader) {
     writeLine(headers.map(value => encodeCsvExportCell({
       storageClass: 'text',
       value
-    })));
+    })).join(','));
   }
-  for (const row of rows) {
-    writeLine(row.map(encodeCsvExportCell));
+  const encode = (index, packed) => encodeCsvExportCell(parseCell(index, packed));
+  for (const line of lines) {
+    const { bytes, text, asciiTokens } = resolveExportLine(line, encode);
+    if (bytes === undefined) writeLine(text, asciiTokens ? text.length : undefined);
+    else if (bytes.length === 0) writeLine('');
+    else {
+      if (wroteLine) output.appendCounted('\n', 1);
+      output.appendBytes(bytes);
+      wroteLine = true;
+    }
   }
 }
 
 /**
- * Convert data to JSON format.
+ * Write the JSON array of row objects, each row's text as SQLite wrote it;
+ * `fixedText` is the part of every row that is not a value (keys, indent).
  */
-function exportToJson(headers, rows, output) {
-  output.append('[');
-  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
-    const row = rows[rowIndex];
-    const obj = Object.create(null);
-    for (let i = 0; i < headers.length; i++) {
-      obj[headers[i]] = row[i];
-    }
-    output.append(rowIndex === 0 ? '\n' : ',\n');
-    const keys = Object.keys(obj);
-    if (keys.length === 0) {
-      output.append('  {}');
-      continue;
-    }
-    output.append('  {\n');
-    keys.forEach((key, keyIndex) => {
-      if (keyIndex > 0) output.append(',\n');
-      output.append(`    ${JSON.stringify(key)}: ${encodeJsonExportCell(obj[key])}`);
-    });
-    output.append('\n  }');
+function exportLinesToJson(lines, fixedText, output, parseCell) {
+  // SQLite's value tokens are ASCII; the keys may not be.
+  const fixedExtraBytes = utf8ByteLength(fixedText) - fixedText.length;
+  const encode = (index, packed) => encodeJsonExportCell(parseCell(index, packed));
+  output.appendCounted('[', 1);
+  for (let rowIndex = 0; rowIndex < lines.length; rowIndex++) {
+    output.appendCounted(rowIndex === 0 ? '\n' : ',\n', rowIndex === 0 ? 1 : 2);
+    const { bytes, text, asciiTokens } = resolveExportLine(lines[rowIndex], encode);
+    if (bytes !== undefined) output.appendBytes(bytes);
+    else if (asciiTokens) output.appendCounted(text, text.length + fixedExtraBytes);
+    else output.append(text);
   }
-  output.append(rows.length === 0 ? ']' : '\n]');
+  if (lines.length === 0) output.appendCounted(']', 1);
+  else output.appendCounted('\n]', 2);
 }
 
 /**
- * Convert data to SQL INSERT statements.
+ * Write SQL INSERT statements, one a row, each row's VALUES list as SQLite
+ * wrote it.
  */
-function exportToSql(table, headers, rows, includeTableName, output) {
+function exportLinesToSql(table, headers, lines, includeTableName, output, parseCell) {
   const tableName = includeTableName ? escapeIdentifier(table) : '"table_name"';
   const columnList = headers.map(escapeIdentifier).join(', ');
-
-  rows.forEach((row, rowIndex) => {
-    const values = row.map(encodeSqlExportCell).join(', ');
-    if (rowIndex > 0) output.append('\n');
-    output.append(`INSERT INTO ${tableName} (${columnList}) VALUES (${values});`);
-  });
+  const prefix = `INSERT INTO ${tableName} (${columnList}) VALUES (`;
+  // The statement's head is the same text every row: counted, and for UTF-8
+  // chunks encoded, once.
+  const prefixBytes = new TextEncoder().encode(prefix);
+  const appendPrefix = output instanceof Utf8ExportChunkCollector
+    ? () => output.appendBytes(prefixBytes)
+    : () => output.appendCounted(prefix, prefixBytes.length);
+  const encode = (index, packed) => encodeSqlExportCell(parseCell(index, packed));
+  for (let rowIndex = 0; rowIndex < lines.length; rowIndex++) {
+    if (rowIndex > 0) output.appendCounted('\n', 1);
+    appendPrefix();
+    const { bytes, text, asciiTokens } = resolveExportLine(lines[rowIndex], encode);
+    if (bytes !== undefined) output.appendBytes(bytes);
+    else if (asciiTokens) output.appendCounted(text, text.length);
+    else output.append(text);
+    output.appendCounted(');', 2);
+  }
 }
 
 async function findTableIdentity(table) {
@@ -2919,14 +4279,18 @@ function unresolvableTriggeredPrimaryKeyUpdateError(table) {
   );
 }
 
-function readPrimaryKeyRecordId(table, identity, predicate, missingRowError) {
-  const result = db.exec(
-    `SELECT ${buildByteFaithfulPrimaryKeyProjection(identity)} ` +
-    `FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql} LIMIT 2`,
-    normalizeBindParams(predicate.params),
-    { useBigInt: true }
-  );
-  const rows = result[0]?.values ?? [];
+/**
+ * @param {{statements?: ReturnType<typeof createStatementCache>, textEncoding?: string}} [batch]
+ *   a batched caller's statement cache and the database's text encoding, read
+ *   once for the batch rather than once per row
+ */
+function readPrimaryKeyRecordId(table, identity, predicate, missingRowError, batch = {}) {
+  const sql = `SELECT ${buildByteFaithfulPrimaryKeyProjection(identity)} ` +
+    `FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql} LIMIT 2`;
+  const params = normalizeBindParams(predicate.params);
+  const rows = batch.statements
+    ? batch.statements.rows(sql, params, { useBigInt: true })
+    : db.exec(sql, params, { useBigInt: true })[0]?.values ?? [];
   if (rows.length === 0) {
     throw missingRowError ?? new Error(`Updated row in ${table} no longer exists`);
   }
@@ -2936,7 +4300,7 @@ function readPrimaryKeyRecordId(table, identity, predicate, missingRowError) {
   return encodeByteFaithfulPrimaryKeyRecordId(
     identity,
     rows[0],
-    normalizeCellTextEncoding(db.exec('PRAGMA encoding')[0]?.values?.[0]?.[0]),
+    batch.textEncoding ?? normalizeCellTextEncoding(db.exec('PRAGMA encoding')[0]?.values?.[0]?.[0]),
     `Cannot resolve updated identity in ${table}`
   );
 }
@@ -3119,7 +4483,6 @@ function updateRowIdAliasCellBatchWithinSavepoint(
         rowId,
         newRowId,
         columnName: preparedUpdate.update.column,
-        priorValue: preparedUpdate.priorValue,
         newValue: preparedUpdate.prepared.value,
         priorState: preparedUpdate.priorState,
         postState: parseStoredCellState(
@@ -3352,17 +4715,102 @@ async function fetchTableData(table, options = {}) {
     true
   );
   const transportQuery = containmentQuery.numericTransport;
+  // The native engine answers a page the WebAssembly worker would send as
+  // columns (plainPageAllowed below) as packed rows instead, when the host
+  // asks (pageTransport 'packed', desktop-host.js): SQLite packs each row in
+  // C, and the rows cross as bytes (core/native/packed-page-frame.js), read
+  // on the page by the same plain-page reader (core/native/native-page.js),
+  // which declines a page it would not read as plain and asks again without
+  // the option. Bounded before the read (NATIVE_PACKED_PAGE_MAX_CELLS) and
+  // after it (the frame); a page over either goes the way below, as before.
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE
+    && options.pageTransport === 'packed'
+    && !splitSyntheticRowId
+    && primaryKeyContext === undefined
+    && !(tableIdentity?.kind === 'rowid' && headers[0]?.toLowerCase() === 'rowid' && !isRowIdTable)
+    && cellPackApplies(containmentQuery)
+    && containmentOptions.limit * valueHeaders.length <= NATIVE_PACKED_PAGE_MAX_CELLS) {
+    const chunkCount = Math.ceil(valueHeaders.length / HELPER_METADATA_CHUNK_COLUMNS);
+    const read = readRefusingWrites(() => executeWithProgressHandler(() => readNativePackedRows(
+      buildCellPackWrappedQuery(sql, containmentQuery, / OFFSET \d+$/.test(sql)),
+      params,
+      chunkCount
+    )));
+    const head = {
+      headers,
+      inlineCellBytes: containmentQuery.effectiveInlineCellBytes,
+      realTextChunks: transportQuery.packedRealTextColumnCount ?? 0,
+      maxPageResponseBytes: containmentOptions.maxPageResponseBytes,
+      ...(keysetKey && keysetTag !== undefined
+        ? { keysetKey: { keyColumns: keysetKey.keyColumns, nullableSortKey: keysetKey.nullableSortKey }, keysetTag }
+        : {})
+    };
+    // The messageId the frame adds is at most 256 units, six bytes each as JSON.
+    const headBytes = utf8ByteLength(JSON.stringify(head)) + 1600;
+    if (headBytes <= MAX_PACKED_PAGE_HEAD_BYTES
+      && PACKED_PAGE_PREFIX_BYTES + headBytes + packedPageBodyBytes(read.rows.length, chunkCount, read.chunkBytes)
+        <= frameCellWire.limitBytes) {
+      return { [NATIVE_PACKED_PAGE]: { head, rows: read.rows, chunkCount, chunkBytes: read.chunkBytes } };
+    }
+  }
+  // Packed rows (cell-pack.ts) where the engine lets a row be read in place:
+  // one sqlite_explorer_cell_pack() BLOB per 100 values instead of a value,
+  // a metadata token and a raw-TEXT slot per cell, each read through sql.js's
+  // per-column getters. The decoder rebuilds the exact transport row, so
+  // every later stage runs unchanged.
+  // Never on the native engine (gridRowPackHeap), where the build folds
+  // these away, so its bundle carries no packed-page decoder.
+  const packHeap = !import.meta.env.DESKTOP_NATIVE_ENGINE && !splitSyntheticRowId && cellPackApplies(containmentQuery)
+    ? gridRowPackHeap()
+    : undefined;
+  const packDecoder = !import.meta.env.DESKTOP_NATIVE_ENGINE && packHeap ? new CellPackDecoder(containmentQuery) : undefined;
+  // A page whose cells are all plain crosses to the host as columns
+  // (cell-pack.ts GridPageColumns) when the host asks for that: structured
+  // clone then copies one string and moves three buffers instead of a value
+  // per cell, and the page skips the stages below, whose answer for such a
+  // page is its values. Never for a page whose rows the identity steps
+  // rewrite (a primary key's record ids, a shadowed rowid).
+  const plainPageAllowed = packDecoder !== undefined
+    && options.pageTransport === 'columns'
+    && primaryKeyContext === undefined
+    && !(tableIdentity?.kind === 'rowid' && headers[0]?.toLowerCase() === 'rowid' && !isRowIdTable);
   // Pages and counts run under the query deadline, as every read does on the
   // extension's engines since 1.9.0: a view that never finishes fails with a
   // timeout instead of holding the engine.
-  const results = readRefusingWrites(() => executeWithProgressHandler(
-    () => db.exec(transportQuery.sql, params, { useBigInt: true })
-  ));
-  const valueSourceRows = mergeCellContainmentMetadataRows(
-    results[0]?.values ?? [],
-    undefined,
-    containmentQuery
-  );
+  const packedRead = packDecoder
+    ? readRefusingWrites(() => executeWithProgressHandler(() => readPackedRows(
+        buildCellPackWrappedQuery(sql, containmentQuery, / OFFSET \d+$/.test(sql)),
+        params,
+        packHeap,
+        packDecoder,
+        plainPageAllowed
+      )))
+    : undefined;
+  if (packedRead?.page) {
+    const page = packedRead.page;
+    if (plainPageFitsContainment({
+      rowCount: page.columns.rowCount,
+      columnCount: page.columns.columnCount,
+      textCells: page.textCells,
+      textBytes: page.textBytes,
+      scalarCells: page.scalarCells,
+      oversizedCells: page.oversizedCells,
+      exactIntegerTexts: page.exactTexts,
+      maxPageResponseBytes: containmentOptions.maxPageResponseBytes
+    })) {
+      packDecoder.endPlainPage();
+      return plainPageAnswer(page, headers, keysetKey, keysetTag);
+    }
+  }
+  const valueSourceRows = packDecoder
+    ? packedRead.rows ?? packDecoder.decodeKeptRows()
+    : mergeCellContainmentMetadataRows(
+        readRefusingWrites(() => executeWithProgressHandler(
+          () => db.exec(transportQuery.sql, params, { useBigInt: true })
+        ))[0]?.values ?? [],
+        undefined,
+        containmentQuery
+      );
   const rowIdResults = rowIdQuery
     ? readRefusingWrites(() => executeWithProgressHandler(
         () => db.exec(rowIdQuery.sql, rowIdQuery.params, { useBigInt: true })
@@ -3410,14 +4858,26 @@ async function fetchTableData(table, options = {}) {
     }
   }
   const companionExactTexts = collectRowIdExactRealTexts(sourceRows, companionResults);
-  const normalized = normalizeIntegerRowsForTransport(
-    valueSourceRows,
-    transportQuery.valueColumnCount,
-    splitSyntheticRowId ? undefined : companionExactTexts,
-    !splitSyntheticRowId && isRowIdTable && needsExactRowIdIdentity ? 0 : undefined,
-    transportQuery.realTextColumnCount,
-    transportQuery.packedRealTextColumnCount
-  );
+  // Packed rows end before any REAL text: the decoder kept the texts that
+  // differ from their values.
+  const normalized = packDecoder
+    ? normalizeIntegerRowsForTransport(
+        valueSourceRows,
+        undefined,
+        companionExactTexts,
+        isRowIdTable && needsExactRowIdIdentity ? 0 : undefined,
+        undefined,
+        undefined,
+        packDecoder.exactTexts
+      )
+    : normalizeIntegerRowsForTransport(
+        valueSourceRows,
+        transportQuery.valueColumnCount,
+        splitSyntheticRowId ? undefined : companionExactTexts,
+        !splitSyntheticRowId && isRowIdTable && needsExactRowIdIdentity ? 0 : undefined,
+        transportQuery.realTextColumnCount,
+        transportQuery.packedRealTextColumnCount
+      );
   // From here on the page is contained (containForEngine): its values within
   // valueWire, the identity column it gains after them within pageWire.
   return containForEngine((valueWire, pageWire, cut, reservedAnchors) => {
@@ -3564,6 +5024,27 @@ async function fetchTableData(table, options = {}) {
       ...(keysetAnchors ? { keysetAnchors } : {})
     };
   }, headers);
+}
+
+/** The key of a native packed page answer, which native-host.js frames as bytes. */
+const NATIVE_PACKED_PAGE = Symbol.for('sqlite-explorer.native-packed-page');
+
+/**
+ * A native packed page's rows, one cell_pack BLOB per value chunk each, and
+ * their total bytes. Nothing per cell: SQLite packed every value.
+ */
+function readNativePackedRows(sql, params, chunkCount) {
+  const rows = db.exec(sql, params)[0]?.values ?? [];
+  let chunkBytes = 0;
+  for (const row of rows) {
+    if (row.length !== chunkCount) throw new Error('Packed page row does not have one BLOB per value chunk');
+    for (let chunk = 0; chunk < chunkCount; chunk++) {
+      const bytes = row[chunk];
+      if (!(bytes instanceof Uint8Array)) throw new Error('Packed page chunk is not a BLOB');
+      chunkBytes += bytes.length;
+    }
+  }
+  return { rows, chunkBytes };
 }
 
 /**
@@ -4007,9 +5488,18 @@ function readImportSchemaVersion() {
   const main = read('PRAGMA main.schema_version')[0]?.[0];
   if (!Number.isSafeInteger(main)) throw new Error('Unable to read the destination database schema version.');
   // Persistent schema cookies also catch identical DROP/CREATE replacements.
+  // The cookie alone is not enough: a rollback sets it back, and DDL after it
+  // can land on the value the preview read (`ROLLBACK; BEGIN; ALTER TABLE
+  // ...` in the console), so main's definitions are compared too.
   // TEMP definitions detect user schema changes without counting the shim's
   // short-lived metadata views as changes to the import destination.
-  return JSON.stringify([main, read('SELECT type, name, tbl_name, sql FROM temp.sqlite_schema ORDER BY type, name')]);
+  // The engine's history tables (engine-history.js) come and go with every
+  // edit and are no part of the destination's schema.
+  return JSON.stringify([main, read(
+    'SELECT type, name, tbl_name, rootpage, sql FROM main.sqlite_schema ORDER BY type, name'
+  ), read(
+    'SELECT type, name, tbl_name, sql FROM temp.sqlite_schema WHERE NOT (' + HISTORY_TEMP_OBJECTS_SQL + ') ORDER BY type, name'
+  )]);
 }
 
 async function getImportTarget(table) {
@@ -4041,9 +5531,12 @@ function getInsertableColumnNames(table) {
   // refuses. The rowid is snapshotted separately by the caller, so dropping
   // them loses nothing an insert could have restored.
   const result = db.exec(
-    'SELECT name FROM pragma.pragma_table_xinfo(?1) WHERE hidden NOT IN (2, 3) ' +
+    // Of main's table: unqualified, the pragma reads a TEMP object of the same
+    // name first, and a row's history then kept only that object's columns
+    // (a delete's undo restored the others as NULL).
+    "SELECT name FROM pragma.pragma_table_xinfo(?1, 'main') WHERE hidden NOT IN (2, 3) " +
     "AND NOT (hidden = 1 AND (name = ?1 COLLATE NOCASE OR name COLLATE NOCASE IN ('docid', 'rank')) " +
-    'AND EXISTS (SELECT 1 FROM pragma.pragma_table_xinfo(?1) WHERE hidden = 1 AND name = ?1 COLLATE NOCASE)) ' +
+    "AND EXISTS (SELECT 1 FROM pragma.pragma_table_xinfo(?1, 'main') WHERE hidden = 1 AND name = ?1 COLLATE NOCASE)) " +
     'ORDER BY cid',
     [table]
   );
@@ -4111,99 +5604,6 @@ function undoMemoryRefusal(limit, subject, valueBytes, advice, outcome) {
       ? `${limit.limitBytes} bytes, the largest ${setting} allows. ${advice}. ${outcome}`
       : `${limit.limitBytes} bytes. ${advice}, or raise ${setting}. ${outcome}`)
   );
-}
-
-function readRowHistorySnapshot(table, identity, rowId, insertableColumns) {
-  const textEncoding = getCellTextEncoding();
-  const predicate = buildRecordIdentityPredicate(rowId, identity);
-  const projections = insertableColumns.map(buildStoredCellStateProjection);
-  const result = db.exec(
-    `SELECT ${projections.join(', ') || '1'} ` +
-    `FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql} LIMIT 2`,
-    normalizeBindParams(predicate.params),
-    { useBigInt: true }
-  )[0];
-  const rows = result?.values ?? [];
-  if (rows.length !== 1) throw new RowHistoryConflictError(table);
-  const states = insertableColumns.map((column, index) => parseStoredCellState(
-    rows[0][index * 2],
-    rows[0][index * 2 + 1],
-    `${table}.${column}`,
-    { textEncoding }
-  ));
-  return {
-    rowId,
-    row: Object.fromEntries(insertableColumns.map((column, index) => [
-      column,
-      states[index].rawTextBytes ?? states[index].value
-    ])),
-    storageClasses: insertableColumns.map((column, index) => ({
-      column,
-      storageClass: states[index].storageClass
-    }))
-  };
-}
-
-function assertRowHistoryFitsUndoBudget(
-  table,
-  identity,
-  rowId,
-  insertableColumns,
-  maxUndoSnapshotBytes
-) {
-  const budget = resolveUndoBudget(maxUndoSnapshotBytes, 'Insert');
-  if (budget === null) return;
-  const predicate = buildRecordIdentityPredicate(rowId, identity);
-  const valueColumns = deleteSnapshotValueColumns(
-    insertableColumns,
-    identity.kind === 'rowid'
-  );
-  const query = buildDeleteSnapshotSizeQuery(table, valueColumns, predicate);
-  const result = db.exec(
-    query.sql,
-    normalizeBindParams(query.params),
-    { useBigInt: true }
-  )[0]?.values?.[0];
-  const size = parseDeleteSnapshotSizeRow(result);
-  const snapshot = {
-    table,
-    insertableColumns,
-    includeSyntheticRowId: identity.kind === 'rowid',
-    rowIds: [rowId],
-    rowCount: size.rowCount,
-    valueBytes: size.valueBytes,
-    operation: 'Insert'
-  };
-  // With a limit, the shared check runs for its identity refusal only.
-  assertDeleteSnapshotFitsUndoBudget({
-    ...snapshot,
-    maxSnapshotBytes: budget.limit === null ? budget.availableBytes : Number.MAX_SAFE_INTEGER
-  });
-  // The entry keeps the row's identity twice: in its image and as targetRowId.
-  const projected = projectDeletedRowEntryBytes(snapshot) + estimateUndoMemoryBytes(rowId);
-  if (budget.limit !== null && overUndoBudget(budget, projected)) {
-    throw undoMemoryRefusal(budget.limit, `Inserting a row into ${table}`, projected,
-      'Insert smaller values', 'Nothing was changed.');
-  }
-}
-
-function captureInsertedRowHistory(table, identity, rowId, maxUndoSnapshotBytes) {
-  const insertableColumns = getInsertableColumnNames(table);
-  const predicate = buildRecordIdentityPredicate(rowId, identity);
-  assertDeleteSnapshotFitsWebTransport(
-    table,
-    [rowId],
-    insertableColumns,
-    [predicate]
-  );
-  assertRowHistoryFitsUndoBudget(
-    table,
-    identity,
-    rowId,
-    insertableColumns,
-    maxUndoSnapshotBytes
-  );
-  return readRowHistorySnapshot(table, identity, rowId, insertableColumns);
 }
 
 /**
@@ -4485,7 +5885,7 @@ async function insertRowInternal(
 
   const columns = Object.keys(data);
   const values = Object.values(data);
-  const identity = await resolveTableIdentity(table);
+  const identity = await factTableIdentity(table);
 
   let insertSql;
 
@@ -4498,82 +5898,88 @@ async function insertRowInternal(
     insertSql = `INSERT OR ABORT INTO ${escapeMainIdentifier(table)} (${columnList}) VALUES (${placeholders})`;
   }
 
+  // The insert's own statements are kept for the connection, as engine
+  // history's are (createHistoryStatementCache): an Add Row compiled its
+  // INSERT, its read-back and its savepoint's (twice, through
+  // runSingleStatement) every time. The savepoint's name is minted here
+  // (createViewSavepointName: a counter, quoted), so it runs as it is.
+  const statements = createHistoryStatementCache();
   if (identity.kind === 'primaryKey') {
     const savepointName = createViewSavepointName('sp_insert_pk_row');
-    runSingleStatement(`SAVEPOINT ${savepointName}`);
+    db.run(`SAVEPOINT ${savepointName}`);
     try {
-      assertMutationHasNoUntrackedPrograms('INSERT', table, columns);
-      const statement = db.prepare(
+      factAssertMutationHasNoUntrackedPrograms('INSERT', table, columns);
+      const returned = statements.rows(
         `${insertSql} RETURNING ` +
         buildByteFaithfulPrimaryKeyProjection(identity),
-        normalizeBindParams(values)
+        normalizeBindParams(values),
+        { useBigInt: true }
       );
-      let row;
-      try {
-        if (!statement.step()) {
-          throw new Error(`Insert into ${table} did not return a primary-key identity`);
-        }
-        row = statement.get(null, { useBigInt: true });
-        if (!row || statement.step()) {
-          throw new Error(`Insert into ${table} did not return exactly one primary-key identity`);
-        }
-      } finally {
-        statement.free();
+      if (returned.length === 0) {
+        throw new Error(`Insert into ${table} did not return a primary-key identity`);
       }
+      if (returned.length !== 1) {
+        throw new Error(`Insert into ${table} did not return exactly one primary-key identity`);
+      }
+      const textEncoding = factCellTextEncoding();
       const candidateId = encodeByteFaithfulPrimaryKeyRecordId(
         identity,
-        row,
-        normalizeCellTextEncoding(db.exec('PRAGMA encoding')[0]?.values?.[0]?.[0]),
+        returned[0],
+        textEncoding,
         `Cannot insert into ${table}`
       );
       const rowId = readPrimaryKeyRecordId(
         table,
         identity,
-        buildRecordIdentityPredicate(candidateId, identity)
+        buildRecordIdentityPredicate(candidateId, identity),
+        undefined,
+        { statements, textEncoding }
       );
       const result = captureHistory
-        ? captureInsertedRowHistory(table, identity, rowId, maxUndoSnapshotBytes)
+        ? keepInsertedRowInEngine(table, identity, rowId, maxUndoSnapshotBytes)
         : rowId;
       assertWriteAnswerFits(`Inserting a row into ${table}`, result,
         captureHistory ? copiedIdentityBytes('targetRowId', rowId) : 0);
-      runSingleStatement(`RELEASE ${savepointName}`);
+      statements.free();
+      db.run(`RELEASE ${savepointName}`);
       return result;
     } catch (error) {
+      statements.free();
       safeRollbackSavepoint(savepointName, 'insertPrimaryKeyRow');
       throw error;
     }
   }
 
   const savepointName = createViewSavepointName('sp_insert_rowid_row');
-  runSingleStatement(`SAVEPOINT ${savepointName}`);
+  db.run(`SAVEPOINT ${savepointName}`);
   try {
-    assertMutationHasNoUntrackedPrograms('INSERT', table, columns);
-    db.run(insertSql, normalizeBindParams(values));
-    const metadata = db.exec(
-      'SELECT changes(), CAST(last_insert_rowid() AS TEXT)'
-    )[0]?.values?.[0];
+    factAssertMutationHasNoUntrackedPrograms('INSERT', table, columns);
+    statements.run(insertSql, normalizeBindParams(values));
+    // The new row's rowid, and that exactly one row has it, in one read.
+    const [metadata] = statements.rows(
+      'SELECT changes(), CAST(last_insert_rowid() AS TEXT), ' +
+      `(SELECT count(*) FROM (SELECT 1 FROM ${escapeMainIdentifier(table)} WHERE rowid = last_insert_rowid() LIMIT 2))`,
+      []
+    );
     if (!metadata || Number(metadata[0]) !== 1) {
       throw new Error(`Insert into ${table} did not create exactly one row`);
     }
     const rowId = validateRowId(metadata[1]);
-    const predicate = buildRecordIdentityPredicate(rowId, identity);
-    const current = db.exec(
-      `SELECT 1 FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql} LIMIT 2`,
-      normalizeBindParams(predicate.params)
-    )[0];
-    if ((current?.values.length ?? 0) !== 1) {
+    if (Number(metadata[2]) !== 1) {
       throw new Error(
         `Insert into ${table} did not leave one addressable row; the insert was rolled back`
       );
     }
     const result = captureHistory
-      ? captureInsertedRowHistory(table, identity, rowId, maxUndoSnapshotBytes)
+      ? keepInsertedRowInEngine(table, identity, rowId, maxUndoSnapshotBytes)
       : rowId;
     assertWriteAnswerFits(`Inserting a row into ${table}`, result,
       captureHistory ? copiedIdentityBytes('targetRowId', rowId) : 0);
-    runSingleStatement(`RELEASE ${savepointName}`);
+    statements.free();
+    db.run(`RELEASE ${savepointName}`);
     return result;
   } catch (error) {
+    statements.free();
     safeRollbackSavepoint(savepointName, 'insertRowIdRow');
     throw error;
   }
@@ -4617,6 +6023,9 @@ async function insertRowWithHistory(
  */
 const IMPORT_TRANSPORT_MARKER_BYTES = 40;
 
+/** An import answers its rows' identities up to this many characters (desktop-history-change.js's cap). */
+const MAX_ANSWERED_IMPORT_IDENTITY_CHARS = 1024 * 1024;
+
 /**
  * Validate the caller's budgets. Every budget is OPTIONAL and, when present,
  * must be a non-negative safe integer: a budget that cannot be interpreted is
@@ -4644,8 +6053,9 @@ function resolveImportOptions(options) {
     maxEditValueBytes: options.maxEditValueBytes,
     // resolveUndoBudget: a limit object from the desktop host, or the older
     // bare number of bytes left for the snapshots.
-    undoBudget: resolveUndoBudget(legacyUndo ?? undo, 'Import'),
-    maxSnapshotTransportBytes: budget('maxSnapshotTransportBytes')
+    undoBudget: resolveUndoBudget(legacyUndo ?? undo, 'Import')
+    // maxSnapshotTransportBytes is no longer read: the rows' images stay in
+    // the engine (engine-history.js), and the answer carries none of them.
   };
 }
 
@@ -4670,7 +6080,10 @@ function validateImportRows(rows, maxEditValueBytes) {
   let cells = 0;
   for (let index = 0; index < rows.length; index++) {
     const row = rows[index];
-    if (row === null || typeof row !== 'object' || Array.isArray(row)) {
+    // A plain object only: an Error (what the native frame codec decodes an
+    // Error marker to), a typed array, a Date or a Map is an object too, and
+    // its keys (none, or indices) used to import as a row of DEFAULTs.
+    if (row === null || Object.prototype.toString.call(row) !== '[object Object]') {
       throw new Error(`Import row ${index + 1} must be an object of column values`);
     }
     const columns = Object.keys(row);
@@ -4710,77 +6123,6 @@ function buildImportInsertSql(table, columns, placeholders, identity) {
       `VALUES (${placeholders.join(', ')})`;
   if (identity.kind !== 'primaryKey') return insert;
   return `${insert} RETURNING ${buildByteFaithfulPrimaryKeyProjection(identity)}`;
-}
-
-/**
- * Re-read every inserted row's exact stored state in identity chunks and pack
- * it as {@link ImportedRowSnapshots}: the column list once, storage-class
- * patterns deduplicated, values per row in INSERTION order (the undo path
- * deletes in reverse, so a self-referencing foreign key unwinds children
- * before parents).
- */
-function readImportSnapshots(table, identity, rowIds, textEncoding) {
-  const insertableColumns = getInsertableColumnNames(table);
-  const predicates = buildRecordIdentityPredicateChunks(rowIds, identity);
-  const identityProjection = identity.kind === 'rowid'
-    ? 'CAST(rowid AS TEXT)'
-    : buildByteFaithfulPrimaryKeyProjection(identity);
-  const identityWidth = identity.kind === 'rowid' ? 1 : identity.columns.length * 2;
-  const stateProjections = insertableColumns.map(buildStoredCellStateProjection);
-  const indexByRowId = new Map(rowIds.map((rowId, index) => [String(rowId), index]));
-  const storageClassPatterns = [];
-  const patternIndexByKey = new Map();
-  const snapshots = new Array(rowIds.length);
-  let matched = 0;
-  for (const predicate of predicates) {
-    const result = db.exec(
-      `SELECT ${identityProjection}` +
-      `${stateProjections.length > 0 ? ', ' : ''}${stateProjections.join(', ')} ` +
-      `FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
-      normalizeBindParams(predicate.params),
-      { useBigInt: true }
-    )[0];
-    for (const row of result?.values ?? []) {
-      const rowId = identity.kind === 'rowid'
-        ? validateRowId(row[0])
-        : encodeByteFaithfulPrimaryKeyRecordId(
-            identity,
-            row.slice(0, identityWidth),
-            textEncoding,
-            `Cannot import into ${table}`
-          );
-      const index = indexByRowId.get(String(rowId));
-      if (index === undefined || snapshots[index] !== undefined) {
-        throw new Error(`Import into ${table} could not re-read an inserted row by its identity`);
-      }
-      const states = insertableColumns.map((column, offset) => parseStoredCellState(
-        row[identityWidth + offset * 2],
-        row[identityWidth + offset * 2 + 1],
-        `${table}.${column}`,
-        { textEncoding }
-      ));
-      const classes = states.map(state => state.storageClass);
-      const key = classes.join(',');
-      let pattern = patternIndexByKey.get(key);
-      if (pattern === undefined) {
-        pattern = storageClassPatterns.length;
-        storageClassPatterns.push(classes);
-        patternIndexByKey.set(key, pattern);
-      }
-      snapshots[index] = {
-        rowId,
-        values: states.map(state => state.rawTextBytes ?? state.value),
-        pattern
-      };
-      matched += 1;
-    }
-  }
-  if (matched !== rowIds.length) {
-    throw new Error(
-      `Import into ${table} inserted ${rowIds.length} rows but could re-read only ${matched}`
-    );
-  }
-  return { columns: insertableColumns, storageClassPatterns, rows: snapshots };
 }
 
 /**
@@ -4860,6 +6202,15 @@ function assertWriteAnswerFits(what, answer, hostAddedBytes = 0) {
   if (!measureEngineReply) return;
   const overflow = measureEngineReply(answer, HISTORY_REQUEST_RESERVE_BYTES + hostAddedBytes);
   if (!overflow) return;
+  // An answer the sidecar could not decode again as its undo request
+  // (native-transfer.js WHAT A TRANSFER COSTS ONCE PARSED).
+  if (overflow.unit === 'structure') {
+    throw new Error(
+      `${what} needs about ${overflow.bytes} bytes of native engine memory to decode the values undo restores, ` +
+      `over the ${overflow.limitBytes}-byte limit of one native engine request. Nothing was changed; ` +
+      'change fewer cells or rows at a time.'
+    );
+  }
   // A history-bearing write's answer may cross the native transport in pieces
   // (core/native/native-transfer.js); its limit is then counted in encoded
   // characters rather than frame bytes.
@@ -4871,50 +6222,6 @@ function assertWriteAnswerFits(what, answer, hostAddedBytes = 0) {
     `${overflow.limitBytes}-${limit} limit of one native engine reply. Nothing was changed; ` +
     'change fewer cells or rows at a time.'
   );
-}
-
-/**
- * The two budgets an import's answer must fit, checked while the savepoint is
- * still open so a refusal takes every row back with it:
- *
- * - undo memory: `estimateUndoMemoryBytes` over the snapshots, which is the
- *   exact figure the host's ModificationTracker charges the entry;
- * - transport: the encoded size of the answer against the caller's cap and,
- *   always, the shared aggregate response ceiling. An answer the transport
- *   drops after the rows are committed is the one outcome this method must
- *   never produce — the rows would exist with no history entry to undo them.
- */
-function assertImportSnapshotsWithinBudgets(table, rowCount, snapshots, limits) {
-  if (limits.undoBudget !== null) {
-    const bytes = estimateUndoMemoryBytes(snapshots);
-    if (overUndoBudget(limits.undoBudget, bytes)) {
-      if (limits.undoBudget.limit !== null) {
-        throw undoMemoryRefusal(limits.undoBudget.limit, `Importing ${rowCount} rows into ${table}`, bytes,
-          'Import fewer rows at a time', 'No rows were imported.');
-      }
-      throw new Error(
-        `Import undo history for ${rowCount} rows into ${table} needs ${bytes} bytes, ` +
-        `over the ${limits.undoBudget.availableBytes}-byte undo memory budget; import fewer rows ` +
-        'at a time or increase maxUndoMemory. No rows were imported.'
-      );
-    }
-  }
-  // The web transport's aggregate ceiling does not apply to the native
-  // engine, whose import answer crosses in pieces; its caller's cap does.
-  const transportCap = measureEngineReply
-    ? limits.maxSnapshotTransportBytes ?? Number.MAX_SAFE_INTEGER
-    : Math.min(
-        limits.maxSnapshotTransportBytes ?? Number.MAX_SAFE_INTEGER,
-        MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES
-      );
-  const encodedBytes = estimateImportTransportBytes({ rowCount, snapshots });
-  if (encodedBytes > transportCap) {
-    throw new Error(
-      `Import undo history for ${rowCount} rows into ${table} is about ${encodedBytes} bytes ` +
-      `encoded, over the ${transportCap}-byte limit this engine can return in one edit; ` +
-      'import fewer rows at a time. No rows were imported.'
-    );
-  }
 }
 
 /**
@@ -5023,9 +6330,21 @@ async function importRows(table, rows, options = {}) {
       for (const statement of statements.values()) statement.free();
       identityStatement?.free();
     }
-    const snapshots = readImportSnapshots(table, identity, rowIds, textEncoding);
-    assertImportSnapshotsWithinBudgets(table, rows.length, snapshots, limits);
-    const answer = { rowCount: rows.length, snapshots };
+    // The rows' images stay in the engine (engine-history.js keepRows). The
+    // answer names the rows when the page could use their names (its refresh
+    // after an undo names at most 1 MiB of record ids:
+    // desktop-history-change.js MAX_ROW_IDENTITY_CHANGE_CHARS).
+    const history = keepImportedRowsInEngine(table, identity, rowIds, limits);
+    let identityChars = 0;
+    for (const rowId of rowIds) {
+      identityChars += String(rowId).length + 1;
+      if (identityChars > MAX_ANSWERED_IMPORT_IDENTITY_CHARS) break;
+    }
+    const answer = {
+      rowCount: rows.length,
+      history,
+      ...(identityChars <= MAX_ANSWERED_IMPORT_IDENTITY_CHARS ? { rowIds } : {})
+    };
     assertWriteAnswerFits(`Importing ${rows.length} rows into ${table}`, answer);
     runSingleStatement(`RELEASE ${savepointName}`);
     return answer;
@@ -5036,343 +6355,69 @@ async function importRows(table, rows, options = {}) {
 }
 
 /**
- * Expand an import's compact post-images back into the `DeletedRow[]` the
- * row-history replay paths take. Strict about shape: the entry arrives from the
- * host's history store, so a malformed one is refused here rather than turned
- * into a partial predicate downstream.
- *
- * @param {import('../src/core/types.ts').ImportedRowSnapshots} imported
- * @returns {import('../src/core/types.ts').DeletedRow[]}
- */
-function expandImportedRows(imported) {
-  if (
-    imported === null || typeof imported !== 'object'
-    || !Array.isArray(imported.columns) || !Array.isArray(imported.storageClassPatterns)
-    || !Array.isArray(imported.rows) || imported.rows.length === 0
-    || imported.columns.some(column => typeof column !== 'string')
-  ) {
-    throw new LegacyRowHistoryError();
-  }
-  const width = imported.columns.length;
-  const patterns = imported.storageClassPatterns.map(pattern => {
-    if (!Array.isArray(pattern) || pattern.length !== width) throw new LegacyRowHistoryError();
-    return imported.columns.map((column, index) => ({ column, storageClass: pattern[index] }));
-  });
-  return imported.rows.map(entry => {
-    if (
-      entry === null || typeof entry !== 'object'
-      || !Array.isArray(entry.values) || entry.values.length !== width
-      || !Number.isInteger(entry.pattern) || entry.pattern < 0 || entry.pattern >= patterns.length
-    ) {
-      throw new LegacyRowHistoryError();
-    }
-    return {
-      rowId: entry.rowId,
-      row: Object.fromEntries(imported.columns.map((column, index) => [column, entry.values[index]])),
-      storageClasses: patterns[entry.pattern]
-    };
-  });
-}
-
-const DELETE_SNAPSHOT_PREFLIGHT_COLUMN_CHUNK_SIZE = 64;
-
-function readDeleteSnapshotPreflightInteger(value, label) {
-  const normalized = typeof value === 'bigint' ? Number(value) : value;
-  if (!Number.isSafeInteger(normalized) || normalized < 0) {
-    throw new Error(`Demo delete snapshot ${label} exceeds the web transport safety bound`);
-  }
-  return normalized;
-}
-
-function deleteSnapshotValueEstimateSql(column) {
-  const escaped = escapeIdentifier(column);
-  // JSON can escape one source TEXT byte as six ASCII bytes. Raw worker BLOBs
-  // are budgeted as their eventual base64 representation by the shared guard.
-  return (
-    `CASE typeof(${escaped}) ` +
-    `WHEN 'text' THEN 6 * octet_length(${escaped}) ` +
-    `WHEN 'blob' THEN 4 * ((octet_length(${escaped}) + 2) / 3) + 40 ` +
-    `WHEN 'integer' THEN 8 WHEN 'real' THEN 8 ELSE 4 END`
-  );
-}
-
-function deleteSnapshotBlobLengthSql(column) {
-  const escaped = escapeIdentifier(column);
-  return `COALESCE(MAX(CASE WHEN typeof(${escaped}) = 'blob' ` +
-    `THEN octet_length(${escaped}) ELSE 0 END), 0)`;
-}
-
-/**
- * Refuse before SELECTing row values or executing DELETE when the result cannot cross RPC.
- *
- * Not on the native engine (measureEngineReply set): its history-bearing
- * answers cross in pieces, bounded by the caller's undo budget (the
- * metadata-only preflights in deleteRows and insertRowWithHistory) and by the
- * transfer ceiling assertWriteAnswerFits measures, not by the web demo's RPC.
- */
-function assertDeleteSnapshotFitsWebTransport(table, rowIds, insertableColumns, predicates) {
-  if (measureEngineReply) return;
-  let estimatedBytes = 1024;
-  for (const rowId of rowIds) {
-    estimatedBytes += 64 + 6 * String(rowId).length;
-  }
-
-  const rowStructureBytes = 128 + insertableColumns.reduce(
-    (total, column) => total + 48 + 6 * column.length,
-    0
-  );
-  let matchedRows = 0;
-  for (const predicate of predicates) {
-    for (
-      let offset = 0;
-      offset < insertableColumns.length;
-      offset += DELETE_SNAPSHOT_PREFLIGHT_COLUMN_CHUNK_SIZE
-    ) {
-      const columnChunk = insertableColumns.slice(
-        offset,
-        offset + DELETE_SNAPSHOT_PREFLIGHT_COLUMN_CHUNK_SIZE
-      );
-      const result = db.exec(
-        `SELECT COUNT(*), COALESCE(SUM(` +
-        `${columnChunk.map(deleteSnapshotValueEstimateSql).join(' + ') || '0'}), 0)` +
-        `${columnChunk.length > 0 ? ', ' : ''}` +
-        columnChunk.map(deleteSnapshotBlobLengthSql).join(', ') +
-        ` FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
-        normalizeBindParams(predicate.params),
-        { useBigInt: true }
-      )[0]?.values?.[0];
-      if (!result) throw new Error('Demo delete snapshot preflight returned no metadata');
-
-      const rowCount = readDeleteSnapshotPreflightInteger(result[0], 'row count');
-      if (offset === 0) {
-        matchedRows += rowCount;
-        estimatedBytes += rowCount * rowStructureBytes;
-      }
-      estimatedBytes += readDeleteSnapshotPreflightInteger(result[1], 'encoded size');
-      for (const blobLength of result.slice(2)) {
-        if (
-          readDeleteSnapshotPreflightInteger(blobLength, 'BLOB size')
-          > MAX_WEBVIEW_BINARY_VALUE_BYTES
-        ) {
-          throw new Error(
-            `Demo delete snapshot exceeds the ${MAX_WEBVIEW_BINARY_VALUE_BYTES}-byte ` +
-            `web transport binary limit; the row was not deleted`
-          );
-        }
-      }
-      if (!Number.isSafeInteger(estimatedBytes)) {
-        throw new Error('Demo delete snapshot exceeds the web transport safety bound');
-      }
-    }
-  }
-  if (matchedRows !== rowIds.length) {
-    throw new Error(`Cannot delete from ${table}: one or more row identities no longer exist`);
-  }
-  if (estimatedBytes > MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES) {
-    throw new Error(
-      `Demo delete snapshot exceeds the ${MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES}-byte ` +
-      `web transport response limit; no rows were deleted`
-    );
-  }
-}
-
-/**
- * Refuse a delete whose pre-delete images would not fit the undo memory left
- * for its history entry, before any row value is read (metadata-only
- * aggregates, src/core/delete-history.ts). The desktop host passes what
- * maxUndoMemory leaves after the entry's own metadata; without a budget
- * nothing is checked here.
- */
-function assertDeletedRowsFitUndoBudget(table, identity, rowIds, insertableColumns, predicates, maxUndoSnapshotBytes) {
-  const budget = resolveUndoBudget(maxUndoSnapshotBytes, 'Delete');
-  if (budget === null) return;
-  const valueColumns = deleteSnapshotValueColumns(insertableColumns, identity.kind === 'rowid');
-  let rowCount = 0;
-  let valueBytes = 0;
-  for (const predicate of predicates) {
-    const query = buildDeleteSnapshotSizeQuery(table, valueColumns, predicate);
-    const size = parseDeleteSnapshotSizeRow(db.exec(
-      query.sql,
-      normalizeBindParams(query.params),
-      { useBigInt: true }
-    )[0]?.values?.[0]);
-    rowCount += size.rowCount;
-    valueBytes += size.valueBytes;
-  }
-  const snapshot = {
-    table,
-    insertableColumns,
-    includeSyntheticRowId: identity.kind === 'rowid',
-    rowIds,
-    rowCount,
-    valueBytes
-  };
-  // With a limit, the shared check runs for its identity refusal only.
-  assertDeleteSnapshotFitsUndoBudget({
-    ...snapshot,
-    maxSnapshotBytes: budget.limit === null ? budget.availableBytes : Number.MAX_SAFE_INTEGER
-  });
-  const projected = projectDeletedRowEntryBytes(snapshot);
-  if (budget.limit !== null && overUndoBudget(budget, projected)) {
-    throw undoMemoryRefusal(budget.limit, `Deleting ${rowIds.length} ${rowIds.length === 1 ? 'row' : 'rows'} from ${table}`,
-      projected, 'Delete fewer rows at a time', 'Nothing was changed.');
-  }
-}
-
-/**
- * Delete rows by ID.
+ * Delete rows by ID, keeping their images in the engine (engine-history.js).
  *
  * @param {string} table - Table name
- * @param {Array<string|number>} rowIds - Row IDs to delete
+ * @param {{identity: 'rowid' | 'primaryKey', ids: string, n: number, identityBytes: number}} request -
+ *   the row identities as src/core/history-codec.ts encodeRowIds makes them
  * @param {number | {limitBytes: number, reservedBytes: number}} [maxUndoSnapshotBytes] -
  *   the entry's undo memory limit (resolveUndoBudget)
+ * @returns {Promise<{history: {id: number, bytes: number, rows: number} | null}>}
  */
-async function deleteRows(table, rowIds, maxUndoSnapshotBytes) {
-  rowIds.forEach(assertMutableRecordId);
+async function deleteRows(table, request, maxUndoSnapshotBytes) {
   if (!db) throw new Error('No database initialized');
   assertWritableMutation('Row deletion');
-
-  if (rowIds.length === 0) return [];
-  const identity = await resolveTableIdentity(table);
-  const textEncoding = getCellTextEncoding();
-
-  if (rowIds.some(isPrimaryKeyRecordId)) {
-    if (!rowIds.every(isPrimaryKeyRecordId)) {
-      throw new Error('Cannot mix rowid and primary-key row identities');
-    }
-    if (identity.kind !== 'primaryKey') {
-      throw new Error(`Primary-key identity cannot target rowid table ${table}`);
-    }
-    const predicates = buildRecordIdentityPredicateChunks(rowIds, identity);
-    const savepointName = createViewSavepointName('sp_delete_pk_rows');
-    runSingleStatement(`SAVEPOINT ${savepointName}`);
-    try {
-      assertMutationHasNoUntrackedPrograms('DELETE', table);
-      const insertableColumns = getInsertableColumnNames(table);
-      assertDeleteSnapshotFitsWebTransport(
-        table,
-        rowIds,
-        insertableColumns,
-        predicates
-      );
-      assertDeletedRowsFitUndoBudget(table, identity, rowIds, insertableColumns, predicates, maxUndoSnapshotBytes);
-      const deletedRows = [];
-      for (const predicate of predicates) {
-        const current = db.exec(
-          `SELECT ${insertableColumns.map(buildStoredCellStateProjection).join(', ') || '1'} ` +
-          `FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
-          normalizeBindParams(predicate.params),
-          { useBigInt: true }
-        )[0];
-        const rows = current?.values ?? [];
-        const primaryKeyIndices = identity.columns.map(column => {
-          const index = insertableColumns.indexOf(column.identifier);
-          if (index < 0) throw new Error(`Primary-key column missing from ${table}: ${column.identifier}`);
-          return index;
-        });
-        deletedRows.push(...rows.map(row => {
-          const states = insertableColumns.map((column, index) => parseStoredCellState(
-            row[index * 2],
-            row[index * 2 + 1],
-            `${table}.${column}`,
-            { textEncoding }
-          ));
-          return {
-            rowId: encodePrimaryKeyRecordId(
-              identity.columns,
-              primaryKeyIndices.map(index => states[index].value)
-            ),
-            row: Object.fromEntries(insertableColumns.map((column, index) => [
-              column,
-              states[index].rawTextBytes ?? states[index].value
-            ])),
-            storageClasses: insertableColumns.map((column, index) => ({
-              column,
-              storageClass: states[index].storageClass
-            }))
-          };
-        }));
-      }
-      assertOneRowPerIdentity(table, rowIds, deletedRows.map(row => row.rowId));
-      assertWriteAnswerFits(`Deleting ${rowIds.length} rows from ${table}`, deletedRows);
-      for (const predicate of predicates) {
-        db.run(
-          `DELETE FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
-          normalizeBindParams(predicate.params)
-        );
-      }
-      runSingleStatement(`RELEASE ${savepointName}`);
-      return deletedRows;
-    } catch (error) {
-      safeRollbackSavepoint(savepointName, 'deletePrimaryKeyRows');
-      throw error;
-    }
+  assertUsableSqlIdentifier(table, 'Table name');
+  // The page's request (src/core/history-codec.ts encodeRowIds): the rows'
+  // images stay in the engine (engine-history.js deleteRows).
+  if (request === null || typeof request !== 'object' || Array.isArray(request)) {
+    throw new Error('deleteRows takes the request history-codec.ts encodeRowIds makes');
   }
-
-  if (identity.kind !== 'rowid') {
+  const { ids, n, identityBytes } = request;
+  if (typeof ids !== 'string' || !Number.isSafeInteger(n) || n < 0
+    || !Number.isSafeInteger(identityBytes) || identityBytes < 0
+    || (request.identity !== 'rowid' && request.identity !== 'primaryKey')) {
+    throw new Error('deleteRows takes the request history-codec.ts encodeRowIds makes');
+  }
+  if (n === 0) return { history: null };
+  const identity = await factTableIdentity(table);
+  if (request.identity === 'primaryKey' && identity.kind !== 'primaryKey') {
+    throw new Error(`Primary-key identity cannot target rowid table ${table}`);
+  }
+  if (request.identity === 'rowid' && identity.kind !== 'rowid') {
     throw new Error(`Rowid identity cannot target WITHOUT ROWID table ${table}`);
   }
-
-  const predicates = buildRecordIdentityPredicateChunks(rowIds, identity);
-  const savepointName = createViewSavepointName('sp_delete_rowid_rows');
-  runSingleStatement(`SAVEPOINT ${savepointName}`);
-  try {
-    assertMutationHasNoUntrackedPrograms('DELETE', table);
-    const insertableColumns = getInsertableColumnNames(table);
-    assertDeleteSnapshotFitsWebTransport(
-      table,
-      rowIds,
-      insertableColumns,
-      predicates
-      );
-    assertDeletedRowsFitUndoBudget(table, identity, rowIds, insertableColumns, predicates, maxUndoSnapshotBytes);
-      const deletedRows = [];
-    for (const predicate of predicates) {
-      const current = db.exec(
-        `SELECT CAST(rowid AS TEXT)` +
-        `${insertableColumns.length > 0 ? ', ' : ''}` +
-        `${insertableColumns.map(buildStoredCellStateProjection).join(', ')} ` +
-        `FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
-        normalizeBindParams(predicate.params),
-        { useBigInt: true }
-      )[0];
-      deletedRows.push(...(current?.values ?? []).map(row => {
-        const deletedRowId = validateRowId(row[0]);
-        const states = insertableColumns.map((column, index) => parseStoredCellState(
-          row[index * 2 + 1],
-          row[index * 2 + 2],
-          `${table}.${column}`,
-          { textEncoding }
-        ));
-        return {
-          rowId: deletedRowId,
-          row: Object.fromEntries(insertableColumns.map((column, index) => [
-            column,
-            states[index].rawTextBytes ?? states[index].value
-          ])),
-          storageClasses: insertableColumns.map((column, index) => ({
-            column,
-            storageClass: states[index].storageClass
-          }))
-        };
-      }));
-    }
-    if (deletedRows.length !== rowIds.length) {
-      throw new Error(`Cannot delete from ${table}: one or more row identities no longer exist`);
-    }
-    assertWriteAnswerFits(`Deleting ${rowIds.length} rows from ${table}`, deletedRows);
-    for (const predicate of predicates) {
-      db.run(
-        `DELETE FROM ${escapeMainIdentifier(table)} WHERE ${predicate.sql}`,
-        normalizeBindParams(predicate.params)
-      );
-    }
-    runSingleStatement(`RELEASE ${savepointName}`);
-    return deletedRows;
-  } catch (error) {
-    safeRollbackSavepoint(savepointName, 'deleteRowidRows');
-    throw error;
-  }
+  if (identity.kind === 'primaryKey') assertRequestNamesTheDeclaredKey(request, identity);
+  const insertableColumns = factInsertableColumnNames(table);
+  const budget = resolveUndoBudget(maxUndoSnapshotBytes, 'Delete');
+  // What the tracker charged these rows held as DeletedRow objects
+  // (delete-history.ts): the identities are the page's, counted there.
+  const entryBytes = (valueBytes, rowCount) => identityBytes + projectDeletedRowEntryBytes({
+    insertableColumns, rowIds: [], rowCount, valueBytes
+  }) + (budget?.limit?.reservedBytes ?? 0);
+  const answer = engineHistory.deleteRows(request, {
+    table,
+    identity,
+    columns: insertableColumns,
+    entryBytes,
+    admit: budget === null ? null : (valueBytes, rowCount) => {
+      if (budget.limit === null) {
+        const projected = identityBytes + projectDeleteSnapshotBytes({ insertableColumns, rowIds: [], rowCount, valueBytes });
+        if (!Number.isSafeInteger(projected) || projected > budget.availableBytes) {
+          throw undoSnapshotBudgetError('Delete', budget.availableBytes);
+        }
+        return entryBytes(valueBytes, rowCount);
+      }
+      const projected = identityBytes + projectDeletedRowEntryBytes({ insertableColumns, rowIds: [], rowCount, valueBytes });
+      if (overUndoBudget(budget, projected)) {
+        throw undoMemoryRefusal(budget.limit, `Deleting ${n} ${n === 1 ? 'row' : 'rows'} from ${table}`,
+          projected, 'Delete fewer rows at a time', 'Nothing was changed.');
+      }
+      return entryBytes(valueBytes, rowCount);
+    },
+    missingRows: () => new Error(`Cannot delete from ${table}: one or more row identities no longer exist`)
+  });
+  return { history: { id: answer.id, bytes: answer.bytes, rows: answer.rows } };
 }
 
 /**
@@ -6027,109 +7072,15 @@ async function applyViewHistoryState(view, expectedCurrent, replacement) {
 }
 
 function readChangesCount() {
-  const raw = db.exec('SELECT changes()', undefined, { useBigInt: true })[0]?.values?.[0]?.[0];
+  // sqlite3_changes(), what `SELECT changes()` reads, without compiling a
+  // statement for each row a batch writes (and, on the native engine, without
+  // the shim's column-name probe for each).
+  const raw = db.getRowsModified();
   const changes = typeof raw === 'bigint' ? Number(raw) : raw;
   if (!Number.isSafeInteger(changes) || changes < 0) {
     throw new Error('SQLite returned an invalid changes() count');
   }
   return changes;
-}
-
-async function deleteRowHistorySnapshots(table, snapshots) {
-  if (!Array.isArray(snapshots) || snapshots.length === 0) {
-    throw new LegacyRowHistoryError();
-  }
-  const states = snapshots.map(rowHistoryStates);
-  const identity = await resolveTableIdentity(table);
-  const savepointName = createViewSavepointName('sp_history_delete_rows');
-  runSingleStatement(`SAVEPOINT ${savepointName}`);
-  try {
-    assertMutationHasNoUntrackedPrograms('DELETE', table);
-    for (const [index, snapshot] of snapshots.entries()) {
-      const rowIdentity = buildRecordIdentityPredicate(snapshot.rowId, identity);
-      const rowState = buildRowHistoryPredicate(snapshot, bindPlaceholder, states[index]);
-      db.run(
-        `DELETE FROM ${escapeMainIdentifier(table)} WHERE ` +
-        `(${rowIdentity.sql}) AND (${rowState.sql})`,
-        normalizeBindParams([...rowIdentity.params, ...rowState.params])
-      );
-      if (readChangesCount() !== 1) throw new RowHistoryConflictError(table);
-    }
-    runSingleStatement(`RELEASE ${savepointName}`);
-  } catch (error) {
-    safeRollbackSavepoint(savepointName, 'deleteRowHistorySnapshots');
-    throw error;
-  }
-}
-
-async function restoreRowHistorySnapshots(table, snapshots) {
-  if (!Array.isArray(snapshots) || snapshots.length === 0) {
-    throw new LegacyRowHistoryError();
-  }
-  const identity = await resolveTableIdentity(table);
-  const prepared = snapshots.map(snapshot => {
-    const states = rowHistoryStates(snapshot);
-    return { snapshot, states, writes: buildRowHistoryWrites(snapshot, bindPlaceholder, states) };
-  });
-  const savepointName = createViewSavepointName('sp_history_restore_rows');
-  runSingleStatement(`SAVEPOINT ${savepointName}`);
-  try {
-    for (const entry of prepared) {
-      assertMutationHasNoUntrackedPrograms(
-        'INSERT',
-        table,
-        entry.states.map(state => state.column)
-      );
-    }
-    const identityChunks = buildRecordIdentityPredicateChunks(
-      prepared.map(entry => entry.snapshot.rowId),
-      identity
-    );
-    for (const chunk of identityChunks) {
-      const existing = db.exec(
-        `SELECT 1 FROM ${escapeMainIdentifier(table)} WHERE ${chunk.sql} LIMIT 1`,
-        normalizeBindParams(chunk.params)
-      );
-      if ((existing[0]?.values.length ?? 0) !== 0) {
-        throw new RowHistoryConflictError(table);
-      }
-    }
-
-    for (const entry of prepared) {
-      const columns = entry.writes.map(item => item.column);
-      const values = entry.writes.map(item => item.write.sql);
-      const params = entry.writes.flatMap(item => item.write.params);
-      if (
-        identity.kind === 'rowid'
-        && !columns.some(column => column.toLowerCase() === 'rowid')
-      ) {
-        columns.unshift('rowid');
-        values.unshift(bindPlaceholder(entry.snapshot.rowId));
-        params.unshift(entry.snapshot.rowId);
-      }
-      db.run(
-        `INSERT OR ABORT INTO ${escapeMainIdentifier(table)} ` +
-        `(${columns.map(escapeIdentifier).join(', ')}) VALUES (${values.join(', ')})`,
-        normalizeBindParams(params)
-      );
-      if (readChangesCount() !== 1) throw new RowHistoryConflictError(table);
-
-      const rowIdentity = buildRecordIdentityPredicate(entry.snapshot.rowId, identity);
-      const rowState = buildRowHistoryPredicate(entry.snapshot, bindPlaceholder, entry.states);
-      const verified = db.exec(
-        `SELECT 1 FROM ${escapeMainIdentifier(table)} WHERE ` +
-        `(${rowIdentity.sql}) AND (${rowState.sql}) LIMIT 2`,
-        normalizeBindParams([...rowIdentity.params, ...rowState.params])
-      );
-      if ((verified[0]?.values.length ?? 0) !== 1) {
-        throw new RowHistoryConflictError(table);
-      }
-    }
-    runSingleStatement(`RELEASE ${savepointName}`);
-  } catch (error) {
-    safeRollbackSavepoint(savepointName, 'restoreRowHistorySnapshots');
-    throw error;
-  }
 }
 
 function guardedCellHistoryEntries(modification) {
@@ -6183,15 +7134,33 @@ async function replayCellHistory(table, modification, direction) {
     grouped.set(cell.rowId, row);
   }
   const groups = [...grouped.entries()];
-  if (
-    direction === 'undo'
-    && cells.some(cell => cell.newRowId !== undefined && cell.newRowId !== cell.rowId)
-  ) {
-    groups.reverse();
+  // The order the edit wrote in, kept wherever SQLite can see the order of a
+  // replay's writes (a UNIQUE index, a CHECK, a foreign key, a trigger:
+  // setBasedUpdateAllowed). SQLite judges each write against the rows as they
+  // stand, so giving a row back a value before the row that took it has
+  // given it up collides where the edit did not. Undo walks the edit's writes
+  // backwards and redo forwards, so every state a replay passes through is
+  // one the edit passed through. An edit answers its cells in the order it
+  // wrote them: a plain rowid batch a cell at a time, a rowid-alias batch a
+  // row at a time where its rows first appear, a WITHOUT ROWID batch a run
+  // of a row's adjacent cells at a time (a row where its rows first appear
+  // when SQLite cannot see the order). Each run of a row's adjacent cells
+  // replays as one write.
+  const runs = [];
+  for (const cell of cells) {
+    const rowCells = grouped.get(cell.rowId);
+    const last = runs[runs.length - 1];
+    if (last?.[2] === rowCells) last[1].push(cell);
+    else runs.push([cell.rowId, [cell], rowCells]);
   }
+  const ordered = runs.length === groups.length
+    ? [...groups]
+    : runs.map(([rowId, runCells]) => [rowId, runCells]);
+  if (direction === 'undo') ordered.reverse();
 
   const savepointName = createViewSavepointName('sp_replay_cell_history');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
+  const statements = createStatementCache();
   try {
     assertUpdateHasNoTargetTableTriggerWrites(
       table,
@@ -6205,162 +7174,248 @@ async function replayCellHistory(table, modification, direction) {
       if (recordedNewRowIds.size !== 1) {
         throw new Error(`Cell history for ${table} has inconsistent post-update identities`);
       }
-      const recordedNewRowId = rowCells[0].newRowId ?? originalRowId;
-      const currentRowId = direction === 'undo' ? recordedNewRowId : originalRowId;
-      const targetRowId = direction === 'undo' ? originalRowId : recordedNewRowId;
-      const currentPredicate = buildRecordIdentityPredicate(currentRowId, identity);
-      const projections = rowCells.map(cell => buildStoredCellStateProjection(cell.columnName));
-      const current = db.exec(
-        `SELECT ${projections.join(', ')} FROM ${escapeMainIdentifier(table)} ` +
-        `WHERE ${currentPredicate.sql} LIMIT 2`,
-        normalizeBindParams(currentPredicate.params),
-        { useBigInt: true }
-      )[0];
-      if ((current?.values.length ?? 0) !== 1) {
-        throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
-      }
-
-      const currentStates = rowCells.map((cell, index) => parseStoredCellState(
-        current.values[0][index * 2],
-        current.values[0][index * 2 + 1],
-        `${table}.${cell.columnName}`,
-        { textEncoding }
-      ));
-      const targetStates = rowCells.map((cell, index) => {
-        const expected = direction === 'undo' ? cell.postState : cell.priorState;
-        const recordedTarget = direction === 'undo' ? cell.priorState : cell.postState;
-        const currentState = currentStates[index];
-        if (cell.operation !== 'json_patch') {
-          if (!storedCellStatesEqual(currentState, expected)) {
-            throw new CellHistoryConflictError(table, [cell.columnName]);
-          }
-          return recordedTarget;
-        }
-        if (
-          currentState.storageClass !== expected.storageClass
-          || cell.newValue === undefined
-        ) {
-          throw new CellHistoryConflictError(table, [cell.columnName]);
-        }
-        const plan = planJsonPatchHistoryReplay(
-          currentState.value,
-          cell.newValue,
-          cell.priorState.value,
-          cell.postState.value,
-          direction
-        );
-        if (plan.kind === 'conflict') {
-          throw new CellHistoryConflictError(table, [cell.columnName]);
-        }
-        return Object.is(plan.value, recordedTarget.value)
-          ? recordedTarget
-          : parseStoredCellState(
-              'text',
-              plan.value,
-              `${table}.${cell.columnName} JSON replay`
-            );
-      });
-
-      const writes = targetStates.map(state => buildStoredCellWrite(state, bindPlaceholder));
-      const guards = currentStates.map((state, index) => buildStoredCellPredicate(
-        rowCells[index].columnName,
-        state,
-        bindPlaceholder
-      ));
-      db.run(
-        `UPDATE OR ABORT ${escapeMainIdentifier(table)} SET ` +
-        `${rowCells.map((cell, index) => (
-          `${escapeIdentifier(cell.columnName)} = ${writes[index].sql}`
-        )).join(', ')} WHERE ${currentPredicate.sql} AND ` +
-        guards.map(guard => `(${guard.sql})`).join(' AND '),
-        normalizeBindParams([
-          ...writes.flatMap(write => write.params),
-          ...currentPredicate.params,
-          ...guards.flatMap(guard => guard.params)
-        ])
-      );
-      if (readChangesCount() !== 1) {
-        throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
-      }
-
-      const targetPredicate = buildRecordIdentityPredicate(targetRowId, identity);
-      const actual = db.exec(
-        `SELECT ${projections.join(', ')} FROM ${escapeMainIdentifier(table)} ` +
-        `WHERE ${targetPredicate.sql} LIMIT 2`,
-        normalizeBindParams(targetPredicate.params),
-        { useBigInt: true }
-      )[0];
-      if ((actual?.values.length ?? 0) !== 1) {
-        throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
-      }
-      const exactTarget = targetStates.every((state, index) => storedCellStatesEqual(
-        state,
-        parseStoredCellState(
-          actual.values[0][index * 2],
-          actual.values[0][index * 2 + 1],
-          `${table}.${rowCells[index].columnName}`,
-          { textEncoding }
-        )
-      ));
-      if (!exactTarget) {
-        throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
+    }
+    // Only a batch with a JSON merge replays here (engine-history.js writes
+    // and replays every other batch set based or in order, in SQL): its rows
+    // are read, planned and written one at a time, as before.
+    {
+      // A row written in more than one run (a WITHOUT ROWID batch's row named
+      // on both sides of another row) is found, run by run, where the run
+      // before it in this replay left it. Its first run starts where the
+      // replay finds the row and its last ends where the history leaves it;
+      // a run between them that writes a key member moves the row to an
+      // identity no cell records, which the run reads back.
+      const runsLeft = new Map();
+      for (const [rowId] of ordered) runsLeft.set(rowId, (runsLeft.get(rowId) ?? 0) + 1);
+      const at = new Map();
+      for (const [originalRowId, rowCells] of ordered) {
+        const left = runsLeft.get(originalRowId) - 1;
+        runsLeft.set(originalRowId, left);
+        const recordedNewRowId = rowCells[0].newRowId ?? originalRowId;
+        const from = at.get(originalRowId)
+          ?? (direction === 'undo' ? recordedNewRowId : originalRowId);
+        const to = left === 0
+          ? (direction === 'undo' ? originalRowId : recordedNewRowId)
+          : (writtenPrimaryKeyCells(identity, rowCells).length > 0 ? undefined : from);
+        at.set(originalRowId, replayCellHistoryRow(
+          table, identity, originalRowId, rowCells, direction, textEncoding, statements, { from, to }
+        ));
       }
     }
+    statements.free();
     runSingleStatement(`RELEASE ${savepointName}`);
   } catch (error) {
+    statements.free();
     safeRollbackSavepoint(savepointName, 'replayCellHistory');
     throw error;
   }
 }
 
+/** The cells of a primary-key row that write one of its key members. */
+function writtenPrimaryKeyCells(identity, rowCells) {
+  if (identity.kind !== 'primaryKey') return [];
+  return rowCells.filter(cell => identity.columns.some(
+    keyColumn => keyColumn.identifier === cell.columnName
+  ));
+}
+
+/**
+ * One row of a cell-history replay: read, compare, guarded write, verify.
+ * `at` is where the row is and where the write leaves it, for a row the
+ * replay writes in more than one run (replayCellHistory); without it, the
+ * history's own identities. A `to` left undefined is a key the run writes
+ * that no cell records: the row is read back by the key members it wrote,
+ * as the batch edit reads it, and its identity minted from what it stores.
+ * Answers the identity the row is at after the write.
+ */
+function replayCellHistoryRow(
+  table, identity, originalRowId, rowCells, direction, textEncoding, statements, at
+) {
+  const recordedNewRowId = rowCells[0].newRowId ?? originalRowId;
+  const currentRowId = at ? at.from : (direction === 'undo' ? recordedNewRowId : originalRowId);
+  const targetRowId = at ? at.to : (direction === 'undo' ? originalRowId : recordedNewRowId);
+  const currentPredicate = buildRecordIdentityPredicate(currentRowId, identity);
+  const projections = rowCells.map(cell => buildStoredCellStateProjection(cell.columnName));
+  const current = statements.rows(
+    `SELECT ${projections.join(', ')} FROM ${escapeMainIdentifier(table)} ` +
+    `WHERE ${currentPredicate.sql} LIMIT 2`,
+    normalizeBindParams(currentPredicate.params),
+    { useBigInt: true }
+  );
+  if (current.length !== 1) {
+    throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
+  }
+
+  const currentStates = rowCells.map((cell, index) => parseStoredCellState(
+    current[0][index * 2],
+    current[0][index * 2 + 1],
+    `${table}.${cell.columnName}`,
+    { textEncoding }
+  ));
+  const targetStates = rowCells.map((cell, index) => {
+    const expected = direction === 'undo' ? cell.postState : cell.priorState;
+    const recordedTarget = direction === 'undo' ? cell.priorState : cell.postState;
+    const currentState = currentStates[index];
+    if (cell.operation !== 'json_patch') {
+      if (!storedCellStatesEqual(currentState, expected)) {
+        throw new CellHistoryConflictError(table, [cell.columnName]);
+      }
+      return recordedTarget;
+    }
+    if (
+      currentState.storageClass !== expected.storageClass
+      || cell.newValue === undefined
+    ) {
+      throw new CellHistoryConflictError(table, [cell.columnName]);
+    }
+    const plan = planJsonPatchHistoryReplay(
+      currentState.value,
+      cell.newValue,
+      cell.priorState.value,
+      cell.postState.value,
+      direction
+    );
+    if (plan.kind === 'conflict') {
+      throw new CellHistoryConflictError(table, [cell.columnName]);
+    }
+    return Object.is(plan.value, recordedTarget.value)
+      ? recordedTarget
+      : parseStoredCellState(
+          'text',
+          plan.value,
+          `${table}.${cell.columnName} JSON replay`
+        );
+  });
+
+  const writes = targetStates.map(state => buildStoredCellWrite(state, bindPlaceholder));
+  const guards = currentStates.map((state, index) => buildStoredCellPredicate(
+    rowCells[index].columnName,
+    state,
+    bindPlaceholder
+  ));
+  statements.run(
+    `UPDATE OR ABORT ${escapeMainIdentifier(table)} SET ` +
+    `${rowCells.map((cell, index) => (
+      `${escapeIdentifier(cell.columnName)} = ${writes[index].sql}`
+    )).join(', ')} WHERE ${currentPredicate.sql} AND ` +
+    guards.map(guard => `(${guard.sql})`).join(' AND '),
+    normalizeBindParams([
+      ...writes.flatMap(write => write.params),
+      ...currentPredicate.params,
+      ...guards.flatMap(guard => guard.params)
+    ])
+  );
+  if (readChangesCount() !== 1) {
+    throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
+  }
+
+  const keyCells = targetRowId === undefined ? writtenPrimaryKeyCells(identity, rowCells) : [];
+  const keyWidth = keyCells.length > 0 ? identity.columns.length * 2 : 0;
+  const targetPredicate = keyCells.length > 0
+    ? buildRecordIdentityPredicate(
+        replacePrimaryKeyRecordIdValues(currentRowId, identity, keyCells.map(cell => ({
+          column: cell.columnName,
+          value: targetStates[rowCells.indexOf(cell)].value
+        }))),
+        identity,
+        keyCells.map(cell => cell.columnName)
+      )
+    : buildRecordIdentityPredicate(targetRowId ?? currentRowId, identity);
+  const actual = statements.rows(
+    `SELECT ${keyWidth > 0 ? `${buildByteFaithfulPrimaryKeyProjection(identity)}, ` : ''}` +
+    `${projections.join(', ')} FROM ${escapeMainIdentifier(table)} ` +
+    `WHERE ${targetPredicate.sql} LIMIT 2`,
+    normalizeBindParams(targetPredicate.params),
+    { useBigInt: true }
+  );
+  if (actual.length !== 1) {
+    throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
+  }
+  const exactTarget = targetStates.every((state, index) => storedCellStatesEqual(
+    state,
+    parseStoredCellState(
+      actual[0][keyWidth + index * 2],
+      actual[0][keyWidth + index * 2 + 1],
+      `${table}.${rowCells[index].columnName}`,
+      { textEncoding }
+    )
+  ));
+  if (!exactTarget) {
+    throw new CellHistoryConflictError(table, rowCells.map(cell => cell.columnName));
+  }
+  if (keyCells.length === 0) return targetRowId ?? currentRowId;
+  return encodeByteFaithfulPrimaryKeyRecordId(
+    identity,
+    actual[0].slice(0, keyWidth),
+    textEncoding,
+    `Cannot resolve replayed identity in ${table}`
+  );
+}
+
+/**
+ * Whether one set-based UPDATE may write these columns (engine-history.js
+ * uses it to choose between its set-based and its ordered write). One UPDATE
+ * applies its rows in an order SQLite picks, where the ordered write applies
+ * them in the edit's (backwards for an undo). That is only invisible when
+ * nothing the UPDATE runs can see another row or count its own runs: no
+ * trigger or foreign-key action (Program), no foreign-key check (Fk*), no
+ * UNIQUE index (NoConflict) and no CHECK (a Halt with a constraint code) on
+ * the columns written. SQLite's own compiled UPDATE is asked, as the trigger
+ * probes ask it. NOT NULL (HaltIfNull) judges each row on its own and is
+ * allowed.
+ */
+/**
+ * assertUpdateHasNoTargetTableTriggerWrites and setBasedUpdateAllowed over ONE
+ * compiled probe (they compile the same EXPLAIN UPDATE): refuses an UPDATE
+ * trigger that writes the table, and answers whether a set-based write may
+ * write these columns. Engine history asks both before every write.
+ */
+function checkUpdateProgram(table, columns, hasIntrinsicRowId = true) {
+  const rootPage = parseMainTableRootPage(
+    db.exec(MAIN_TABLE_ROOT_PAGE_SQL, normalizeBindParams([table]), { useBigInt: true })[0]?.values ?? [],
+    table
+  );
+  const program = db.exec(
+    buildUpdateTriggerProbeSql(table, columns, hasIntrinsicRowId),
+    normalizeBindParams(hasIntrinsicRowId ? [0] : []),
+    { useBigInt: true }
+  )[0]?.values ?? [];
+  assertNoApplicableUpdateTriggerTargetWrites(table, rootPage, program, hasIntrinsicRowId ? 'rowid' : 'primary-key');
+  return program.every(row => (
+    row[1] !== 'Program'
+    && row[1] !== 'NoConflict'
+    && !(typeof row[1] === 'string' && row[1].startsWith('Fk'))
+    && !(row[1] === 'Halt' && Number(row[2]) !== 0)
+  ));
+}
+
+function setBasedUpdateAllowed(table, columns, hasIntrinsicRowId = true) {
+  if (columns.length === 0) return false;
+  const program = db.exec(
+    buildUpdateTriggerProbeSql(table, columns, hasIntrinsicRowId),
+    normalizeBindParams(hasIntrinsicRowId ? [0] : []),
+    { useBigInt: true }
+  )[0]?.values ?? [];
+  return program.every(row => (
+    row[1] !== 'Program'
+    && row[1] !== 'NoConflict'
+    && !(typeof row[1] === 'string' && row[1].startsWith('Fk'))
+    && !(row[1] === 'Halt' && Number(row[2]) !== 0)
+  ));
+}
+
 async function undoModification(modification) {
-  const {
-    modificationType,
-    targetTable,
-    viewDefBefore,
-    viewDefAfter,
-    affectedCells,
-    targetRowId,
-    newTargetRowId,
-    targetColumn,
-    priorValue,
-    newValue,
-    operation,
-    deletedRows,
-    insertedRow
-  } = modification;
+  const { modificationType, targetTable, viewDefBefore, viewDefAfter } = modification;
   if (!targetTable) return;
   switch (modificationType) {
+    // Cell and row history is the engine's (engine-history.js): it is undone
+    // by its id (undoHistoryEntry). An entry that carries the states itself
+    // is the old wire form, which nothing sends and nothing replays.
     case 'cell_update':
-      await replayCellHistory(targetTable, modification, 'undo');
-      return;
+      throw new LegacyCellHistoryError();
     case 'row_insert':
-      if (modification.importedRows) {
-        // One import, one entry: delete the exact post-images in REVERSE
-        // insertion order, so rows that reference earlier rows of the same
-        // batch (a self-referencing foreign key) unwind before their parents.
-        await deleteRowHistorySnapshots(
-          targetTable,
-          expandImportedRows(modification.importedRows).reverse()
-        );
-        return;
-      }
-      if (!insertedRow || targetRowId === undefined) {
-        throw new LegacyRowHistoryError();
-      }
-      if (
-        typeof insertedRow.rowId !== typeof targetRowId
-        || String(insertedRow.rowId) !== String(targetRowId)
-      ) {
-        throw new LegacyRowHistoryError();
-      }
-      await deleteRowHistorySnapshots(targetTable, [insertedRow]);
-      return;
-    case 'row_delete': {
-      if (!deletedRows || deletedRows.length === 0) throw new LegacyRowHistoryError();
-      await restoreRowHistorySnapshots(targetTable, deletedRows);
-      return;
-    }
+    case 'row_delete':
+      throw new LegacyRowHistoryError();
     case 'view_create':
       if (viewDefAfter) {
         await applyViewHistoryState(targetTable, viewDefAfter, null);
@@ -6396,40 +7451,15 @@ async function undoModification(modification) {
 }
 
 async function redoModification(modification) {
-  const {
-    modificationType,
-    targetTable,
-    viewDefBefore,
-    viewDefAfter,
-    affectedCells,
-    targetRowId,
-    targetColumn,
-    newValue,
-    operation,
-    rowData,
-    affectedRowIds,
-    insertedRow,
-    deletedRows
-  } = modification;
+  const { modificationType, targetTable, viewDefBefore, viewDefAfter } = modification;
   if (!targetTable) return;
   switch (modificationType) {
+    // See undoModification: redone by id (redoHistoryEntry).
     case 'cell_update':
-      await replayCellHistory(targetTable, modification, 'redo');
-      return;
-    case 'row_insert': {
-      if (modification.importedRows) {
-        // Insertion order, the mirror of the undo branch above.
-        await restoreRowHistorySnapshots(targetTable, expandImportedRows(modification.importedRows));
-        return;
-      }
-      if (!insertedRow) throw new LegacyRowHistoryError();
-      await restoreRowHistorySnapshots(targetTable, [insertedRow]);
-      return;
-    }
+      throw new LegacyCellHistoryError();
+    case 'row_insert':
     case 'row_delete':
-      if (!deletedRows || deletedRows.length === 0) throw new LegacyRowHistoryError();
-      await deleteRowHistorySnapshots(targetTable, deletedRows);
-      return;
+      throw new LegacyRowHistoryError();
     case 'view_create':
       if (viewDefAfter) {
         await applyViewHistoryState(targetTable, null, viewDefAfter);
@@ -6501,6 +7531,13 @@ function assertNoDuplicateBatchTargets(table, updates) {
  * copy. Only the worker can count it: it knows which columns are the key.
  */
 function changedIdentityUndoBytes(updates, identity, rowIdAliasColumn) {
+  // Only an edit of a key column (or of the rowid alias) changes an identity;
+  // a batch that edits none of them adds nothing, whatever its size.
+  const columns = new Set(updates.map(update => update.column));
+  const changesIdentity = [...columns].some(column => (identity.kind === 'primaryKey'
+    ? identity.columns.some(keyColumn => keyColumn.identifier === column)
+    : rowIdAliasColumn !== undefined && sqliteIdentifiersEqual(column, rowIdAliasColumn)));
+  if (!changesIdentity) return 0;
   const byRow = new Map();
   for (const update of updates) {
     const rowUpdates = byRow.get(update.rowId) ?? [];
@@ -6587,6 +7624,18 @@ async function updateCellBatch(
   answerToken,
   maxUndoSnapshotBytes
 ) {
+  // The page's request (src/core/history-codec.ts encodeCellEdits): written set
+  // based with its history kept in the engine (engine-history.js).
+  if (updates !== null && typeof updates === 'object' && !Array.isArray(updates)) {
+    return updateCellBatchWithEngineHistory(table, updates, maxEditValueBytes, maxUndoSnapshotBytes);
+  }
+  // The row-at-a-time path below is this worker's own (updateCell, and the
+  // JSON merge edits engine history keeps from JavaScript): its answer carries
+  // prior and post states, which never cross to the page again. Symbols cannot
+  // arrive in an RPC payload.
+  if (answerToken !== ANSWER_STAYS_IN_WORKER && answerToken !== HISTORY_STATES_STAY_IN_WORKER) {
+    throw new Error('updateCellBatch takes the request history-codec.ts encodeCellEdits makes');
+  }
   updates.forEach(update => assertMutableRecordId(update.rowId));
   if (!db) throw new Error('No database initialized');
   assertWritableMutation('Batch cell updates');
@@ -6598,7 +7647,7 @@ async function updateCellBatch(
   if (updates.length === 0) return [];
   assertNoDuplicateBatchTargets(table, updates);
   const isHistoryReplay = historyReplayToken === HISTORY_REPLAY_EDIT_TOKEN;
-  const assertBatchAnswerFits = answerToken === ANSWER_STAYS_IN_WORKER
+  const assertBatchAnswerFits = answerToken === ANSWER_STAYS_IN_WORKER || answerToken === HISTORY_STATES_STAY_IN_WORKER
     ? () => {}
     : (results) => assertWriteAnswerFits(
         `Editing ${updates.length === 1 ? 'a cell' : `${updates.length} cells`} in ${table}`,
@@ -6626,19 +7675,50 @@ async function updateCellBatch(
 
     const savepointName = createViewSavepointName('sp_update_pk_batch');
     runSingleStatement(`SAVEPOINT ${savepointName}`);
+    const statements = createStatementCache();
     try {
       assertUpdateHasNoTargetTableTriggerWrites(
         table,
         updates.map(update => update.column),
         false
       );
-      if (!isHistoryReplay && maxEditValueBytes !== undefined) {
-        for (const update of updates) {
-          const metadata = await getCellMetadata({
+      // Whether any update writes a key column. When none does, no row's
+      // identity moves (no trigger writes this table: asserted above), so a
+      // row named by the batch is still where the batch found it and the
+      // sizes of its priors can be read for all rows at once. A batch that
+      // writes a key keeps the cell-by-cell check, which refuses a row that
+      // is missing before any write, even one an earlier write would move
+      // into its place.
+      const writesKey = updates.some(update => identity.columns.some(
+        keyColumn => sqliteIdentifiersEqual(keyColumn.identifier, update.column)
+      ));
+      if (!isHistoryReplay && maxEditValueBytes !== undefined && !writesKey) {
+        for (const query of buildBatchPriorLimitQueries(table, updates, editLimitBytes, identity)) {
+          assertBatchPriorLimitResult(
             table,
-            rowId: update.rowId,
-            column: update.column
+            query,
+            statements.rows(query.sql, normalizeBindParams(query.params), { useBigInt: true }),
+            editLimitBytes
+          );
+        }
+      } else if (!isHistoryReplay && maxEditValueBytes !== undefined) {
+        // getCellMetadata's query, with the identity resolved once for the
+        // batch instead of once per cell, through one compiled statement.
+        for (const update of updates) {
+          const target = { table, rowId: update.rowId, column: update.column };
+          validateCellReadTarget(target);
+          const predicate = buildRecordIdentityPredicate(update.rowId, identity);
+          const query = buildMainCellMetadataQuery({
+            table,
+            column: update.column,
+            predicateSql: predicate.sql,
+            predicateParams: predicate.params
           });
+          const metadata = decodeCellMetadata(
+            statements.rows(query.sql, normalizeBindParams(query.params), { useBigInt: true }),
+            textEncoding,
+            target
+          );
           if (
             (metadata.storageClass === 'text' || metadata.storageClass === 'blob')
             && metadata.byteLength > editLimitBytes
@@ -6655,26 +7735,48 @@ async function updateCellBatch(
       }
       if (!isHistoryReplay) assertBatchPriorsFitUndoBudget(table, updates, identity, maxUndoSnapshotBytes);
       const updatesByRow = new Map();
+      const runs = [];
       for (const update of updates) {
         const rowUpdates = updatesByRow.get(update.rowId) ?? [];
         rowUpdates.push(update);
         updatesByRow.set(update.rowId, rowUpdates);
+        const run = runs[runs.length - 1];
+        if (run?.[0] === update.rowId) run[1].push(update);
+        else runs.push([update.rowId, [update]]);
       }
+      // The writes in the order the batch names them, as the rowid path
+      // writes a cell at a time: a run of adjacent cells of one row is one
+      // write. A row named on both sides of another row is one write only
+      // where SQLite cannot see the order of the writes (no UNIQUE index,
+      // key, CHECK, foreign key or trigger on the written columns:
+      // setBasedUpdateAllowed); elsewhere a write of all its cells where the
+      // row first appears could take a value the other row gives up only
+      // later, and was refused where the rowid path accepted the batch.
+      const writes = runs.length === updatesByRow.size
+        || setBasedUpdateAllowed(table, [...new Set(updates.map(update => update.column))], false)
+        ? [...updatesByRow]
+        : runs;
+      // Where each row is now: a run that writes a key member moves it, and
+      // the row's next run finds it there.
+      const identities = new Map();
 
       const results = [];
-      for (const [rowId, rowUpdates] of updatesByRow) {
-        const oldPredicate = buildRecordIdentityPredicate(rowId, identity);
+      const keyProjection = buildByteFaithfulPrimaryKeyProjection(identity);
+      const keyWidth = identity.columns.length * 2;
+      for (const [rowId, rowUpdates] of writes) {
+        const currentRowId = identities.get(rowId) ?? rowId;
+        const oldPredicate = buildRecordIdentityPredicate(currentRowId, identity);
         const columns = [...new Set(rowUpdates.map(update => update.column))];
         if (columns.length !== rowUpdates.length) {
           throw new Error(`Batch update for ${table} contains the same column more than once`);
         }
-        const current = db.exec(
+        const current = { values: statements.rows(
           `SELECT ${columns.map(buildStoredCellStateProjection).join(', ')} ` +
           `FROM ${escapeMainIdentifier(table)} WHERE ${oldPredicate.sql} LIMIT 2`,
           normalizeBindParams(oldPredicate.params),
           { useBigInt: true }
-        )[0];
-        if ((current?.values.length ?? 0) !== 1) {
+        ) };
+        if (current.values.length !== 1) {
           throw new Error(`Cannot update ${table}: row identity no longer exists`);
         }
 
@@ -6703,7 +7805,7 @@ async function updateCellBatch(
         const setClause = preparedUpdates.map(({ update, storedValue }) => (
           `${escapeIdentifier(update.column)} = ${bindPlaceholder(storedValue)}`
         )).join(', ');
-        db.run(
+        statements.run(
           `UPDATE OR ABORT ${escapeMainIdentifier(table)} SET ${setClause} WHERE ${oldPredicate.sql}`,
           normalizeBindParams([
             ...preparedUpdates.map(update => update.storedValue),
@@ -6726,42 +7828,46 @@ async function updateCellBatch(
             });
           }
         }
-        const candidateId = replacePrimaryKeyRecordIdValues(
-          rowId,
-          identity,
-          primaryKeyReplacements
-        );
-        const newRowId = readPrimaryKeyRecordId(
-          table,
-          identity,
-          buildRecordIdentityPredicate(
-            candidateId,
-            identity,
-            primaryKeyReplacements.map(replacement => replacement.column)
-          ),
-          unresolvableTriggeredPrimaryKeyUpdateError(table)
-        );
-        const newPredicate = buildRecordIdentityPredicate(newRowId, identity);
-        const post = db.exec(
-          `SELECT ${columns.map(buildStoredCellStateProjection).join(', ')} ` +
-          `FROM ${escapeMainIdentifier(table)} WHERE ${newPredicate.sql} LIMIT 2`,
-          normalizeBindParams(newPredicate.params),
+        // With no key member written the row is named by the predicate it
+        // was found by, already decoded.
+        const candidatePredicate = primaryKeyReplacements.length === 0
+          ? oldPredicate
+          : buildRecordIdentityPredicate(
+              replacePrimaryKeyRecordIdValues(currentRowId, identity, primaryKeyReplacements),
+              identity,
+              primaryKeyReplacements.map(replacement => replacement.column)
+            );
+        // One read mints the row's identity from what it stores and takes its
+        // post states: the row the candidate names is the row that identity
+        // names, since the key is unique under the collations both compare
+        // with. It was two reads, the second by the minted identity.
+        const post = statements.rows(
+          `SELECT ${keyProjection}, ${columns.map(buildStoredCellStateProjection).join(', ')} ` +
+          `FROM ${escapeMainIdentifier(table)} WHERE ${candidatePredicate.sql} LIMIT 2`,
+          normalizeBindParams(candidatePredicate.params),
           { useBigInt: true }
-        )[0];
-        if ((post?.values.length ?? 0) !== 1) {
-          throw unresolvableTriggeredPrimaryKeyUpdateError(table);
+        );
+        if (post.length === 0) throw unresolvableTriggeredPrimaryKeyUpdateError(table);
+        if (post.length !== 1) {
+          throw new Error(`Primary-key identity for ${table} matched more than one row`);
         }
+        const newRowId = encodeByteFaithfulPrimaryKeyRecordId(
+          identity,
+          post[0].slice(0, keyWidth),
+          textEncoding,
+          `Cannot resolve updated identity in ${table}`
+        );
+        identities.set(rowId, newRowId);
         for (const [index, preparedUpdate] of preparedUpdates.entries()) {
           results.push({
             rowId,
             newRowId,
             columnName: preparedUpdate.update.column,
-            priorValue: preparedUpdate.priorValue,
             newValue: preparedUpdate.prepared.value,
             priorState: preparedUpdate.priorState,
             postState: parseStoredCellState(
-              post.values[0][index * 2],
-              post.values[0][index * 2 + 1],
+              post[0][keyWidth + index * 2],
+              post[0][keyWidth + index * 2 + 1],
               `${table}.${preparedUpdate.update.column}`,
               { textEncoding }
             ),
@@ -6769,11 +7875,16 @@ async function updateCellBatch(
           });
         }
       }
+      // Every cell of a row answers the identity the row ended at, as a
+      // replay finds it (replayCellHistory).
+      for (const result of results) result.newRowId = identities.get(result.rowId);
 
       assertBatchAnswerFits(results);
+      statements.free();
       runSingleStatement(`RELEASE ${savepointName}`);
       return results;
     } catch (error) {
+      statements.free();
       safeRollbackSavepoint(savepointName, 'updatePrimaryKeyCellBatch');
       throw error;
     }
@@ -6786,26 +7897,19 @@ async function updateCellBatch(
 
   const savepointName = createViewSavepointName('sp_update_cell_batch');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
+  const statements = createStatementCache();
   try {
     if (!isHistoryReplay && maxEditValueBytes !== undefined) {
-      for (const update of updates) {
-        const metadata = await getCellMetadata({
+      // One metadata-only query per column and identity chunk refuses a prior
+      // TEXT or BLOB over the edit limit before any prior value is read. It
+      // used to be getCellMetadata per cell: five statements a cell.
+      for (const query of buildBatchPriorLimitQueries(table, updates, editLimitBytes)) {
+        assertBatchPriorLimitResult(
           table,
-          rowId: update.rowId,
-          column: update.column
-        });
-        if (
-          (metadata.storageClass === 'text' || metadata.storageClass === 'blob')
-          && metadata.byteLength > editLimitBytes
-        ) {
-          throw new OversizedCellReplacementRequiredError(
-            table,
-            update.column,
-            metadata.storageClass,
-            metadata.byteLength,
-            editLimitBytes
-          );
-        }
+          query,
+          statements.rows(query.sql, normalizeBindParams(query.params), { useBigInt: true }),
+          editLimitBytes
+        );
       }
     }
     const rowIdAliasColumn = readRowIdAliasColumn(table);
@@ -6828,6 +7932,7 @@ async function updateCellBatch(
         isHistoryReplay
       );
       assertBatchAnswerFits(results);
+      statements.free();
       runSingleStatement(`RELEASE ${savepointName}`);
       return results;
     }
@@ -6836,14 +7941,14 @@ async function updateCellBatch(
     const escapedTable = escapeMainIdentifier(table);
     const currentValues = new Map();
     const predicates = buildRecordIdentityPredicateChunks(rowIds, { kind: 'rowid' });
+    const readChunk = (predicate) => statements.rows(
+      `SELECT CAST(rowid AS TEXT), ${columns.map(buildStoredCellStateProjection).join(', ')} ` +
+      `FROM ${escapedTable} WHERE ${predicate.sql}`,
+      normalizeBindParams(predicate.params),
+      { useBigInt: true }
+    );
     for (const predicate of predicates) {
-      const currentResult = db.exec(
-        `SELECT CAST(rowid AS TEXT), ${columns.map(buildStoredCellStateProjection).join(', ')} ` +
-        `FROM ${escapedTable} WHERE ${predicate.sql}`,
-        normalizeBindParams(predicate.params),
-        { useBigInt: true }
-      )[0];
-      for (const row of currentResult?.values ?? []) {
+      for (const row of readChunk(predicate)) {
         const values = new Map();
         columns.forEach((column, index) => values.set(column, parseStoredCellState(
           row[index * 2 + 1],
@@ -6878,7 +7983,6 @@ async function updateCellBatch(
       results.push({
         rowId,
         columnName: update.column,
-        priorValue,
         newValue: prepared.value,
         priorState,
         operation: prepared.operation
@@ -6891,31 +7995,16 @@ async function updateCellBatch(
       const sql = isJsonPatch
         ? `UPDATE OR ABORT ${escapedTable} SET ${escapedColumn} = json_patch(COALESCE(${escapedColumn}, '{}'), ?) WHERE rowid = ?`
         : `UPDATE OR ABORT ${escapedTable} SET ${escapedColumn} = ${bindPlaceholder(update.value)} WHERE rowid = ?`;
-      db.run(sql, normalizeBindParams([update.value, update.rowId]));
+      // In the request's order, each through the statement its SQL text
+      // already compiled.
+      statements.run(sql, normalizeBindParams([update.value, update.rowId]));
     }
-    const remainingRowIds = new Set();
-    for (const predicate of predicates) {
-      const remaining = db.exec(
-        `SELECT CAST(rowid AS TEXT) FROM ${escapedTable} WHERE ${predicate.sql}`,
-        normalizeBindParams(predicate.params),
-        { useBigInt: true }
-      )[0];
-      for (const row of remaining?.values ?? []) {
-        remainingRowIds.add(String(validateRowId(row[0])));
-      }
-    }
-    if (rowIds.some(rowId => !remainingRowIds.has(String(rowId)))) {
-      throw unresolvableTriggeredRowIdUpdateError(table);
-    }
+    // A row the writes moved or removed has no post state below, which is
+    // refused there with the same error a separate read of the surviving
+    // rowids used to raise first.
     const postValues = new Map();
     for (const predicate of predicates) {
-      const post = db.exec(
-        `SELECT CAST(rowid AS TEXT), ${columns.map(buildStoredCellStateProjection).join(', ')} ` +
-        `FROM ${escapedTable} WHERE ${predicate.sql}`,
-        normalizeBindParams(predicate.params),
-        { useBigInt: true }
-      )[0];
-      for (const row of post?.values ?? []) {
+      for (const row of readChunk(predicate)) {
         const values = new Map();
         columns.forEach((column, index) => values.set(column, parseStoredCellState(
           row[index * 2 + 1],
@@ -6932,12 +8021,688 @@ async function updateCellBatch(
       return { ...result, postState };
     });
     assertBatchAnswerFits(completedResults);
+    statements.free();
     runSingleStatement(`RELEASE ${savepointName}`);
     return completedResults;
   } catch (e) {
+    statements.free();
     safeRollbackSavepoint(savepointName, 'updateCellBatch');
     throw e;
   }
+}
+
+// ============================================================================
+// Engine-side history (engine-history.js)
+// ============================================================================
+
+/**
+ * The TEMP objects engine-history.js makes, by name: its catalog, its 2^e
+ * table, its identity follower, every entry's table (with its index) and the
+ * shared work and store tables of the small entries' shapes. Only names it
+ * mints match. And every index on those tables, by the table: a row
+ * entry's UNIQUE identity is SQLite's own sqlite_autoindex___sqlx_h<id>_1,
+ * which no name of ours matches (a TEMP index is always on a TEMP table).
+ */
+const HISTORY_TEMP_OBJECTS_SQL =
+  "name IN ('__sqlx_history', '__sqlx_pow2', '__sqlx_at', '__sqlx_console_mark') OR name GLOB '__sqlx_h[0-9]*'" +
+  " OR name GLOB '__sqlx_[ws]_[cr][0-9]*'" +
+  " OR (type = 'index' AND (tbl_name IN ('__sqlx_history', '__sqlx_pow2', '__sqlx_at', '__sqlx_console_mark') OR tbl_name GLOB '__sqlx_h[0-9]*'" +
+  " OR tbl_name GLOB '__sqlx_[ws]_[cr][0-9]*'))";
+
+/**
+ * The ordered write's trigger names the table unqualified (a trigger body must),
+ * and an unqualified name finds a TEMP object first.
+ */
+function assertNoTempShadow(table) {
+  const statements = createStatementCache();
+  try {
+    const rows = statements.rows('SELECT count(*) FROM temp.sqlite_schema WHERE name = ? COLLATE NOCASE', [table]);
+    if (Number(rows[0]?.[0] ?? 0) !== 0) {
+      throw new Error(
+        'Cannot write ' + table + ' in order: a TEMP object of the same name would take its place in ' +
+        "SQLite's trigger program. Drop the TEMP object first."
+      );
+    }
+  } finally {
+    statements.free();
+  }
+}
+
+// ============================================================================
+// Schema facts kept for the history operations
+// ============================================================================
+
+/**
+ * What an edit, a row delete, an insert or a replay reads about its table
+ * before it writes: its identity, its rowid alias, its declared types, its
+ * insertable columns, the text encoding, and whether SQLite's compiled UPDATE,
+ * INSERT or DELETE for it runs a program the history cannot see
+ * (checkUpdateProgram, assertMutationHasNoUntrackedPrograms). Read afresh,
+ * they were most of a one-cell edit's SQL: in one V8 profile 0.8 of its 1.45
+ * ms of sql.js time, and on the native engine seven column-probed reads.
+ *
+ * Kept per connection while nothing can have changed them, and dropped
+ * (schemaFactsFor) on:
+ *   - another message: every one that is not in SCHEMA_STABLE_METHODS moves
+ *     schemaFactsEpoch when it ends, and nothing is kept while one is in
+ *     flight (messages do not interleave today: the WebAssembly worker's
+ *     handlers wait on microtasks only and the sidecar runs its frames one at
+ *     a time; this holds if one ever does). That is how a console run, a DDL method, setPragma
+ *     (foreign_keys changes the compiled programs), a TEMP trigger on a table
+ *     or a TEMP object of its name (neither moves main's cookie), a
+ *     schema_version written back, and any method added later drop them;
+ *   - a failed message, whose failure may have rolled the session transaction
+ *     back, and with it a schema change whose cookie number a different
+ *     schema can then reach again;
+ *   - another connection's schema change: the main schema cookie
+ *     (schema_version), read once per message, as SQLite keys its own schema
+ *     cache on it (the native engine and a paged file; an in-memory
+ *     WebAssembly database has no other connection);
+ *   - on the native engine, the shim's schemaGeneration: a ROLLBACK, a
+ *     schema_version or writable_schema write, or a statement that failed
+ *     while it ran, on this connection, whoever ran it (the sidecar's own
+ *     rollback of a reply it could not send included);
+ *   - a new connection: the facts belong to the `db` they were read on.
+ * Only a fact that was read without a refusal is kept: a refusal is asked
+ * again next time.
+ */
+const SCHEMA_STABLE_METHODS = new Set([
+  // What an edit, delete, insert, undo or redo sends, and what the grid reads
+  // around them: none changes a schema, a pragma or a TEMP object a fact reads.
+  // The handlers themselves, not their names: a Set of method names in the
+  // native bundle is a transfer list to scripts/build-viewer.mjs's pin.
+  updateCellBatch, deleteRows, insertRowWithHistory, undoHistoryEntry, redoHistoryEntry,
+  dropHistoryEntries, historyEntriesHeld, getCellMetadata, fetchTableData, fetchTableCount,
+  getTableInfo, ping
+]);
+const MAX_SCHEMA_FACTS = 512;
+let schemaFactsEpoch = 0;
+/** Messages in flight that are not SCHEMA_STABLE_METHODS: while any is, nothing is kept. */
+let schemaFactsUnsafe = 0;
+/** The message being dispatched, numbered: the cookie is read once per message. */
+let schemaFactsMessage = 0;
+/** @type {null | {db: object, epoch: number, generation: number, message: number, cookie: string, facts: Map<string, unknown>}} */
+let schemaFacts = null;
+/** @type {null | {db: object, statement: object}} */
+let schemaCookieStatement = null;
+
+function readMainSchemaCookie() {
+  if (schemaCookieStatement?.db !== db) {
+    schemaCookieStatement = { db, statement: db.prepare('SELECT schema_version FROM pragma_schema_version') };
+  }
+  const { statement } = schemaCookieStatement;
+  try {
+    if (!statement.step()) throw new Error('SQLite returned no schema_version');
+    return String(statement.get(null, { useBigInt: true })[0]);
+  } catch (error) {
+    schemaCookieStatement = null;
+    try { statement.free(); } catch { /* already gone with its connection */ }
+    throw error;
+  } finally {
+    if (schemaCookieStatement !== null) statement.reset();
+  }
+}
+
+/** This connection's facts, or null when none may be kept now. */
+function schemaFactsFor() {
+  if (!db || schemaFactsUnsafe > 0) return null;
+  const generation = Number(db.schemaGeneration ?? 0);
+  const current = schemaFacts;
+  if (current && current.db === db && current.epoch === schemaFactsEpoch && current.generation === generation
+    && current.message === schemaFactsMessage) return current.facts;
+  // Only a file another connection can open changes behind this one: the
+  // WebAssembly engine's in-memory copy is this connection's alone.
+  const cookie = import.meta.env.DESKTOP_NATIVE_ENGINE || storageMode !== 'memory' ? readMainSchemaCookie() : '';
+  if (current && current.db === db && current.epoch === schemaFactsEpoch && current.generation === generation
+    && current.cookie === cookie) {
+    current.message = schemaFactsMessage;
+    return current.facts;
+  }
+  schemaFacts = { db, epoch: schemaFactsEpoch, generation, message: schemaFactsMessage, cookie, facts: new Map() };
+  return schemaFacts.facts;
+}
+
+function keepSchemaFact(facts, key, value) {
+  // Kept only where the facts it was read under are still this connection's.
+  if (schemaFacts?.facts !== facts || schemaFactsFor() !== facts) return;
+  if (facts.size >= MAX_SCHEMA_FACTS) facts.clear();
+  facts.set(key, value);
+}
+
+function schemaFact(key, read) {
+  const facts = schemaFactsFor();
+  if (facts?.has(key)) return facts.get(key);
+  const value = read();
+  if (facts) keepSchemaFact(facts, key, value);
+  return value;
+}
+
+async function schemaFactAsync(key, read) {
+  const facts = schemaFactsFor();
+  if (facts?.has(key)) return facts.get(key);
+  const value = await read();
+  if (facts) keepSchemaFact(facts, key, value);
+  return value;
+}
+
+const schemaFactKey = (...parts) => JSON.stringify(parts);
+
+/** An identity as resolveTableIdentity answers it, frozen: every caller of a kept one shares it. */
+function frozenIdentity(identity) {
+  if (identity.kind === 'primaryKey') identity.columns.forEach(column => Object.freeze(column));
+  if (identity.columns) Object.freeze(identity.columns);
+  return Object.freeze(identity);
+}
+
+const factTableIdentity = (table) =>
+  schemaFactAsync(schemaFactKey('identity', table), async () => frozenIdentity(await resolveTableIdentity(table)));
+const factRowIdAliasColumn = (table) => schemaFact(schemaFactKey('alias', table), () => readRowIdAliasColumn(table));
+const factInsertableColumnNames = (table) =>
+  schemaFact(schemaFactKey('insertable', table), () => Object.freeze(getInsertableColumnNames(table)));
+const factCellTextEncoding = () => schemaFact(schemaFactKey('encoding'), getCellTextEncoding);
+function factDeclaredColumnTypes(table) {
+  const types = schemaFact(schemaFactKey('declared', table), () => readDeclaredColumnTypes(table));
+  return (column) => types.get(foldSqliteIdentifier(column));
+}
+const factCheckUpdateProgram = (table, columns, hasIntrinsicRowId = true) =>
+  schemaFact(schemaFactKey('update', table, columns, hasIntrinsicRowId), () => checkUpdateProgram(table, columns, hasIntrinsicRowId));
+function factAssertMutationHasNoUntrackedPrograms(operation, table, columns = []) {
+  schemaFact(schemaFactKey('mutation', operation, table, columns), () => {
+    assertMutationHasNoUntrackedPrograms(operation, table, columns);
+    return true;
+  });
+}
+
+const engineHistory = createEngineHistory({
+  nativeEngine: Boolean(import.meta.env.DESKTOP_NATIVE_ENGINE),
+  // Unset in the app: engine-history.js's SMALL_ENTRY_LIMIT. A test sets it
+  // on the worker's global before loading it, to run its cases through the
+  // shared small-entry tables (a large limit) or none of them (0).
+  smallEntryLimit: self.__sqliteExplorerHistorySmallEntryLimit,
+  statements: createHistoryStatementCache,
+  changes: readChangesCount,
+  savepoint: createViewSavepointName,
+  rollbackSavepoint: safeRollbackSavepoint,
+  runSingleStatement,
+  setBasedUpdateAllowed,
+  assertUpdateHasNoTargetTableTriggerWrites,
+  checkUpdateProgram: factCheckUpdateProgram,
+  assertMutationHasNoUntrackedPrograms: factAssertMutationHasNoUntrackedPrograms,
+  assertNoTempShadow,
+  // One statement, our own text: a savepoint's RELEASE (prepareSingleStatement's
+  // second compile guards text a caller hands in, which this never is).
+  run: (sql) => db.run(sql),
+  inTransaction: () => connectionInTransaction()
+});
+
+/** A value of the request's tagged encoding as JavaScript (a key move's budget and the JSON-merge path only). */
+function decodeHistoryValueForJs(element, at, textEncoding) {
+  const tag = element[at];
+  switch (tag) {
+    case HISTORY_VALUE_TAG.NULL: return null;
+    case HISTORY_VALUE_TAG.INTEGER: {
+      const raw = element[at + 1];
+      if (typeof raw === 'number' && Number.isSafeInteger(raw)) return raw;
+      if (typeof raw !== 'string' || !/^-?\d+$/.test(raw)) throw new Error('Invalid INTEGER in a history request');
+      const big = BigInt(raw);
+      return Number.isSafeInteger(Number(big)) ? Number(big) : big;
+    }
+    case HISTORY_VALUE_TAG.REAL: {
+      const m = element[at + 1];
+      const e = element[at + 2];
+      if (!Number.isSafeInteger(m) || !Number.isSafeInteger(e) || e < -1074 || e > 1023) throw new Error('Invalid REAL in a history request');
+      // Two steps below 2^-1000, where 2^e alone is subnormal and m * 2^e would round twice.
+      return e < -1000 ? (m * 2 ** (e + 100)) * 2 ** -100 : m * 2 ** e;
+    }
+    case HISTORY_VALUE_TAG.NEG_ZERO: return import.meta.env.DESKTOP_NATIVE_ENGINE ? -0 : 0;
+    case HISTORY_VALUE_TAG.POS_INF: return Infinity;
+    case HISTORY_VALUE_TAG.NEG_INF: return -Infinity;
+    case HISTORY_VALUE_TAG.TEXT:
+      if (typeof element[at + 1] !== 'string') throw new Error('Invalid TEXT in a history request');
+      return element[at + 1];
+    case HISTORY_VALUE_TAG.TEXT_BYTES:
+      return createCellTextDecoder(textEncoding).decode(hexToBytesForHistory(element[at + 1]));
+    case HISTORY_VALUE_TAG.BLOB: return hexToBytesForHistory(element[at + 1]);
+    default: throw new Error('Invalid value tag in a history request');
+  }
+}
+
+function hexToBytesForHistory(text) {
+  if (typeof text !== 'string' || text.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(text)) {
+    throw new Error('Invalid hex in a history request');
+  }
+  const bytes = new Uint8Array(text.length / 2);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = parseInt(text.slice(i * 2, i * 2 + 2), 16);
+  return bytes;
+}
+
+/** The request's cells as CellUpdate objects (a WITHOUT ROWID key re-encoded as its record id). */
+function decodeCellEditsForJs(request, identity, textEncoding) {
+  const edits = JSON.parse(request.edits);
+  if (!Array.isArray(edits)) throw new Error('A batch edit request must carry an array of edits');
+  return edits.map(element => {
+    if (!Array.isArray(element) || !Number.isSafeInteger(element[1])) throw new Error('Invalid edit in a batch edit request');
+    let rowId;
+    if (identity.kind === 'rowid') {
+      rowId = typeof element[0] === 'number' ? element[0] : validateRowId(decodeHistoryValueForJs(element[0], 0, textEncoding));
+    } else {
+      const members = element[0];
+      if (!Array.isArray(members) || members.length !== identity.columns.length) throw new Error('Invalid key in a batch edit request');
+      rowId = encodePrimaryKeyRecordId(identity.columns, members.map(member => {
+        const value = decodeHistoryValueForJs(member, 0, textEncoding);
+        return member[0] === HISTORY_VALUE_TAG.INTEGER ? BigInt(value) : value;
+      }));
+    }
+    return {
+      rowId,
+      column: request.columns[element[1]],
+      value: decodeHistoryValueForJs(element, 2, textEncoding),
+      operation: element[5] === 1 ? 'json_patch' : 'set'
+    };
+  });
+}
+
+function assertHistoryEditRequest(request) {
+  const { columns, edits, n, identity } = request;
+  if (!Array.isArray(columns) || columns.length === 0 || columns.length > SQLITE_MAX_RESULT_COLUMNS) {
+    throw new Error('A batch edit request must name between 1 and 2000 columns');
+  }
+  columns.forEach(column => assertUsableSqlIdentifier(column, 'Column name'));
+  if (new Set(columns.map(foldSqliteIdentifier)).size !== columns.length) {
+    throw new Error('A batch edit request names a column twice');
+  }
+  if (typeof edits !== 'string') throw new Error('A batch edit request must carry its edits as JSON text');
+  if (!Number.isSafeInteger(n) || n < 1) throw new Error('A batch edit request must count its cells');
+  if (identity !== 'rowid' && identity !== 'primaryKey') throw new Error('A batch edit request must name its identity kind');
+}
+
+/**
+ * A main table's declared column types, looked up by name as SQLite folds
+ * identifiers (ASCII only, foldSqliteIdentifier); undefined for a name the
+ * table does not declare, which the edit then reads back as it stored it.
+ */
+function declaredColumnTypes(table) {
+  const types = readDeclaredColumnTypes(table);
+  return (column) => types.get(foldSqliteIdentifier(column));
+}
+
+function readDeclaredColumnTypes(table) {
+  const result = db.exec("SELECT name, type FROM pragma_table_xinfo(?, 'main')", [table]);
+  return new Map((result[0]?.values ?? []).map(([name, type]) => [foldSqliteIdentifier(String(name)), String(type ?? '')]));
+}
+
+/**
+ * The key a WITHOUT ROWID request's identities name, held to the table's
+ * declared key: the members travel by position (history-codec.ts), so a
+ * request that names other columns, or the same in another order, is refused
+ * as decodeDeclaredPrimaryKeyRecordId refused such a record id.
+ */
+function assertRequestNamesTheDeclaredKey(request, identity) {
+  const expected = identity.columns.map(column => column.identifier);
+  const named = request.keyColumns;
+  if (!Array.isArray(named) || named.length !== expected.length || named.some((column, index) => column !== expected[index])) {
+    throw new Error(`Primary-key identity columns do not match the declared key (${expected.join(', ')})`);
+  }
+}
+
+/** The byte-faithful key projection (cell-containment.ts), over a table alias. */
+function aliasedKeyProjection(identity, alias) {
+  const columns = identity.columns.map(column => alias + '.' + escapeIdentifier(column.identifier));
+  return [
+    ...columns,
+    ...columns.map(column => "CASE WHEN typeof(" + column + ") = 'text' THEN CAST(" + column + ' AS BLOB) END')
+  ].join(', ');
+}
+
+async function updateCellBatchWithEngineHistory(table, request, maxEditValueBytes, maxUndoSnapshotBytes) {
+  if (!db) throw new Error('No database initialized');
+  assertWritableMutation('Batch cell updates');
+  assertUsableSqlIdentifier(table, 'Table name');
+  if (maxEditValueBytes === null) maxEditValueBytes = undefined;
+  if (request.n === 0) return { history: null, moved: [] };
+  assertHistoryEditRequest(request);
+  const identity = await factTableIdentity(table);
+  if (request.identity === 'primaryKey' && identity.kind !== 'primaryKey') {
+    throw new Error('Primary-key identity cannot target rowid table ' + table);
+  }
+  if (request.identity === 'rowid' && identity.kind !== 'rowid') {
+    throw new Error('Rowid identity cannot target WITHOUT ROWID table ' + table);
+  }
+  if (identity.kind === 'primaryKey') assertRequestNamesTheDeclaredKey(request, identity);
+  const textEncoding = factCellTextEncoding();
+  if (request.patch) return updateCellBatchKeepingJsHistory(table, request, identity, textEncoding, maxEditValueBytes, maxUndoSnapshotBytes);
+  const editLimitBytes = maxEditValueBytes === undefined
+    ? undefined
+    : assertCellValuesWithinEditLimit([], maxEditValueBytes);
+  const aliasColumn = identity.kind === 'rowid' ? factRowIdAliasColumn(table) : undefined;
+  const subject = 'Editing ' + (request.n === 1 ? 'a cell' : request.n + ' cells') + ' in ' + table;
+  const budget = resolveUndoBudget(maxUndoSnapshotBytes, 'Batch update');
+  const movesKey = identity.kind === 'rowid'
+    ? aliasColumn !== undefined && request.columns.some(column => sqliteIdentifiersEqual(column, aliasColumn))
+    : request.columns.some(column => identity.columns.some(key => key.identifier === column));
+  // What a moved identity adds to the entry: only the worker knows the key,
+  // and only a batch that writes one needs its cells in JavaScript.
+  const changedIdentityBytes = movesKey && budget?.limit
+    ? changedIdentityUndoBytes(decodeCellEditsForJs(request, identity, textEncoding), identity, aliasColumn)
+    : 0;
+  const answer = engineHistory.editCells(request, {
+    table,
+    identity,
+    aliasColumn,
+    declaredTypeOf: factDeclaredColumnTypes(table),
+    editLimitBytes,
+    reservedBytes: budget?.limit?.reservedBytes ?? 0,
+    changedIdentityBytes,
+    admit: budget === null ? null : (valueBytes) => {
+      if (budget.limit === null) {
+        if (!Number.isSafeInteger(valueBytes) || valueBytes > budget.availableBytes) {
+          throw new Error(
+            'Batch update undo snapshot exceeds the ' + budget.availableBytes + '-byte memory budget; ' +
+            'update fewer cells or increase sqliteExplorer.maxUndoMemory.'
+          );
+        }
+        return;
+      }
+      const projected = valueBytes + changedIdentityBytes;
+      if (overUndoBudget(budget, projected)) {
+        throw undoMemoryRefusal(budget.limit, subject, projected, 'Edit fewer cells at a time', 'Nothing was changed.');
+      }
+    },
+    oversized: (column, storageClass, byteLength) => new OversizedCellReplacementRequiredError(
+      table, column, storageClass, byteLength, editLimitBytes
+    ),
+    // The refusals worker.js's row-at-a-time paths made: the size preflight's
+    // when a budget was given, else the plain rowid path's, naming the cell.
+    missingRows: (firstMissing) => {
+      if (budget !== null) return new Error('Cannot update ' + table + ': one or more row identities no longer exist');
+      // The plain rowid path named the cell; the rowid-alias path (a batch
+      // that writes the alias) did not, whether or not the table has one.
+      const first = identity.kind === 'rowid' && !movesKey ? firstMissing?.() : null;
+      return first?.column && first.rowId !== null
+        ? new Error('Cannot update ' + table + '.' + first.column + ': row ' + first.rowId + ' no longer exists')
+        : new Error('Cannot update ' + table + ': row identity no longer exists');
+    },
+    unresolvable: () => (identity.kind === 'rowid'
+      ? unresolvableTriggeredRowIdUpdateError(table)
+      : unresolvableTriggeredPrimaryKeyUpdateError(table)),
+    keyProjection: (alias) => aliasedKeyProjection(identity, alias),
+    mintRecordId: (row) => (identity.kind === 'rowid'
+      ? validateRowId(row[0])
+      : encodeByteFaithfulPrimaryKeyRecordId(identity, row, textEncoding, 'Cannot resolve updated identity in ' + table))
+  });
+  const result = {
+    history: { id: answer.id, bytes: answer.bytes, cells: answer.cells, rows: answer.rows },
+    moved: answer.moved
+  };
+  if (answer.moved.length > 0) assertWriteAnswerFits(subject, result);
+  return result;
+}
+
+/**
+ * A value of a kept cell state, losslessly as JSON: worker.js compares states
+ * with Object.is (storedCellStatesEqual), so a bigint stays a bigint, -0 stays
+ * -0, and a byte array stays a byte array.
+ */
+function encodeKeptCellValue(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'bigint') return { b: value.toString() };
+  if (value instanceof Uint8Array) {
+    let hex = '';
+    for (const byte of value) hex += (byte < 16 ? '0' : '') + byte.toString(16);
+    return { u: hex };
+  }
+  if (typeof value === 'number') {
+    if (Object.is(value, -0)) return { n: '-0' };
+    if (Number.isNaN(value)) return { n: 'nan' };
+    if (!Number.isFinite(value)) return { n: value > 0 ? 'inf' : '-inf' };
+    return { n: value };
+  }
+  if (typeof value === 'string') return { s: value };
+  throw new Error('Cannot keep a ' + typeof value + ' cell value in history');
+}
+
+function decodeKeptCellValue(encoded) {
+  if (encoded === null) return null;
+  if ('b' in encoded) return BigInt(encoded.b);
+  if ('u' in encoded) return hexToBytesForHistory(encoded.u);
+  if ('s' in encoded) return encoded.s;
+  const n = encoded.n;
+  return n === '-0' ? -0 : n === 'nan' ? NaN : n === 'inf' ? Infinity : n === '-inf' ? -Infinity : n;
+}
+
+const keptState = (state) => ({
+  storageClass: state.storageClass,
+  value: encodeKeptCellValue(state.value),
+  ...(state.rawTextBytes !== undefined ? { rawTextBytes: encodeKeptCellValue(state.rawTextBytes) } : {})
+});
+const restoredState = (state) => ({
+  storageClass: state.storageClass,
+  value: decodeKeptCellValue(state.value),
+  ...(state.rawTextBytes !== undefined ? { rawTextBytes: decodeKeptCellValue(state.rawTextBytes) } : {})
+});
+
+/**
+ * A batch with a JSON merge (operation json_patch): worker.js's row-at-a-time
+ * edit, its states kept in the engine (engine-history.js keepJsCells) inside
+ * one savepoint with the edit. Its replay is worker.js's too
+ * (replayCellHistory), from those states: the merge plan is JavaScript.
+ */
+async function updateCellBatchKeepingJsHistory(table, request, identity, textEncoding, maxEditValueBytes, maxUndoSnapshotBytes) {
+  const updates = decodeCellEditsForJs(request, identity, textEncoding);
+  const savepointName = createViewSavepointName('sp_history_kept_edit');
+  runSingleStatement('SAVEPOINT ' + savepointName);
+  try {
+    const results = await updateCellBatch(
+      table, updates, undefined, maxEditValueBytes, undefined, HISTORY_STATES_STAY_IN_WORKER, maxUndoSnapshotBytes
+    );
+    const cells = results.map(result => ({
+      rowId: encodeKeptCellValue(result.rowId),
+      newRowId: encodeKeptCellValue(result.newRowId ?? result.rowId),
+      columnName: result.columnName,
+      newValue: encodeKeptCellValue(result.newValue),
+      operation: result.operation,
+      priorState: keptState(result.priorState),
+      postState: keptState(result.postState)
+    }));
+    // What the tracker charged such an entry when the page held it.
+    const budget = resolveUndoBudget(maxUndoSnapshotBytes, 'Batch update');
+    const bytes = (budget?.limit?.reservedBytes ?? 0) + estimateUndoMemoryBytes(results.map(result => [result.priorState, result.postState]));
+    const kept = engineHistory.keepJsCells(table, JSON.stringify(cells.map(cell => JSON.stringify(cell))), cells.length, bytes);
+    // The rows whose identity moved, named by the index of their first cell.
+    const firstIndex = new Map();
+    updates.forEach((update, index) => { if (!firstIndex.has(String(update.rowId))) firstIndex.set(String(update.rowId), index); });
+    const moved = [];
+    const seen = new Set();
+    for (const result of results) {
+      const key = String(result.rowId);
+      if (seen.has(key) || result.newRowId === undefined || result.newRowId === result.rowId) continue;
+      seen.add(key);
+      moved.push([firstIndex.get(key) ?? 0, result.newRowId]);
+    }
+    const answer = { history: { id: kept.id, bytes: kept.bytes, cells: results.length, rows: firstIndex.size }, moved };
+    if (moved.length > 0) assertWriteAnswerFits('Editing ' + results.length + ' cells in ' + table, answer);
+    runSingleStatement('RELEASE ' + savepointName);
+    return answer;
+  } catch (error) {
+    safeRollbackSavepoint(savepointName, 'updateCellBatchKeepingJsHistory');
+    throw error;
+  }
+}
+
+/**
+ * Row identities as engine history's row requests carry them
+ * (history-codec.ts encodeRowIds), for rows this worker just inserted: a rowid
+ * straight to its JSON (an unsafe one as a tagged INTEGER), a WITHOUT ROWID
+ * record id through the codec.
+ */
+function rowIdentitiesRequest(identity, rowIds) {
+  if (identity.kind === 'primaryKey') return encodeRowIds(rowIds);
+  let identityBytes = 0;
+  const ids = rowIds.map((rowId) => {
+    identityBytes += typeof rowId === 'string' ? rowId.length * 2 : 8;
+    return typeof rowId === 'number' ? [rowId] : [[HISTORY_VALUE_TAG.INTEGER, String(validateRowId(rowId))]];
+  });
+  // JSON.stringify, not a string grown by +=: the native engine's binder
+  // (tjs:sqlite) refused the grown text as "Invalid bound parameter type" once
+  // it was long (an import of 1,000 rows; one row bound), most likely because
+  // QuickJS keeps a long concatenation as a rope. The same text from
+  // JSON.stringify binds.
+  return { identity: 'rowid', ids: JSON.stringify(ids), n: rowIds.length, identityBytes };
+}
+
+/**
+ * The inserted row's image, kept in the engine (engine-history.js keepRows)
+ * inside the insert's savepoint. Its budget is the one
+ * assertRowHistoryFitsUndoBudget held it to: the image, and the identity twice
+ * (in the image and as the entry's targetRowId).
+ */
+function keepInsertedRowInEngine(table, identity, rowId, maxUndoSnapshotBytes) {
+  const insertableColumns = factInsertableColumnNames(table);
+  const request = rowIdentitiesRequest(identity, [rowId]);
+  const budget = resolveUndoBudget(maxUndoSnapshotBytes, 'Insert');
+  const identityBytes = 2 * request.identityBytes;
+  const projectedOf = (valueBytes, rowCount) => identityBytes
+    + projectDeletedRowEntryBytes({ insertableColumns, rowIds: [], rowCount, valueBytes });
+  const kept = engineHistory.keepRows(request, {
+    table,
+    identity,
+    columns: insertableColumns,
+    entryBytes: (valueBytes, rowCount) => projectedOf(valueBytes, rowCount) + (budget?.limit?.reservedBytes ?? 0),
+    admit: budget === null ? null : (valueBytes, rowCount) => {
+      const projected = projectedOf(valueBytes, rowCount);
+      if (budget.limit === null) {
+        const legacy = request.identityBytes + projectDeleteSnapshotBytes({ insertableColumns, rowIds: [], rowCount, valueBytes });
+        if (!Number.isSafeInteger(legacy) || legacy > budget.availableBytes) {
+          throw undoSnapshotBudgetError('Insert', budget.availableBytes);
+        }
+        return projected;
+      }
+      if (overUndoBudget(budget, projected)) {
+        throw undoMemoryRefusal(budget.limit, `Inserting a row into ${table}`, projected,
+          'Insert smaller values', 'Nothing was changed.');
+      }
+      return projected + budget.limit.reservedBytes;
+    },
+    missingRows: () => new Error(`Insert into ${table} did not leave one addressable row; the insert was rolled back`)
+  });
+  return { rowId, history: { id: kept.id, bytes: kept.bytes, rows: kept.rows } };
+}
+
+/**
+ * An import's rows, kept in the engine inside the import's savepoint. Its
+ * budget is what the tracker charged its old answer (ImportedRowSnapshots,
+ * estimateUndoMemoryBytes): the object and its keys, the column list, each
+ * distinct storage-class pattern, and per row its object, keys, identity,
+ * values array and pattern index; TEXT at 2 bytes a stored byte, an upper bound.
+ */
+function keepImportedRowsInEngine(table, identity, rowIds, limits) {
+  const insertableColumns = getInsertableColumnNames(table);
+  const request = rowIdentitiesRequest(identity, rowIds);
+  const columnBytes = insertableColumns.reduce((total, column) => total + column.length * 2, 0);
+  const bytesOf = (valueBytes, rowCount, patternBytes) => 94 + columnBytes + patternBytes
+    + 60 * rowCount + request.identityBytes + valueBytes;
+  const budget = limits.undoBudget;
+  const kept = engineHistory.keepRows(request, {
+    table,
+    identity,
+    columns: insertableColumns,
+    countPatterns: true,
+    entryBytes: (valueBytes, rowCount, patternBytes) => bytesOf(valueBytes, rowCount, patternBytes) + (budget?.limit?.reservedBytes ?? 0),
+    admit: budget === null ? null : (valueBytes, rowCount, patternBytes) => {
+      const bytes = bytesOf(valueBytes, rowCount, patternBytes);
+      if (overUndoBudget(budget, bytes)) {
+        if (budget.limit !== null) {
+          throw undoMemoryRefusal(budget.limit, `Importing ${rowCount} rows into ${table}`, bytes,
+            'Import fewer rows at a time', 'No rows were imported.');
+        }
+        throw new Error(
+          `Import undo history for ${rowCount} rows into ${table} needs ${bytes} bytes, ` +
+          `over the ${budget.availableBytes}-byte undo memory budget; import fewer rows ` +
+          'at a time or increase maxUndoMemory. No rows were imported.'
+        );
+      }
+      return bytes + (budget.limit?.reservedBytes ?? 0);
+    },
+    missingRows: () => new Error(`Import into ${table} inserted ${rowIds.length} rows but could not keep their history`)
+  });
+  return { id: kept.id, bytes: kept.bytes, rows: kept.rows };
+}
+
+/** What a replay needs to know about the table now (the rowid alias only a cell replay reads). */
+async function historyReplayContext(table, kind) {
+  const identity = await factTableIdentity(table);
+  return { identity, aliasColumn: kind === 'cells' && identity.kind === 'rowid' ? factRowIdAliasColumn(table) : undefined };
+}
+
+async function replayHistoryEntry(id, phase) {
+  if (!db) throw new Error('No database initialized');
+  assertWritableMutation('Undo and redo');
+  assertHistoryId(id);
+  const found = engineHistory.peek(id);
+  if (!found) {
+    // The entry's history is gone (a ROLLBACK took it back, or the page
+    // dropped it): refused as a conflict, never applied. Named by what this
+    // connection remembers of it, when it remembers.
+    const known = engineHistory.describe(id);
+    if (known?.kind === 'rows') throw new RowHistoryConflictError(known.table);
+    if (known && known.columns.length > 0) throw new CellHistoryConflictError(known.table, known.columns);
+    throw new HistoryEntryGoneError(known?.table, 'cells');
+  }
+  if (found.kind === 'cells-js') {
+    const kept = engineHistory.readJsCells(id);
+    if (!kept) throw new CellHistoryConflictError(found.table, []);
+    const affectedCells = kept.cells.map(text => {
+      const cell = JSON.parse(text);
+      return {
+        rowId: decodeKeptCellValue(cell.rowId),
+        newRowId: decodeKeptCellValue(cell.newRowId),
+        columnName: cell.columnName,
+        newValue: decodeKeptCellValue(cell.newValue),
+        operation: cell.operation,
+        priorState: restoredState(cell.priorState),
+        postState: restoredState(cell.postState)
+      };
+    });
+    await replayCellHistory(kept.table, { modificationType: 'cell_update', targetTable: kept.table, affectedCells }, phase);
+    return { performed: true };
+  }
+  const context = await historyReplayContext(found.table, found.kind);
+  if (found.kind === 'cells') return engineHistory.replayCells(id, phase, () => context);
+  if (found.kind === 'rows') {
+    const rowsContext = { ...context, columns: factInsertableColumnNames(found.table) };
+    return engineHistory.replayRows(id, phase, () => rowsContext);
+  }
+  throw new Error('History entry ' + id + ' cannot be replayed');
+}
+
+/** Undo the engine-history entry id (an updateCellBatch, deleteRows, insert or import answer's history.id). */
+async function undoHistoryEntry(id) {
+  return replayHistoryEntry(id, 'undo');
+}
+
+async function redoHistoryEntry(id) {
+  return replayHistoryEntry(id, 'redo');
+}
+
+/**
+ * Which of ids this connection still holds. After the session transaction
+ * ended behind the page (a console ROLLBACK), the host asks, and drops the
+ * entries made since the last Save when their history is gone.
+ */
+async function historyEntriesHeld(ids) {
+  if (!db) return { held: [] };
+  if (!Array.isArray(ids) || ids.length > 4096) throw new Error('historyEntriesHeld takes an array of at most 4096 ids');
+  ids.forEach(assertHistoryId);
+  return { held: engineHistory.heldEntries(ids) };
+}
+
+/** Forget entries the page's history no longer holds (evicted, cut from redo, reset). */
+async function dropHistoryEntries(ids) {
+  if (!db) return { dropped: 0 };
+  if (!Array.isArray(ids) || ids.length > 4096) throw new Error('dropHistoryEntries takes an array of at most 4096 ids');
+  ids.forEach(assertHistoryId);
+  engineHistory.dropEntries(ids);
+  return { dropped: ids.length };
 }
 
 /**
@@ -7047,6 +8812,10 @@ const methods = {
   dropView,
   undoModification,
   redoModification,
+  undoHistoryEntry,
+  redoHistoryEntry,
+  dropHistoryEntries,
+  historyEntriesHeld,
   updateCellBatch,
   addColumn,
   ping,
@@ -7058,6 +8827,18 @@ const methods = {
  */
 self.onmessage = async (event) => {
   const envelope = event.data;
+
+  // The page's check that its shared memory reaches this worker shared
+  // (desktop-host.js probeSharedWords), answered at once and before any RPC
+  // posted after it. Not an RPC, and not in the native engine.
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE && answerSharedWordsProbe(envelope, (answer) => self.postMessage(answer))) return;
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE && answerFileImage(
+    envelope,
+    () => (db ? fileImage : null),
+    () => connectionInTransaction(),
+    () => { fileImage = null; },
+    (answer, transfer) => self.postMessage(answer, transfer)
+  )) return;
 
   // Validate message format
   if (!envelope || envelope.channel !== 'rpc' || !envelope.content) {
@@ -7122,7 +8903,12 @@ self.onmessage = async (event) => {
     return;
   }
 
-  // Execute handler
+  // Execute handler. A message that may change what the history's kept
+  // schema facts read keeps any from being kept while it runs and drops them
+  // when it ends; so does any failure (schemaFactsFor).
+  schemaFactsMessage += 1;
+  const keepsSchemaFacts = SCHEMA_STABLE_METHODS.has(handler);
+  if (!keepsSchemaFacts) schemaFactsUnsafe += 1;
   try {
     assertCellReadSessionAllowsMethod(targetMethod);
     const result = await handler(...payload);
@@ -7139,7 +8925,11 @@ self.onmessage = async (event) => {
     // A merged database image is already a dedicated Uint8Array from sql.js.
     // Transfer its buffer so the page does not retain a second structured-
     // clone copy before constructing the download Blob.
-    if (targetMethod === 'exportDatabase' && result instanceof Uint8Array) {
+    if (targetMethod === 'fetchTableData' && result?.columns) {
+      // A plain page's typed arrays move to the host, each its own buffer.
+      const { kinds, numbers, units } = result.columns;
+      self.postMessage(response, [kinds.buffer, numbers.buffer, units.buffer]);
+    } else if (targetMethod === 'exportDatabase' && result instanceof Uint8Array) {
       const transferableResult = result.byteOffset === 0
         && result.byteLength === result.buffer.byteLength
         && result.buffer instanceof ArrayBuffer
@@ -7150,7 +8940,12 @@ self.onmessage = async (event) => {
     } else {
       self.postMessage(response);
     }
-  } catch (error) {
+  } catch (caught) {
+    schemaFactsEpoch += 1;
+    // The native engine reports running out of heap as a thrown null; the
+    // sidecar names it (core/native/native-host.js nameEngineFailure).
+    let error = caught;
+    if (import.meta.env.DESKTOP_NATIVE_ENGINE) error = __desktopNativeNameFailure(caught);
     const errorMessage = getErrorMessage(error);
     console.error('[Worker] Method error:', targetMethod, errorMessage);
 
@@ -7170,9 +8965,16 @@ self.onmessage = async (event) => {
         ...(errorData ? { error: errorData } : {})
       }
     });
+  } finally {
+    if (!keepsSchemaFacts) {
+      schemaFactsUnsafe -= 1;
+      schemaFactsEpoch += 1;
+    }
   }
 };
 
 // ============================================================================
 // Worker Ready
 // ============================================================================
+
+if (!import.meta.env.DESKTOP_NATIVE_ENGINE) startSqlJsLoad();

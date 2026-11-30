@@ -64,8 +64,10 @@ Out of scope:
   Windows, WebView2 sends a cancelled navigation's request anyway, so a request
   filter also refuses every web request to a host other than the app's own
   before it leaves the machine.
-- The native engine refuses `ATTACH`/`DETACH`, and the shell re-checks the
-  bound file's identity around every native call.
+- The native engine refuses `ATTACH`/`DETACH` and the pragmas that make it
+  touch a path the SQL names (`temp_store_directory`, `data_store_directory`,
+  `lock_proxy_file`), and the shell re-checks the bound file's identity around
+  every native call.
 - Updates (`src-tauri/src/updater.rs`) install only a package whose signature
   verifies against the public key built into the app, for the version the
   release's manifest announces, and never a lower version. The private key is
@@ -101,9 +103,9 @@ About updates:
   repository's releases path, whatever the manifest names. GitHub answers those
   requests, like the manifest's, with a redirect to its download server, which
   the app follows without checking the host.
-- A package is read into memory whole before its signature is checked, so
-  whoever controls the releases can also serve one large enough to exhaust the
-  app's memory during a check.
+- A package is held in memory before its signature is checked. The app
+  abandons a download larger than 512 MiB, so whoever controls the releases can
+  make a check use about that much memory, no more.
 - The update key cannot be replaced without a manual reinstall. If it leaked,
   installed copies would accept packages signed with it until their users
   installed a release with a new key by hand.

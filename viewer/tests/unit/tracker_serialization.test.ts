@@ -7,6 +7,30 @@ import { encodePrimaryKeyRecordId } from '../../src/core/row-identity';
 
 describe('ModificationTracker Serialization', () => {
 
+it('serializes a large BLOB where Buffer is absent, as in the webview', () => {
+        // Without Buffer the bytes became one call's arguments, which V8
+        // refuses near 125,000 and the webview's engine at its own limit.
+        const tracker = new ModificationTracker<LabeledModification>();
+        const blob = new Uint8Array(300000).map((_, index) => index % 251);
+        tracker.record({
+            label: 'Edit', description: 'Edit', modificationType: 'cell_update', targetTable: 't',
+            affectedCells: [{ rowId: 1, newRowId: 1, columnName: 'b', newValue: blob,
+                priorState: { storageClass: 'blob', value: blob }, postState: { storageClass: 'blob', value: blob } }]
+        } as unknown as LabeledModification);
+        const globals = globalThis as { Buffer?: unknown };
+        const saved = globals.Buffer;
+        let serialized: Uint8Array;
+        try {
+            delete globals.Buffer;
+            serialized = tracker.serialize();
+        } finally {
+            globals.Buffer = saved;
+        }
+        const restored = ModificationTracker.deserialize<LabeledModification>(serialized);
+        const entry = restored.stepBack() as unknown as { affectedCells: Array<{ newValue: Uint8Array }> };
+        assert.deepStrictEqual(Array.from(entry.affectedCells[0].newValue), Array.from(blob));
+    });
+
     it('should serialize and deserialize an empty tracker', () => {
         const tracker = new ModificationTracker<LabeledModification>();
         const serialized = tracker.serialize();

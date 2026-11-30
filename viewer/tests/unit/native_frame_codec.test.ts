@@ -29,12 +29,15 @@ import {
     encodeFrame,
     encodeFrameHeader,
     encodeFrameValue,
+    encodeResponseFrame,
     frameErrorResponse,
     isNativeFrameError,
     readFrameHeader,
-    toFrameErrorData
+    toFrameErrorData,
+    FRAME_CELL_WIRE
 } from '../../core/native/frame-codec.js';
 import type { NativeFrameError } from '../../core/native/frame-codec.js';
+import { encodeTransferText } from '../../core/native/native-transfer.js';
 import { createStdioTransport } from '../../core/native/stdio-transport.js';
 import type { StdioShutdownReason } from '../../core/native/stdio-transport.js';
 import { buildFrameFixture, FIXTURE_BASENAME } from '../../scripts/generate-native-frame-fixture';
@@ -344,6 +347,57 @@ describe('native frame outgoing cap', () => {
             (error: unknown) => isNativeFrameError(error)
                 && (error as NativeFrameError).actualBytes! > limit
         );
+    });
+    // native-host sends a history-bearing write's answer from the text it
+    // already encoded to measure it, rather than encoding the answer twice
+    // more: the frame must be the one encodeFrame writes.
+    it('builds a response frame from its data\'s encoded text, byte for byte as encodeFrame', () => {
+        const values: unknown[] = [
+            [{ rowId: 1, columnName: 'v', priorValue: '~tilde', newValue: '~~two', operation: 'set',
+                priorState: { storageClass: 'text', value: '~' }, postState: { storageClass: 'integer', value: 9223372036854775807n } }],
+            { rowCount: 2, snapshots: { columns: ['a', '~b'], storageClassPatterns: [['blob', 'integer']],
+                rows: [{ rowId: -9223372036854775808n, values: [new Uint8Array([0, 1, 127, 128, 255]), 9007199254740993n], pattern: 0 }] } },
+            ['\u20ac"\\\u{1F600}\u0000\n', NaN, Infinity, -Infinity, -0, 1.5, null, true, '', '~Infinity', '~NaN', '~', new Uint8Array(0)],
+            [], {}, 'plain', '~plain', 0, { __proto__: null, a: 1 }
+        ];
+        for (const messageId of ['rpc_1', '~starts-with-a-tilde', '~~', 'x'.repeat(256)]) {
+            for (const data of values) {
+                const expected = encodeFrame({ channel: 'rpc', content: { kind: 'response', messageId, success: true, data } });
+                assert.deepStrictEqual(encodeResponseFrame(messageId, encodeTransferText(data)), expected);
+            }
+        }
+    });
+
+    // runConsoleInFrame sends a console answer with its session state after
+    // the data, from the same text.
+    it('builds a response frame that carries more after its data, byte for byte as encodeFrame', () => {
+        const data = { results: [{ headers: ['~h'], rows: [[9223372036854775807n, -0, '~x']], truncated: false }], mutated: false };
+        for (const more of [
+            { nativeSession: { open: false } },
+            { nativeSession: { open: true, commitError: { name: 'Error', message: 'database is locked \u0000"', errno: 5 } } },
+            { a: 1, b: 2n, c: '~c', d: undefined, e: null },
+            {}
+        ]) {
+            const expected = encodeFrame({ channel: 'rpc', content: { kind: 'response', messageId: 'rpc_1', success: true, data, ...more } });
+            assert.deepStrictEqual(encodeResponseFrame('rpc_1', encodeTransferText(data), undefined, more), expected);
+        }
+        assert.throws(() => encodeResponseFrame('rpc_1', '{}', undefined, [1] as unknown as Record<string, unknown>), TypeError);
+    });
+
+    it('refuses a response frame over the cap from its text as encodeFrame refuses it', () => {
+        const fail = (run: () => unknown) => {
+            try { run(); } catch (error) { return error as NativeFrameError; }
+            assert.fail('expected a refusal');
+        };
+        for (const [data, maxFrameBytes] of [['a'.repeat(MAX_FRAME_BYTES), undefined], ['\u00e9'.repeat(40), 64]] as const) {
+            const options = maxFrameBytes === undefined ? undefined : { maxFrameBytes };
+            const expected = fail(() => encodeFrame({ channel: 'rpc', content: { kind: 'response', messageId: 'rpc_1', success: true, data } }, options));
+            const actual = fail(() => encodeResponseFrame('rpc_1', encodeTransferText(data), options));
+            assert.ok(isNativeFrameError(actual));
+            assert.deepStrictEqual([actual.code, actual.direction, actual.actualBytes, actual.limitBytes],
+                [expected.code, expected.direction, expected.actualBytes, expected.limitBytes]);
+            assert.strictEqual(actual.code, NATIVE_FRAME_TOO_LARGE);
+        }
     });
 });
 
@@ -804,6 +858,37 @@ describe('native stdio transport', () => {
         await running;
     });
 
+    it('writes a prebuilt frame in order with the messages around it', async () => {
+        const io = fakeStdio();
+        const transport = createStdioTransport({ stdin: io.stdin, stdout: io.stdout });
+        const running = transport.start();
+
+        const envelope = (n: number) => ({ channel: 'rpc', content: { kind: 'response', messageId: `m-${n}`, success: true, data: n } });
+        transport.postMessage(envelope(1));
+        const second = transport.postFrame(encodeFrame(envelope(2)));
+        transport.postMessage(envelope(3));
+        await second;
+        await transport.flush();
+
+        assert.deepStrictEqual(io.written.map((bytes) => (decodeOneFrame(bytes) as { content: { data: number } }).content.data), [1, 2, 3]);
+        io.eof();
+        await running;
+    });
+
+    it('refuses a prebuilt frame over the cap, or not one whole frame, and writes nothing', async () => {
+        const io = fakeStdio();
+        const transport = createStdioTransport({ stdin: io.stdin, stdout: io.stdout, maxFrameBytes: 64 });
+        const running = transport.start();
+
+        assert.throws(() => transport.postFrame(encodeFrame({ p: 'x'.repeat(200) })), RangeError);
+        assert.throws(() => transport.postFrame(encodeFrame({ p: 'x' }).subarray(0, 6)), RangeError);
+        await settle();
+        assert.strictEqual(io.written.length, 0);
+
+        io.eof();
+        await running;
+    });
+
     it('throws synchronously on an oversize outgoing message so the caller can answer', async () => {
         const io = fakeStdio();
         const transport = createStdioTransport({
@@ -1073,5 +1158,18 @@ describe('cross-language frame fixture', () => {
             JSON.stringify(encodeFrameValue({ v: new Uint8Array([1, 2, 255]) })),
             legacy.payloadUtf8
         );
+    });
+});
+
+describe('the frame codec keeps the sign of zero', () => {
+    it('round-trips -0 as -0, 0 as 0, and a user string spelled like the sentinel as itself', () => {
+        const value = { negative: -0, positive: 0, rows: [[-0, 1.5, 0]], text: '~sqlite-explorer-negative-zero' };
+        const decoded = decodeFrameValue(JSON.parse(JSON.stringify(encodeFrameValue(value)))) as typeof value;
+        assert.ok(Object.is(decoded.negative, -0));
+        assert.ok(Object.is(decoded.positive, 0));
+        assert.ok(Object.is(decoded.rows[0][0], -0) && Object.is(decoded.rows[0][2], 0));
+        assert.strictEqual(decoded.text, '~sqlite-explorer-negative-zero');
+        // The cell wire model costs -0 at what the frame writes for it.
+        assert.strictEqual(FRAME_CELL_WIRE.scalarBytes?.(-0), JSON.stringify(encodeFrameValue(-0)).length);
     });
 });

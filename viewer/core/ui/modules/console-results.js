@@ -233,6 +233,22 @@ function renderError(container, message, withNote) {
 }
 
 /**
+ * The run's `notice` (worker.js runConsole: a write that ran past the query
+ * timeout untimed), as a note line. Only a non-blank string is shown.
+ *
+ * @param {HTMLElement} container
+ * @param {unknown} payload
+ */
+function renderNotice(container, payload) {
+    const notice = payload !== null && typeof payload === 'object' ? payload.notice : undefined;
+    if (typeof notice !== 'string' || notice.trim() === '') return;
+    const note = document.createElement('div');
+    note.className = 'sql-console-results-note';
+    note.textContent = notice;
+    container.appendChild(note);
+}
+
+/**
  * True when `payload` carries a renderable failure message. A nullish `error`
  * is not a message, and neither is an empty/whitespace-only string — both
  * would produce a visually blank error pane, so they fall through to the
@@ -315,6 +331,7 @@ export function renderConsoleResults(container, payload, options) {
     // failure rendered.
     if (isErrorPayload(payload)) {
         renderError(container, String(payload.error), Boolean(payload.multiStatement));
+        renderNotice(container, payload);
         return;
     }
 
@@ -329,6 +346,7 @@ export function renderConsoleResults(container, payload, options) {
 
     const selected = { index: 0 };
     container.appendChild(buildStatusRow(payload, options, selected));
+    renderNotice(container, payload);
 
     const panes = payload.results.map(set => buildPane(set));
     if (panes.length > 1) {

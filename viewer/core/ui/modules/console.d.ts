@@ -84,6 +84,19 @@ export interface CreateConsoleOptions {
     getSchema(): ConsoleSchema;
     /** Closes the surrounding console layout for Mod-Shift-K without clearing the draft. */
     onClose(): void;
+    /**
+     * The Stop control's engine side (desktop-viewer.js wires desktop-host.js
+     * stopConsoleRun and the in-page confirmation); without it a run shows no
+     * Stop. `availability` is asked before each run: whether it can be
+     * stopped (the reason when not) and the query timeout past which the
+     * console says the run is still running.
+     */
+    stop?: {
+        availability(): Promise<{ stoppable: boolean; reason?: string; queryTimeoutMs?: number }>;
+        request(force: boolean): Promise<{ outcome: string; engine?: string; databaseName?: string; edits?: number }>;
+        confirm(dialog: { title: string; message: string; confirmLabel: string; cancelLabel: string }): Promise<boolean>;
+        dismiss(answer: Promise<boolean>): void;
+    };
 }
 
 /** Public surface returned by {@link createConsole}. */

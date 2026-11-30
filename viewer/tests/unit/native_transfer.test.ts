@@ -4,18 +4,26 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { MAX_FRAME_BYTES, encodeFrame, encodeFrameValue, decodeFrameValue } from '../../core/native/frame-codec.js';
 import {
+  MAX_NATIVE_TRANSFER_STRUCTURE_BYTES,
   MAX_NATIVE_TRANSFER_UNITS,
   NATIVE_TRANSFER_METHOD,
   REPLY_TRANSFER_METHODS,
   REQUEST_TRANSFER_METHODS,
+  TRANSFER_CONTAINER_BYTES,
   TRANSFER_PIECE_UNITS,
+  TRANSFER_SLOT_BYTES,
+  TRANSFER_STRING_BYTES,
+  createTransferStructureCounter,
   encodeTransferText,
   exchangeNativeCall,
   sliceTransferText,
+  maxTransferStructureBytes,
   transferPieceBounds,
+  transferStructureBytes,
   utf8Length,
   wirePieceUnits
 } from '../../core/native/native-transfer.js';
+import { IMPORT_MAX_CELLS, IMPORT_MAX_ROWS } from '../../src/core/bulk-import.ts';
 
 const pushFrame = (piece: string, index = 0) => encodeFrame({
   channel: 'rpc',
@@ -79,6 +87,83 @@ test('every piece fits the shell\'s unit count as it crosses, a leading ~ and it
     }
     assert.ok(pieces.slice(0, -1).every(piece => wireUnits(piece) === TRANSFER_PIECE_UNITS), 'pieces stay as full as the bound allows');
   }
+});
+
+/** What the structure counter must find in JSON.stringify(value), from the value itself. */
+function referenceStructureBytes(value: unknown): number {
+  let containers = 0, strings = 0, slots = 0;
+  const walk = (current: unknown): void => {
+    if (typeof current === 'string') { strings++; return; }
+    if (Array.isArray(current)) {
+      containers++;
+      slots += Math.max(0, current.length - 1);
+      current.forEach(walk);
+      return;
+    }
+    if (current !== null && typeof current === 'object') {
+      containers++;
+      const keys = Object.keys(current);
+      strings += keys.length;
+      slots += keys.length + Math.max(0, keys.length - 1);
+      for (const key of keys) walk((current as Record<string, unknown>)[key]);
+    }
+  };
+  walk(value);
+  return containers * TRANSFER_CONTAINER_BYTES + strings * TRANSFER_STRING_BYTES + slots * TRANSFER_SLOT_BYTES;
+}
+
+test('a transfer\'s structure is counted outside its strings only', () => {
+  const value = { a: [1, 2, { b: 'c' }] };
+  // [ { [ { are four containers, "a" "b" "c" three strings, : , , : four slots.
+  assert.equal(transferStructureBytes(encodeTransferText([value])),
+    4 * TRANSFER_CONTAINER_BYTES + 3 * TRANSFER_STRING_BYTES + 4 * TRANSFER_SLOT_BYTES);
+  // The same JSON stored as TEXT is one string in one array, however much of it there is.
+  const asText = encodeTransferText([JSON.stringify(value).repeat(1000)]);
+  assert.equal(transferStructureBytes(asText), TRANSFER_CONTAINER_BYTES + TRANSFER_STRING_BYTES);
+});
+
+test('the structure count is the same wherever the pieces are cut, escapes included', () => {
+  const values = [
+    ['t', [{ v: 'quote " backslash \\ both \\" end\\', w: '\\\\\\"', x: '{"[":",:"}' }, ['a', '\\', '"', '']], {}],
+    ['t', [{ rowId: 1, column: 'v', value: '~~"\\'.repeat(40) }], 'Paste', 16],
+    [{ __type: 'x', nested: [[[]], {}, [{}], '€"\u{1F600}\\'] }, null, true, 1.5, -0]
+  ];
+  for (const value of values) {
+    const text = encodeTransferText(value);
+    const whole = transferStructureBytes(text);
+    assert.equal(whole, referenceStructureBytes(JSON.parse(text)), text.slice(0, 80));
+    for (let maxUnits = 2; maxUnits <= 17; maxUnits++) {
+      const counter = createTransferStructureCounter();
+      let running = 0;
+      for (const piece of sliceTransferText(text, maxUnits)) running = counter.add(piece);
+      assert.equal(running, whole, `cut every ${maxUnits} units: ${text.slice(0, 40)}`);
+      assert.equal(counter.bytes, whole);
+    }
+  }
+});
+
+test('no text counts more than a container a unit, which brackets alone reach', () => {
+  for (const text of ['['.repeat(1000), '[{},[],"a",0,null]', encodeTransferText([{ a: '"\\', b: [1, { c: [] }] }]), '{"a":{"b":{"c":"d"}}}']) {
+    assert.ok(transferStructureBytes(text) <= maxTransferStructureBytes(text.length), text.slice(0, 40));
+  }
+  assert.equal(transferStructureBytes('['.repeat(1000)), maxTransferStructureBytes(1000));
+});
+
+test('the largest import the app allows fits the structure budget twice over; empty objects cross it early', () => {
+  // IMPORT_MAX_ROWS rows of one-character cells, IMPORT_MAX_CELLS in all, as mapImportRows hands them over:
+  // the most objects, keys and strings an import can carry.
+  const columns = IMPORT_MAX_CELLS / IMPORT_MAX_ROWS;
+  const row = Object.fromEntries(Array.from({ length: columns }, (_, c) => [`c${String(c).padStart(3, '0')}`, 'a']));
+  const rows = Array.from({ length: IMPORT_MAX_ROWS }, () => row);
+  const importText = encodeTransferText(['t', rows, { maxSnapshotTransportBytes: MAX_NATIVE_TRANSFER_UNITS }]);
+  const importBytes = transferStructureBytes(importText);
+  assert.ok(2 * importBytes <= MAX_NATIVE_TRANSFER_STRUCTURE_BYTES,
+    `the largest import counts ${importBytes} bytes against ${MAX_NATIVE_TRANSFER_STRUCTURE_BYTES}`);
+  // Three units an object: over the budget at a small fraction of the length cap.
+  const objects = Math.ceil(MAX_NATIVE_TRANSFER_STRUCTURE_BYTES / (TRANSFER_CONTAINER_BYTES + TRANSFER_SLOT_BYTES));
+  const dense = '["t",[' + Array(objects).fill('{}').join(',') + '],{}]';
+  assert.ok(transferStructureBytes(dense) > MAX_NATIVE_TRANSFER_STRUCTURE_BYTES);
+  assert.ok(dense.length < MAX_NATIVE_TRANSFER_UNITS / 10, `${dense.length} units`);
 });
 
 test('the transfer methods are worker methods, and initializeDatabase never takes a payload in pieces', () => {
@@ -172,15 +257,22 @@ const call = (sidecar: ReturnType<typeof fakeSidecar>, method: string, args: unk
 };
 
 test('a request over one frame crosses in pieces, then as the real invoke naming them', async () => {
+  // A paste's new values: the history replays carry an id now and never cross in pieces.
   const value = 'v'.repeat(20 * MiB) + '\u{1F600}';
   let seen: unknown[] = [];
   const sidecar = fakeSidecar((_method, payload) => { seen = payload; return { ok: true }; });
-  const response = await call(sidecar, 'undoModification', [{ affectedCells: [{ priorState: { storageClass: 'text', value } }] }]) as any;
+  const response = await call(sidecar, 'updateCellBatch', ['t', { columns: ['v'], edits: JSON.stringify([[1, 0, 6, value]]), n: 1, identity: 'rowid' }]) as any;
   assert.deepEqual(response.content, { kind: 'response', messageId: 'rpc_1_1764000000000', success: true, data: { ok: true } });
-  assert.equal((seen[0] as any).affectedCells[0].priorState.value, value);
+  assert.equal(JSON.parse((seen[1] as any).edits)[0][3], value);
   const pushes = sidecar.log.filter(frame => frame.op === 'push');
   assert.ok(pushes.length >= 4, `${pushes.length} pushes`);
-  assert.deepEqual(sidecar.log.at(-1), { method: 'undoModification', op: undefined, bytes: sidecar.log.at(-1)!.bytes });
+  assert.deepEqual(sidecar.log.at(-1), { method: 'updateCellBatch', op: undefined, bytes: sidecar.log.at(-1)!.bytes });
+});
+
+test('a history replay is never sent in pieces', async () => {
+  for (const method of ['undoModification', 'redoModification', 'undoHistoryEntry', 'redoHistoryEntry']) {
+    assert.equal(REQUEST_TRANSFER_METHODS.has(method), false, method);
+  }
 });
 
 test('a request that is not a history-bearing write is sent as one frame, as before', async () => {

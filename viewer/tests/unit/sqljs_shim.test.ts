@@ -13,7 +13,7 @@
  * so a future fork refresh that changes one of them fails loudly.
  */
 
-import { describe, it, before } from 'node:test';
+import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -26,6 +26,7 @@ import {
     createShimDatabase,
     consumedSourceLength,
     NATIVE_SQL_ATTACH_BLOCKED,
+    NATIVE_SQL_PRAGMA_BLOCKED,
     NATIVE_SQL_VACUUM_INTO_BLOCKED
 } from '../../core/native/sqljs-shim.js';
 import type { ShimDatabase, ShimValueConfig, NativeBindParams } from '../../core/native/sqljs-shim.js';
@@ -773,6 +774,123 @@ describe('sqljs-shim: ATTACH/DETACH is blocked at the compile chokepoint', () =>
     });
 });
 
+describe('sqljs-shim: the path pragmas are refused before they compile', () => {
+    // PRAGMA temp_store_directory / data_store_directory name a directory
+    // outside the database and act at compile time (even under EXPLAIN). The
+    // directory is process-global, so a test that let one through would change
+    // it for this whole process: os.tmpdir() keeps that harmless, and the after
+    // hook resets it. PRAGMA lock_proxy_file (macOS builds) names a lock file
+    // outside the database and moves the connection's locks there.
+    const dir = os.tmpdir().replace(/'/g, "''");
+    const isBlock = (e: unknown) => {
+        assert.ok(e instanceof Error && /blocked on the native engine/i.test(e.message), String(e));
+        assert.strictEqual((e as { code?: string }).code, NATIVE_SQL_PRAGMA_BLOCKED);
+        return true;
+    };
+    after(() => {
+        // Before the fix these set the process-wide directory; put it back.
+        const raw = new DatabaseSync(':memory:');
+        try { raw.exec("PRAGMA temp_store_directory = ''"); } finally { raw.close(); }
+    });
+
+    it('refuses every spelling SQLite accepts, through exec, prepare, iterateStatements and run', () => {
+        const spellings = [
+            `PRAGMA temp_store_directory = '${dir}'`,
+            `pragma TEMP_STORE_DIRECTORY='${dir}'`,
+            `PRAGMA main.temp_store_directory = '${dir}'`,
+            `PRAGMA main . "temp_store_directory" = '${dir}'`,
+            `PRAGMA "temp_store_directory" = '${dir}'`,
+            `PRAGMA [temp_store_directory] = '${dir}'`,
+            `PRAGMA \`temp_store_directory\` = '${dir}'`,
+            `PRAGMA 'temp_store_directory' = '${dir}'`,
+            `/* c */ PRAGMA -- x\n temp_store_directory('${dir}')`,
+            `EXPLAIN PRAGMA temp_store_directory = '${dir}'`,
+            `explain query plan PRAGMA temp_store_directory = '${dir}'`,
+            `PRAGMA data_store_directory = '${dir}'`,
+            'PRAGMA temp_store_directory'
+        ];
+        for (const sql of spellings) {
+            const shim = createShim();
+            try {
+                assert.throws(() => shim.exec(sql), isBlock, sql);
+                assert.throws(() => shim.prepare(sql), isBlock, sql);
+                assert.throws(() => shim.iterateStatements(sql).next(), isBlock, sql);
+                assert.throws(() => shim.run(sql), isBlock, sql);
+            } finally {
+                shim.close();
+            }
+        }
+    });
+
+    it('refuses one later in a script, before anything after the earlier statements runs', () => {
+        const shim = createShim();
+        try {
+            shim.run('CREATE TABLE g(x)');
+            assert.throws(() => shim.exec(`INSERT INTO g VALUES (1); PRAGMA temp_store_directory = '${dir}'; INSERT INTO g VALUES (2)`), isBlock);
+            assert.throws(() => shim.run(`INSERT INTO g VALUES (3); PRAGMA temp_store_directory = '${dir}'`), isBlock);
+            assert.ok(!shim.exec('SELECT x FROM g')[0]?.values.some(row => row[0] === 2 || row[0] === 3), 'nothing after the refusal ran');
+        } finally {
+            shim.close();
+        }
+    });
+
+    it('refuses lock_proxy_file in every spelling, and nothing reaches the filesystem', () => {
+        const scratch = nodeFileSystem.makeTempDir();
+        const file = path.join(scratch, 'proxied.sqlite');
+        const target = path.join(scratch, 'outside', 'missing', 'lockfile').replace(/'/g, "''");
+        const seeded = createShim({ path: file });
+        seeded.run('CREATE TABLE p(x); INSERT INTO p VALUES (1)');
+        seeded.close();
+        try {
+            const spellings = [
+                `PRAGMA lock_proxy_file = '${target}'`,
+                `pragma LOCK_PROXY_FILE('${target}')`,
+                `PRAGMA main . "lock_proxy_file" = '${target}'`,
+                `PRAGMA [lock_proxy_file] = '${target}'`,
+                `PRAGMA \`lock_proxy_file\` = '${target}'`,
+                `PRAGMA 'lock_proxy_file' = '${target}'`,
+                `/* c */ PRAGMA -- x\n lock_proxy_file = '${target}'`,
+                `EXPLAIN PRAGMA lock_proxy_file = '${target}'`,
+                `explain query plan PRAGMA main.lock_proxy_file = '${target}'`,
+                'PRAGMA lock_proxy_file'
+            ];
+            for (const sql of spellings) {
+                const shim = createShim({ path: file });
+                try {
+                    assert.throws(() => shim.exec(sql), isBlock, sql);
+                    assert.throws(() => shim.prepare(sql), isBlock, sql);
+                    assert.throws(() => shim.iterateStatements(sql).next(), isBlock, sql);
+                    assert.throws(() => shim.run(sql), isBlock, sql);
+                    assert.throws(() => shim.exec(`SELECT 1; ${sql}`), isBlock, sql);
+                    assert.deepStrictEqual(shim.exec('SELECT count(*) FROM p')[0].values, [[1]]);
+                } finally {
+                    shim.close();
+                }
+            }
+            assert.deepStrictEqual(fs.readdirSync(scratch).sort(), ['proxied.sqlite'], 'no conch file and no lock file');
+        } finally {
+            // Before the fix this directory held the conch and the lock file.
+            fs.rmSync(scratch, { recursive: true, force: true });
+        }
+    });
+
+    it('leaves other pragmas, and the names inside strings and identifiers, alone', () => {
+        const shim = createShim();
+        try {
+            shim.run('CREATE TABLE "temp_store_directory_log"(id)');
+            shim.run('PRAGMA user_version = 7');
+            assert.deepStrictEqual(shim.exec('PRAGMA user_version')[0].values, [[7]]);
+            assert.deepStrictEqual(shim.exec("SELECT 'temp_store_directory' AS a")[0].values, [['temp_store_directory']]);
+            assert.strictEqual(shim.exec('PRAGMA table_info("temp_store_directory_log")')[0].values.length, 1);
+            assert.doesNotThrow(() => shim.exec('PRAGMA temp_store'));
+            assert.deepStrictEqual(shim.exec("SELECT 'lock_proxy_file' AS a")[0].values, [['lock_proxy_file']]);
+            assert.doesNotThrow(() => shim.exec('PRAGMA locking_mode'));
+        } finally {
+            shim.close();
+        }
+    });
+});
+
 describe('sqljs-shim: VACUUM INTO is blocked, plain VACUUM is not', () => {
     const isBlock = (error: unknown) => {
         const e = error as { code?: string; errno?: number };
@@ -1037,6 +1155,222 @@ describe('sqljs-shim: native-only behaviour', () => {
     // database rendered "Cell containment requires a positive column count,
     // got 0" instead of rows.
     // -----------------------------------------------------------------------
+
+    // The column probe's answers are kept per text and stamped with what a
+    // view's columns depend on: a repeated probe makes no TEMP VIEW, and any
+    // change to that state makes the next one probe again.
+    describe('column-probe answers kept per text', () => {
+        const counting = (created: string[]) => ({
+            Database: function (this: unknown, ...args: unknown[]) {
+                const database = new (standInSqliteModule.Database as unknown as new (...a: unknown[]) => { prepare(sql: string): unknown })(...args);
+                const prepare = database.prepare.bind(database);
+                database.prepare = (sql: string) => {
+                    if (sql.startsWith('CREATE TEMP VIEW')) created.push(sql);
+                    return prepare(sql);
+                };
+                return database;
+            } as unknown as typeof standInSqliteModule.Database
+        });
+        const namesOf = (db: ShimDatabase, sql: string) => {
+            const statement = db.prepare(sql);
+            try {
+                return statement.getColumnNames();
+            } finally {
+                statement.free();
+            }
+        };
+
+        it('answers a repeated probe without a view, and probes again after another connection changes the schema', () => {
+            withFileDatabase(file => {
+                const created: string[] = [];
+                const db = createShimDatabase({ path: file }, { sqlite: counting(created), fs: nodeFileSystem });
+                try {
+                    assert.deepStrictEqual(namesOf(db, 'SELECT * FROM t WHERE 0'), ['id', 'name', 'data', 'amount']);
+                    assert.deepStrictEqual(namesOf(db, 'SELECT * FROM t WHERE 0'), ['id', 'name', 'data', 'amount']);
+                    assert.strictEqual(created.length, 1);
+                    const other = new DatabaseSync(file);
+                    other.exec('ALTER TABLE t ADD COLUMN extra');
+                    other.close();
+                    assert.deepStrictEqual(namesOf(db, 'SELECT * FROM t WHERE 0'), ['id', 'name', 'data', 'amount', 'extra']);
+                    assert.strictEqual(created.length, 2);
+                    const [row] = db.exec('SELECT * FROM t WHERE id = 1');
+                    assert.deepStrictEqual(row.columns, ['id', 'name', 'data', 'amount', 'extra']);
+                    assert.deepStrictEqual(row.values[0].map(v => (v instanceof Uint8Array ? [...v] : v)), [1, 'alpha', [1, 2, 255], 1.5, null]);
+                } finally {
+                    db.close();
+                }
+            });
+        });
+
+        it("keeps a parameterised statement's answer by its own text, whatever it is bound to", () => {
+            withFileDatabase(file => {
+                const created: string[] = [];
+                const db = createShimDatabase({ path: file }, { sqlite: counting(created), fs: nodeFileSystem });
+                try {
+                    const run = (id: number) => {
+                        const statement = db.prepare('SELECT ?, name FROM t WHERE id = ?');
+                        try {
+                            statement.bind([id, id]);
+                            assert.ok(statement.step());
+                            return { names: statement.getColumnNames(), row: statement.get() };
+                        } finally {
+                            statement.free();
+                        }
+                    };
+                    const first = run(1);
+                    const views = created.length;
+                    const second = run(2);
+                    assert.ok(views > 0);
+                    assert.strictEqual(created.length, views);
+                    assert.deepStrictEqual(second.names, first.names);
+                    assert.deepStrictEqual([first.row, second.row], [[1, 'alpha'], [2, null]]);
+                } finally {
+                    db.close();
+                }
+            });
+        });
+
+        it('probes again after a rollback puts the schema cookie back and a different change reaches the same number', () => {
+            for (const undo of ['ROLLBACK', 'ROLLBACK TO s', 'a failed statement'] as const) {
+                withFileDatabase(file => {
+                    const db = createShim({ path: file });
+                    try {
+                        // RAISE(ROLLBACK) takes the whole transaction back from inside a
+                        // step; the trigger is made before it, so it stays.
+                        if (undo === 'a failed statement') {
+                            db.run("CREATE TEMP TRIGGER undo_all BEFORE INSERT ON u BEGIN SELECT RAISE(ROLLBACK, 'undone'); END");
+                        }
+                        db.run('BEGIN');
+                        if (undo === 'ROLLBACK TO s') db.run('SAVEPOINT s');
+                        db.run('ALTER TABLE t ADD COLUMN rolled');
+                        assert.deepStrictEqual(namesOf(db, 'SELECT * FROM t WHERE 0'), ['id', 'name', 'data', 'amount', 'rolled']);
+                        if (undo === 'a failed statement') {
+                            assert.throws(() => db.exec("INSERT INTO u VALUES (2, 'y')"), /undone/);
+                            assert.strictEqual(db.inTransaction, false);
+                        } else {
+                            db.exec(undo);
+                        }
+                        if (undo === 'ROLLBACK TO s') db.run('RELEASE s');
+                        db.run('ALTER TABLE t ADD COLUMN kept');
+                        assert.deepStrictEqual(namesOf(db, 'SELECT * FROM t WHERE 0'), ['id', 'name', 'data', 'amount', 'kept'], undo);
+                    } finally {
+                        db.close();
+                    }
+                });
+            }
+        });
+
+        it('moves schemaGeneration on whatever can put the schema behind its cookie, and on nothing else', () => {
+            // worker.js drops the schema facts it keeps for the history when
+            // this moves (schemaFactsFor), whoever ran the statement: the
+            // sidecar's own rollback of a reply it could not send included.
+            withFileDatabase(file => {
+                const db = createShim({ path: file });
+                try {
+                    const moved = (step: () => void) => {
+                        const before = db.schemaGeneration;
+                        step();
+                        return db.schemaGeneration !== before;
+                    };
+                    assert.strictEqual(moved(() => db.exec('SELECT * FROM t')), false);
+                    assert.strictEqual(moved(() => db.run("INSERT INTO u VALUES (5, 'z')")), false);
+                    assert.strictEqual(moved(() => db.run('BEGIN')), false);
+                    assert.strictEqual(moved(() => db.run('SAVEPOINT s')), false);
+                    assert.strictEqual(moved(() => db.run('ROLLBACK TO s')), true);
+                    assert.strictEqual(moved(() => db.run('RELEASE s')), false);
+                    assert.strictEqual(moved(() => db.run('ROLLBACK')), true);
+                    assert.strictEqual(moved(() => db.run('PRAGMA schema_version = 7')), true);
+                    assert.strictEqual(moved(() => assert.throws(() => db.run("INSERT INTO u VALUES (1, 'dup')"))), true);
+                } finally {
+                    db.close();
+                }
+            });
+        });
+
+        it('probes again after a temp table shadows the name, and after it is dropped', () => {
+            withFileDatabase(file => {
+                const db = createShim({ path: file });
+                try {
+                    assert.deepStrictEqual(namesOf(db, 'SELECT * FROM t WHERE 0'), ['id', 'name', 'data', 'amount']);
+                    db.run('CREATE TEMP TABLE t (z)');
+                    assert.deepStrictEqual(namesOf(db, 'SELECT * FROM t WHERE 0'), ['z']);
+                    db.run('DROP TABLE temp.t');
+                    assert.deepStrictEqual(namesOf(db, 'SELECT * FROM t WHERE 0'), ['id', 'name', 'data', 'amount']);
+                } finally {
+                    db.close();
+                }
+            });
+        });
+
+        it('probes again after a schema_version write puts back a cookie it had, by exec and by run', () => {
+            for (const write of ['exec', 'run'] as const) {
+                withFileDatabase(file => {
+                    const db = createShim({ path: file });
+                    try {
+                        const cookie = Number(db.exec('PRAGMA schema_version')[0].values[0][0]);
+                        assert.deepStrictEqual(namesOf(db, 'SELECT * FROM t WHERE 0'), ['id', 'name', 'data', 'amount']);
+                        db.run('ALTER TABLE t ADD COLUMN later');
+                        db[write](`PRAGMA schema_version = ${cookie}`);
+                        assert.strictEqual(Number(db.exec('PRAGMA schema_version')[0].values[0][0]), cookie);
+                        assert.deepStrictEqual(namesOf(db, 'SELECT * FROM t WHERE 0'), ['id', 'name', 'data', 'amount', 'later'], write);
+                    } finally {
+                        db.close();
+                    }
+                });
+            }
+        });
+
+        it('still refuses by name once something other than the shim arms query_only', () => {
+            withFileDatabase(file => {
+                const db = createShim({ path: file });
+                try {
+                    assert.deepStrictEqual(namesOf(db, 'SELECT * FROM t WHERE 0'), ['id', 'name', 'data', 'amount']);
+                    db.run('PRAGMA query_only = 1');
+                    assert.throws(() => namesOf(db, 'SELECT * FROM t WHERE 0'), /Column names are unavailable: this connection refuses writes/);
+                } finally {
+                    db.close();
+                }
+            });
+        });
+
+        it('keeps answers inside the read boundary and on a read-only connection', () => {
+            withFileDatabase(file => {
+                const created: string[] = [];
+                const db = createShimDatabase({ path: file, readOnly: true }, { sqlite: counting(created), fs: nodeFileSystem });
+                try {
+                    assert.deepStrictEqual(namesOf(db, 'SELECT id FROM t WHERE 0'), ['id']);
+                    assert.deepStrictEqual(namesOf(db, 'SELECT id FROM t WHERE 0'), ['id']);
+                    assert.strictEqual(created.length, 1);
+                } finally {
+                    db.close();
+                }
+                const writable = createShimDatabase({ path: file }, { sqlite: counting(created), fs: nodeFileSystem });
+                try {
+                    writable.readRefusingWrites(() => namesOf(writable, 'SELECT name FROM t WHERE 0'));
+                    writable.readRefusingWrites(() => namesOf(writable, 'SELECT name FROM t WHERE 0'));
+                    assert.strictEqual(created.length, 2);
+                } finally {
+                    writable.close();
+                }
+            });
+        });
+    });
+
+    it('isReadOnly says whether the connection was opened read-only or escalated since', () => {
+        withFileDatabase(file => {
+            const writable = createShim({ path: file });
+            const readOnly = createShim({ path: file, readOnly: true });
+            try {
+                assert.strictEqual(writable.isReadOnly, false);
+                assert.strictEqual(readOnly.isReadOnly, true);
+                writable.enforceReadOnly();
+                assert.strictEqual(writable.isReadOnly, true);
+            } finally {
+                writable.close();
+                readOnly.close();
+            }
+        });
+    });
 
     it('enforceReadOnly() arms query_only AND keeps the column probe working', () => {
         withFileDatabase(file => {
@@ -2131,6 +2465,38 @@ describe('sqljs-shim: documented divergences from sql.js', () => {
         }
     });
 
+it('reads row values in column order, a fresh array for every get()', () => {
+        // The binding's row objects list integer-like names first; a SELECT
+        // whose column order differs from that is read by name, any other
+        // row by its values in order. Both must match sql.js.
+        const reference = new SQL.Database();
+        const shim = createShim();
+        try {
+            for (const db of [reference, shim]) db.run(SEED_SQL);
+            for (const sql of [
+                'SELECT id, name, amount FROM t ORDER BY id',
+                'SELECT \'x\' AS "2", \'y\' AS "1", name AS b FROM t ORDER BY id',
+                'SELECT 1 AS "1", 2 AS "2", 3 AS "3"'
+            ]) {
+                assert.deepStrictEqual(normalize(shim.exec(sql)), normalize(reference.exec(sql)), sql);
+            }
+            const statement = shim.prepare('SELECT id, name FROM t ORDER BY id');
+            try {
+                assert.ok(statement.step());
+                const first = statement.get(null, { useBigInt: true });
+                first[1] = 'changed';
+                // The binding returns a safe INTEGER as a number either way.
+                assert.deepStrictEqual(statement.get(null, { useBigInt: true }), [1, 'alpha']);
+                assert.deepStrictEqual(statement.get(), [1, 'alpha']);
+            } finally {
+                statement.free();
+            }
+        } finally {
+            reference.close();
+            shim.close();
+        }
+    });
+
     it('RETURNING with integer-like names keeps each value under its own name, in object order', () => {
         // A DML statement cannot be a view body, so there is no probe to give
         // its column order, and the fork's row objects enumerate "1" and "2"
@@ -2171,6 +2537,145 @@ describe('sqljs-shim: documented divergences from sql.js', () => {
                 normalize(shim.exec('SELECT count(*) AS c FROM t WHERE id = 50')),
                 [{ columns: ['c'], values: [[1]] }]
             );
+        } finally {
+            shim.close();
+        }
+    });
+});
+
+describe('sqljs-shim: readFirstColumn', () => {
+    // The console's JSON lines (console-json-rows.js) are read through here:
+    // one result column the caller wrote, so nothing is probed for its name.
+    const countingShim = () => {
+        const prepared: string[] = [];
+        const counting = {
+            ...standInSqliteModule,
+            Database: class extends (standInSqliteModule.Database as unknown as new (...args: unknown[]) => { prepare(sql: string): unknown }) {
+                prepare(sql: string) {
+                    prepared.push(sql);
+                    return super.prepare(sql);
+                }
+            }
+        };
+        const shim = createShimDatabase({}, { sqlite: counting as unknown as typeof standInSqliteModule, fs: nodeFileSystem });
+        shim.run(SEED_SQL);
+        return { shim, prepared };
+    };
+
+    it('answers the one column of every row, bound as bind binds, and makes no probe view', () => {
+        const { shim, prepared } = countingShim();
+        try {
+            prepared.length = 0;
+            assert.deepStrictEqual(normalize(shim.readFirstColumn('SELECT name FROM t ORDER BY id')), ['alpha', null, 'big']);
+            assert.deepStrictEqual(normalize(shim.readFirstColumn('SELECT id FROM t WHERE id > ? ORDER BY id', [1])), [2, 'int64:9007199254740993']);
+            assert.deepStrictEqual(shim.readFirstColumn('SELECT name FROM t WHERE 0'), []);
+            assert.deepStrictEqual(normalize(shim.readFirstColumn('SELECT data FROM t WHERE id = 1')), [{ blob: [1, 2, 255] }]);
+            assert.ok(!prepared.some((sql) => sql.startsWith('CREATE TEMP VIEW')), prepared.join(' | '));
+            assert.equal(shim.exec("SELECT count(*) FROM sqlite_temp_schema")[0].values[0][0], 0);
+        } finally {
+            shim.close();
+        }
+    });
+
+    it('refuses any other column count, and whatever compileNext refuses', () => {
+        const { shim } = countingShim();
+        try {
+            assert.throws(() => shim.readFirstColumn('SELECT id, name FROM t'), /exactly one result column/);
+            assert.throws(() => shim.readFirstColumn("ATTACH DATABASE '/tmp/x.sqlite' AS steal"), (error: unknown) => (error as { code?: string }).code === NATIVE_SQL_ATTACH_BLOCKED);
+            assert.throws(() => shim.readFirstColumn("VACUUM INTO '/tmp/x.sqlite'"), (error: unknown) => (error as { code?: string }).code === NATIVE_SQL_VACUUM_INTO_BLOCKED);
+            assert.throws(() => shim.readFirstColumn('SELECT * FROM absent'), /no such table/);
+            assert.throws(() => shim.readFirstColumn('   '), /Nothing to prepare/);
+            // Only the first statement compiles, and nothing after it runs.
+            assert.deepStrictEqual(normalize(shim.readFirstColumn("SELECT 1; DELETE FROM t")), [1]);
+            assert.equal(shim.exec('SELECT count(*) FROM t')[0].values[0][0], 3);
+        } finally {
+            shim.close();
+        }
+    });
+
+    it('refuses a closed connection', () => {
+        const { shim } = countingShim();
+        shim.close();
+        assert.throws(() => shim.readFirstColumn('SELECT 1'), /Database closed/);
+    });
+
+    // readFirstColumnAsync: the same read on the runtime's thread pool (the
+    // fork's allAsync), where the console's stop can interrupt it.
+    const asyncShim = () => {
+        const ran: string[] = [];
+        const signals: unknown[] = [];
+        const Base = standInSqliteModule.Database as unknown as new (...args: unknown[]) => { prepare(sql: string): { all(params?: unknown): unknown[]; finalize(): void } };
+        const withPool = {
+            ...standInSqliteModule,
+            Database: class extends Base {
+                async allAsync(sql: string, params: unknown, options: { signal?: AbortSignal }) {
+                    ran.push(sql);
+                    signals.push(options?.signal);
+                    if (options?.signal?.aborted) throw new Error('Aborted');
+                    const statement = this.prepare(sql);
+                    try {
+                        return statement.all(params);
+                    } finally {
+                        statement.finalize();
+                    }
+                }
+            }
+        };
+        const shim = createShimDatabase({}, { sqlite: withPool as unknown as typeof standInSqliteModule, fs: nodeFileSystem });
+        shim.run(SEED_SQL);
+        return { shim, ran, signals };
+    };
+
+    it('reads the one column on the pool with the signal, as readFirstColumn reads it', async () => {
+        const { shim, ran, signals } = asyncShim();
+        try {
+            const signal = new AbortController().signal;
+            assert.deepStrictEqual(normalize(await shim.readFirstColumnAsync('SELECT name FROM t ORDER BY id', null, signal)), ['alpha', null, 'big']);
+            assert.deepStrictEqual(normalize(await shim.readFirstColumnAsync('SELECT id FROM t WHERE id > ? ORDER BY id', [1], signal)),
+                normalize(shim.readFirstColumn('SELECT id FROM t WHERE id > ? ORDER BY id', [1])));
+            assert.deepStrictEqual(ran, ['SELECT name FROM t ORDER BY id', 'SELECT id FROM t WHERE id > ? ORDER BY id']);
+            assert.deepStrictEqual(signals, [signal, signal]);
+            await assert.rejects(shim.readFirstColumnAsync('SELECT id, name FROM t'), /exactly one result column/);
+            const stopped = new AbortController();
+            stopped.abort();
+            await assert.rejects(shim.readFirstColumnAsync('SELECT 1', null, stopped.signal), /Aborted/);
+        } finally {
+            shim.close();
+        }
+    });
+
+    it('refuses before the pool sees the text whatever compileNext refuses', async () => {
+        const { shim, ran } = asyncShim();
+        try {
+            const code = (expected: string) => (error: unknown) => (error as { code?: string }).code === expected;
+            await assert.rejects(shim.readFirstColumnAsync("ATTACH DATABASE '/tmp/x.sqlite' AS steal"), code(NATIVE_SQL_ATTACH_BLOCKED));
+            await assert.rejects(shim.readFirstColumnAsync(`${'-- note\n'.repeat(20)}  ATTACH '/tmp/x.sqlite' AS steal`), code(NATIVE_SQL_ATTACH_BLOCKED));
+            await assert.rejects(shim.readFirstColumnAsync("DETACH DATABASE steal"), code(NATIVE_SQL_ATTACH_BLOCKED));
+            await assert.rejects(shim.readFirstColumnAsync("VACUUM INTO '/tmp/x.sqlite'"), code(NATIVE_SQL_VACUUM_INTO_BLOCKED));
+            await assert.rejects(shim.readFirstColumnAsync("PRAGMA temp_store_directory = '/tmp'"), code(NATIVE_SQL_PRAGMA_BLOCKED));
+            await assert.rejects(shim.readFirstColumnAsync('   '), /Nothing to prepare/);
+            assert.deepStrictEqual(ran, []);
+        } finally {
+            shim.close();
+        }
+        await assert.rejects(shim.readFirstColumnAsync('SELECT 1'), /Database closed/);
+        assert.deepStrictEqual(ran, []);
+    });
+
+    it('binds a long statement with parameters, and still refuses a leading keyword after long trivia', () => {
+        const { shim } = countingShim();
+        try {
+            // A 60 KB statement with parameters: no boundary walk is needed to read it.
+            const wide = `SELECT ? || '${'x'.repeat(60000)}' || ? AS v`;
+            assert.deepStrictEqual(shim.readFirstColumn(wide, ['a', 'b']).map((v) => (v as string).length), [60002]);
+            // The leading-keyword tests read the statement's head: a keyword
+            // after long trivia, or followed by a long text, is still found.
+            const trivia = `${' '.repeat(5000)}/* ${'c'.repeat(5000)} */\n-- note\n`;
+            for (const statement of [`${trivia}ATTACH DATABASE '/tmp/x.sqlite' AS steal`, `ATTACH${' '.repeat(100)}DATABASE '${'/x'.repeat(30000)}' AS steal`]) {
+                assert.throws(() => shim.readFirstColumn(statement), (error: unknown) => (error as { code?: string }).code === NATIVE_SQL_ATTACH_BLOCKED);
+                assert.throws(() => shim.exec(statement), (error: unknown) => (error as { code?: string }).code === NATIVE_SQL_ATTACH_BLOCKED);
+            }
+            assert.throws(() => shim.exec(`${trivia}VACUUM INTO '${'/y'.repeat(30000)}'`), (error: unknown) => (error as { code?: string }).code === NATIVE_SQL_VACUUM_INTO_BLOCKED);
         } finally {
             shim.close();
         }

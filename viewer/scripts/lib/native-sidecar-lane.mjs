@@ -19,7 +19,8 @@
  * worker's message queue around initializeDatabase's awaits.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,12 +32,51 @@ import {
     createFrameReader,
     encodeFrame
 } from '../../core/native/frame-codec.js';
+import { isPackedPagePayload, parsePackedPagePayload } from '../../core/native/packed-page-frame.js';
 import { buildDesktopNativeWorkerSource } from '../build.mjs';
 import { runLargeValueCase } from './native-large-value-lane.mjs';
+import { runConsoleRollbackCase } from './native-console-rollback-lane.mjs';
+import { runConsoleStopCase } from './native-console-stop-lane.mjs';
+import { encodeCellEdits, encodeRowIds } from '../../src/core/history-codec.ts';
+import { runPackedPageCase } from './native-page-lane.mjs';
+import { runConsoleInFrameCase } from './native-console-frame-lane.mjs';
+import { runConsoleLinesCase } from './native-console-lines-lane.mjs';
+import { runProbeAnswerCase } from './native-probe-answer-lane.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 // The bundle this app ships: the viewer build's output, committed in viewer-dist/.
 export const BUNDLE_PATH = path.join(REPO_ROOT, '..', 'viewer-dist', 'native', 'native-worker-desktop.js');
+
+/**
+ * updateCellBatch's arguments as the page sends them (desktop-host.js
+ * invokeCellBatch): the cells encoded ONCE by history-codec.ts encodeCellEdits
+ * (whose refusals throw here, before anything is sent), the label, the edit
+ * limit and, when given, the undo limit in the seventh slot. The answer is the
+ * engine's history handle, {history: {id, bytes, cells, rows}, moved}; a cell
+ * edit's undo and redo send only its id (undoHistoryEntry / redoHistoryEntry).
+ */
+export function cellEditArgs(table, updates, { label = null, maxEditValueBytes = null, undoLimit } = {}) {
+    const args = [table, encodeCellEdits(table, updates, maxEditValueBytes), label, maxEditValueBytes];
+    if (undoLimit !== undefined) args.push(null, null, undoLimit);
+    return args;
+}
+
+/**
+ * deleteRows's arguments as the page sends them (desktop-host.js): the
+ * identities encoded by history-codec.ts encodeRowIds and, when given, the
+ * undo limit. The answer is the engine's handle, {history: {id, bytes, rows}};
+ * the rows' images stay in the sidecar, and undo and redo send the id.
+ */
+export function rowDeleteArgs(table, rowIds, undoLimit) {
+    return undoLimit === undefined ? [table, encodeRowIds(rowIds)] : [table, encodeRowIds(rowIds), undoLimit];
+}
+// The watchdog cases' intermediary spawns the sidecar detached on Windows. A
+// child node starts without detached goes into node's own kill-on-close job
+// object (libuv), so killing the intermediary ended the sidecar outright,
+// before any watchdog tick: the cases measured libuv's job, not the watchdog,
+// and the sidecar never closed its database or logged its exit. The shell's
+// own job (native.rs) has its cargo test.
+const SIDECAR_OUTSIDE_NODE_JOB = process.platform === 'win32';
 
 const FIXTURE_BLOB = [0x00, 0x01, 0x7f, 0x80, 0xff];
 const INT64_MAX = 9223372036854775807n;
@@ -64,8 +104,11 @@ function createFixture(dbPath) {
  * real binary through the same real pipes rather than reimplementing — and so
  * a change to the spawn contract cannot silently apply to only one of them.
  */
-export function startSidecar(binary, dbPath, mode) {
-    const child = spawn(binary, ['run', path.basename(BUNDLE_PATH), `--path-utf8=${encodeURIComponent(dbPath)}`, mode], {
+export function startSidecar(binary, dbPath, mode, { runtimeOptions = [], script = path.basename(BUNDLE_PATH), scriptArgs = null } = {}) {
+    // runtimeOptions go before the subcommand, where tjs reads its own flags (--memory-limit N).
+    // scriptArgs in place of the bound path and mode: ['--unbound'] for a
+    // sidecar the shell starts before it knows its database.
+    const child = spawn(binary, [...runtimeOptions, 'run', script, ...(scriptArgs ?? [`--path-utf8=${encodeURIComponent(dbPath)}`, mode])], {
         cwd: path.dirname(BUNDLE_PATH),
         stdio: ['pipe', 'pipe', 'pipe']
     });
@@ -90,6 +133,21 @@ export function startSidecar(binary, dbPath, mode) {
             for (const [id, waiter] of pending) {
                 pending.delete(id);
                 waiter.reject(new Error(`frame reader error while awaiting ${id}: ${error.message}`));
+            }
+        },
+        {
+            // A packed page (core/native/packed-page-frame.js) is the one
+            // answer that is bytes: it resolves its invoke as { packed }.
+            onRawPayload: (payload) => {
+                if (!isPackedPagePayload(payload)) return false;
+                const bytes = new Uint8Array(payload);
+                const id = parsePackedPagePayload(bytes).head.messageId;
+                const waiter = pending.get(id);
+                if (waiter) {
+                    pending.delete(id);
+                    waiter.resolve({ packed: bytes });
+                }
+                return true;
             }
         }
     );
@@ -211,12 +269,123 @@ const RUNAWAY_SQL =
     'SELECT max(x) AS m FROM c';
 
 /**
+ * PRAGMA pragma_list of the pinned runtime (SQLite 3.54.1, the fork's build
+ * flags), each entry reviewed for what it touches. Only temp_store_directory,
+ * data_store_directory and lock_proxy_file take a path or a filename, and the
+ * runtime's authorizer refuses all three; every other entry takes nothing, a
+ * number, a keyword or a schema object's name. A runtime whose SQLite adds or
+ * drops a pragma fails runtime/pragma-list-is-reviewed until it is reviewed.
+ */
+const REVIEWED_PRAGMAS = [
+    'analysis_limit', 'application_id', 'auto_vacuum', 'automatic_index', 'busy_timeout',
+    'cache_size', 'cache_spill', 'case_sensitive_like', 'cell_size_check', 'checkpoint_fullfsync',
+    'collation_list', 'compile_options', 'count_changes', 'data_version', 'database_list',
+    'defer_foreign_keys', 'empty_result_callbacks', 'encoding', 'foreign_key_check',
+    'foreign_key_list', 'foreign_keys', 'freelist_count', 'full_column_names', 'fullfsync',
+    'function_list', 'hard_heap_limit', 'ignore_check_constraints', 'incremental_vacuum',
+    'index_info', 'index_list', 'index_xinfo', 'integrity_check', 'journal_mode',
+    'journal_size_limit', 'legacy_alter_table', 'locking_mode', 'max_page_count', 'mmap_size',
+    'module_list', 'optimize', 'page_count', 'page_size', 'pragma_list', 'query_only',
+    'quick_check', 'read_uncommitted', 'recursive_triggers', 'reverse_unordered_selects',
+    'schema_version', 'secure_delete', 'short_column_names', 'shrink_memory', 'soft_heap_limit',
+    'synchronous', 'table_info', 'table_list', 'table_xinfo', 'temp_store',
+    'temp_store_directory', // a directory
+    'threads', 'trusted_schema', 'user_version', 'wal_autocheckpoint', 'wal_checkpoint',
+    'writable_schema'
+];
+
+/** Pragmas SQLite compiles on one platform only. */
+const PLATFORM_PRAGMAS = {
+    darwin: ['lock_proxy_file'], // a filename: SQLITE_ENABLE_LOCKING_STYLE defaults to 1 on Apple
+    win32: ['data_store_directory'] // a directory: _WIN32 only
+};
+
+/** The pragmas that make the engine touch a path the SQL chose. */
+const PATH_PRAGMAS = ['temp_store_directory', 'data_store_directory', 'lock_proxy_file'];
+
+/**
+ * Runs inside the raw binary with tjs:sqlite and nothing of the app: the
+ * runtime's own authorizer must refuse the path pragmas on a connection the
+ * shim never sees. Prints one JSON line.
+ */
+const RUNTIME_AUTHORIZER_PROBE = `import { Database } from 'tjs:sqlite';
+const [ dir, spellingsJson ] = tjs.args.slice(3);
+const db = new Database(dir + '/direct.sqlite', { create: true });
+db.exec('CREATE TABLE t(v); INSERT INTO t VALUES (1);');
+const outcome = sql => {
+    try {
+        db.prepare(sql).finalize();
+        return { accepted: true };
+    } catch (error) {
+        return { errno: error.errno, message: error.message };
+    }
+};
+const refusals = JSON.parse(spellingsJson).map(sql => ({ sql, ...outcome(sql) }));
+const control = db.prepare('PRAGMA user_version').all();
+const read = db.prepare('SELECT count(*) AS n FROM t').all();
+const pragmaList = db.prepare('PRAGMA pragma_list').all().map(row => row.name);
+db.close();
+const files = [];
+for await (const entry of await tjs.readDir(dir)) files.push(entry.name);
+console.log(JSON.stringify({ refusals, control, read, pragmaList, files: files.sort() }));
+`;
+
+/**
+ * The runtime's authorizer, driven directly: tjs:sqlite without the shim, so
+ * a page reaching any other connection still cannot use the path pragmas.
+ * Fails on a runtime that predates the authorizer's pragma rule.
+ */
+function runRuntimeAuthorizerCase({ binary, scratch, check }) {
+    const dir = path.join(scratch, 'runtime-authorizer');
+    fs.mkdirSync(dir);
+    const script = path.join(scratch, 'runtime-authorizer-probe.js');
+    fs.writeFileSync(script, RUNTIME_AUTHORIZER_PROBE);
+    const target = path.join(dir, 'outside', 'missing', 'lockfile').replace(/'/g, "''");
+    const missing = path.join(dir, 'missing-directory').replace(/'/g, "''");
+    const spellings = PATH_PRAGMAS.flatMap((name) => [
+        `PRAGMA ${name}`,
+        `PRAGMA ${name} = '${missing}'`,
+        `PRAGMA ${name} = '${target}'`,
+        `pragma ${name.toUpperCase()}('${target}')`,
+        `EXPLAIN PRAGMA main."${name}" = '${missing}'`,
+        `EXPLAIN QUERY PLAN PRAGMA [${name}] = '${missing}'`,
+        `/* a */ PRAGMA /* b */ main /* c */ . /* d */ \`${name}\` = '${target}'`
+    ]);
+    const run = spawnSync(binary, ['run', script, dir, JSON.stringify(spellings)], { encoding: 'utf8', timeout: 30000 });
+    let result = null;
+    try {
+        result = JSON.parse(run.stdout);
+    } catch {
+        check(false, 'runtime/authorizer-probe-ran', `exit ${run.status}: ${run.stderr || run.stdout}`.slice(0, 2000));
+        return;
+    }
+    const accepted = result.refusals.filter((r) => r.errno !== 23 || r.message !== 'not authorized');
+    check(accepted.length === 0,
+        'runtime/path-pragmas-refused-without-the-shim',
+        accepted.length === 0
+            ? `${result.refusals.length} spellings refused with SQLITE_AUTH`
+            : JSON.stringify(accepted.slice(0, 4)));
+    check(JSON.stringify(result.files) === JSON.stringify(['direct.sqlite']),
+        'runtime/path-pragmas-touched-nothing', JSON.stringify(result.files));
+    check(JSON.stringify(result.control) === JSON.stringify([{ user_version: 0 }])
+        && JSON.stringify(result.read) === JSON.stringify([{ n: 1 }]),
+        'runtime/other-pragmas-still-run', JSON.stringify({ control: result.control, read: result.read }));
+    const expected = [...REVIEWED_PRAGMAS, ...(PLATFORM_PRAGMAS[process.platform] ?? [])].sort();
+    const added = result.pragmaList.filter((name) => !expected.includes(name));
+    const removed = expected.filter((name) => !result.pragmaList.includes(name));
+    check(added.length === 0 && removed.length === 0,
+        'runtime/pragma-list-is-reviewed', `added ${JSON.stringify(added)}, removed ${JSON.stringify(removed)}`);
+}
+
+/**
  * @param {{binary: string, scratch: string, note: (ok: boolean, label: string, detail?: string) => void}} context
  * @returns {Promise<number>} number of checks run
  */
 export async function runSidecarLane({ binary, scratch, note }) {
     let checks = 0;
     const check = (ok, label, detail) => { note(ok, label, detail); checks += 1; };
+
+    runRuntimeAuthorizerCase({ binary, scratch, check });
 
     // 0. The committed artifact is fresh against the build script's own
     //    bundler config (single source of truth — the import above).
@@ -260,6 +429,10 @@ export async function runSidecarLane({ binary, scratch, note }) {
             && init.content?.data?.isReadOnly === false
             && init.content?.data?.storage === 'memory',
             'sidecar/initializeDatabase-opens-bound-path', JSON.stringify(init.content));
+        // The FTS3/FTS4 check's first query, read with the open: an ordinary
+        // file has no table that might use those modules.
+        check(init.content?.data?.moduleCandidates === 0,
+            'sidecar/initializeDatabase-counts-no-module-candidates', JSON.stringify(init.content?.data));
 
         const schema = await rw.invoke('fetchSchema', []);
         const tables = schema.content?.data?.tables?.map((table) => table.identifier) ?? [];
@@ -283,13 +456,33 @@ export async function runSidecarLane({ binary, scratch, note }) {
             'sidecar/runConsole-selects-with-blob-tag',
             JSON.stringify(rows.content, (_key, v) => (typeof v === 'bigint' ? `${v}n` : v instanceof Uint8Array ? [...v] : v)));
 
-        // int64 OUTBOUND: updateCellBatch reads prior values with useBigInt, so
-        // the response carries a genuine BigInt through the codec's int64 tag.
-        const update = await rw.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'big', value: 5 }]]);
-        const priorValue = update.content?.data?.[0]?.priorValue;
-        check(update.content?.success === true && priorValue === INT64_MAX,
-            'sidecar/int64-survives-outbound-envelope',
-            `priorValue=${typeof priorValue === 'bigint' ? `${priorValue}n` : JSON.stringify(priorValue)}`);
+        // int64 OUTBOUND. A cell edit's prior, then a delete's and an insert's
+        // row images, crossed as genuine BigInts through the codec's int64
+        // tag; every one of those histories stays in the engine now, and no
+        // answer of the dispatch table carries a BigInt (the codec's tag is
+        // held by native_frame_codec.test.ts). What crosses is exact text: an
+        // inserted row's int64 identity, and a read's exactIntegerTexts.
+        await rw.invoke('runQuery', ['CREATE TABLE int64_default (id INTEGER PRIMARY KEY, big INTEGER DEFAULT 9223372036854775807)']);
+        const inserted = await rw.invoke('insertRowWithHistory', ['int64_default', { id: '9223372036854775807' }]);
+        const read = await rw.invoke('executeReadQuery', ['SELECT id, big FROM int64_default', '[]']);
+        check(inserted.content?.success === true && inserted.content?.data?.rowId === '9223372036854775807'
+            && JSON.stringify(read.content?.data?.exactIntegerTexts) === JSON.stringify({ 0: { 0: '9223372036854775807', 1: '9223372036854775807' } }),
+            'sidecar/int64-identity-survives-outbound-envelope-as-exact-text',
+            JSON.stringify([inserted.content?.data ?? inserted.content?.errorMessage, read.content?.data?.exactIntegerTexts]));
+
+        // The engine keeps an int64 prior exactly: an edit of it, its undo and
+        // its redo leave every digit and the storage class.
+        const update = await rw.invoke('updateCellBatch', cellEditArgs('t', [{ rowId: 1, column: 'big', value: 5 }]));
+        const historyId = update.content?.data?.history?.id;
+        const undone = await rw.invoke('undoHistoryEntry', [historyId]);
+        const restored = await rw.invoke('runQuery', ['SELECT big = 9223372036854775807, typeof(big) FROM t WHERE id = 1']);
+        const redone = await rw.invoke('redoHistoryEntry', [historyId]);
+        const reapplied = await rw.invoke('runQuery', ['SELECT big, typeof(big) FROM t WHERE id = 1']);
+        check(update.content?.success === true && undone.content?.success === true && redone.content?.success === true
+            && JSON.stringify(restored.content?.data?.[0]?.rows) === JSON.stringify([[1, 'integer']])
+            && JSON.stringify(reapplied.content?.data?.[0]?.rows) === JSON.stringify([[5, 'integer']]),
+            'sidecar/int64-prior-survives-engine-history',
+            JSON.stringify([update.content?.data ?? update.content?.errorMessage, restored.content?.data?.[0]?.rows, reapplied.content?.data?.[0]?.rows]));
 
         // int64 INBOUND: a BigInt RPC parameter binds losslessly (a lossy
         // Number would make the equality fail).
@@ -366,6 +559,30 @@ export async function runSidecarLane({ binary, scratch, note }) {
             && !fs.existsSync(plantedPath),
             'sidecar/ATTACH-write-blocked-and-no-file-created',
             `${JSON.stringify(attachWrite.content?.data)} planted=${fs.existsSync(plantedPath)}`);
+
+        // SECURITY: the path pragmas name a path outside the database and act at
+        // compile time. The shim refuses them before they compile, on the real
+        // engine, in every spelling the console can send, and nothing is created.
+        const proxyTarget = path.join(scratch, 'proxy-target', 'missing', 'lockfile');
+        for (const sql of [
+            `PRAGMA temp_store_directory = '${os.tmpdir()}'`,
+            `EXPLAIN PRAGMA main."temp_store_directory" = '${os.tmpdir()}'`,
+            `SELECT 1; PRAGMA data_store_directory = '${os.tmpdir()}'`,
+            `PRAGMA lock_proxy_file = '${proxyTarget}'`
+        ]) {
+            const refused = await rw.invoke('runConsole', [sql]);
+            check(refused.content?.success === true && /PRAGMA \w+ is blocked on the native engine/i.test(refused.content?.data?.error ?? ''),
+                'sidecar/path-pragma-blocked', `${sql} -> ${JSON.stringify(refused.content?.data)}`);
+        }
+        const afterProxy = await rw.invoke('runConsole', ['SELECT count(*) FROM t']);
+        const conch = path.join(scratch, `.${path.basename(dbPath)}-conch`);
+        check(afterProxy.content?.success === true
+            && !fs.existsSync(path.join(scratch, 'proxy-target')) && !fs.existsSync(conch),
+            'sidecar/lock-proxy-file-created-nothing',
+            `proxy-target=${fs.existsSync(path.join(scratch, 'proxy-target'))} conch=${fs.existsSync(conch)}`);
+        const benignPragma = await rw.invoke('runConsole', ['PRAGMA user_version']);
+        check(benignPragma.content?.success === true && !benignPragma.content?.data?.error,
+            'sidecar/other-pragmas-still-run', JSON.stringify(benignPragma.content?.data));
 
         const detach = await rw.invoke('runConsole', ['DETACH DATABASE steal']);
         check(detach.content?.success === true
@@ -566,7 +783,7 @@ export async function runSidecarLane({ binary, scratch, note }) {
             + 'CREATE TABLE fk_child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES fk_parent(id));'
             + 'INSERT INTO fk_parent VALUES (1); INSERT INTO fk_child VALUES (1,1)'
         ]);
-        const orphan = await rw.invoke('deleteRows', ['fk_parent', [1]]);
+        const orphan = await rw.invoke('deleteRows', rowDeleteArgs('fk_parent', [1]));
         const survivors = await rw.invoke('runConsole', ['SELECT count(*) AS c FROM fk_child']);
         check(orphan.content?.success === false
             && survivors.content?.data?.results?.[0]?.rows?.[0]?.[0] === 1,
@@ -773,21 +990,31 @@ export async function runSidecarLane({ binary, scratch, note }) {
     checks += await runLockWaitCase(binary, scratch, note);
     checks += await runReplyFrameCase(binary, scratch, note);
     checks += await runTransferCommitCase(binary, scratch, note);
+    checks += await runTransferMemoryCase(binary, scratch, note);
     checks += await runConsoleAndDeadlineCase(binary, scratch, note);
     checks += await runSameChunkOrderCase(binary, scratch, note);
+    checks += await runUniqueReplayOrderCase(binary, scratch, note);
+    checks += await runWithoutRowIdBatchOrderCase(binary, scratch, note);
     checks += await runReplyReserveCase(binary, scratch, note);
     checks += await runLargeValueCase(binary, scratch, note);
+    checks += await runConsoleRollbackCase(binary, scratch, note);
+    checks += await runConsoleStopCase(binary, scratch, note);
     checks += await runConsoleDuplicateNamesCase(binary, scratch, note);
     checks += await runConsoleParameterHeadersCase(binary, scratch, note);
     checks += await runConsoleUnknownOutcomeCase(binary, scratch, note);
     checks += await runParameterMarkerCase(binary, scratch, note);
     checks += await runReadOnlyModuleCheckCase(binary, scratch, note);
+    checks += await runUnboundSidecarCase(binary, scratch, note);
     checks += await runReadOnlyConsoleCase(binary, scratch, note);
     checks += await runFramePageCase(binary, scratch, note);
     checks += await runFrameRawTextRoomCase(binary, scratch, note);
     checks += await runFrameAnchorCase(binary, scratch, note);
     checks += await runFrameKeyRoomCase(binary, scratch, note);
     checks += await runViewPreviewFrameCase(binary, scratch, note);
+    checks += await runPackedPageCase(binary, scratch, note);
+    checks += await runConsoleInFrameCase(binary, scratch, note);
+    checks += await runConsoleLinesCase(binary, scratch, note);
+    checks += await runProbeAnswerCase(binary, scratch, note);
 
     // ---- ppid watchdog ----------------------------------------------------
     checks += await runWatchdogCase(binary, dbPath, note);
@@ -879,6 +1106,90 @@ export async function runReadBoundaryCase(binary, scratch, note) {
 }
 
 /**
+ * A sidecar the shell starts before it knows its database (native.rs
+ * spawn_unbound): bound by the shell's bind frame, the first frame it reads,
+ * it opens that file and only that file; any other first frame, a second
+ * bind, a malformed one, or a bind sent to a sidecar its argv bound, ends it
+ * with the usage code (2) and opens nothing.
+ */
+export async function runUnboundSidecarCase(binary, scratch, note) {
+    let checks = 0;
+    const check = (ok, label, detail) => { note(ok, label, detail); checks++; };
+    const dbPath = path.join(scratch, 'unbound.sqlite');
+    fs.rmSync(dbPath, { force: true });
+    createFixture(dbPath);
+    const before = fs.readFileSync(dbPath);
+    const bind = (target, mode = 'rw') => Buffer.from(encodeFrame({ channel: 'shell', content: { kind: 'bind', path: target, mode } }));
+    const show = (reply) => String(JSON.stringify(reply?.content ?? reply)).slice(0, 300);
+
+    const bound = startSidecar(binary, dbPath, 'rw', { scriptArgs: ['--unbound'] });
+    try {
+        bound.child.stdin.write(bind(dbPath));
+        const ping = await bound.invoke('ping', []);
+        check(ping.content?.success === true, 'sidecar/unbound/answers-after-its-bind', show(ping));
+        const init = await bound.invoke('initializeDatabase', [path.basename(dbPath), { path: dbPath, readOnlyMode: false, queryTimeout: 30000 }]);
+        check(init.content?.success === true && init.content?.data?.moduleCandidates === 0, 'sidecar/unbound/opens-the-bound-file', show(init));
+        const other = await bound.invoke('initializeDatabase', ['other.sqlite', { path: path.join(scratch, 'other.sqlite'), readOnlyMode: false }]);
+        check(other.content?.success === false && /other than the one this sidecar was/.test(other.content?.errorMessage ?? ''),
+            'sidecar/unbound/refuses-another-path-after-its-bind', show(other));
+        bound.endStdin();
+        check(await bound.untilExit() === 0, 'sidecar/unbound/clean-shutdown');
+    } finally {
+        if (bound.exitCode === null) bound.child.kill('SIGKILL');
+    }
+
+    // The mode crosses in the bind as it crossed in the argv: a sidecar bound
+    // read-only refuses a writable open, opens read-only, refuses a write,
+    // and leaves the file as it was.
+    const roBound = startSidecar(binary, dbPath, 'ro', { scriptArgs: ['--unbound'] });
+    try {
+        roBound.child.stdin.write(bind(dbPath, 'ro'));
+        const writable = await roBound.invoke('initializeDatabase', [path.basename(dbPath), { path: dbPath, readOnlyMode: false, queryTimeout: 30000 }]);
+        check(writable.content?.success === false && /refusing a writable open/.test(writable.content?.errorMessage ?? ''),
+            'sidecar/unbound/ro-bind-refuses-a-writable-open', show(writable));
+    } finally {
+        roBound.endStdin();
+        if (await roBound.untilExit().catch(() => null) === null) roBound.child.kill('SIGKILL');
+    }
+    const roSession = startSidecar(binary, dbPath, 'ro', { scriptArgs: ['--unbound'] });
+    try {
+        roSession.child.stdin.write(bind(dbPath, 'ro'));
+        const init = await roSession.invoke('initializeDatabase', [path.basename(dbPath), { path: dbPath, readOnlyMode: true, queryTimeout: 30000 }]);
+        check(init.content?.success === true && init.content?.data?.isReadOnly === true, 'sidecar/unbound/ro-bind-opens-read-only', show(init));
+        const queryOnly = await roSession.invoke('executeReadQuery', ['SELECT query_only FROM pragma_query_only']);
+        const write = await roSession.invoke('runConsole', ["INSERT INTO t VALUES (9, 'x', NULL, 9, 9.0)"]);
+        check(queryOnly.content?.data?.rows?.[0]?.[0] === 1
+            && write.content?.success === true && write.content?.data?.mutated === false
+            && /^statement 1: INSERT is unavailable because the database is read-only/.test(write.content?.data?.error ?? ''),
+            'sidecar/unbound/ro-bind-refuses-a-write', show({ queryOnly: queryOnly.content, write: write.content }));
+        roSession.endStdin();
+        check(await roSession.untilExit() === 0, 'sidecar/unbound/ro-bind-clean-shutdown');
+    } finally {
+        if (roSession.exitCode === null) roSession.child.kill('SIGKILL');
+    }
+    check(Buffer.compare(fs.readFileSync(dbPath), before) === 0, 'sidecar/unbound/ro-bind-left-the-file-as-it-was');
+
+    const arms = [
+        ['an-rpc-before-the-bind', ['--unbound'], () => [Buffer.from(encodeFrame({ channel: 'rpc', content: { kind: 'invoke', messageId: 'early', targetMethod: 'initializeDatabase', payload: ['x', { path: dbPath }] } }))]],
+        ['a-second-bind', ['--unbound'], () => [bind(dbPath), bind(dbPath)]],
+        ['an-empty-path', ['--unbound'], () => [bind('')]],
+        ['an-unknown-mode', ['--unbound'], () => [bind(dbPath, 'rwx')]],
+        ['a-bind-to-a-sidecar-its-argv-bound', null, () => [bind(dbPath)]]
+    ];
+    for (const [label, scriptArgs, frames] of arms) {
+        const session = startSidecar(binary, dbPath, 'rw', scriptArgs ? { scriptArgs } : {});
+        try {
+            for (const frame of frames()) session.child.stdin.write(frame);
+            check(await session.untilExit() === 2, `sidecar/unbound/${label}-ends-it`, session.stderr.slice(0, 300));
+        } finally {
+            if (session.exitCode === null) session.child.kill('SIGKILL');
+        }
+    }
+    check(Buffer.compare(fs.readFileSync(dbPath), before) === 0, 'sidecar/unbound/no-refused-sidecar-wrote-the-file');
+    return checks;
+}
+
+/**
  * The FTS3/FTS4 engine switch reads through the read workspace because
  * runQuery refuses every statement on a read-only session: on a file the
  * process cannot write, the workspace still reads the catalog and the journal
@@ -898,6 +1209,8 @@ export async function runReadOnlyModuleCheckCase(binary, scratch, note) {
     try {
         const init = await session.invoke('initializeDatabase', [path.basename(dbPath), { path: dbPath, readOnlyMode: false, queryTimeout: 30000 }]);
         check(init.content?.data?.isReadOnly === true, 'sidecar/read-only-module-check/opens-read-only', show(init));
+        // Read on the read-only session too, with the open: one candidate, so the page runs its check.
+        check(init.content?.data?.moduleCandidates === 1, 'sidecar/read-only-module-check/open-counts-the-candidate', show(init));
         const refused = await session.invoke('runQuery', ["SELECT name FROM main.sqlite_schema WHERE type = 'table'"]);
         check(refused.content?.success === false, 'sidecar/read-only-module-check/runQuery-refuses', show(refused));
         const consoleRead = await session.invoke('runConsole', ['SELECT 1', {}]);
@@ -1621,13 +1934,19 @@ export async function runViewPreviewFrameCase(binary, scratch, note) {
         `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count}) SELECT ${expression} FROM n`;
     const control = (bytes) => `replace(hex(zeroblob(${bytes})), '00', char(1))`;
     const wideColumns = Array.from({ length: 300 }, (_, index) => `w${index}`);
+    // 25 rows of 300 cells of 600 control characters: each is 3,600 bytes as
+    // JSON (\u0001), 27 MB in all against the 16 MiB frame, so the preview
+    // must cut every cell to fit (all 7,500 are cut). 100 rows cut 30,000
+    // cells to the same end and took 5.8 s on an M-series Mac and 25 s on
+    // the Windows VM, near the invoke's 30 s; 25 take 1.5 s here.
+    const WIDE_ROWS = 25;
     const seed = new DatabaseSync(dbPath);
     seed.exec(`
         CREATE TABLE big(v TEXT, b BLOB);
         INSERT INTO big ${series(100, `${control(200000)}, randomblob(300000)`)};
         CREATE VIEW big_view AS SELECT v FROM big;
         CREATE TABLE wide(${wideColumns.map((column) => `${column} TEXT`).join(', ')});
-        INSERT INTO wide ${series(100, wideColumns.map(() => control(600)).join(', '))};
+        INSERT INTO wide ${series(WIDE_ROWS, wideColumns.map(() => control(600)).join(', '))};
         CREATE TABLE small(v TEXT, n INTEGER);
         INSERT INTO small ${series(100, "'v' || i, 9007199254740993 + i")};
     `);
@@ -1674,7 +1993,10 @@ export async function runViewPreviewFrameCase(binary, scratch, note) {
         const wide = await session.invoke('previewViewDefinition', ['preview_wide', 'SELECT * FROM wide', 100, 'create']);
         const wideData = wide.content?.data;
         const wideCheck = accounted(wideData, () => '\u0001'.repeat(600));
-        check(wide.content?.success === true && wideData.rows.length === 100 && wideCheck.wrong === null && wideCheck.prefixes > 0
+        // The rows as they are would not fit the frame: the case cuts, it does not pass whole.
+        const uncut = WIDE_ROWS * wideColumns.length * 600 * '\\u0001'.length;
+        check(uncut > MAX_FRAME_BYTES && wide.content?.success === true && wideData.rows.length === WIDE_ROWS
+            && wideCheck.wrong === null && wideCheck.prefixes > 0
             && encodeFrame(wide).length - 4 <= MAX_FRAME_BYTES,
             'sidecar/view-preview-frame/wide-preview-fits', show({ success: wide.content?.success, error: wide.content?.errorMessage, rows: wideData?.rows?.length, ...wideCheck }));
         // Control: a preview within the frame is the rows as they are.
@@ -1893,30 +2215,32 @@ export async function runReplyReserveCase(binary, scratch, note) {
         const rows = Array.from({ length: 100000 }, (_, i) => ({
             name: `Person ${i}`, email: `person${i}@example.com`, joined: '2024-01-15'
         }));
+        // A transport cap is still accepted and no longer measured: the
+        // rows' images stay in the engine, and the answer is the count, the
+        // entry's handle and the rows' identities.
         const imported = await session.invoke('importRows', ['people', rows, {
             maxEditValueBytes: 16 * 1024 * 1024, maxUndoSnapshotBytes: 512 * 1024 * 1024,
             maxSnapshotTransportBytes: 14 * 1024 * 1024
         }], 120000);
-        check(imported.content?.success === true && Number(await scalar('SELECT count(*) FROM people')) === 100000,
+        check(imported.content?.success === true && imported.content?.data?.history?.rows === 100000
+            && imported.content?.data?.rowIds?.length === 100000
+            && Number(await scalar('SELECT count(*) FROM people')) === 100000,
             'sidecar/reply-reserve/import-whose-undo-fits-is-accepted', short(imported));
         if (imported.content?.success === true) {
-            const entry = {
-                label: 'Import 100000 rows', description: 'Import 100000 rows into people',
-                modificationType: 'row_insert', targetTable: 'people', importedRows: imported.content.data.snapshots
-            };
-            const undone = await session.invoke('undoModification', [entry], 120000);
+            const id = imported.content.data.history.id;
+            const undone = await session.invoke('undoHistoryEntry', [id], 120000);
             const afterUndo = Number(await scalar('SELECT count(*) FROM people'));
-            const redone = await session.invoke('redoModification', [entry], 120000);
+            const redone = await session.invoke('redoHistoryEntry', [id], 120000);
             check(undone.content?.success === true && afterUndo === 0 && redone.content?.success === true
                 && Number(await scalar('SELECT count(*) FROM people')) === 100000,
                 'sidecar/reply-reserve/import-entry-undoes-and-redoes', JSON.stringify([short(undone), afterUndo, short(redone)]));
         }
 
-        // An insert whose answer fits one frame but leaves less than the room
-        // the host's undo request adds (its copy of the 1 MB key): refused
-        // before transfers, because that request then could not cross. It now
-        // can, in pieces (native-large-value-lane drives one end to end), so
-        // the insert is accepted and answered in one frame.
+        // An insert whose post-image filled most of a frame and left less than
+        // the room the host's undo request added (its copy of the 1 MB key):
+        // refused before transfers, then accepted with its undo request in
+        // pieces. The image stays in the engine now: the answer is the row's
+        // identity (the 1 MB key) and a handle, in one frame.
         const key = 'k'.repeat(1000000);
         const inserted = await session.invoke('insertRowWithHistory', ['keyed',
             { k: key, v: new Uint8Array(11078301) }, 16 * 1024 * 1024, 512 * 1024 * 1024], 120000);
@@ -1933,6 +2257,202 @@ export async function runReplyReserveCase(binary, scratch, note) {
         await session.invoke('runQuery', ['ROLLBACK']);
         session.endStdin();
         check(await session.untilExit() === 0, 'sidecar/reply-reserve/clean-shutdown');
+    } finally {
+        if (session.exitCode === null) session.child.kill('SIGKILL');
+    }
+    return checks;
+}
+
+/**
+ * Undo replays a batch's writes backwards and redo forwards on the real
+ * engine too: SQLite checks UNIQUE as each row is written, so a row given its
+ * value back before the row that took it has given it up is refused. Before,
+ * undo replayed in the edit's order and a chain (each row taking the value
+ * the row before it gave up) could not be undone.
+ */
+export async function runUniqueReplayOrderCase(binary, scratch, note) {
+    let checks = 0;
+    const check = (ok, label, detail) => { note(ok, label, detail); checks++; };
+    const dbPath = path.join(scratch, 'unique-replay-order.sqlite');
+    fs.rmSync(dbPath, { force: true });
+    const seed = new DatabaseSync(dbPath);
+    seed.exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, code TEXT UNIQUE, note TEXT);
+        INSERT INTO t (id, code) VALUES (1, 'a'), (2, 'b'), (3, 'c');
+        CREATE TABLE s (id INTEGER PRIMARY KEY, code TEXT UNIQUE, note TEXT);
+        INSERT INTO s (id, code) VALUES (1, 'a'), (2, 'b'), (3, 'c');
+        CREATE TABLE k (id INTEGER PRIMARY KEY, code TEXT UNIQUE) WITHOUT ROWID;
+        INSERT INTO k VALUES (1, 'a'), (2, 'b'), (3, 'c');
+        CREATE TABLE z (id INTEGER PRIMARY KEY, r UNIQUE);
+        INSERT INTO z VALUES (1, -0.0), (2, 2.5);
+        CREATE TABLE many (id INTEGER PRIMARY KEY, code TEXT UNIQUE);
+        WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 2000)
+        INSERT INTO many SELECT i, 'k' || i FROM s;`);
+    seed.close();
+    const session = startSidecar(binary, dbPath, 'rw');
+    const rows = async (sql) => (await session.invoke('runQuery', [sql])).content?.data?.[0]?.rows ?? [];
+    const column = async (sql) => (await rows(sql)).map(row => row[0]);
+    // Undo, redo and undo again by the edit's history handle, reading back
+    // after each step.
+    const roundTrip = async (_table, edit, read) => {
+        const steps = [];
+        for (const method of ['undoHistoryEntry', 'redoHistoryEntry', 'undoHistoryEntry']) {
+            const reply = await session.invoke(method, [edit.content?.data?.history?.id]);
+            steps.push({ method, success: reply.content?.success === true, error: reply.content?.errorMessage, after: await read() });
+        }
+        return steps;
+    };
+    const batch = (table, updates) => session.invoke('updateCellBatch', cellEditArgs(table, updates, { maxEditValueBytes: 16 * 1024 * 1024 }));
+    try {
+        const init = await session.invoke('initializeDatabase', [path.basename(dbPath), {
+            path: dbPath, readOnlyMode: false, queryTimeout: 60000
+        }]);
+        check(init.content?.success === true, 'sidecar/unique-replay-order/opens', JSON.stringify(init.content));
+        await session.invoke('runQuery', ['BEGIN']);
+        const codes = () => column('SELECT code FROM t ORDER BY id').then(values => values.join());
+
+        // A chain: each row takes the value the row before it gave up.
+        const chain = await batch('t', [
+            { rowId: 3, column: 'code', value: 'd' }, { rowId: 2, column: 'code', value: 'c' }, { rowId: 1, column: 'code', value: 'b' }
+        ]);
+        const chainSteps = await roundTrip('t', chain, codes);
+        check(chain.content?.success === true
+            && chainSteps.map(step => step.success && step.after).join(' / ') === 'a,b,c / b,c,d / a,b,c',
+            'sidecar/unique-replay-order/chain-undoes-and-redoes', JSON.stringify(chainSteps));
+
+        // One row written on both sides of another: a write per run of its cells.
+        const notes = () => Promise.all([column('SELECT code FROM s ORDER BY id'), column('SELECT note FROM s ORDER BY id')])
+            .then(([values, noteValues]) => `${values.join()} ${noteValues.join()}`);
+        const split = await batch('s', [
+            { rowId: 1, column: 'note', value: 'first' }, { rowId: 2, column: 'code', value: 'w' }, { rowId: 1, column: 'code', value: 'b' }
+        ]);
+        const splitSteps = await roundTrip('s', split, notes);
+        check(split.content?.success === true
+            && splitSteps.map(step => step.success && step.after).join(' / ') === 'a,b,c ,, / b,w,c first,, / a,b,c ,,',
+            'sidecar/unique-replay-order/row-on-both-sides-of-another-undoes-and-redoes', JSON.stringify(splitSteps));
+
+        // WITHOUT ROWID: the row identities the grid hands the batch.
+        const page = await session.invoke('fetchTableData', ['k', { columns: ['rowid', 'id'], orderBy: 'id', limit: 10, offset: 0 }]);
+        const ids = new Map((page.content?.data?.rows ?? []).map(row => [Number(row[1]), row[0]]));
+        const keyed = await batch('k', [
+            { rowId: ids.get(3), column: 'code', value: 'd' }, { rowId: ids.get(2), column: 'code', value: 'c' }, { rowId: ids.get(1), column: 'code', value: 'b' }
+        ]);
+        const keyedSteps = await roundTrip('k', keyed, () => column('SELECT code FROM k ORDER BY id').then(values => values.join()));
+        check(keyed.content?.success === true
+            && keyedSteps.map(step => step.success && step.after).join(' / ') === 'a,b,c / b,c,d / a,b,c',
+            'sidecar/unique-replay-order/without-rowid-chain-undoes-and-redoes', JSON.stringify(keyedSteps));
+
+        // A zero handed between rows: UNIQUE counts -0.0 and 0 as one value,
+        // and the undo gives row 1 back its negative zero.
+        const zero = await batch('z', [{ rowId: 1, column: 'r', value: 1.5 }, { rowId: 2, column: 'r', value: 0 }]);
+        const signed = async () => (await column('SELECT r FROM z ORDER BY id')).map(value => (Object.is(value, -0) ? '-0' : String(value))).join();
+        const zeroSteps = await roundTrip('z', zero, signed);
+        check(zero.content?.success === true
+            && zeroSteps.map(step => step.success && step.after).join(' / ') === '-0,2.5 / 1.5,0 / -0,2.5',
+            'sidecar/unique-replay-order/negative-zero-undoes-with-its-sign', JSON.stringify(zeroSteps));
+
+        // 2,000 rows from the last down, each taking the next row's value.
+        const longChain = await batch('many', Array.from({ length: 2000 }, (_, index) => ({
+            rowId: 2000 - index, column: 'code', value: `k${2001 - index}`
+        })));
+        const held = () => rows("SELECT sum(code = 'k' || id), sum(code = 'k' || (id + 1)) FROM many").then(result => result[0]?.join());
+        const longSteps = await roundTrip('many', longChain, held);
+        check(longChain.content?.success === true
+            && longSteps.map(step => step.success && step.after).join(' / ') === '2000,0 / 0,2000 / 2000,0',
+            'sidecar/unique-replay-order/2000-row-chain-undoes-and-redoes',
+            JSON.stringify(longSteps.map(({ method, success, error, after }) => ({ method, success, error, after }))));
+
+        await session.invoke('runQuery', ['ROLLBACK']);
+        session.endStdin();
+        check(await session.untilExit() === 0, 'sidecar/unique-replay-order/clean-shutdown');
+    } finally {
+        if (session.exitCode === null) session.child.kill('SIGKILL');
+    }
+    return checks;
+}
+
+/**
+ * A WITHOUT ROWID batch writes in the order the batch names its cells, as a
+ * rowid batch does, on the real engine: a row named on both sides of another
+ * row is written once per run of its adjacent cells where SQLite can see the
+ * order, its key followed from run to run. Before, the row was written once
+ * where it first appeared and the batch refused with UNIQUE where the rowid
+ * path accepted it.
+ */
+export async function runWithoutRowIdBatchOrderCase(binary, scratch, note) {
+    let checks = 0;
+    const check = (ok, label, detail) => { note(ok, label, detail); checks++; };
+    const dbPath = path.join(scratch, 'without-rowid-batch-order.sqlite');
+    fs.rmSync(dbPath, { force: true });
+    const seed = new DatabaseSync(dbPath);
+    seed.exec(`CREATE TABLE k (id INTEGER PRIMARY KEY, code TEXT UNIQUE, note TEXT) WITHOUT ROWID;
+        INSERT INTO k (id, code) VALUES (1, 'a'), (2, 'b'), (3, 'c');
+        CREATE TABLE chain (id INTEGER PRIMARY KEY, code TEXT UNIQUE, note TEXT) WITHOUT ROWID;
+        INSERT INTO chain (id, code) VALUES (1, 'a'), (2, 'b'), (3, 'c');
+        CREATE TABLE p (code TEXT PRIMARY KEY, note TEXT) WITHOUT ROWID;
+        INSERT INTO p (code) VALUES ('a'), ('b'), ('c');
+        CREATE TABLE m (code TEXT PRIMARY KEY, note TEXT) WITHOUT ROWID;
+        INSERT INTO m (code) VALUES ('a'), ('b');`);
+    seed.close();
+    const session = startSidecar(binary, dbPath, 'rw');
+    const rows = async (sql) => (await session.invoke('runQuery', [sql])).content?.data?.[0]?.rows ?? [];
+    const shown = async (sql) => (await rows(sql)).map(row => row.map(value => value ?? '-').join(':')).join(',');
+    const identities = async (table, column) => {
+        const page = await session.invoke('fetchTableData', [table, { columns: ['rowid', column], orderBy: column, limit: 10, offset: 0 }]);
+        return new Map((page.content?.data?.rows ?? []).map(row => [row[1], row[0]]));
+    };
+    // The edit, then undo, redo and undo again, read back after each step.
+    const steps = async (table, updates, sql) => {
+        const edit = await session.invoke('updateCellBatch', cellEditArgs(table, updates, { maxEditValueBytes: 16 * 1024 * 1024 }));
+        const states = [edit.content?.success === true ? await shown(sql) : `refused: ${edit.content?.errorMessage}`];
+        if (edit.content?.success !== true) return states;
+        for (const method of ['undoHistoryEntry', 'redoHistoryEntry', 'undoHistoryEntry']) {
+            const reply = await session.invoke(method, [edit.content.data.history.id]);
+            states.push(reply.content?.success === true ? await shown(sql) : `${method} refused: ${reply.content?.errorMessage}`);
+        }
+        return states;
+    };
+    try {
+        const init = await session.invoke('initializeDatabase', [path.basename(dbPath), {
+            path: dbPath, readOnlyMode: false, queryTimeout: 60000
+        }]);
+        check(init.content?.success === true, 'sidecar/without-rowid-batch-order/opens', JSON.stringify(init.content));
+        await session.invoke('runQuery', ['BEGIN']);
+
+        const k = await identities('k', 'id');
+        const split = await steps('k', [
+            { rowId: k.get(1), column: 'note', value: 'first' }, { rowId: k.get(2), column: 'code', value: 'w' },
+            { rowId: k.get(1), column: 'code', value: 'b' }
+        ], 'SELECT code, note FROM k ORDER BY id');
+        check(split.join(' / ') === 'b:first,w:-,c:- / a:-,b:-,c:- / b:first,w:-,c:- / a:-,b:-,c:-',
+            'sidecar/without-rowid-batch-order/row-on-both-sides-of-another', JSON.stringify(split));
+
+        const c = await identities('chain', 'id');
+        const chain = await steps('chain', [
+            { rowId: c.get(1), column: 'note', value: 'first' }, { rowId: c.get(3), column: 'code', value: 'd' },
+            { rowId: c.get(2), column: 'code', value: 'c' }, { rowId: c.get(1), column: 'code', value: 'b' }
+        ], 'SELECT code, note FROM chain ORDER BY id');
+        check(chain.join(' / ') === 'b:first,c:-,d:- / a:-,b:-,c:- / b:first,c:-,d:- / a:-,b:-,c:-',
+            'sidecar/without-rowid-batch-order/chain-through-a-split-row', JSON.stringify(chain));
+
+        const p = await identities('p', 'code');
+        const key = await steps('p', [
+            { rowId: p.get('a'), column: 'note', value: 'first' }, { rowId: p.get('b'), column: 'code', value: 'w' },
+            { rowId: p.get('a'), column: 'code', value: 'b' }
+        ], 'SELECT code, note FROM p ORDER BY code');
+        check(key.join(' / ') === 'b:first,c:-,w:- / a:-,b:-,c:- / b:first,c:-,w:- / a:-,b:-,c:-',
+            'sidecar/without-rowid-batch-order/primary-key-taken-from-another-row', JSON.stringify(key));
+
+        const mm = await identities('m', 'code');
+        const moved = await steps('m', [
+            { rowId: mm.get('a'), column: 'code', value: 'z' }, { rowId: mm.get('b'), column: 'note', value: 'second' },
+            { rowId: mm.get('a'), column: 'note', value: 'moved' }
+        ], 'SELECT code, note FROM m ORDER BY code');
+        check(moved.join(' / ') === 'b:second,z:moved / a:-,b:- / b:second,z:moved / a:-,b:-',
+            'sidecar/without-rowid-batch-order/row-written-again-where-its-key-moved', JSON.stringify(moved));
+
+        await session.invoke('runQuery', ['ROLLBACK']);
+        session.endStdin();
+        check(await session.untilExit() === 0, 'sidecar/without-rowid-batch-order/clean-shutdown');
     } finally {
         if (session.exitCode === null) session.child.kill('SIGKILL');
     }
@@ -1964,21 +2484,21 @@ export async function runSameChunkOrderCase(binary, scratch, note) {
         await session.invoke('runQuery', ['BEGIN']);
 
         const edit = await session.invokeTogether([
-            ['updateCellBatch', ['t', [{ rowId: 1, column: 'name', value: 'CHANGED', originalValue: 'alpha' }], null, 16 * 1024 * 1024]],
+            ['updateCellBatch', cellEditArgs('t', [{ rowId: 1, column: 'name', value: 'CHANGED', originalValue: 'alpha' }], { maxEditValueBytes: 16 * 1024 * 1024 })],
             page
         ]);
         check(edit.messages[0].content?.success === true && names(edit.messages[1]).join() === 'CHANGED,beta,gamma'
             && edit.order.join() === '0,1',
             'sidecar/same-chunk/read-after-edit-sees-the-edit', JSON.stringify({ saw: names(edit.messages[1]), order: edit.order }));
 
-        const removed = await session.invokeTogether([['deleteRows', ['t', [2]]], page]);
+        const removed = await session.invokeTogether([['deleteRows', rowDeleteArgs('t', [2])], page]);
         check(removed.messages[0].content?.success === true && names(removed.messages[1]).join() === 'CHANGED,gamma',
             'sidecar/same-chunk/read-after-delete-sees-the-delete', JSON.stringify({ saw: names(removed.messages[1]), order: removed.order }));
 
         // Two writes in one chunk: each runs inside its own savepoint, whole.
         const both = await session.invokeTogether([
-            ['updateCellBatch', ['t', [{ rowId: 1, column: 'name', value: 'one', originalValue: 'CHANGED' }], null, 16 * 1024 * 1024]],
-            ['updateCellBatch', ['t', [{ rowId: 3, column: 'name', value: 'three', originalValue: 'gamma' }], null, 16 * 1024 * 1024]],
+            ['updateCellBatch', cellEditArgs('t', [{ rowId: 1, column: 'name', value: 'one', originalValue: 'CHANGED' }], { maxEditValueBytes: 16 * 1024 * 1024 })],
+            ['updateCellBatch', cellEditArgs('t', [{ rowId: 3, column: 'name', value: 'three', originalValue: 'gamma' }], { maxEditValueBytes: 16 * 1024 * 1024 })],
             page
         ]);
         check(both.messages.every(reply => reply.content?.success === true) && names(both.messages[2]).join() === 'one,three'
@@ -2027,11 +2547,13 @@ export async function runReplyFrameCase(binary, scratch, note) {
     fs.rmSync(dbPath, { force: true });
     const seed = new DatabaseSync(dbPath);
     seed.exec(`CREATE TABLE cells (id INTEGER PRIMARY KEY, v TEXT);
-        WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 10)
+        WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 20)
         INSERT INTO cells SELECT i, printf('%.*c', 1000000, 'x') FROM k;
         CREATE TABLE blobs (id INTEGER PRIMARY KEY, v BLOB);
         INSERT INTO blobs VALUES (1, randomblob(7000000)), (2, randomblob(7000000)), (3, x'00');
         CREATE TABLE defaults (id INTEGER PRIMARY KEY, v BLOB DEFAULT (zeroblob(13000000)));
+        CREATE TABLE moving (k TEXT PRIMARY KEY, v) WITHOUT ROWID;
+        INSERT INTO moving (k) VALUES ('k1'), ('k2'), ('k3'), ('k4');
         CREATE VIEW big_view AS SELECT '${'a'.repeat(9 * 1024 * 1024)}' AS c;`);
     seed.close();
     const session = startSidecar(binary, dbPath, 'rw');
@@ -2049,17 +2571,45 @@ export async function runReplyFrameCase(binary, scratch, note) {
         await session.invoke('runQuery', ['BEGIN']);
         const edits = (n) => Array.from({ length: n }, (_, i) => ({ rowId: i + 1, column: 'v', value: 'z' }));
 
-        const tooMany = await session.invoke('updateCellBatch', ['cells', edits(10), null, 16 * 1024 * 1024]);
-        check(parked(tooMany) && await scalar("SELECT count(*) FROM cells WHERE v = 'z'") === 0,
-            'sidecar/reply-frame/cell-batch-answer-not-taken-is-rolled-back', show(tooMany));
+        // A cell batch's answer is its history handle and the rows it moved:
+        // only moved identities can take it past one frame. Four keys moved to
+        // 500,000 CJK characters each: 1.5 MB of request apiece, and a record
+        // id of 9 URI characters a character in the answer, 18 MB in all.
+        // (Twenty 1 MB priors did it when the answer carried them; the engine
+        // keeps priors, and that batch is the control below.)
+        const keyPage = await session.invoke('fetchTableData', ['moving', { columns: ['rowid', 'k'], orderBy: 'k', limit: 10, offset: 0 }]);
+        const keyIds = (keyPage.content?.data?.rows ?? []).map(row => row[0]);
+        const movedKeys = await session.invoke('updateCellBatch', cellEditArgs('moving',
+            keyIds.map((rowId, i) => ({ rowId, column: 'k', value: '\u4e2d'.repeat(500000) + i })),
+            { maxEditValueBytes: 16 * 1024 * 1024 }), 120000);
+        check(keyIds.length === 4 && parked(movedKeys) && await scalar("SELECT count(*) FROM moving WHERE k LIKE 'k%'") === 4,
+            'sidecar/reply-frame/cell-batch-answer-not-taken-is-rolled-back', show(movedKeys));
 
-        const blobs = await session.invoke('deleteRows', ['blobs', [1, 2]]);
-        check(parked(blobs) && await scalar('SELECT count(*) FROM blobs') === 3,
-            'sidecar/reply-frame/blob-delete-answer-not-taken-is-rolled-back', show(blobs));
+        // A delete of 14 MB of BLOBs: its answer parked as a transfer while
+        // it carried the rows; the images stay in the engine now, and the
+        // answer is a handle in one frame. Its undo gives both back exactly.
+        await session.invoke('runQuery', ['CREATE TABLE blobs_original AS SELECT rowid AS id, v FROM blobs']);
+        const blobs = await session.invoke('deleteRows', rowDeleteArgs('blobs', [1, 2]));
+        const blobsUndone = blobs.content?.success === true
+            ? await session.invoke('undoHistoryEntry', [blobs.content.data.history.id]) : null;
+        check(blobs.content?.kind === 'response' && blobs.content?.success === true && blobs.content?.data?.history?.rows === 2
+            && blobsUndone?.content?.success === true
+            && await scalar('SELECT count(*) FROM blobs AS b JOIN blobs_original AS o ON o.id = b.rowid AND o.v = b.v') === 3,
+            'sidecar/reply-frame/blob-delete-answers-a-handle-and-undoes-exactly', show(blobs));
 
+        // An insert of a 13 MB default BLOB: its answer parked as a transfer
+        // while it carried the post-image; the image stays in the engine now,
+        // and the answer is the row's identity and a handle, in one frame.
+        // Its undo removes the row and its redo puts it back exactly.
         const inserted = await session.invoke('insertRowWithHistory', ['defaults', {}, 16 * 1024 * 1024, 64 * 1024 * 1024]);
-        check(parked(inserted) && await scalar('SELECT count(*) FROM defaults') === 0,
-            'sidecar/reply-frame/insert-answer-not-taken-is-rolled-back', show(inserted));
+        const insertedId = inserted.content?.data?.history?.id;
+        const insertUndone = insertedId ? await session.invoke('undoHistoryEntry', [insertedId]) : null;
+        const afterInsertUndo = await scalar('SELECT count(*) FROM defaults');
+        const insertRedone = insertedId ? await session.invoke('redoHistoryEntry', [insertedId]) : null;
+        check(inserted.content?.kind === 'response' && inserted.content?.success === true && inserted.content?.data?.history?.rows === 1
+            && insertUndone?.content?.success === true && afterInsertUndo === 0 && insertRedone?.content?.success === true
+            && await scalar('SELECT count(*) FROM defaults WHERE v = zeroblob(13000000)') === 1,
+            'sidecar/reply-frame/insert-answers-a-handle-and-replays-exactly', show(inserted));
 
         // A writer whose answer is not a history entry the host replays in
         // pieces keeps the one-frame limit, refused by name inside its own
@@ -2072,33 +2622,31 @@ export async function runReplyFrameCase(binary, scratch, note) {
             'sidecar/reply-frame/view-edit-keeps-the-one-frame-refusal', show(viewEdit));
 
         // A pull for a transfer that was rolled back is refused, not served.
-        const stale = await session.invoke('nativeTransfer', ['pull', inserted.content?.transfer?.id ?? 'none', 0]);
+        // (The moved keys' transfer above: rolled back by the next request.)
+        const stale = await session.invoke('nativeTransfer', ['pull', movedKeys.content?.transfer?.id ?? 'none', 0]);
         check(stale.content?.success === false && /is not open; the write it carried was rolled back/.test(stale.content?.errorMessage ?? ''),
             'sidecar/reply-frame/pull-after-rollback-is-refused', show(stale));
 
-        // Control: an edit under the limit is written, and the entry the host
-        // builds from its answer undoes and redoes it.
-        const fits = await session.invoke('updateCellBatch', ['cells', edits(7), null, 16 * 1024 * 1024]);
-        check(fits.content?.success === true && await scalar("SELECT count(*) FROM cells WHERE v = 'z'") === 7,
+        // Control: an edit under the limit is written, and its history handle
+        // undoes and redoes it. Twenty 1 MB priors stay in the engine, so the
+        // answer is one small frame: the row-at-a-time worker answered them
+        // (past one frame, a transfer) and the undo carried them back.
+        const fits = await session.invoke('updateCellBatch', cellEditArgs('cells', edits(20), { maxEditValueBytes: 16 * 1024 * 1024 }));
+        check(fits.content?.kind === 'response' && fits.content?.success === true
+            && fits.content?.data?.history?.cells === 20 && JSON.stringify(fits.content?.data?.moved) === '[]'
+            && await scalar("SELECT count(*) FROM cells WHERE v = 'z'") === 20,
             'sidecar/reply-frame/cell-batch-under-the-limit-is-written', show(fits));
         if (fits.content?.success === true) {
-            const label = 'Edit 7 cells';
-            const entry = {
-                label, description: label, modificationType: 'cell_update', targetTable: 'cells',
-                affectedCells: fits.content.data.map(cell => ({
-                    rowId: cell.rowId, newRowId: cell.newRowId ?? cell.rowId, columnName: cell.columnName,
-                    priorValue: cell.priorValue, newValue: cell.newValue, priorState: cell.priorState,
-                    postState: cell.postState, operation: cell.operation
-                }))
-            };
-            const undone = await session.invoke('undoModification', [entry]);
-            check(undone.content?.success === true && await scalar("SELECT count(*) FROM cells WHERE v = 'z'") === 0,
+            const id = fits.content.data.history.id;
+            const undone = await session.invoke('undoHistoryEntry', [id]);
+            check(undone.content?.success === true && await scalar("SELECT count(*) FROM cells WHERE v = 'z'") === 0
+                && await scalar("SELECT count(*) FROM cells WHERE v = printf('%.*c', 1000000, 'x')") === 20,
                 'sidecar/reply-frame/entry-undoes', show(undone));
-            const redone = await session.invoke('redoModification', [entry]);
-            check(redone.content?.success === true && await scalar("SELECT count(*) FROM cells WHERE v = 'z'") === 7,
+            const redone = await session.invoke('redoHistoryEntry', [id]);
+            check(redone.content?.success === true && await scalar("SELECT count(*) FROM cells WHERE v = 'z'") === 20,
                 'sidecar/reply-frame/entry-redoes', show(redone));
         }
-        check(await scalar('SELECT count(*) FROM cells') === 10, 'sidecar/reply-frame/session-still-usable');
+        check(await scalar('SELECT count(*) FROM cells') === 20, 'sidecar/reply-frame/session-still-usable');
         await session.invoke('runQuery', ['ROLLBACK']);
         session.endStdin();
         check(await session.untilExit() === 0, 'sidecar/reply-frame/clean-shutdown');
@@ -2122,16 +2670,27 @@ export async function runTransferCommitCase(binary, scratch, note) {
     const dbPath = path.join(scratch, 'transfer-commit.sqlite');
     fs.rmSync(dbPath, { force: true });
     const seed = new DatabaseSync(dbPath);
-    seed.exec(`CREATE TABLE cells (id INTEGER PRIMARY KEY, v TEXT);
-        WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 10)
-        INSERT INTO cells SELECT i, printf('%.*c', 1000000, 'x') FROM k;`);
+    seed.exec(`CREATE TABLE cells (k TEXT PRIMARY KEY, v) WITHOUT ROWID;
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 12) INSERT INTO cells (k) SELECT 'k' || i FROM n;`);
     seed.close();
     const session = startSidecar(binary, dbPath, 'rw');
     const scalar = async (sql) => (await session.invoke('runQuery', [sql])).content?.data?.[0]?.rows?.[0]?.[0];
-    // Every edit writes 1 MB values over 1 MB values: each answer is a transfer.
-    const edit = (letter) => session.invoke('updateCellBatch', ['cells',
-        Array.from({ length: 10 }, (_, i) => ({ rowId: i + 1, column: 'v', value: letter.repeat(1000000) })), null, 16 * 1024 * 1024]);
-    const holding = (letter) => scalar(`SELECT count(*) FROM cells WHERE v = printf('%.*c', 1000000, '${letter}')`);
+    // Every write moves four rows' keys to 500,000 CJK characters: 6 MB of
+    // request, and an answer that names each moved row by its new record id
+    // (9 URI characters a character), 18 MB: each answer is a transfer. (These
+    // were cell edits of 1 MB values, then inserts of a 13 MB BLOB, until
+    // their answers carried no history; only a moved row's identity can make
+    // a write's answer this large now.) Each write moves its own four rows.
+    let ids = null;
+    const edit = async (letter) => {
+        ids ??= (await session.invoke('fetchTableData', ['cells', { columns: ['rowid', 'k'], orderBy: 'k', limit: 20, offset: 0 }]))
+            .content?.data?.rows?.map(row => row[0]) ?? [];
+        const group = { a: 0, b: 1, c: 2 }[letter];
+        return session.invoke('updateCellBatch', cellEditArgs('cells', ids.slice(group * 4, group * 4 + 4)
+            .map((rowId, i) => ({ rowId, column: 'k', value: '\u4e2d'.repeat(500000) + letter + i })),
+        { maxEditValueBytes: 16 * 1024 * 1024 }), 120000);
+    };
+    const holding = (letter) => scalar(`SELECT count(*) FROM cells WHERE substr(k, 500001, 1) = '${letter}'`);
     const takeAll = async (reply) => {
         for (let index = 0; index < reply.content.transfer.parts; index++) {
             const piece = await session.invoke('nativeTransfer', ['pull', reply.content.transfer.id, index]);
@@ -2152,7 +2711,7 @@ export async function runTransferCommitCase(binary, scratch, note) {
             'sidecar/transfer-commit/first-transfer-commits', show(first));
         await scalar('SELECT 1');   // a frame between the commit and its retry
         const retried = await commit(first);
-        check(committed(retried) && await holding('a') === 10,
+        check(committed(retried) && await holding('a') === 4,
             'sidecar/transfer-commit/retry-after-other-frames-is-told-it-committed', show(retried));
 
         const second = await edit('b');
@@ -2166,13 +2725,212 @@ export async function runTransferCommitCase(binary, scratch, note) {
         const untouched = await holding('c');   // ends the transfer: rolls back
         const late = await commit(third);
         check(third.content?.kind === 'transfer' && untouched === 0 && refusedAs(late, 'ERR_NATIVE_TRANSFER_ROLLED_BACK')
-            && await holding('b') === 10,
+            && await holding('b') === 4,
             'sidecar/transfer-commit/a-transfer-it-rolled-back-is-reported-rolled-back', show(late));
         await session.invoke('runQuery', ['ROLLBACK']);
         session.endStdin();
         check(await session.untilExit() === 0, 'sidecar/transfer-commit/clean-shutdown');
     } finally {
         if (session.exitCode === null) session.child.kill('SIGKILL');
+    }
+    return checks;
+}
+
+/**
+ * What a transfer may cost the sidecar once decoded (native-transfer.js WHAT A
+ * TRANSFER COSTS ONCE PARSED), on the real engine:
+ *
+ *   - a request whose structure is over the budget is refused at the push of
+ *     the piece that crosses it, before the pieces are joined or parsed, and
+ *     the sidecar answers the next request; a request as long, but one string,
+ *     is taken whole (the refusal is about structure, not length);
+ *   - a write whose answer the sidecar could not take back as its undo
+ *     request is refused before it is kept, and nothing is written;
+ *   - under tjs --memory-limit, an engine that runs out of heap with no room
+ *     for an error object (QuickJS throws null) answers ERR_NATIVE_OUT_OF_MEMORY,
+ *     the history-bearing write that ran out inside its reply savepoint leaves
+ *     nothing behind, and the session goes on writing and reading.
+ */
+export async function runTransferMemoryCase(binary, scratch, note) {
+    let checks = 0;
+    const check = (ok, label, detail) => { note(ok, label, detail); checks++; };
+    const label = (step) => `sidecar/transfer-memory/${step}`;
+    const show = (reply) => JSON.stringify(reply?.content, (_key, v) => (typeof v === 'string' && v.length > 200 ? `${v.slice(0, 200)}…` : v)).slice(0, 500);
+    const PIECE_UNITS = Math.floor((MAX_FRAME_BYTES - 4096) / 3);
+    let sequence = 0;
+    /** Push text in pieces; resolve with the first refused piece's reply, or null when all were taken. */
+    const pushAll = async (session, id, text) => {
+        const parts = Math.ceil(text.length / PIECE_UNITS);
+        for (let index = 0; index < parts; index++) {
+            const piece = text.slice(index * PIECE_UNITS, (index + 1) * PIECE_UNITS);
+            const reply = await session.invoke('nativeTransfer', ['push', id, index, parts, text.length, piece], 120000);
+            if (reply.content?.success !== true) return { index, parts, reply };
+        }
+        return { index: null, parts };
+    };
+    const invokeAssembled = (session, method, id, text) => {
+        const messageId = `lane_assembled_${++sequence}`;
+        return session.sendTogether([{ channel: 'rpc', content: {
+            kind: 'invoke', messageId, targetMethod: method,
+            payloadTransfer: { id, length: text.length, parts: Math.ceil(text.length / PIECE_UNITS) }
+        } }], 300000).then(([reply]) => reply);
+    };
+    const seedTable = (name, rows) => {
+        const dbPath = path.join(scratch, `transfer-memory-${name}.sqlite`);
+        fs.rmSync(dbPath, { force: true });
+        const seed = new DatabaseSync(dbPath);
+        seed.exec(`CREATE TABLE t (a INTEGER, b TEXT);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${rows})
+            INSERT INTO t (rowid, a, b) SELECT i, i, 'x' FROM n;`);
+        seed.close();
+        return dbPath;
+    };
+    const open = async (session, dbPath, step) => {
+        const init = await session.invoke('initializeDatabase', [path.basename(dbPath), { path: dbPath, readOnlyMode: false, queryTimeout: 30000 }])
+            .catch((error) => ({ content: { success: false, errorMessage: `${error.message}: ${session.stderr.slice(0, 300)}` } }));
+        check(init.content?.success === true, label(step), show(init));
+        return init.content?.success === true;
+    };
+    const scalar = async (session, sql) => (await session.invoke('runQuery', [sql])).content?.data?.[0]?.rows?.[0]?.[0];
+    // About 2.2 GB of empty objects by the counter's estimate: three pieces of text.
+    const DENSE_OBJECTS = 5300000;
+    const dense = (objects) => '["t",[' + Array(objects).fill('{}').join(',') + '],{}]';
+
+    // ---- structure over the budget: refused at the push ----------------
+    {
+        const dbPath = seedTable('budget', 3);
+        const session = startSidecar(binary, dbPath, 'rw');
+        try {
+            if (await open(session, dbPath, 'budget/opens')) {
+                const text = dense(DENSE_OBJECTS);
+                const pushed = await pushAll(session, 'req_dense', text);
+                const refused = pushed.reply;
+                check(pushed.index !== null && pushed.index < pushed.parts && refused?.content?.error?.code === 'ERR_NATIVE_TRANSFER_TOO_COMPLEX',
+                    label('object-dense-request-refused-at-the-push'),
+                    pushed.index === null ? `all ${pushed.parts} pieces taken; then ${show(await invokeAssembled(session, 'importRows', 'req_dense', text))}` : `piece ${pushed.index + 1} of ${pushed.parts}: ${show(refused)}`);
+                check(await scalar(session, 'SELECT count(*) FROM t') === 3, label('answers-after-the-refusal'));
+                // Control: the same length as one string is structure the budget admits.
+                const flat = '["t",["' + 'x'.repeat(text.length - 12) + '"],{}]';
+                const flatPushed = await pushAll(session, 'req_flat', flat);
+                const flatAnswer = flatPushed.index === null ? await invokeAssembled(session, 'importRows', 'req_flat', flat) : flatPushed.reply;
+                check(flatPushed.index === null && flatAnswer?.content?.success === false
+                    && !/ERR_NATIVE_TRANSFER_TOO_COMPLEX/.test(JSON.stringify(flatAnswer.content)),
+                    label('as-long-but-one-string-is-taken-whole'), show(flatAnswer));
+            }
+            session.endStdin();
+            check(await session.untilExit() === 0, label('budget/clean-shutdown'));
+        } finally {
+            if (session.exitCode === null) session.child.kill('SIGKILL');
+        }
+    }
+
+    // ---- an answer the sidecar could not take back: the write is refused --
+    {
+        const rows = 620000;
+        const dbPath = seedTable('answer', rows);
+        const session = startSidecar(binary, dbPath, 'rw');
+        try {
+            if (await open(session, dbPath, 'answer/opens')) {
+                const ids = Array.from({ length: rows }, (_, index) => index + 1);
+                // This delete's answer, its 620,000 row images, was more than
+                // the sidecar could decode again as its undo request, and it
+                // was refused. The images stay in the engine now: the delete
+                // answers a handle, and its undo and redo carry only the id.
+                const reply = await session.invoke('deleteRows', rowDeleteArgs('t', ids), 300000);
+                check(reply.content?.kind === 'response' && reply.content?.success === true && reply.content?.data?.history?.rows === rows
+                    && await scalar(session, 'SELECT count(*) FROM t') === 0,
+                    label('a-delete-whose-images-it-could-not-take-back-keeps-them-instead'), show(reply));
+                const undone = reply.content?.success === true
+                    ? await session.invoke('undoHistoryEntry', [reply.content.data.history.id], 300000) : null;
+                check(undone?.content?.success === true
+                    && await scalar(session, "SELECT count(*) FROM t WHERE a = rowid AND b = 'x'") === rows,
+                    label('its-undo-restores-every-row'), show(undone));
+            }
+            session.endStdin();
+            check(await session.untilExit() === 0, label('answer/clean-shutdown'));
+        } finally {
+            if (session.exitCode === null) session.child.kill('SIGKILL');
+        }
+    }
+
+    // ---- out of memory, named, and the session goes on -----------------
+    {
+        // 120 MiB: from 104 to 128 MiB the two requests below exhaust the heap
+        // in small allocations, the kind QuickJS reports by throwing null (at
+        // 132 the request's parse ends the process instead, with the
+        // uncatchable InternalError a large failed allocation raises: one
+        // reason no limit ships). The delete after them meets that large
+        // failure at single limits inside the range, which move with the
+        // sidecar's own allocations: 108 MiB before the shim kept its
+        // column-probe answers, 112 after; 104 and 116 to 124 answered in
+        // both.
+        const dbPath = seedTable('oom', 200000);
+        // By absolute path, as the shell starts it on macOS and Linux: every
+        // frame of a backtrace names it.
+        const session = startSidecar(binary, dbPath, 'rw', {
+            runtimeOptions: ['--memory-limit', String(120 * 1024 * 1024)], script: BUNDLE_PATH
+        });
+        try {
+            if (await open(session, dbPath, 'oom/opens-under-a-memory-limit')) {
+                // Error markers decode without the backtrace a new Error records
+                // (2.2 KB each, in no text the count reads): 100,000 of them
+                // fit under the limit, and the worker answers for itself: an
+                // Error is not a row of column values, so nothing is written.
+                const errors = '["missing",[' + Array(100000).fill('{"__type":"Error","error":{"message":""}}').join(',') + '],{}]';
+                const errorsPushed = await pushAll(session, 'req_errors', errors);
+                const errorsDecoded = errorsPushed.index === null ? await invokeAssembled(session, 'importRows', 'req_errors', errors) : errorsPushed.reply;
+                check(errorsDecoded?.content?.success === false
+                    && /^Import row 1 must be an object of column values/.test(errorsDecoded.content?.errorMessage ?? '')
+                    && !/ERR_NATIVE_OUT_OF_MEMORY/.test(errorsDecoded.content?.errorMessage ?? '')
+                    && await scalar(session, 'SELECT count(*) FROM t') === 200000,
+                    label('error-markers-decode-without-their-backtraces'), show(errorsDecoded));
+                // A request the structure budget admits, larger than the limit once parsed.
+                const text = dense(1000000);
+                const pushed = await pushAll(session, 'req_oom', text);
+                const decoded = pushed.index === null ? await invokeAssembled(session, 'importRows', 'req_oom', text) : pushed.reply;
+                check(decoded?.content?.success === false && /^ERR_NATIVE_OUT_OF_MEMORY: /.test(decoded.content?.errorMessage ?? ''),
+                    label('a-request-that-runs-out-of-memory-decoding-is-named'), show(decoded));
+                // A history-bearing write that ran out of memory inside its
+                // reply savepoint: a delete of the table's 200,000 rows, then
+                // an import of 100,000 whose answer carried their post-images.
+                // Every history stays in the engine now, in SQLite's memory
+                // rather than this heap, and no shipped write's answer runs
+                // out at this limit (a moved key's, the one large answer left,
+                // fits; below 104 MiB the runtime ends on the large allocation
+                // instead, the uncatchable case above). The import fits and its
+                // undo takes back exactly those rows.
+                const imported = await session.invoke('importRows', ['t',
+                    Array.from({ length: 100000 }, (_, index) => ({ a: -index, b: 'y'.repeat(20) })), {}], 300000);
+                const importUndone = imported.content?.success === true
+                    ? await session.invoke('undoHistoryEntry', [imported.content.data.history.id], 300000) : null;
+                check(imported.content?.success === true && imported.content?.data?.history?.rows === 100000
+                    && importUndone?.content?.success === true,
+                    label('an-import-whose-images-ran-out-of-memory-keeps-them-in-the-engine'), `${show(imported)} ${show(importUndone)}`);
+                // No reply savepoint left open to hold a write, and only the imported rows went.
+                const parked = await session.invoke('runQuery', ['RELEASE native_host_reply']);
+                check(await scalar(session, "SELECT count(*) FROM t WHERE a = rowid AND b = 'x'") === 200000
+                    && await scalar(session, 'SELECT count(*) FROM t') === 200000
+                    && parked.content?.success === false && /no such savepoint/.test(parked.content?.errorMessage ?? ''),
+                    label('the-write-left-nothing-behind'), show(parked));
+                // Under the same limit a delete of all 200,000 rows answers a
+                // handle: nothing of the rows is built in the engine's heap.
+                const ids = Array.from({ length: 200000 }, (_, index) => index + 1);
+                const deleted = await session.invoke('deleteRows', rowDeleteArgs('t', ids), 300000);
+                const restored = deleted.content?.success === true
+                    ? await session.invoke('undoHistoryEntry', [deleted.content.data.history.id], 300000) : null;
+                check(deleted.content?.success === true && deleted.content?.data?.history?.rows === 200000
+                    && restored?.content?.success === true && await scalar(session, "SELECT count(*) FROM t WHERE a = rowid AND b = 'x'") === 200000,
+                    label('a-delete-of-every-row-keeps-its-images-in-the-engine-and-undoes'), `${show(deleted)} ${show(restored)}`);
+                const edit = await session.invoke('updateCellBatch', cellEditArgs('t', [{ rowId: 1, column: 'b', value: 'after' }], { maxEditValueBytes: 1024 }));
+                check(edit.content?.success === true && await scalar(session, 'SELECT b FROM t WHERE rowid = 1') === 'after'
+                    && await scalar(session, 'SELECT count(*) FROM t') === 200000,
+                    label('the-session-writes-and-reads-afterwards'), show(edit));
+            }
+            session.endStdin();
+            check(await session.untilExit() === 0, label('oom/clean-shutdown'));
+        } finally {
+            if (session.exitCode === null) session.child.kill('SIGKILL');
+        }
     }
     return checks;
 }
@@ -2770,7 +3528,7 @@ async function runWalWatchdogCase(binary, scratch, note) {
         const { spawn } = require('node:child_process');
         const child = spawn(${JSON.stringify(binary)},
             ['run', ${JSON.stringify(BUNDLE_PATH)}, ${JSON.stringify(`--path-utf8=${encodeURIComponent(dbPath)}`)}, 'rw'],
-            { stdio: [3, 4, 'inherit'] });
+            { stdio: [3, 4, 'inherit'], detached: ${SIDECAR_OUTSIDE_NODE_JOB} });
         console.log(String(child.pid));
         setInterval(() => {}, 1000);
     `;
@@ -3312,6 +4070,54 @@ async function runShellExportCase(binary, scratch, note) {
             `reply=${JSON.stringify(csvReply?.content ?? csvReply)} size=${csvSize} ` +
             `shape=${JSON.stringify({ ...csvShape, header: csvShape?.header?.slice(0, 40) })}`);
 
+        // A REAL zero's sign through row history on the real engine: the
+        // undo restores the sign the row had, and a redo refuses a row whose
+        // zero changed sign outside history (SQL alone compares them equal).
+        for (const [stored, outside] of [['0.0', '-0.0'], ['-0.0', '0.0']]) {
+            const table = stored === '0.0' ? 'signed_positive' : 'signed_negative';
+            await session.invoke('runQuery', [`CREATE TABLE ${table} (id INTEGER PRIMARY KEY, v); INSERT INTO ${table} VALUES (1, ${stored})`]);
+            const deleted = await session.invoke('deleteRows', rowDeleteArgs(table, [1]));
+            const historyId = deleted.content?.data?.history?.id;
+            const undone = await session.invoke('undoHistoryEntry', [historyId]);
+            // SQL cannot show a zero's sign; the value read back can (the codec
+            // carries -0 as -0).
+            const readBack = await session.invoke('runQuery', [`SELECT v FROM ${table}`]);
+            const restored = readBack.content?.data?.[0]?.rows?.[0]?.[0];
+            const signAfterUndo = Object.is(restored, -0) ? 'negative' : restored === 0 ? 'positive' : String(restored);
+            await session.invoke('runQuery', [`UPDATE ${table} SET v = ${outside}`]);
+            const redone = await session.invoke('redoHistoryEntry', [historyId]);
+            const left = await session.invoke('runQuery', [`SELECT count(*) FROM ${table}`]);
+            check(deleted.content?.success === true && undone.content?.success === true
+                && signAfterUndo === (stored === '0.0' ? 'positive' : 'negative')
+                && redone.content?.success === false
+                && /Row changed outside SQLite Explorer history/.test(redone.content?.errorMessage ?? '')
+                && left.content?.data?.[0]?.rows?.[0]?.[0] === 1,
+                `sidecar/row-history-keeps-the-sign-of-${stored === '0.0' ? 'zero' : 'negative-zero'}`,
+                JSON.stringify({ deleted: deleted.content?.success, undone: undone.content?.success, sign: signAfterUndo, redone: redone.content?.errorMessage ?? redone.content?.success, left: left.content?.data?.[0]?.rows?.[0]?.[0] }));
+        }
+
+        // A table past 65,535 rows: the export gathers every chunk's rows into
+        // one array, and this runtime refuses a call with more arguments than
+        // that (a spread push did exactly that).
+        const manyTemp = path.join(scratch, 'shell-export-many-rows.csv');
+        fs.rmSync(manyTemp, { force: true });
+        const seeded = await session.invoke('runQuery', [
+            'CREATE TABLE many_rows (id INTEGER PRIMARY KEY, label TEXT); ' +
+            "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM s WHERE i < 70000) " +
+            "INSERT INTO many_rows SELECT i, 'row ' || i FROM s"
+        ]);
+        const manyReply = await session.shellExport('exportTable', manyTemp, [
+            { table: 'many_rows' }, [], null, null,
+            { format: 'csv', header: true, maxExportBytes: DESKTOP_EXPORT_MAX_BYTES }
+        ], 120000).catch((error) => ({ laneError: String(error?.message ?? error) }));
+        const manyLines = fs.existsSync(manyTemp) ? fs.readFileSync(manyTemp, 'utf8').split('\n') : [];
+        check(seeded.content?.success === true
+            && manyReply?.content?.success === true
+            && manyLines.length === 70001
+            && manyLines[70000] === '70000,row 70000',
+            'sidecar/shell-export-table-past-the-argument-limit',
+            `reply=${JSON.stringify(manyReply?.content ?? manyReply).slice(0, 300)} lines=${manyLines.length}`);
+
         // Failure contract, exportDatabase: an existing target fails closed
         // (VACUUM INTO refuses it) with a structured error; file untouched.
         const occupied = path.join(scratch, 'shell-export-occupied');
@@ -3383,7 +4189,8 @@ async function runShellExportCase(binary, scratch, note) {
  * pipe's write end lives in L, so SIGKILLing P closes nothing S reads from —
  * exactly the "write end inherited elsewhere" scenario the watchdog exists
  * for. S's stderr rides P's inherited stderr pipe, which S keeps holding
- * after P dies, so the watchdog's log line still reaches L.
+ * after P dies, so the watchdog's log line still reaches L. On Windows S is
+ * started detached (SIDECAR_OUTSIDE_NODE_JOB).
  *
  * @returns {Promise<number>} checks run
  */
@@ -3395,7 +4202,7 @@ async function runWatchdogCase(binary, dbPath, note) {
         const { spawn } = require('node:child_process');
         const child = spawn(${JSON.stringify(binary)},
             ['run', ${JSON.stringify(BUNDLE_PATH)}, ${JSON.stringify(dbPath)}, 'rw'],
-            { stdio: [3, 'ignore', 'inherit'] });
+            { stdio: [3, 'ignore', 'inherit'], detached: ${SIDECAR_OUTSIDE_NODE_JOB} });
         console.log(String(child.pid));
         setInterval(() => {}, 1000); // stay alive until killed
     `;
@@ -3423,10 +4230,14 @@ async function runWatchdogCase(binary, dbPath, note) {
         // No false positive while the parent lives: outlast one watchdog tick.
         await sleep(2000);
         check(alive(sidecarPid), 'sidecar/watchdog-quiet-while-parent-alive', `pid ${sidecarPid}`);
+        // The Windows probe signals the parent's PID (parent-watch.js): the
+        // parent must still be running after its ticks.
+        check(alive(intermediary.pid), 'sidecar/watchdog-probe-leaves-the-parent-running', `pid ${intermediary.pid}`);
 
         intermediary.kill('SIGKILL');
-        // L still holds the stdin write end, so the ONLY signal S gets is the
-        // reparenting the watchdog polls for.
+        // L still holds the stdin write end, so the ONLY signal S gets is its
+        // parent's death, which the watchdog polls for (the reparenting on
+        // Unix; on Windows, the parent's PID naming no process).
         let died = false;
         const deadline = Date.now() + 10000;
         while (Date.now() < deadline) {

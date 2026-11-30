@@ -334,6 +334,95 @@ await record('native/error-message-recovery', () => {
     }
 });
 
+await record('native/materialize-async-matches-step', async () => {
+    // A console statement's rows come from the runtime's thread pool
+    // (sqljs-shim.js materializeAsync: allAsync on the same connection, so a
+    // stop can interrupt it), every other caller's from step(). The two must
+    // answer alike: rows, column names before and after, values (int64,
+    // blobs, NUL-bearing text), errors with their errno, and the changes.
+    const cases = [
+        ['SELECT id, name, data, amount FROM t ORDER BY id'],
+        ['SELECT ? AS p, ? AS q', [7, 'seven']],
+        ['SELECT ? AS s, length(?) AS n, typeof(?) AS t', ['a\u0000b', 'a\u0000b', 'a\u0000b']],
+        ['SELECT ? AS b, length(?) AS n', [new Uint8Array([0, 1, 2, 255]), new Uint8Array([0, 1, 2, 255])]],
+        ['SELECT CAST(? AS TEXT) AS s', [new Uint8Array([97, 0, 98])]],
+        ['SELECT ? AS big, typeof(?) AS t', [9007199254740993n, 9007199254740993n]],
+        ['SELECT :x AS named', { ':x': 5 }],
+        ['SELECT 1 AS x, 2 AS x'],
+        ['SELECT ? AS x, ? AS x', [1, 2]],
+        ['SELECT 10 AS "1", \'x\' AS b, \'y\' AS "2"'],
+        ['SELECT id FROM t WHERE 0'],
+        ['PRAGMA table_info(t)'],
+        ["INSERT INTO t(id, name) VALUES (50, 'r') RETURNING id, name"],
+        ["UPDATE t SET amount = amount + 1 WHERE id < 3"],
+        ['INSERT INTO u VALUES(2, NULL)'],
+        ['INSERT INTO u VALUES(1, \'dup\')'],
+        ["INSERT INTO t(id) VALUES ('not an integer')"],
+        ['SELECT abs(-9223372036854775808)'],
+        ['SELECT * FROM absent_table']
+    ];
+    const runCase = async (sql, params, materialize) => {
+        const db = createDatabase();
+        db.run(SEED_SQL);
+        try {
+            const statement = db.prepare(sql);
+            try {
+                if (params !== undefined) statement.bind(params);
+                const before = statement.getColumnNames();
+                if (materialize) await statement.materializeAsync(new AbortController().signal);
+                const rows = [];
+                while (statement.step()) rows.push(statement.get(null, { useBigInt: true }));
+                return { before, after: statement.getColumnNames(), rows, changes: db.exec('SELECT total_changes() AS c')[0].values };
+            } finally {
+                statement.free();
+            }
+        } catch (error) {
+            return { error: String(error?.message ?? error), errno: error?.errno ?? null };
+        } finally {
+            db.close();
+        }
+    };
+    // A script, statement by statement as the console walks it, with the
+    // parameters bound to the statement that has them.
+    const runScript = async (materialize) => {
+        const db = createDatabase();
+        db.run(SEED_SQL);
+        const out = [];
+        try {
+            const iterator = db.iterateStatements("INSERT INTO t(id, name) VALUES (60, ?); SELECT name, data FROM t WHERE id IN (1, 60) ORDER BY id; INSERT INTO u VALUES (1, 'clash'); SELECT 'not reached'");
+            for (;;) {
+                const step = iterator.next();
+                if (step.done) break;
+                const statement = step.value;
+                try {
+                    if (statement.getSQL().includes('?')) statement.bind(['sixty\u0000x']);
+                    if (materialize) await statement.materializeAsync(new AbortController().signal);
+                    const rows = [];
+                    while (statement.step()) rows.push(statement.get(null, { useBigInt: true }));
+                    out.push({ columns: statement.getColumnNames(), rows });
+                } catch (error) {
+                    out.push({ error: String(error?.message ?? error), errno: error?.errno ?? null });
+                    break;
+                } finally {
+                    statement.free();
+                }
+            }
+            return out;
+        } finally {
+            db.close();
+        }
+    };
+    const mismatches = [];
+    for (const [sql, params] of cases) {
+        const sync = JSON.stringify(normalize(await runCase(sql, params, false)));
+        const pooled = JSON.stringify(normalize(await runCase(sql, params, true)));
+        if (sync !== pooled) mismatches.push({ sql, sync, pooled });
+    }
+    const script = [JSON.stringify(normalize(await runScript(false))), JSON.stringify(normalize(await runScript(true)))];
+    if (script[0] !== script[1]) mismatches.push({ sql: 'script', sync: script[0], pooled: script[1] });
+    return { cases: cases.length + 1, mismatches };
+});
+
 // --- shared matrix ---------------------------------------------------------
 
 const fixtures = runFixtures(() => createDatabase());

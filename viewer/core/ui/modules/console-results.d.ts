@@ -28,6 +28,8 @@ export interface ConsoleRunResult {
      * untouched instead (see the worker's runConsole).
      */
     statementsSkipped?: boolean;
+    /** A line for the user (a write that ran past the query timeout untimed). */
+    notice?: string;
     /**
      * True for a query plan (`options.explain`): the single result set holds
      * `id, parent, notused, detail` rows and nothing was executed. The status

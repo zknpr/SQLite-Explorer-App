@@ -105,8 +105,10 @@ async function buildViewer() {
  * (scripts/lib/native-sidecar-lane.mjs) check the shipped bundle against this
  * exact configuration.
  */
-export async function buildDesktopNativeWorkerSource() {
-  const result = await esbuild.build(nativeWorkerOptions());
+export async function buildDesktopNativeWorkerSource({ plugins } = {}) {
+  // `plugins`: the native lane's variants of the same sources
+  // (native-console-lines-lane.mjs); the shipped bundle takes none.
+  const result = await esbuild.build({ ...nativeWorkerOptions(), ...(plugins ? { plugins } : {}) });
   return marked('sqlite-explorer-native-worker-sha256', result.outputFiles[0].text);
 }
 

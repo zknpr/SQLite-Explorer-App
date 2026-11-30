@@ -20,6 +20,10 @@
  *   4. LOCKSTEP — the desktop's WebAssembly worker and the sidecar run the
  *      same worker calls on the same fixture and must store the same storage
  *      classes (`scripts/lib/native-storage-lockstep.mjs`).
+ *   5. HISTORY — the engine-side history oracle
+ *      (`scripts/lib/native-history-oracle.mjs`) and the history's lifetime
+ *      through Save, ROLLBACK, reopen, temp_store and dropHistoryEntries
+ *      (`scripts/lib/native-history-lifetime.mjs`).
  *
  * Exits non-zero on any fixture mismatch, errno mismatch, fork-only check, or
  * transport/sidecar check failure.
@@ -36,6 +40,9 @@ import { runFrameLane } from './lib/native-frame-lane.mjs';
 import { runSidecarLane } from './lib/native-sidecar-lane.mjs';
 import { runMethodSweep } from './lib/native-method-sweep.mjs';
 import { runStorageLockstepCase } from './lib/native-storage-lockstep.mjs';
+import { runHistoryOracleCase } from './lib/native-history-oracle.mjs';
+import { runHistoryLifetimeCase } from './lib/native-history-lifetime.mjs';
+import { runHistoryZeroSignCase } from './lib/native-history-zero-sign.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -103,6 +110,8 @@ const FORK_ONLY_EXPECTATIONS = {
     },
     'native/content-mode-rejected': null,
     'native/in-transaction': { before: false, during: true, after: false },
+    // The console's thread-pool path answers as step() does (20 cases).
+    'native/materialize-async-matches-step': { cases: 20, mismatches: [] },
     // The bundled runtime now raises SQLite's own message (sqlite3_errmsg), so
     // core/native/sqlite-errors.js passes each one through untouched: it only
     // extends a message that is still the bare sqlite3_errstr text for its
@@ -127,6 +136,9 @@ let frameChecks = 0;
 let sidecarChecks = 0;
 let sweepChecks = 0;
 let lockstepChecks = 0;
+let oracleChecks = 0;
+let lifetimeChecks = 0;
+let zeroSignChecks = 0;
 const note = (ok, label, detail) => {
     if (!ok) failures += 1;
     console.log(`${ok ? '  ok  ' : ' FAIL '} ${label}${detail ? ` -- ${detail}` : ''}`);
@@ -191,12 +203,22 @@ try {
         console.log('\n-- WebAssembly and native store the same classes for the same calls --');
         lockstepChecks = await runStorageLockstepCase({ binary, scratch, note });
 
+        console.log('\n-- engine-side history oracle (the 479c706 traces, through the sidecar) --');
+        oracleChecks = await runHistoryOracleCase({ binary, scratch, note });
+
+        console.log('\n-- engine-side history lifetime (Save, ROLLBACK, reopen, temp_store, drop, OR ABORT) --');
+        lifetimeChecks = await runHistoryLifetimeCase({ binary, scratch, note });
+
+        console.log('\n-- engine-side history: row undo over a REAL zero whose sign changed --');
+        zeroSignChecks = await runHistoryZeroSignCase({ binary, scratch, note });
+
         console.log(
             `\n${failures === 0 ? 'native lane PASSED' : `native lane FAILED (${failures} check(s))`}` +
             ` -- ${native.fixtures.length} shared fixtures, ${native.errnoChecks.length} errno checks, ` +
             `${native.forkOnly.length} fork-only checks, ${frameChecks} transport checks, ` +
             `${sidecarChecks} sidecar checks, ${sweepChecks} method-sweep checks, ` +
-            `${lockstepChecks} engine lockstep checks`
+            `${lockstepChecks} engine lockstep checks, ${oracleChecks} history oracle checks, ` +
+            `${lifetimeChecks} history lifetime checks, ${zeroSignChecks} history zero-sign checks`
         );
         if (failures > 0) process.exitCode = 1;
     }

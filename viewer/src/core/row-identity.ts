@@ -615,6 +615,18 @@ function decodePrimaryKeyRecordIdInternal(
   return { columns, values, storageClasses, encodedValues };
 }
 
+/**
+ * decodePrimaryKeyRecordId with each member's storage class, for a caller that
+ * must re-encode the key exactly (history-codec.ts: an unsafe INTEGER decodes
+ * to decimal text, and REAL 1.0 to the number 1).
+ */
+export function decodePrimaryKeyRecordIdWithClasses(recordId: unknown): DecodedPrimaryKeyRecordId & {
+  storageClasses: EncodedPrimaryKeyValue[0][];
+} {
+  const { columns, values, storageClasses } = decodePrimaryKeyRecordIdInternal(recordId);
+  return { columns, values, storageClasses };
+}
+
 /** Decode and strictly validate an opaque PK RecordId received over RPC/history/URI. */
 export function decodePrimaryKeyRecordId(recordId: unknown): DecodedPrimaryKeyRecordId {
   const { columns, values } = decodePrimaryKeyRecordIdInternal(recordId);
@@ -831,20 +843,34 @@ export function buildRecordIdentitiesPredicate(
     };
   }
 
-  const decodedIdentities = recordIds.map(
-    recordId => decodeDeclaredPrimaryKeyRecordId(recordId, identity)
+  return buildDecodedIdentitiesPredicate(
+    recordIds.map(recordId => decodeDeclaredPrimaryKeyRecordId(recordId, identity)),
+    identity
   );
+}
+
+function buildDecodedIdentitiesPredicate(
+  decodedIdentities: readonly DecodedPrimaryKeyRecordIdInternal[],
+  identity: Extract<TableIdentity, { kind: 'primaryKey' }>
+): RecordIdentityPredicate {
   const escapedColumns = identity.columns.map(column => escapeIdentifier(column.identifier));
   // Each identity needs the storage-class guards of buildRecordIdentityPredicate.
   // Identities that need the same guards share one IN, so an ordinary table,
   // whose keys usually share their classes, keeps a single IN that seeks.
+  // Grouped by the classes themselves: each class has its own guard (BLOB
+  // alone has none), so equal classes are exactly equal guards, built once a
+  // group rather than once an identity.
   const groups = new Map<string, { guards: string[]; identities: DecodedPrimaryKeyRecordIdInternal[] }>();
   for (const decoded of decodedIdentities) {
-    const guards = buildStorageClassGuards(escapedColumns, decoded.storageClasses);
-    const key = guards.join(' AND ');
+    const key = decoded.storageClasses.join(',');
     const group = groups.get(key);
     if (group) group.identities.push(decoded);
-    else groups.set(key, { guards, identities: [decoded] });
+    else {
+      groups.set(key, {
+        guards: buildStorageClassGuards(escapedColumns, decoded.storageClasses),
+        identities: [decoded]
+      });
+    }
   }
 
   // With key collations, a row-value IN, or an IN joined by OR, compares under
@@ -946,12 +972,14 @@ export function buildRecordIdentityPredicateChunks(
 ): RecordIdentityPredicate[] {
   if (recordIds.length === 0) throw new Error('At least one row identity is required');
   const seen = new Set<string>();
+  // Each identity is decoded once, here, and its chunk built from that.
+  const decodedIdentities: DecodedPrimaryKeyRecordIdInternal[] = [];
   for (const recordId of recordIds) {
     let canonical: string;
     if (identity.kind === 'rowid') {
       canonical = `rowid:${String(validateRowId(recordId))}`;
     } else {
-      decodeDeclaredPrimaryKeyRecordId(recordId, identity);
+      decodedIdentities.push(decodeDeclaredPrimaryKeyRecordId(recordId, identity));
       canonical = `primaryKey:${String(recordId)}`;
     }
     if (seen.has(canonical)) {
@@ -968,10 +996,12 @@ export function buildRecordIdentityPredicateChunks(
   );
   const predicates: RecordIdentityPredicate[] = [];
   for (let offset = 0; offset < recordIds.length; offset += maxRowsPerChunk) {
-    predicates.push(buildRecordIdentitiesPredicate(
-      recordIds.slice(offset, offset + maxRowsPerChunk),
-      identity
-    ));
+    predicates.push(identity.kind === 'rowid'
+      ? buildRecordIdentitiesPredicate(recordIds.slice(offset, offset + maxRowsPerChunk), identity)
+      : buildDecodedIdentitiesPredicate(
+          decodedIdentities.slice(offset, offset + maxRowsPerChunk),
+          identity
+        ));
   }
   return predicates;
 }

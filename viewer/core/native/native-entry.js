@@ -5,6 +5,7 @@
  * the pinned txiki fork:
  *
  *     tjs run native-worker-desktop.js <dbPath> ro|rw
+ *     tjs run native-worker-desktop.js --unbound
  *
  * It is the SAME worker method layer the WASM engine uses —
  * worker/worker.js, byte-untouched apart from its engine
@@ -12,7 +13,7 @@
  * (core/native/sqljs-shim.js) and the framed-JSON stdio transport
  * (core/native/stdio-transport.js) instead of WebAssembly and postMessage.
  * The runtime surface (argv binding, engine factory, transport, the `self`
- * global, the ppid watchdog) is native-host.js; this module owns only the
+ * global, the orphan watchdog) is native-host.js; this module owns only the
  * lifecycle: host, then worker, then read-until-shutdown.
  *
  * ARGV CONTRACT (the Rust spawn in the Tauri shell must reproduce this
@@ -26,6 +27,13 @@
  *            Required: an omitted or unknown token is a spawn bug and fails
  *            closed with the usage exit rather than defaulting to writable.
  *
+ *   or, alone, `--unbound`: a sidecar the shell starts ahead of an open. It
+ *   loads and waits; the first frame it reads must be the shell's bind,
+ *   `{ "channel": "shell", "content": { "kind": "bind", "path": <canonical
+ *   path>, "mode": "ro"|"rw" } }`, which binds it exactly as argv[0] and
+ *   argv[1] would have (native-host.js bindFromShell). Any other first frame,
+ *   or a second bind, exits with the usage code; until bound no database opens.
+ *
  * EXIT CODES:
  *   0  stdin EOF — clean shutdown, and the primary orphan signal (parent
  *      died and the pipe collapsed).
@@ -33,7 +41,7 @@
  *      in-band error frame is flushed first; exiting closes the pipe so the
  *      parent sees EPIPE/EOF instead of blocking against a deaf-alive peer.
  *   2  usage error — malformed argv; nothing was opened.
- *   3  orphaned without EOF — the ppid watchdog saw the parent vanish while
+ *   3  orphaned without EOF — the orphan watchdog saw the parent vanish while
  *      stdin stayed open (write end inherited elsewhere). Abnormal death.
  */
 

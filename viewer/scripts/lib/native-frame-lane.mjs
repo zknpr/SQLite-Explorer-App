@@ -18,6 +18,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import {
     FRAME_HEADER_BYTES,
@@ -30,7 +31,9 @@ import {
     encodeFrameHeader
 } from '../../core/native/frame-codec.js';
 
-const HARNESS_SOURCE = path.join(path.dirname(new URL(import.meta.url).pathname), 'native-frame-harness.js');
+// fileURLToPath, not URL.pathname: on Windows the pathname is /C:/..., which no
+// Windows API resolves, and anywhere it keeps percent-escapes (a space is %20).
+export const HARNESS_SOURCE = path.join(path.dirname(fileURLToPath(import.meta.url)), 'native-frame-harness.js');
 
 /**
  * Bundle the harness the way the sidecar itself is bundled: one ESM file with

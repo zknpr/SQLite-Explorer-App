@@ -23,7 +23,8 @@
 //! GitHub moved its downloads. Nothing about the user or their files is sent.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -305,6 +306,12 @@ fn run(app: &AppHandle, trigger: Trigger) {
         }
         return;
     }
+    if let Some(version) = AWAITING_RESTART.lock().unwrap().clone() {
+        if manual {
+            say(app, &format!("SQLite Explorer {version} is installed and starts the next time you open the app."), MessageDialogKind::Info);
+        }
+        return;
+    }
     let Some(_flight) = InFlight::begin() else {
         if manual {
             say(app, "An update check is already in progress.", MessageDialogKind::Info);
@@ -375,9 +382,31 @@ fn run(app: &AppHandle, trigger: Trigger) {
     // The builder's deadline covers the manifest request only: the plugin builds
     // the update with `timeout: None`, and the download reads that.
     update.timeout = Some(UPDATE_REQUEST_TIMEOUT);
-    let bytes = match tauri::async_runtime::block_on(update.download(|_, _| {}, || {})) {
+    // The size counted is the larger of what the server announced and what has
+    // arrived, so a response with no length is bounded too.
+    let received = AtomicU64::new(0);
+    let announced = AtomicU64::new(0);
+    let download = update.download(
+        |chunk, length| {
+            received.fetch_add(chunk as u64, Ordering::Relaxed);
+            if let Some(length) = length {
+                announced.store(length, Ordering::Relaxed);
+            }
+        },
+        || {},
+    );
+    let size = || received.load(Ordering::Relaxed).max(announced.load(Ordering::Relaxed));
+    let bytes = match tauri::async_runtime::block_on(within_cap(download, size, MAX_UPDATE_BYTES)) {
         Ok(bytes) => bytes,
-        Err(e) => {
+        Err(Capped::TooLarge) => {
+            complain(
+                app,
+                manual,
+                &format!("Did not download SQLite Explorer {}: its package is larger than {} MB.", update.version, MAX_UPDATE_BYTES / (1024 * 1024)),
+            );
+            return;
+        }
+        Err(Capped::Failed(e)) => {
             complain(app, manual, &format!("Could not download SQLite Explorer {}: {e}", update.version));
             return;
         }
@@ -389,10 +418,25 @@ fn run(app: &AppHandle, trigger: Trigger) {
     if !ask(app, TITLE, &question, false, ("Install and Restart", "Later")) {
         return;
     }
-    if !unsaved_work_may_close(app, "Installing the update closes them without saving. Install anyway?", "Install Anyway") {
+    let Some(agreed) = agreed_to_close(app, INSTALL_QUESTION, INSTALL_ANYWAY) else {
         return;
-    }
-    if let Err(e) = install(&update, &bytes, route) {
+    };
+    // Windows: the plugin closes the engines (about a second), starts the
+    // installer and ends the process, with nothing asked in between, so an edit
+    // made meanwhile would be lost. The windows go out of reach first.
+    let hidden = if cfg!(windows) {
+        let Some(hidden) = out_of_reach_for_install(app, agreed) else {
+            return;
+        };
+        Some(hidden)
+    } else {
+        None
+    };
+    let installed = install(&update, &bytes, route);
+    // Reached on Windows only when the installer did not start: the windows come
+    // back before anything is asked, since a dialog on a hidden window may not show.
+    drop(hidden);
+    if let Err(e) = installed {
         if ENGINES_CLOSED.load(Ordering::Acquire) {
             // Windows: the hook closed every engine, then the installer did not
             // start. The registries now refuse every new native open until the
@@ -421,6 +465,7 @@ fn run(app: &AppHandle, trigger: Trigger) {
         || unsaved_work_may_close(app, "The update is installed; restarting closes them without saving. Restart now?", "Restart Now"),
         || app.request_restart(),
         || {
+            *AWAITING_RESTART.lock().unwrap() = Some(update.version.clone());
             say(
                 app,
                 &format!("SQLite Explorer {} is installed and starts the next time you open the app.", update.version),
@@ -518,6 +563,102 @@ pub(crate) fn relaunch_requested() -> bool {
     RELAUNCH_ON_EXIT.load(Ordering::Acquire)
 }
 
+/// The largest package the app downloads. Today's are under 10 MB. The plugin
+/// holds the whole package in memory before it checks the signature, so without
+/// a bound whoever controls the releases could exhaust the app's memory during a
+/// check; the bound is generous because a release past it could never reach an
+/// installed copy.
+const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Why a capped download ended without a package.
+enum Capped<E> {
+    /// The server announced, or sent, more than the cap.
+    TooLarge,
+    Failed(E),
+}
+
+/// Runs `download` until it finishes or `size()` passes `cap`, whichever comes
+/// first. The plugin's chunk callback cannot stop its download; checked after
+/// every poll, the cap drops it instead, which closes the connection.
+async fn within_cap<T, E>(download: impl Future<Output = Result<T, E>>, size: impl Fn() -> u64, cap: u64) -> Result<T, Capped<E>> {
+    let mut download = std::pin::pin!(download);
+    std::future::poll_fn(|cx| {
+        let polled = download.as_mut().poll(cx);
+        if size() > cap {
+            return std::task::Poll::Ready(Err(Capped::TooLarge));
+        }
+        polled.map(|done| done.map_err(Capped::Failed))
+    })
+    .await
+}
+
+/// The version installed this session whose restart the user put off. Until the
+/// app restarts it still reports the version it started as, so a check would
+/// offer this update again, or an older release than the one installed.
+static AWAITING_RESTART: Mutex<Option<String>> = Mutex::new(None);
+
+const INSTALL_QUESTION: &str = "Installing the update closes them without saving. Install anyway?";
+const INSTALL_ANYWAY: &str = "Install Anyway";
+
+/// How long, once the windows are hidden, a change the page made just before
+/// gets to arrive as its next unsaved-state report.
+const UNSAVED_REPORT_SETTLE: Duration = Duration::from_millis(300);
+
+/// The windows hidden for the Windows installer handoff, shown again when this
+/// is dropped, which happens only if the installer did not start.
+struct HiddenWindows(Vec<tauri::WebviewWindow>);
+
+impl HiddenWindows {
+    fn hide(app: &AppHandle) -> Self {
+        let windows: Vec<_> = app.webview_windows().into_values().filter(|window| window.is_visible().unwrap_or(true)).collect();
+        for window in &windows {
+            if let Err(e) = window.hide() {
+                eprintln!("updater: could not hide {}: {e}", window.label());
+            }
+        }
+        // From this thread hide() only queues the change; a query queued behind
+        // it returns once the event loop has applied it.
+        for window in &windows {
+            let _ = window.is_visible();
+        }
+        Self(windows)
+    }
+}
+
+impl Drop for HiddenWindows {
+    fn drop(&mut self) {
+        for window in &self.0 {
+            if let Err(e) = window.show() {
+                eprintln!("updater: could not show {} again: {e}", window.label());
+            }
+        }
+    }
+}
+
+/// Whether what is unsaved now is still covered by what the user agreed to close.
+fn still_agreed(agreed: &CloseDecision, now: &CloseDecision) -> bool {
+    let databases = |decision: &CloseDecision| match decision {
+        CloseDecision::Proceed => 0,
+        CloseDecision::Confirm { databases } => *databases,
+    };
+    databases(now) <= databases(agreed)
+}
+
+/// Windows, before the installer handoff: hides the windows, then makes sure
+/// nothing became unsaved since the answer `agreed`, asking again if it did.
+/// `None` when the user, asked again, keeps their work.
+fn out_of_reach_for_install(app: &AppHandle, mut agreed: CloseDecision) -> Option<HiddenWindows> {
+    loop {
+        let hidden = HiddenWindows::hide(app);
+        std::thread::sleep(UNSAVED_REPORT_SETTLE);
+        if still_agreed(&agreed, &quit_decision_for(&app.state::<Windows>())) {
+            return Some(hidden);
+        }
+        drop(hidden);
+        agreed = agreed_to_close(app, INSTALL_QUESTION, INSTALL_ANYWAY)?;
+    }
+}
+
 /// How this copy installs an update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
@@ -613,7 +754,12 @@ fn install_with_dpkg(bytes: &[u8]) -> Result<(), String> {
     let dir = staging_dir().map_err(|e| format!("could not create a temporary folder: {e}"))?;
     let package = dir.path().join("sqlite-explorer.deb");
     std::fs::write(&package, bytes).map_err(|e| format!("could not write the package: {e}"))?;
-    match std::process::Command::new("pkexec").arg("/usr/bin/dpkg").arg("-i").arg(&package).status() {
+    // JavaScriptCore's SharedArrayBuffer is for the app's own web processes
+    // (crate::share_memory_with_web_workers); pkexec clears the environment it
+    // hands dpkg, and this keeps the option out of pkexec itself.
+    let mut install = std::process::Command::new("pkexec");
+    install.arg("/usr/bin/dpkg").arg("-i").arg(&package).env_remove(crate::JSC_SHARED_ARRAY_BUFFER);
+    match install.status() {
         Ok(status) if status.success() => Ok(()),
         // pkexec(1): 126 when the authentication dialog was dismissed, 127 when
         // authorization failed or could not be obtained.
@@ -634,15 +780,21 @@ fn install_with_dpkg(bytes: &[u8]) -> Result<(), String> {
 /// (`QuitPrompt`), so a Quit and an update never put two of these questions on
 /// screen.
 fn unsaved_work_may_close(app: &AppHandle, question: &str, confirm: &str) -> bool {
+    agreed_to_close(app, question, confirm).is_some()
+}
+
+/// `unsaved_work_may_close`, returning what the user agreed to close: `Proceed`
+/// when nothing was unsaved, `None` when they kept their work.
+fn agreed_to_close(app: &AppHandle, question: &str, confirm: &str) -> Option<CloseDecision> {
     let CloseDecision::Confirm { databases } = quit_decision_for(&app.state::<Windows>()) else {
-        return true;
+        return Some(CloseDecision::Proceed);
     };
     let Some(_asking) = QuitPrompt::begin(&QUIT_PROMPT) else {
         say(app, "Answer the open question about unsaved changes first.", MessageDialogKind::Info);
-        return false;
+        return None;
     };
     let text = unsaved_prompt(databases).replace("Close anyway?", question);
-    ask(app, "Unsaved Changes", &text, true, (confirm, "Cancel"))
+    ask(app, "Unsaved Changes", &text, true, (confirm, "Cancel")).then_some(CloseDecision::Confirm { databases })
 }
 
 /// Asks on the focused window and waits; `true` only for the first button.
@@ -941,5 +1093,101 @@ mod tests {
         let relaunch = exit.find("updater::relaunch_requested()").expect("the exit never relaunches");
         assert!(exit.contains("tauri::process::restart(&app.env())"));
         assert!(relaunch < exit.find("std::process::exit(0)").expect("the exit"));
+    }
+
+    /// Windows: the plugin closes the engines, starts the installer and ends the
+    /// process with nothing asked in between, so the windows are hidden after the
+    /// unsaved-work answer and shown again whenever the installer did not start.
+    #[test]
+    fn windows_go_out_of_reach_before_the_installer_handoff() {
+        let source = include_str!("updater.rs");
+        let run = &source[source.find("fn run(app: &AppHandle").expect("fn run")..];
+        let run = &run[..run.find("\n}\n").expect("its end")];
+        let agreed = run.find("agreed_to_close(app, INSTALL_QUESTION, INSTALL_ANYWAY)").expect("the unsaved-work answer");
+        let hidden = run.find("out_of_reach_for_install(app, agreed)").expect("the windows are not hidden");
+        let install = run.find("install(&update, &bytes, route)").expect("the install");
+        let shown = run.find("drop(hidden);").expect("the windows are not shown again");
+        let failure = run.find("ENGINES_CLOSED.load").expect("the failed handoff");
+        assert!(agreed < hidden && hidden < install && install < shown && shown < failure);
+    }
+
+    /// A change reported after the answer, once the windows are hidden, is
+    /// asked about again; less to lose is not.
+    #[test]
+    fn a_change_reported_after_the_answer_is_asked_about_again() {
+        use CloseDecision::{Confirm, Proceed};
+        assert!(still_agreed(&Proceed, &Proceed));
+        assert!(!still_agreed(&Proceed, &Confirm { databases: 1 }));
+        assert!(still_agreed(&Confirm { databases: 2 }, &Confirm { databases: 2 }));
+        assert!(still_agreed(&Confirm { databases: 2 }, &Confirm { databases: 1 }));
+        assert!(!still_agreed(&Confirm { databases: 1 }, &Confirm { databases: 2 }));
+    }
+
+    /// The plugin holds the whole package in memory before it checks the
+    /// signature: past the cap the download stops at the next chunk and is
+    /// dropped, which closes its connection.
+    #[test]
+    fn a_download_past_the_cap_is_dropped_before_it_finishes() {
+        use std::sync::Arc;
+        use std::task::{Context, Poll};
+        struct Chunks {
+            left: u32,
+            size: Arc<AtomicU64>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Future for Chunks {
+            type Output = Result<u32, ()>;
+            fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.left == 0 {
+                    return Poll::Ready(Ok(7));
+                }
+                self.left -= 1;
+                self.size.fetch_add(1024, Ordering::Relaxed);
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+        impl Drop for Chunks {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Relaxed);
+            }
+        }
+        let fetch = |chunks: u32, cap: u64| {
+            let size = Arc::new(AtomicU64::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let download = Chunks { left: chunks, size: size.clone(), dropped: dropped.clone() };
+            let outcome = tauri::async_runtime::block_on(within_cap(download, || size.load(Ordering::Relaxed), cap));
+            (outcome, size.load(Ordering::Relaxed), dropped.load(Ordering::Relaxed))
+        };
+        let (outcome, received, dropped) = fetch(8, 64 * 1024);
+        assert!(matches!(outcome, Ok(7)) && received == 8 * 1024 && dropped);
+        let (outcome, received, dropped) = fetch(1_000, 4 * 1024);
+        assert!(matches!(outcome, Err(Capped::TooLarge)));
+        assert_eq!(received, 5 * 1024, "stopped at the first chunk past the cap");
+        assert!(dropped, "the download was dropped, closing its connection");
+    }
+
+    #[test]
+    fn the_package_download_is_capped() {
+        let source = include_str!("updater.rs");
+        let run = &source[source.find("fn run(app: &AppHandle").expect("fn run")..];
+        let run = &run[..run.find("\n}\n").expect("its end")];
+        let download = run.find("update.download(").expect("the download");
+        let capped = run.find("within_cap(download, size, MAX_UPDATE_BYTES)").expect("the download is not capped");
+        assert!(download < capped);
+    }
+
+    /// After "Later", the running app still reports the version it was started
+    /// as; a check would compare against that and could offer an older release,
+    /// or the installed one again.
+    #[test]
+    fn no_check_runs_while_an_installed_update_waits_for_its_restart() {
+        let source = include_str!("updater.rs");
+        let run = &source[source.find("fn run(app: &AppHandle").expect("fn run")..];
+        let run = &run[..run.find("\n}\n").expect("its end")];
+        let gate = run.find("AWAITING_RESTART.lock().unwrap().clone()").expect("run does not wait for the restart");
+        assert!(gate < run.find("updater(app)").expect("the check"));
+        let finish = run.find("finish_after_install(").expect("the finish");
+        assert!(run[finish..].contains("*AWAITING_RESTART.lock().unwrap() = Some(update.version.clone());"), "Later does not record the installed version");
     }
 }

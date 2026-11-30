@@ -113,3 +113,17 @@ test('a failed native subscription refuses readiness and reports the failure', a
   await assert.rejects(window.__SQLITE_DESKTOP__.viewerReady(), error => error === failure);
   assert.deepEqual(calls, []);
 });
+
+test('nativeRpc hands back the answer native_rpc sends as bytes, as its text', async () => {
+  const answer = '{"channel":"rpc","content":{"kind":"response","messageId":"rpc_1","success":true,"data":["é漢😀","\\u0001"]}}';
+  for (const shape of [(bytes) => bytes.buffer, (bytes) => Array.from(bytes)]) {
+    const calls = [];
+    const window = { __TAURI__: { core: { invoke: async (command, args) => {
+      calls.push({ command, ...args });
+      return shape(new TextEncoder().encode(answer));
+    } } }, addEventListener() {} };
+    runInNewContext(source, { window, navigator: { platform: 'MacIntel' }, TextDecoder, Uint8Array, ArrayBuffer, console });
+    assert.equal(await window.__SQLITE_DESKTOP__.nativeRpc('db-1', '{"x":1}'), answer);
+    assert.deepEqual(calls, [{ command: 'native_rpc', dbId: 'db-1', envelope: '{"x":1}' }]);
+  }
+});

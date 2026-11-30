@@ -371,12 +371,22 @@ const NEEDS_JSON_ESCAPE_OR_UTF8 = /[\u0000-\u001f"\\\u0080-\uffff]/;
 /** {"__type":"BigInt","decimal":""}, the BigInt marker without its digits. */
 const BIGINT_MARKER_BYTES = 32;
 
+/**
+ * -0 on the wire. JSON writes it as 0, which turned a REAL -0.0 into 0.0
+ * between the engine and the page: an undo restored the wrong sign, and a
+ * history entry could no longer tell the two apart. A string in the scalar
+ * sentinels' '~' namespace (the spelling the history serializer uses), so a
+ * user string with this text is escaped on write and never read back as -0.
+ */
+const NEGATIVE_ZERO_WIRE = '~sqlite-explorer-negative-zero';
+
 /** A number's, BigInt's or NULL's bytes in a frame. */
 function frameScalarBytes(value) {
     if (typeof value === 'number') {
         if (!Number.isFinite(value)) return JSON_SAFE_NON_FINITE_NUMBER_MAX_WIRE_BYTES;
+        if (Object.is(value, -0)) return NEGATIVE_ZERO_WIRE.length + 2;
         if (!Number.isSafeInteger(value)) return String(value).length;
-        // An integer's digits, and its sign, without building its text (-0 is "0").
+        // An integer's digits, and its sign, without building its text.
         let bytes = value < 0 ? 2 : 1;
         for (let rest = Math.abs(value); rest >= 10; rest = Math.floor(rest / 10)) bytes++;
         return bytes;
@@ -417,6 +427,7 @@ function encodeInner(value, ancestors) {
         return { __type: 'BigInt', decimal: value.toString() };
     }
     if (typeof value === 'number') {
+        if (Object.is(value, -0)) return NEGATIVE_ZERO_WIRE;
         return Number.isFinite(value) ? value : encodeJsonSafeNonFiniteNumber(value);
     }
     if (typeof value === 'string') {
@@ -438,6 +449,11 @@ function encodeInner(value, ancestors) {
         return { __type: 'Error', error: toFrameErrorData(value) };
     }
     if (value === null || typeof value !== 'object') return value;
+    // A row of a page: nothing in it takes a marker or an escape, so it is
+    // written as its copy would be, and no copy is made (in the sidecar's
+    // interpreter the copies were half of a grid page's encoding). Holding
+    // only scalars, it cannot be part of a cycle.
+    if (Array.isArray(value) && isPlainScalarArray(value)) return value;
 
     // A cycle would spin here forever; a sidecar that hangs is strictly worse
     // than one that answers with an error envelope.
@@ -454,6 +470,25 @@ function encodeInner(value, ancestors) {
     } finally {
         ancestors.delete(value);
     }
+}
+
+/**
+ * Whether every element of `array` is NULL, a finite number other than -0, or
+ * a string escapeJsonSafeNumberString leaves as it is (no leading '~'): what
+ * encodeInner returns unchanged. A hole is none of these.
+ */
+function isPlainScalarArray(array) {
+    for (let index = 0; index < array.length; index++) {
+        const item = array[index];
+        if (item === null) continue;
+        if (typeof item === 'number') {
+            // NaN and the infinities fail the first test, -0 the second.
+            if (item - item !== 0 || (item === 0 && 1 / item < 0)) return false;
+            continue;
+        }
+        if (typeof item !== 'string' || item.charCodeAt(0) === 0x7e) return false;
+    }
+    return true;
 }
 
 function isMarker(value, keys, payloadKey) {
@@ -485,7 +520,7 @@ function assignOwn(target, key, value) {
 
 /** Inverse of `encodeFrameValue`. Throws on a marker whose payload is invalid. */
 export function decodeFrameValue(value) {
-    if (typeof value === 'string') return decodeJsonSafeNumberString(value);
+    if (typeof value === 'string') return value === NEGATIVE_ZERO_WIRE ? -0 : decodeJsonSafeNumberString(value);
     if (Array.isArray(value)) return value.map(decodeFrameValue);
     if (!isPlainObject(value)) return value;
 
@@ -549,7 +584,101 @@ export function encodeFrame(message, options) {
     if (typeof json !== 'string') {
         throw new TypeError('Native frame: message is not JSON-serialisable');
     }
+    return frameOfJson(json, limit);
+}
 
+/**
+ * The frame encodeFrame writes for the success response
+ * `{channel: 'rpc', content: {kind: 'response', messageId, success: true, data, ...more}}`,
+ * built from `dataText`, the data already encoded as
+ * JSON.stringify(encodeFrameValue(data)) (native-transfer.js
+ * encodeTransferText): byte for byte the same, with the same refusal over the
+ * cap, without encoding the data again. The encoding is context-free, so the
+ * data's text inside the envelope is the text it has alone. `more` is what
+ * the content carries after `data` (native-host.js runConsoleInFrame's
+ * `nativeSession`), each value encoded as encodeFrame encodes it.
+ *
+ * @param {string | number} messageId
+ * @param {string} dataText
+ * @param {{maxFrameBytes?: number}} [options]
+ * @param {Record<string, unknown>} [more]
+ * @throws {NativeFrameError} when the encoded payload exceeds the cap.
+ */
+export function encodeResponseFrame(messageId, dataText, options, more) {
+    const limit = resolveMaxFrameBytes(options?.maxFrameBytes);
+    if (typeof dataText !== 'string' || (typeof messageId !== 'string' && typeof messageId !== 'number')) {
+        throw new TypeError('Native frame: a response frame needs a message id and its data as encoded text');
+    }
+    if (more !== undefined && !isPlainObject(more)) {
+        throw new TypeError('Native frame: what a response carries after its data must be a plain object');
+    }
+    let tail = '';
+    for (const key of more === undefined ? [] : Object.keys(more)) {
+        // JSON.stringify leaves out a key whose value it cannot write.
+        const text = JSON.stringify(encodeFrameValue(more[key]));
+        if (text !== undefined) tail += `,${JSON.stringify(key)}:${text}`;
+    }
+    return frameOfJson(
+        `{"channel":"rpc","content":{"kind":"response","messageId":${JSON.stringify(encodeFrameValue(messageId))},` +
+        `"success":true,"data":${dataText}${tail}}}`,
+        limit
+    );
+}
+
+/**
+ * encodeResponseFrame with the data as `dataParts`, text and UTF-8 bytes whose
+ * UTF-8 one after the other is the data's JSON (console-json-rows.js
+ * encodeConsoleAnswerParts): the frame encodeFrame writes for the same
+ * response, byte for byte, with the same refusal over the cap. Byte parts go
+ * in as they are, with no string made of them to encode again.
+ *
+ * @param {string | number} messageId
+ * @param {Array<string | Uint8Array>} dataParts
+ * @param {{maxFrameBytes?: number}} [options]
+ * @param {Record<string, unknown>} [more]
+ * @throws {NativeFrameError} when the encoded payload exceeds the cap.
+ */
+export function encodeResponseFrameParts(messageId, dataParts, options, more) {
+    const limit = resolveMaxFrameBytes(options?.maxFrameBytes);
+    if (!Array.isArray(dataParts) || !dataParts.every((part) => typeof part === 'string' || part instanceof Uint8Array)
+        || (typeof messageId !== 'string' && typeof messageId !== 'number')) {
+        throw new TypeError('Native frame: a response frame needs a message id and its data as text and byte parts');
+    }
+    if (more !== undefined && !isPlainObject(more)) {
+        throw new TypeError('Native frame: what a response carries after its data must be a plain object');
+    }
+    let tail = '';
+    for (const key of more === undefined ? [] : Object.keys(more)) {
+        const text = JSON.stringify(encodeFrameValue(more[key]));
+        if (text !== undefined) tail += `,${JSON.stringify(key)}:${text}`;
+    }
+    const chunks = [
+        `{"channel":"rpc","content":{"kind":"response","messageId":${JSON.stringify(encodeFrameValue(messageId))},"success":true,"data":`,
+        ...dataParts,
+        `${tail}}}`
+    ];
+    // The bound frameOfJson settles a frame with, before any text is encoded.
+    let bound = 0;
+    for (const chunk of chunks) bound += typeof chunk === 'string' ? chunk.length * 3 : chunk.length;
+    if (bound > limit) {
+        let bytes = 0;
+        for (const chunk of chunks) bytes += typeof chunk === 'string' ? utf8ByteLength(chunk) : chunk.length;
+        if (bytes > limit) throw tooLarge('outgoing', bytes, limit);
+    }
+    const encoded = chunks.map((chunk) => typeof chunk === 'string' ? TEXT_ENCODER.encode(chunk) : chunk);
+    let length = 0;
+    for (const chunk of encoded) length += chunk.length;
+    const frame = new Uint8Array(FRAME_HEADER_BYTES + length);
+    frame.set(encodeFrameHeader(length), 0);
+    let offset = FRAME_HEADER_BYTES;
+    for (const chunk of encoded) {
+        frame.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return frame;
+}
+
+function frameOfJson(json, limit) {
     // UTF-8 costs 1–3 bytes per UTF-16 code unit (a surrogate pair is 2 units
     // for 4 bytes), so these bounds settle almost every frame without a scan.
     if (json.length * 3 > limit) {
@@ -601,7 +730,11 @@ export function encodeFrame(message, options) {
  * @param {(message: unknown) => void} onMessage
  * @param {(error: NativeFrameError) => void} onError sole argument; `error.fatal`
  *   marks the desync case, after which the reader is permanently stopped
- * @param {{maxFrameBytes?: number, maxDrainBytes?: number}} [options]
+ * @param {{maxFrameBytes?: number, maxDrainBytes?: number, onRawPayload?: (payload: Uint8Array) => boolean}} [options]
+ *   onRawPayload sees every payload first and takes it by returning true: a
+ *   reader of the sidecar's answers takes its packed pages there
+ *   (packed-page-frame.js), the one answer that is not JSON. Without it every
+ *   payload is JSON, as on the sidecar's own stdin.
  */
 export function createFrameReader(onMessage, onError, options) {
     const limit = resolveMaxFrameBytes(options?.maxFrameBytes);
@@ -659,6 +792,7 @@ export function createFrameReader(onMessage, onError, options) {
     };
 
     const deliver = (payload) => {
+        if (options?.onRawPayload?.(payload) === true) return;
         let text;
         try {
             text = TEXT_DECODER.decode(payload);

@@ -33,7 +33,10 @@ export function historyRowIdentityChange(modification, direction) {
     const removedRowIds = [];
     const movedRowIds = [];
     if (modification.modificationType === 'cell_update') {
-        const moves = (modification.affectedCells ?? []).map(cell => [cell.rowId, cell.newRowId]);
+        // An engine-history entry keeps only the rows it moved (desktop-host.js).
+        const moves = modification.movedRowIds
+            ? [...modification.movedRowIds]
+            : (modification.affectedCells ?? []).map(cell => [cell.rowId, cell.newRowId]);
         if (modification.targetRowId !== undefined) {
             moves.unshift([modification.targetRowId, modification.newTargetRowId]);
         }
@@ -42,10 +45,15 @@ export function historyRowIdentityChange(modification, direction) {
             movedRowIds.push(undo ? [after, before] : [before, after]);
         }
     } else if (modification.modificationType === 'row_delete' && !undo) {
-        for (const id of modification.affectedRowIds ?? modification.deletedRows?.map(row => row.rowId) ?? []) {
+        const deleted = modification.deletedRowSnapshots?.rows ?? modification.deletedRows;
+        for (const id of modification.deletedRowIds ?? modification.affectedRowIds ?? deleted?.map(row => row.rowId) ?? []) {
             removedRowIds.push(id);
         }
     } else if (modification.modificationType === 'row_insert' && undo) {
+        // An engine-history entry (desktop-host.js) names its rows itself, or
+        // says it cannot (an import past the answer's cap).
+        if (modification.insertedRowIdsUnknown) return undefined;
+        for (const id of modification.insertedRowIds ?? []) removedRowIds.push(id);
         for (const row of [modification.insertedRow, ...(modification.insertedRows ?? [])]) {
             if (row) removedRowIds.push(row.rowId);
         }

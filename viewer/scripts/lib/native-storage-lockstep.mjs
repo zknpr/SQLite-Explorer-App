@@ -22,7 +22,7 @@ import { webcrypto } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import initSqlJs from '../../vendor/sql.js/sql-wasm.js';
-import { startSidecar } from './native-sidecar-lane.mjs';
+import { startSidecar, cellEditArgs, rowDeleteArgs } from './native-sidecar-lane.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WASM_WORKER_PATH = path.join(REPO_ROOT, '..', 'viewer-dist', 'web', 'worker.js');
@@ -66,6 +66,7 @@ async function startWasmWorker(content) {
         TextEncoder,
         TextDecoder,
         Date,
+        performance,
         setTimeout,
         clearTimeout
     });
@@ -142,11 +143,11 @@ const STEPS = [
     ['updateCell-untyped-fraction', 'updateCell', ['cells', 2, 'untyped', 2.5]],
     ['updateCell-text-int32-minimum', 'updateCell', ['cells', 2, 'label', -2147483648]],
     ['updateCell-untyped-whole-past-int32', 'updateCell', ['cells', 3, 'untyped', 3000000000]],
-    ['updateCellBatch-mixed-on-a-rowid-past-int32', 'updateCellBatch', ['cells', [
+    ['updateCellBatch-mixed-on-a-rowid-past-int32', 'updateCellBatch', cellEditArgs('cells', [
         { rowId: 3000000000, column: 'untyped', value: 29 },
         { rowId: 3000000000, column: 'amount', value: 2.5 },
         { rowId: 3000000000, column: 'label', value: 30 }
-    ]]],
+    ])],
     ['insertRowWithHistory-mixed', 'insertRowWithHistory', ['cells', {
         id: 4, untyped: 28, label: 1.5, amount: 7, whole: 2147483648
     }]],
@@ -168,66 +169,38 @@ const STEPS = [
     ['runConsole-typeof-parameters', 'runConsole', [
         'SELECT typeof(?) AS a, typeof(?) AS b, typeof(?) AS c', { params: [28, 2.5, 3000000000] }
     ]],
+    // Undone and redone by the edit's engine-history handle, as the page does.
     ['cell-edit-undo-and-redo', async (engine) => {
-        const edit = await engine.invoke('updateCellBatch', ['cells', [{ rowId: 1, column: 'whole', value: 41 }]]);
-        const outcome = edit.content?.data?.[0];
-        if (!outcome) return edit;
-        const entry = {
-            modificationType: 'cell_update',
-            targetTable: 'cells',
-            affectedCells: [{
-                rowId: outcome.rowId,
-                newRowId: outcome.newRowId ?? outcome.rowId,
-                columnName: outcome.columnName,
-                priorValue: outcome.priorValue,
-                newValue: outcome.newValue,
-                priorState: outcome.priorState,
-                postState: outcome.postState,
-                operation: outcome.operation
-            }]
-        };
-        const undone = await engine.invoke('undoModification', [entry]);
+        const edit = await engine.invoke('updateCellBatch', cellEditArgs('cells', [{ rowId: 1, column: 'whole', value: 41 }]));
+        const id = edit.content?.data?.history?.id;
+        if (!id) return edit;
+        const undone = await engine.invoke('undoHistoryEntry', [id]);
         const afterUndo = await engine.invoke('runQuery', ['SELECT typeof(whole), quote(whole) FROM cells WHERE id = 1']);
-        const redone = await engine.invoke('redoModification', [entry]);
+        const redone = await engine.invoke('redoHistoryEntry', [id]);
         return { content: { success: true, data: [answerOf(edit), answerOf(undone), answerOf(afterUndo), answerOf(redone)] } };
     }],
     // A whole-valued REAL written back by history must stay REAL on both
     // engines, now that a whole Number binds INTEGER: the history writes by
     // the recorded storage class, not by the JavaScript value.
     ['cell-edit-undo-and-redo-of-a-whole-real', async (engine) => {
-        const edit = await engine.invoke('updateCellBatch', ['reals', [{ rowId: 1, column: 'u', value: 5 }]]);
-        const outcome = edit.content?.data?.[0];
-        if (!outcome) return edit;
-        const entry = {
-            modificationType: 'cell_update',
-            targetTable: 'reals',
-            affectedCells: [{
-                rowId: outcome.rowId,
-                newRowId: outcome.newRowId ?? outcome.rowId,
-                columnName: outcome.columnName,
-                priorValue: outcome.priorValue,
-                newValue: outcome.newValue,
-                priorState: outcome.priorState,
-                postState: outcome.postState,
-                operation: outcome.operation
-            }]
-        };
+        const edit = await engine.invoke('updateCellBatch', cellEditArgs('reals', [{ rowId: 1, column: 'u', value: 5 }]));
+        const id = edit.content?.data?.history?.id;
+        if (!id) return edit;
         const classOf = () => engine.invoke('runQuery', ['SELECT typeof(u), quote(u) FROM reals WHERE id = 1']);
-        const undone = await engine.invoke('undoModification', [entry]);
+        const undone = await engine.invoke('undoHistoryEntry', [id]);
         const afterUndo = await classOf();
-        const redone = await engine.invoke('redoModification', [entry]);
+        const redone = await engine.invoke('redoHistoryEntry', [id]);
         const afterRedo = await classOf();
-        const undoneAgain = await engine.invoke('undoModification', [entry]);
+        const undoneAgain = await engine.invoke('undoHistoryEntry', [id]);
         const final = await classOf();
         return { content: { success: true, data: [undone, afterUndo, redone, afterRedo, undoneAgain, final].map(answerOf) } };
     }],
+    // Deleted and restored by the delete's engine-history handle, as the page does.
     ['row-delete-undo-of-a-whole-real', async (engine) => {
-        const deleted = await engine.invoke('deleteRows', ['reals', [2]]);
-        const restored = await engine.invoke('undoModification', [{
-            modificationType: 'row_delete', targetTable: 'reals', deletedRows: deleted.content?.data
-        }]);
+        const deleted = await engine.invoke('deleteRows', rowDeleteArgs('reals', [2]));
+        const restored = await engine.invoke('undoHistoryEntry', [deleted.content?.data?.history?.id]);
         const after = await engine.invoke('runQuery', ['SELECT id, typeof(u), quote(u) FROM reals ORDER BY id']);
-        return { content: { success: true, data: [answerOf(deleted).success, answerOf(restored), answerOf(after)] } };
+        return { content: { success: true, data: [answerOf(deleted), answerOf(restored), answerOf(after)] } };
     }],
     ['insertRowWithHistory-integer-named-key', async (engine) => {
         const reply = await engine.invoke('insertRowWithHistory', ['keyed', { 1: 11, b: 'bb', 2: 'cc' }]);
@@ -235,7 +208,11 @@ const STEPS = [
         // see the known divergence checked below.
         const data = reply.content?.data;
         if (!data?.rowId) return reply;
-        return { content: { success: true, data: { ...data, rowId: identityKey(data.rowId) } } };
+        // The entry's bytes count the identity as each engine spells it,
+        // which is the known divergence below (REAL on the native engine):
+        // compared without them.
+        const { bytes: _bytes, ...history } = data.history ?? {};
+        return { content: { success: true, data: { ...data, rowId: identityKey(data.rowId), history } } };
     }],
     // The fork's rows are objects, whose integer-like keys enumerate first:
     // the console showed b's value under "2" and "2"'s under b.
@@ -243,6 +220,19 @@ const STEPS = [
     ['runConsole-select-star-integer-like-names', 'runConsole', ['SELECT * FROM keyed ORDER BY "1"']],
     ['runQuery-integer-like-column-names', 'runQuery', ['SELECT b, "2", "1" FROM keyed ORDER BY "1"']],
     ['fetchTableData-integer-like-column-names', 'fetchTableData', ['keyed', { limit: 10, offset: 0 }]],
+    // An insert's image is kept in the engine; its undo and redo by the
+    // handle must leave the same classes on both engines.
+    ['insert-undo-and-redo-keeps-the-classes', async (engine) => {
+        const inserted = await engine.invoke('insertRowWithHistory', ['cells', { id: 8, untyped: 29, label: 2.5, amount: 9, whole: 3000000000 }]);
+        const id = inserted.content?.data?.history?.id;
+        if (!id) return inserted;
+        const row8 = () => engine.invoke('runQuery', [CELL_CLASSES.replace('ORDER BY id', 'WHERE id = 8')]);
+        const undone = await engine.invoke('undoHistoryEntry', [id]);
+        const afterUndo = await row8();
+        const redone = await engine.invoke('redoHistoryEntry', [id]);
+        const afterRedo = await row8();
+        return { content: { success: true, data: [inserted, undone, afterUndo, redone, afterRedo].map(answerOf) } };
+    }],
     ['stored-cell-classes', 'runQuery', [CELL_CLASSES]],
     ['stored-keyed-classes', 'runQuery', [KEYED_CLASSES]]
 ];

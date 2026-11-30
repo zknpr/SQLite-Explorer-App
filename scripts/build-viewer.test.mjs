@@ -215,9 +215,10 @@ test('build-viewer refuses request-transfer methods the shell and the bundle dis
   // The bundle takes a payload in pieces on a method the gate refuses it on…
   let stderr = refusedBuild(fakeBundle(auditedMethods(), { request: [...request, 'updateCell'] }));
   assert.match(stderr, /request-transfer methods: in bundle but not admitted by the shell: \[updateCell\]/);
-  // …and the gate admits one the bundle would refuse.
-  stderr = refusedBuild(fakeBundle(auditedMethods(), { request: request.filter((m) => m !== 'redoModification') }));
-  assert.match(stderr, /admitted by the shell but not in bundle: \[redoModification\]/);
+  // …and the gate admits one the bundle would refuse (any of them: the last).
+  const dropped = request.at(-1);
+  stderr = refusedBuild(fakeBundle(auditedMethods(), { request: request.filter((m) => m !== dropped) }));
+  assert.match(stderr, new RegExp(`admitted by the shell but not in bundle: \\[${dropped}\\]`));
 });
 
 test('build-viewer refuses transport methods the shell and the bundle disagree on, both ways', () => {
