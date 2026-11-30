@@ -256,6 +256,32 @@ const CASES = [
         }), JSON.stringify(outcome)];
     }],
 
+    // A console run waits its turn behind a slow call (runNativeTurn). The
+    // shell knows nothing of it until it is sent, so a stop meanwhile was
+    // answered 'idle' (native_stop_console) until the page gave up
+    // (STOP_RETRIES), and the script ran once the call ahead ended.
+    ['a-stop-while-the-run-waits-its-turn-keeps-it-from-running', async ({ host, edit, consoleRun, values, scalar, holdAnswer }) => {
+        const held = holdAnswer('updateCellBatch');
+        const editing = edit('x', 'y');
+        await held.answered;
+        const running = consoleRun('INSERT INTO big VALUES (1)');
+        await sleep(100);
+        const askedAt = performance.now();
+        const stop = await host.stopConsoleRun(false);
+        const stopMs = performance.now() - askedAt;
+        // The call ahead is still running well past the page's retries.
+        await sleep(Math.max(0, 1500 - stopMs));
+        held.release();
+        await editing;
+        const run = await running;
+        const outcome = {
+            stop: stop.outcome, stopped: run.stopped ?? false, error: run.error ?? null,
+            notice: /none of it ran/.test(String(run.notice)), big: await scalar('SELECT count(*) FROM big'), db: await values()
+        };
+        return [same(outcome, { stop: 'stopped', stopped: true, error: 'Stopped before statement 1', notice: true, big: 0, db: 'x,y' }),
+            JSON.stringify({ ...outcome, stopMs: Math.round(stopMs) })];
+    }],
+
     // A script of short writes: a stop lands in one of them (the sidecar
     // reads it only while a statement runs on the pool), and the session
     // transaction this run began takes the run back; or, when the statement

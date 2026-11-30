@@ -987,7 +987,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return turn;
     }
 
-    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession } = {}) {
+    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, beforeSend } = {}) {
         // A retired connection answers every call with the reason it was
         // retired (the VS Code host rethrows its invalidated error the same
         // way) — never "closed", which would read as a host bug.
@@ -1045,7 +1045,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             reject
         });
         if (nativeJson !== null) {
-            return runNativeTurn(entry, method, (nativeDbId) => new Promise((resolve, reject) => {
+            // `beforeSend` runs at the call's turn, before anything is sent,
+            // and may throw to send nothing (a console run stopped while queued).
+            return runNativeTurn(entry, method, (nativeDbId) => (beforeSend?.(), new Promise((resolve, reject) => {
                 register(resolve, reject);
                 // The sidecar is addressed by its shell-issued id, never by
                 // "whatever is current" — that is what keeps DB-A's path-less
@@ -1141,7 +1143,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         rejectPending(messageId, failure);
                     }
                 );
-            }));
+            })));
         }
         return new Promise((resolve, reject) => {
             register(resolve, reject);
@@ -1465,7 +1467,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // the same kind. Never to a worker the check did not find shared.
             words: entry.engine !== 'wasm' || entry.sharedWords?.state !== 'shared' ? null
                 : consoleRun === null ? sharedStopWords() : allocateSharedWords(CONSOLE_STOP_WORDS),
-            ended: false
+            ended: false,
+            // Natively: whether the run's frame was sent (its turn came), and
+            // a Stop that came first (stopConsoleRun), which keeps it from being sent.
+            sent: false,
+            stoppedBeforeSent: false,
+            takeOutOfQueue: null
         };
         // A run starts with no request and no answer. Nothing writes an
         // earlier run's request after its answer arrived (stopConsoleRun
@@ -1594,6 +1601,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return 'Stopped. Nothing before the stopped statement was rolled back; the statements after it did not run.';
     }
 
+    /** What a native console run's call resolves to when a Stop took it out of the queue before it was sent. */
+    const QUEUED_RUN_STOPPED = Symbol('console run stopped before it was sent');
+
     /** How often a stop asks again for a run whose frame has not reached the sidecar yet, and for how long. */
     const STOP_RETRY_MS = 50;
     const STOP_RETRIES = 20;
@@ -1617,9 +1627,18 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const info = { engine: run.engine, databaseName: run.entry.currentName, edits: run.entry.tracker.uncommittedCount() };
         if (run.engine === 'native') {
             if (typeof bridge.nativeStopConsole !== 'function') return { outcome: 'unavailable', ...info };
-            // The run's frame may still wait its turn behind the database's
-            // earlier calls (runNativeTurn): the shell answers 'idle' until
-            // the frame is in flight.
+            if (run.ended) return { outcome: 'idle', ...info };
+            // The run's frame still waits its turn behind the database's earlier
+            // calls (runNativeTurn), and the shell knows nothing of it: it would
+            // answer 'idle' for as long as the call ahead takes. Nothing of the
+            // run has executed, so it is taken out of the queue, never sent.
+            if (!run.sent) {
+                run.stoppedBeforeSent = true;
+                run.takeOutOfQueue?.();
+                return { outcome: 'stopped', ...info };
+            }
+            // Sent, and the shell may not have it pending yet: it answers
+            // 'idle' until it does.
             for (let attempt = 0; ; attempt++) {
                 if (run.ended) return { outcome: 'idle', ...info };
                 const outcome = run.messageId === null
@@ -3625,13 +3644,35 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // its answer arrives.
                     const run = startConsoleRun(entry);
                     const runArgs = withConsoleStop(args, run);
+                    // Natively a Stop while the run waits its turn takes it out
+                    // of the queue (stopConsoleRun): it answers at once, and
+                    // its turn sends nothing.
+                    const takenOut = entry.engine === 'native'
+                        ? new Promise((resolve) => { run.takeOutOfQueue = () => resolve(QUEUED_RUN_STOPPED); })
+                        : null;
                     try {
-                        result = await callWorker(entry, method, inFrame
+                        const call = callWorker(entry, method, inFrame
                             ? [runArgs[0], { ...(runArgs[1] ?? {}), nativeSession: { begin: beganForThisRun } }, ...runArgs.slice(2)]
                             : runArgs, {
                             ...(inFrame ? { nativeContent: (content) => { session = content.nativeSession; } } : {}),
-                            onMessageId: (id) => { run.messageId = id; }
+                            onMessageId: (id) => { run.messageId = id; },
+                            ...(takenOut === null ? {} : {
+                                beforeSend: () => {
+                                    if (run.stoppedBeforeSent) throw new Error('The console run was stopped before it was sent');
+                                    run.sent = true;
+                                }
+                            })
                         });
+                        result = takenOut === null ? await call : await Promise.race([call, takenOut]);
+                        if (result === QUEUED_RUN_STOPPED) {
+                            // Its turn throws, unawaited by anyone now.
+                            call.catch(() => {});
+                            return {
+                                results: [], error: 'Stopped before statement 1', stopped: true, rolledBack: false,
+                                committed: false, mutated: false, changes: 0,
+                                notice: 'Stopped. The run was waiting for an earlier call on this database, and none of it ran.'
+                            };
+                        }
                     } catch (error) {
                         // A refusal from the frame still says what it left open
                         // (a BEGIN before a pre-execution refusal is kept, as
