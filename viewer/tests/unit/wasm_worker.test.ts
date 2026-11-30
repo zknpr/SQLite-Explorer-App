@@ -11526,6 +11526,30 @@ describe('web demo worker engine-side history lifetime', () => {
         assert.deepEqual(await values(worker), ['edited', 'b', 'c']);
     });
 
+    // discardHistory dropped temp."__sqlx_h<id>" for every id it was given, by
+    // name: an entry kept in its shape's shared store has no table of its own,
+    // and an id the engine never minted has none either, so a TEMP table of
+    // that name is the console's.
+    it('a drop removes only the table its entry keeps: a console TEMP table of an entry\'s name stays', async () => {
+        const worker = await seeded();
+        // One cell: kept in its shape's shared store, no table of its own.
+        const shared = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'shared' }]);
+        // Past SMALL_ENTRY_BYTES: a table of its own.
+        const own = await editCells(worker, 't', [{ rowId: 2, column: 'v', value: 'x'.repeat(400000) }]);
+        const tables = async () => ((await worker.invoke('runQuery',
+            "SELECT name FROM temp.sqlite_schema WHERE type = 'table' AND name GLOB '__sqlx_h[0-9]*' ORDER BY name"))[0]?.rows ?? [])
+            .map((row: unknown[]) => row[0]);
+        assert.deepEqual(await tables(), [`__sqlx_h${own.history.id}`]);
+        const mine = `__sqlx_h${shared.history.id}`;
+        await worker.invoke('runQuery', `CREATE TEMP TABLE "${mine}"(note TEXT)`);
+        await worker.invoke('runQuery', `INSERT INTO temp."${mine}" VALUES ('mine')`);
+        await worker.invoke('runQuery', 'CREATE TEMP TABLE "__sqlx_h987654"(note TEXT)');
+        assert.deepEqual(await worker.invoke('dropHistoryEntries', [shared.history.id, own.history.id, 987654]), { dropped: 3 });
+        assert.deepEqual(await tables(), [mine, '__sqlx_h987654'].sort());
+        assert.equal(await workerScalar(worker, `SELECT note FROM temp."${mine}"`), 'mine');
+        assert.deepEqual(await held(worker, [shared.history.id, own.history.id]), []);
+    });
+
     it('dropHistoryEntries frees an entry: no longer held, its undo refused', async () => {
         const worker = await seeded();
         const kept = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'kept' }]);

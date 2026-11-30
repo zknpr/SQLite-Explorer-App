@@ -581,6 +581,25 @@ const CASES = [
                 { undoLimit: { limitBytes: 1024 * 1024 * 1024, reservedBytes: 0 } }));
             return [edit.history.bytes >= 1024 * 1024, 'charged ' + edit.history.bytes];
         }],
+    // A drop removed temp."__sqlx_h<id>" by name for every id it was given:
+    // an entry kept in its shape's shared store, or an id never minted, has no
+    // table of its own, so a table of that name is the console's.
+    ['review3-a-drop-removes-only-a-table-its-entry-keeps', SEED,
+        async ({ sql, ok, call, rows }) => {
+            await sql('BEGIN');
+            const shared = (await ok('updateCellBatch', ...cellEditArgs('t', [{ rowId: 1, column: 'v', value: 'shared' }]))).history.id;
+            // Past SMALL_ENTRY_BYTES: a table of its own.
+            const own = (await ok('updateCellBatch', ...cellEditArgs('t', [{ rowId: 2, column: 'v', value: 'x'.repeat(400000) }]))).history.id;
+            const mine = '__sqlx_h' + shared;
+            await ok('runConsole', 'CREATE TEMP TABLE "' + mine + '"(note TEXT); INSERT INTO temp."' + mine + "\" VALUES ('mine'); " +
+                'CREATE TEMP TABLE "__sqlx_h987654"(note TEXT)', {});
+            await ok('dropHistoryEntries', [shared, own, 987654]);
+            const tables = await rows("SELECT name FROM temp.sqlite_schema WHERE type = 'table' AND name GLOB '__sqlx_h[0-9]*' ORDER BY name");
+            const note = await call('runQuery', 'SELECT note FROM temp."' + mine + '"');
+            const kept = note.success === true ? note.data?.[0]?.rows?.map((row) => row[0]) : note.errorMessage;
+            return [same(tables, [[mine], ['__sqlx_h987654']].sort()) && same(kept, ['mine']),
+                JSON.stringify({ tables, kept })];
+        }],
     // The import's preview fingerprint read schema_version alone, which a
     // rollback inside a console run sets back.
     ['review2-an-import-preview-a-rollback-made-stale-is-refused',

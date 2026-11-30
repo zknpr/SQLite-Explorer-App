@@ -470,13 +470,45 @@ export function createEngineHistory(env) {
    */
   function discardHistory(st, ids) {
     const json = JSON.stringify(ids);
-    const own = st.rows("SELECT value FROM json_each(?1) WHERE EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE type = 'table' AND name = '__sqlx_h' || value)", [json]);
-    for (const [id] of own) st.run('DROP TABLE IF EXISTS ' + entryTable(Number(id)), []);
+    for (const id of ownTables(st, json)) st.run('DROP TABLE IF EXISTS ' + entryTable(id), []);
     for (const [name, sql] of st.rows(STORE_TABLES_SQL, [])) {
       const shape = shapeOfStore(String(name));
       if (shape === null || sql !== shape.storeSql) continue;
       st.run('DELETE FROM ' + shape.store + ' WHERE id IN (SELECT value FROM json_each(?1))', [json]);
     }
+  }
+
+  /**
+   * The ids among json's whose entry keeps a table of its own
+   * (temp."__sqlx_h<id>") by its catalog row, and which have one: a cells-js
+   * entry, or a cells or rows entry not kept in a shared store. The name alone
+   * says nothing: an entry kept in a shared store, or an id never minted, has
+   * no table, and a TEMP table of that name is the console's, left alone. Read
+   * before the catalog rows go (dropEntries, settleDrops), under the
+   * caller's assertTempUntouched; no catalog, no entry and no table here.
+   */
+  function ownTables(st, json) {
+    let rows;
+    try {
+      rows = st.rows('SELECT h.id, h.kind, h.meta FROM ' + HISTORY_CATALOG + ' AS h WHERE h.id IN (SELECT value FROM json_each(?1))' +
+        " AND EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE type = 'table' AND name = '__sqlx_h' || h.id)", [json]);
+    } catch (error) {
+      if (/no such table/i.test(String(error?.message))) return [];
+      throw error;
+    }
+    const own = [];
+    for (const [id, kind, metaText] of rows) {
+      let meta = null;
+      try {
+        meta = typeof metaText === 'string' ? JSON.parse(metaText) : null;
+      } catch {
+        meta = null;
+      }
+      if (kind === 'cells-js' || ((kind === 'cells' || kind === 'rows') && meta !== null && typeof meta === 'object' && meta.shared !== true)) {
+        own.push(Number(id));
+      }
+    }
+    return own;
   }
 
   /**
