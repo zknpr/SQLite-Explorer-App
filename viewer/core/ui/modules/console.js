@@ -256,6 +256,12 @@ export function createConsole({ container, runSql, loadHistory, saveHistory, get
     let stopNote = '';
     /** The open Stop question (stop.confirm's promise), dismissed when its run ends. */
     let stopQuestion = null;
+    /**
+     * A run is starting: execute() has taken the console and waits on
+     * stop.availability() before it marks the run started. Held until then,
+     * and released on every path, errors included.
+     */
+    let starting = false;
 
     function dispatch(event) {
         runState = consoleRunReducer(runState, event);
@@ -377,17 +383,26 @@ export function createConsole({ container, runSql, loadHistory, saveHistory, get
     async function execute(sqlText, options) {
         setNotice('');
         // One run at a time: Run and EXPLAIN are disabled while one is in
-        // flight, and Mod-Enter is refused the same way.
-        if (runState.phase !== 'idle') return false;
-        let availability = { stoppable: false, reason: '' };
+        // flight, and Mod-Enter is refused the same way. The run is taken
+        // before availability is awaited: a second Run (a double-click, a
+        // repeated Mod-Enter) arriving while it is pending would find the
+        // console still idle and run the script again. Today's host answers
+        // availability at once, which is all that kept that check true.
+        if (runState.phase !== 'idle' || starting) return false;
+        starting = true;
         try {
-            if (stop) availability = await stop.availability();
-        } catch (err) {
-            availability = { stoppable: false, reason: err instanceof Error ? err.message : String(err) };
+            let availability = { stoppable: false, reason: '' };
+            try {
+                if (stop) availability = await stop.availability();
+            } catch (err) {
+                availability = { stoppable: false, reason: err instanceof Error ? err.message : String(err) };
+            }
+            queryTimeoutMs = Number(availability.queryTimeoutMs) > 0 ? Number(availability.queryTimeoutMs) : 0;
+            stopNote = '';
+            dispatch({ type: 'start', stoppable: stop !== undefined && availability.stoppable === true, reason: availability.reason ?? '' });
+        } finally {
+            starting = false;
         }
-        queryTimeoutMs = Number(availability.queryTimeoutMs) > 0 ? Number(availability.queryTimeoutMs) : 0;
-        stopNote = '';
-        dispatch({ type: 'start', stoppable: stop !== undefined && availability.stoppable === true, reason: availability.reason ?? '' });
         const runId = runState.runId;
         const overdue = queryTimeoutMs > 0
             ? setTimeout(() => dispatch({ type: 'overdue', runId }), queryTimeoutMs + OVERDUE_GRACE_MS)
