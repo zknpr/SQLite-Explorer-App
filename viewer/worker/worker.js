@@ -5647,8 +5647,16 @@ async function getPragmas() {
 /**
  * Set a pragma value.
  *
+ * Answers what SQLite reports for the pragma before and after (`PRAGMA
+ * <name>`): SQLite may keep another value than the one asked (auto_vacuum on
+ * a database that has tables, WAL where the file cannot take it), and the host
+ * decides from the two whether Save has anything to write
+ * (desktop-host.js pragmaChangePending). A report that cannot be read after
+ * the change is answered as undefined, which the host takes as unknown.
+ *
  * @param {string} pragma - Pragma name
  * @param {*} value - Pragma value
+ * @returns {Promise<{previous: *, value: *}>}
  */
 async function setPragma(pragma, value) {
   if (!db) throw new Error('No database initialized');
@@ -5684,7 +5692,19 @@ async function setPragma(pragma, value) {
     throw new Error(`Invalid PRAGMA value type: ${typeof value}`);
   }
 
+  // `pragma` is one of the allowlisted names above.
+  const reported = () => db.exec(`PRAGMA ${pragma}`)[0]?.values?.[0]?.[0] ?? null;
+  const previous = reported();
   runSingleStatement(sql);
+  let after;
+  try {
+    after = reported();
+  } catch (error) {
+    // The change itself succeeded; failing the call now would report a
+    // change that happened as one that did not.
+    console.warn(`PRAGMA ${pragma} could not be read after it was set: ${getErrorMessage(error)}`);
+  }
+  return { previous, value: after };
 }
 
 /**

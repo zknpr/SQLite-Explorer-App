@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # make-test-db.sh <path> [--wal]
 #   --wal  leave the DB in WAL journal mode (a -wal sidecar file is created), to
-#          exercise the native engine's writable-WAL path vs the WASM engine's
-#          WAL-is-read-only notice.
+#          exercise a WAL-mode open on both engines: the native engine writes
+#          through the WAL; the WASM engine opens it writable while its -wal
+#          holds no frames, and saves it in WAL mode.
 set -euo pipefail
 DB="${1:?usage: make-test-db.sh <path> [--wal]}"
 WAL_MODE="${2:-}"

@@ -46,6 +46,11 @@
   the file's change time moved, the save compares the file's contents with
   what the app read or last saved, and goes ahead if they match; a reopen of
   such a file takes the copy the app kept.
+- Switching back to a database brings back its own scroll position; it showed
+  the position of the database you had just left.
+- Changing the journal mode or another pragma no longer marks a database with
+  nothing to save as edited (Quit no longer asks about it); on the WebAssembly
+  engine a change Save has to write, such as into or out of WAL, still does.
 - Undo and redo of a batch edit that moved a unique value from one row to
   another (or along a chain of rows) were refused with a UNIQUE constraint
   error. Undo now replays the edit backwards and redo forwards.

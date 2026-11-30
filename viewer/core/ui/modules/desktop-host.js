@@ -1374,6 +1374,38 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     /**
+     * Whether a setPragma left anything for Save to write, from what the
+     * engine answered (worker.js setPragma: SQLite's report before and after).
+     *
+     * Natively a pragma runs outside the session transaction when none is
+     * open, in autocommit: journal_mode's header and auto_vacuum's flag are on
+     * the file when it answers, and the rest (foreign_keys, synchronous,
+     * cache_size, locking_mode, temp_store) are the connection's. Inside an
+     * open transaction what it writes joins the session, which Save commits.
+     *
+     * The WebAssembly engine is a copy of the file in memory, and Save writes
+     * what exportDatabase makes of it: the header says WAL exactly when the
+     * connection is in WAL mode, and the incremental-vacuum flag is the
+     * database's. So a journal_mode change is pending when it crosses WAL,
+     * an auto_vacuum one when SQLite took it (it keeps the old value on a
+     * database with tables unless the change is between FULL and
+     * INCREMENTAL), and the rest never. An answer without both reports is
+     * unknown, and pending.
+     */
+    function pragmaChangePending(entry, pragma, change) {
+        if (entry.engine === 'native') return entry.nativeTxnOpen;
+        const previous = change?.previous;
+        const value = change?.value;
+        if (previous === undefined || previous === null || value === undefined || value === null) return true;
+        if (pragma === 'journal_mode') {
+            const wal = (mode) => String(mode).toLowerCase() === 'wal';
+            return wal(previous) !== wal(value);
+        }
+        if (pragma === 'auto_vacuum') return previous !== value;
+        return false;
+    }
+
+    /**
      * The console ended the session transaction behind the host (its COMMIT
      * or ROLLBACK). A COMMIT kept every entry's engine history; a ROLLBACK
      * took back the history of the entries made since the last Save, with
@@ -3737,6 +3769,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // with no txn open the reconcile is a no-op, and a
                 // journal_mode-inside-txn refusal probes back "still open".
                 const result = await callMutationGuarded(entry, method, args);
+                // Read once the call has answered, not before it: an edit
+                // recorded while the pragma was in flight is unsaved work the
+                // checkpoint below must not call saved.
+                const wasClean = !entry.tracker.hasUncommittedChanges();
                 // No ModificationType union member fits a generic DDL/pragma
                 // barrier (there's no "barrier"/"pragma" entry); the literal RPC
                 // method name is used for modificationType/description instead.
@@ -3749,7 +3785,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     modificationType: method,
                     undoPolicy: 'barrier'
                 });
-                if (settings.instantCommit === 'always' && entry.currentPath) await saveToDisk(entry);
+                // A pragma change that left nothing for Save to write keeps a
+                // clean database clean: the barrier first, then the checkpoint
+                // at it, as a console run that committed settles. The barrier
+                // stays either way (undo stops at a pragma change).
+                if (method === 'setPragma' && wasClean && !pragmaChangePending(entry, args[0], result)) {
+                    await entry.tracker.createCheckpoint();
+                }
+                if (settings.instantCommit === 'always' && entry.currentPath
+                    && entry.tracker.hasUncommittedChanges()) await saveToDisk(entry);
                 updateTitle();
                 return result;
             }

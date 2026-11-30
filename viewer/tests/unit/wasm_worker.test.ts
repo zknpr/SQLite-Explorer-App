@@ -5885,6 +5885,24 @@ describe('WASM worker views', () => {
         );
     });
 
+    it('answers what SQLite reports for a pragma before and after setting it', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE t (id INTEGER PRIMARY KEY)');
+        assert.deepStrictEqual(
+            { ...await worker.invoke('setPragma', 'journal_mode', 'WAL') },
+            { previous: 'delete', value: 'wal' }
+        );
+        assert.deepStrictEqual(
+            { ...await worker.invoke('setPragma', 'foreign_keys', false) },
+            { previous: 1, value: 0 }
+        );
+        // A change SQLite does not take answers the value it kept.
+        assert.deepStrictEqual(
+            { ...await worker.invoke('setPragma', 'auto_vacuum', 1) },
+            { previous: 0, value: 0 }
+        );
+    });
+
     it('fails the pragma snapshot when a pragma cannot be read, naming it', async () => {
         let failing = false;
         const worker = await createWorkerHarness({
@@ -11081,6 +11099,77 @@ describe('desktop host over the WebAssembly worker: history the undo budget boun
         assert.equal(await scalar("SELECT count(*) FROM heavy WHERE c49 = printf('%.*c', 700, 'x')"), 1000);
         assert.deepEqual(await host.invoke('triggerRedo', []), { performed: true });
         assert.equal(await scalar('SELECT count(*) FROM heavy'), 0);
+    });
+
+    // What a pragma change leaves for Save to write. The engine is a copy of the
+    // file in memory; Save writes what exportDatabase makes of it. Only two
+    // pragmas reach those bytes: journal_mode, whose WAL mode exportDatabase
+    // writes into the header (bytes 18/19), and auto_vacuum where SQLite takes
+    // the change (FULL and INCREMENTAL on an auto-vacuum database). Everything
+    // else is the connection's.
+    it('a pragma change keeps a clean database clean unless Save would write it', async () => {
+        const seed = await createSeedDatabase();
+        await seed.executeQuery("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a')");
+        const { host, scalar, saved } = await hostOver(await seed.serializeDatabase());
+        for (const [pragma, value] of [
+            ['foreign_keys', false], ['synchronous', 1], ['cache_size', -4000], ['locking_mode', 'NORMAL'],
+            ['temp_store', 2], ['journal_mode', 'TRUNCATE'], ['journal_mode', 'MEMORY'], ['journal_mode', 'DELETE'],
+            // SQLite keeps NONE on a database that has a table (only VACUUM changes it).
+            ['auto_vacuum', 1]
+        ] as Array<[string, unknown]>) {
+            await host.invoke('setPragma', [pragma, value]);
+            assert.equal(host.hasUnsavedChanges(), false, `${pragma} = ${String(value)} left the database unsaved`);
+        }
+        assert.equal(await scalar('PRAGMA auto_vacuum'), 0);
+        assert.equal(saved.length, 0);
+
+        // WAL: SQLite takes it, and the image Save writes is a WAL database.
+        await host.invoke('setPragma', ['journal_mode', 'WAL']);
+        assert.equal(await scalar('PRAGMA journal_mode'), 'wal');
+        assert.equal(host.hasUnsavedChanges(), true);
+        // The barrier stands either way: undo stops at a pragma change.
+        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'setPragma' });
+        await host.saveToDisk();
+        assert.equal(host.hasUnsavedChanges(), false);
+        assert.deepEqual([saved.at(-1)![18], saved.at(-1)![19]], [2, 2]);
+        // Within WAL nothing changes for Save; out of it, Save writes a rollback image.
+        await host.invoke('setPragma', ['journal_mode', 'wal']);
+        assert.equal(host.hasUnsavedChanges(), false);
+        await host.invoke('setPragma', ['journal_mode', 'DELETE']);
+        assert.equal(host.hasUnsavedChanges(), true);
+        await host.saveToDisk();
+        assert.deepEqual([saved.at(-1)![18], saved.at(-1)![19]], [1, 1]);
+    });
+
+    it('a pragma change on a database with unsaved edits leaves them unsaved', async () => {
+        const seed = await createSeedDatabase();
+        await seed.executeQuery("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t (id, v) VALUES (1, 'a'), (2, 'b')");
+        const { host, saved } = await hostOver(await seed.serializeDatabase());
+        await editBoth(host, 'x', 'y');
+        assert.equal(host.hasUnsavedChanges(), true);
+        // Nothing of its own for Save to write, but the edit before it is.
+        await host.invoke('setPragma', ['foreign_keys', false]);
+        assert.equal(host.hasUnsavedChanges(), true);
+        await host.saveToDisk();
+        assert.equal(host.hasUnsavedChanges(), false);
+        assert.equal(await imageValues(saved.at(-1)!), 'x,y');
+    });
+
+    it('an auto_vacuum change SQLite takes is unsaved until Save writes it', async () => {
+        const seed = await createSeedDatabase();
+        await seed.executeQuery("PRAGMA auto_vacuum = FULL; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a')");
+        const { host, scalar, saved } = await hostOver(await seed.serializeDatabase());
+        assert.equal(await scalar('PRAGMA auto_vacuum'), 1);
+        // NONE is refused by SQLite here (a table exists): nothing changed.
+        await host.invoke('setPragma', ['auto_vacuum', 0]);
+        assert.equal(await scalar('PRAGMA auto_vacuum'), 1);
+        assert.equal(host.hasUnsavedChanges(), false);
+        await host.invoke('setPragma', ['auto_vacuum', 2]);
+        assert.equal(await scalar('PRAGMA auto_vacuum'), 2);
+        assert.equal(host.hasUnsavedChanges(), true);
+        await host.saveToDisk();
+        // Header offset 64: the incremental-vacuum flag.
+        assert.deepEqual([...saved.at(-1)!.subarray(64, 68)], [0, 0, 0, 1]);
     });
 });
 

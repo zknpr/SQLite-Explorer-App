@@ -2436,7 +2436,64 @@ test('setPragma on native does not open the session transaction (pragmas are unt
   await host.openFromShellPath('/tmp/y.db');
   await host.invoke('setPragma', ['journal_mode', 'wal']);
   assert.deepEqual(nativeSql(nativeLog), []);           // no BEGIN wrapped around it
-  assert.equal(host.hasUnsavedChanges(), true);         // still a history barrier
+  // Still a history barrier, but on the file already: nothing for Save to write.
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'setPragma' });
+});
+
+// A pragma change on a native database runs outside the session transaction
+// when none is open, in autocommit: whatever it writes (journal_mode's header,
+// auto_vacuum's flag) is on the file when it answers. A clean database stays
+// clean; the history barrier stays, because a replay across a foreign_keys or
+// temp_store change would not do what the entry recorded (temp_store drops the
+// TEMP tables that hold the engine's history).
+test('a pragma change on a clean native database is on the file already: it stays clean, and undo still stops at it', async () => {
+  const pushes: unknown[][] = [];
+  const { host, txn } = makeNativeHost(
+    { updateCell: () => 1, setPragma: (args) => ({ previous: null, value: args[1] }) },
+    {},
+    { setUnsavedState: async (...args: unknown[]) => { pushes.push(args); } }
+  );
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  await host.saveToDisk();
+  assert.equal(host.hasUnsavedChanges(), false);
+  for (const [pragma, value] of [
+    ['journal_mode', 'wal'], ['foreign_keys', false], ['synchronous', 1], ['cache_size', -4000],
+    ['locking_mode', 'normal'], ['temp_store', 2], ['auto_vacuum', 2]
+  ] as Array<[string, unknown]>) {
+    await host.invoke('setPragma', [pragma, value]);
+    assert.equal(txn.open, false, `${pragma} opened a transaction`);
+    assert.equal(host.hasUnsavedChanges(), false, `${pragma} left the database unsaved`);
+    // What ⌘Q and the window close read.
+    assert.deepEqual(pushes.at(-1)?.slice(0, 2), [false, 0], `${pragma} told the shell there is unsaved work`);
+  }
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'setPragma' });
+});
+
+test('a pragma change on a native database with unsaved edits leaves it unsaved until Save', async () => {
+  const { host, txn } = makeNativeHost({ updateCell: () => 1, setPragma: (args) => ({ previous: null, value: args[1] }) });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);   // txn open
+  await host.invoke('setPragma', ['synchronous', 1]);
+  assert.equal(txn.open, true);
+  assert.equal(host.hasUnsavedChanges(), true);
+  await host.saveToDisk();
+  assert.equal(host.hasUnsavedChanges(), false);
+});
+
+test('a pragma change whose engine answer has no reports counts as unsaved on WebAssembly', async () => {
+  const { host } = makeHost({ setPragma: () => undefined });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/x.db');
+  assert.equal(host.hasUnsavedChanges(), false);
+  await host.invoke('setPragma', ['foreign_keys', true]);
+  assert.equal(host.hasUnsavedChanges(), true);
 });
 
 test('native transport errors reject the pending call with the structured reason', async () => {

@@ -722,8 +722,9 @@ export interface DatabaseOperations {
   /** Get PRAGMA settings */
   getPragmas(): Promise<Record<string, CellValue>>;
 
-  /** Set PRAGMA value */
-  setPragma(pragma: string, value: CellValue): Promise<void>;
+  /** Set a PRAGMA; answers what SQLite reports for it before and after (`value` is
+   *  absent when it could not be read back after the change). */
+  setPragma(pragma: string, value: CellValue): Promise<{ previous: CellValue; value?: CellValue }>;
 
   /** Test database connection */
   ping(): Promise<boolean>;

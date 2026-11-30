@@ -390,8 +390,12 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
         // pending. Gated on saveScrollPosition (not !showSpinner) so callers that
         // intentionally reset scroll (page change, table switch) aren't clobbered.
         // Re-check the DOM here (not the cached flag): this runs after the await,
-        // so the rendered state may differ from when the function started.
-        if (saveScrollPosition && container && container.querySelector('.data-grid')) {
+        // so the rendered state may differ from when the function started. The
+        // grid must be this table's own: after a database switch the mounted
+        // grid is the other database's (renderedTable is reset on the switch,
+        // db-ui-state.js), and its offsets are not this table's to keep.
+        if (saveScrollPosition && container && container.querySelector('.data-grid')
+            && state.renderedTable === requestedTable) {
             state.scrollPosition.left = container.scrollLeft;
             state.scrollPosition.top = container.scrollTop;
         }
@@ -429,7 +433,9 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
         // AND whether it belongs to the table we're loading. The renderedTable check is
         // what separates a same-table refetch (filter/sort/page — keep the grid, no
         // flicker) from a table switch, where the previous table's grid is still in the
-        // DOM and must not be left on screen. Cached once instead of re-querying below.
+        // DOM and must not be left on screen. A database switch counts as a table
+        // switch: it resets renderedTable, since the grid it leaves mounted is the
+        // other database's. Cached once instead of re-querying below.
         const hasRenderedGrid = !!(container && container.querySelector('.data-grid'));
         const isSameTableGrid = hasRenderedGrid && state.renderedTable === state.selectedTable;
         keepExistingGridOnError = !showSpinner && isSameTableGrid;
