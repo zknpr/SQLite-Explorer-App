@@ -105,6 +105,50 @@ const CASES = [
         return [same(outcome, { ask: 'confirm', after: { error: null, stopped: false, db: 'x,y', big: 6000000, unsaved: true }, disk: 'x,y' }), JSON.stringify(outcome)];
     }],
 
+    // The run's unsavedEdits is the page's history when the run is issued
+    // (desktop-host.js startConsoleRun). A grid edit issued just before it has
+    // opened the session transaction and run in it, but its answer has not
+    // reached the page: the run waits its turn behind it (runNativeTurn) with
+    // the page saying nothing is unsaved.
+    ['a-write-issued-while-an-edit-awaits-its-answer-asks-before-it-discards-the-edit', async ({ host, edit, consoleRun, values, scalar, disk, holdAnswer }) => {
+        const held = holdAnswer('updateCellBatch');
+        const editing = edit('x', 'y');
+        await held.answered;
+        const unsavedWhenIssued = host.hasUnsavedChanges();
+        const running = consoleRun(ENDLESS_WRITE);
+        held.release();
+        await editing;
+        const ask = await stopAfter(host, 300, false);
+        await sleep(200);
+        const stillRunning = host.consoleRunState().running;
+        const stop = await host.stopConsoleRun(true);
+        const run = await running;
+        const outcome = {
+            unsavedWhenIssued, ask: ask.outcome, edits: ask.edits, stillRunning, stop: stop.outcome, rolledBackTo: run.rolledBackTo,
+            db: await values(), big: await scalar('SELECT count(*) FROM big'), disk: disk(),
+            notice: /the unsaved changes to .+ were discarded, back to the last Save/.test(String(run.notice))
+        };
+        return [same(outcome, {
+            unsavedWhenIssued: false, ask: 'confirm', edits: 1, stillRunning: true, stop: 'stopped', rolledBackTo: 'transaction',
+            db: 'a,b', big: 0, disk: 'a,b', notice: true
+        }), JSON.stringify(outcome)];
+    }],
+
+    // The same with an edit that fails in the engine: it leaves nothing in
+    // the transaction, so the write stops with no question.
+    ['a-write-issued-while-a-failing-edit-awaits-its-answer-does-not-ask', async ({ host, consoleRun, values, disk, holdAnswer }) => {
+        const held = holdAnswer('updateCellBatch');
+        const editing = host.invoke('updateCellBatch', ['t', [{ rowId: 99, column: 'v', value: 'z' }], 'Edit 1 cell', 1048576])
+            .then(() => 'applied', () => 'refused');
+        await held.answered;
+        const running = consoleRun(ENDLESS_WRITE);
+        held.release();
+        const stop = await stopAfter(host, 300, false);
+        const run = await running;
+        const outcome = { stop: stop.outcome, stopped: run.stopped, edit: await editing, db: await values(), disk: disk() };
+        return [same(outcome, { stop: 'stopped', stopped: true, edit: 'refused', db: 'a,b', disk: 'a,b' }), JSON.stringify(outcome)];
+    }],
+
     // A script of short writes: a stop lands in one of them (the sidecar
     // reads it only while a statement runs on the pool), and the session
     // transaction this run began takes the run back; or, when the statement
@@ -178,10 +222,26 @@ export async function runConsoleStopCase(binary, scratch, note) {
         seed.close();
         // Every runConsole's messageId, as the page sent it.
         const runIds = [];
-        const intercept = (json, forward) => {
+        // A case's hold on one method's answer: the sidecar has run the call,
+        // and its answer reaches the page only once released.
+        const holds = new Map();
+        const intercept = async (json, forward) => {
             const content = JSON.parse(json)?.content;
             if (content?.targetMethod === 'runConsole') runIds.push(content.messageId);
-            return forward();
+            const hold = holds.get(content?.targetMethod);
+            if (hold === undefined) return forward();
+            holds.delete(content.targetMethod);
+            const answer = await forward();
+            hold.reached();
+            await hold.released;
+            return answer;
+        };
+        const holdAnswer = (method) => {
+            const hold = {};
+            hold.answered = new Promise((resolve) => { hold.reached = resolve; });
+            hold.released = new Promise((resolve) => { hold.release = resolve; });
+            holds.set(method, hold);
+            return { answered: hold.answered, release: () => hold.release() };
         };
         // A query timeout no case meets: a read stops by the user's stop here, not the deadline.
         const { bridge, sidecars } = makeLaneBridge(binary, { maxUndoMemory: 50 * 1024 * 1024, intercept, queryTimeout: 120000 });
@@ -202,6 +262,7 @@ export async function runConsoleStopCase(binary, scratch, note) {
                 sidecars,
                 dbId,
                 runIds,
+                holdAnswer,
                 scalar,
                 values: () => scalar('SELECT group_concat(v) FROM (SELECT v FROM t ORDER BY id)'),
                 edit: (first, second) => host.invoke('updateCellBatch', ['t', [

@@ -233,6 +233,60 @@ describe('console stop on the WebAssembly engine', () => {
         assert.equal(await values(), 'x,y');
     });
 
+    // The run's `unsavedEdits` is the page's history when the run is issued
+    // (desktop-host.js startConsoleRun). A grid edit issued just before it, and
+    // not answered yet, runs first in the engine (the worker takes messages in
+    // order), inside the console's BEGIN, but the page has not recorded it.
+    it('a write issued while a grid edit in the BEGIN awaits its answer still asks before it takes the edit back', async () => {
+        let editPosted!: () => void;
+        const posted = new Promise<void>((resolve) => { editPosted = resolve; });
+        const watching = () => threadWorker((message) => {
+            if (message?.content?.targetMethod === 'updateCellBatch') editPosted();
+            return message;
+        });
+        const { host, values, edit, consoleRun } = await hostOverThread(watching);
+        await consoleRun('BEGIN');
+        assert.equal(host.hasUnsavedChanges(), false);
+        const editing = edit('x', 'y');
+        await posted;
+        // The edit is on its way to the worker, its answer not back.
+        assert.equal(host.hasUnsavedChanges(), false);
+        const running = consoleRun(ENDLESS_WRITE);
+        await editing;
+        await stepping(host);
+        const ask = await host.stopConsoleRun(false);
+        assert.equal(ask.outcome, 'confirm', 'stopping the write takes back the grid edit in the BEGIN');
+        await sleep(100);
+        assert.equal(host.consoleRunState().running, true);
+        const stop = await host.stopConsoleRun(true);
+        const run = await running;
+        assert.deepEqual([stop.outcome, run.stopped, run.rolledBackTo], ['stopped', true, 'transaction']);
+        assert.equal(await values(), 'a,b');
+    });
+
+    it('a write issued while a grid edit that fails awaits its answer does not ask', async () => {
+        let editPosted!: () => void;
+        const posted = new Promise<void>((resolve) => { editPosted = resolve; });
+        const watching = () => threadWorker((message) => {
+            if (message?.content?.targetMethod === 'updateCellBatch') editPosted();
+            return message;
+        });
+        const { host, values, consoleRun } = await hostOverThread(watching);
+        await consoleRun('BEGIN');
+        // No row 99: the edit fails in the engine and changes nothing.
+        const editing = host.invoke('updateCellBatch', ['t', [{ rowId: 99, column: 'v', value: 'z' }], 'Edit 1 cell', 1048576])
+            .then(() => 'applied', (error: Error) => error.message);
+        await posted;
+        const running = consoleRun(ENDLESS_WRITE);
+        assert.notEqual(await editing, 'applied');
+        await stepping(host);
+        const stop = await host.stopConsoleRun(false);
+        const run = await running;
+        assert.equal(stop.outcome, 'stopped', 'nothing but the run is in the BEGIN: no question');
+        assert.deepEqual([run.stopped, run.rolledBackTo], [true, 'transaction']);
+        assert.equal(await values(), 'a,b');
+    });
+
     it('a script of short writes stops between two statements, or in one: what ran stays, the rest does not run', async () => {
         const { host, scalar, consoleRun } = await hostOverThread();
         const script = Array.from({ length: 20000 }, (_, i) => `INSERT INTO big VALUES (${i + 1});`).join('\n');

@@ -1439,7 +1439,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * Opens the stop channel of a console run on `entry` (stopConsoleRun).
      * `unsaved` is what the engine classes each write by
      * (src/core/console-stop.ts): whether unsaved edits wait in the
-     * transaction open when the run starts. The WebAssembly engine's channel is
+     * transaction open when the run starts, as the history says when the run
+     * is issued. A change issued before it and not answered yet is not in the
+     * history then; the engine counts what it saw land in the transaction
+     * (worker.js transactionHoldsWork), and the run's answer updates this. The WebAssembly engine's channel is
      * shared memory, sent only to a worker that showed it receives it shared
      * (probeSharedWords); otherwise `words` is null and the run cannot be
      * stopped there, but runs as usual.
@@ -3628,6 +3631,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     } finally {
                         endConsoleRun(run);
                     }
+                    // A change issued before the run was answered before it: the
+                    // history holds it now, and the stop's notice says what the
+                    // rollback took (consoleStopNotice).
+                    if (entry.tracker.hasUncommittedChanges()) run.unsaved = true;
                     const rolledBack = bracketed ? (result?.rolledBack ?? null) : false;
                     const answeredInFrame = inFrame && isNativeSessionState(session);
                     if (answeredInFrame) {

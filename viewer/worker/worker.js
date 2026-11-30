@@ -2023,6 +2023,18 @@ function connectionInTransaction() {
   return null;
 }
 
+/**
+ * Whether the transaction open now holds work a message that completed in it
+ * left (RECORDED_WRITE_METHODS), or a console run left pending in it: what a
+ * stop of a console write rolls back with the run, so the run classes its
+ * writes as discarding it (STATEMENT_WRITE_DISCARDS) whatever the page said.
+ * The page's `unsavedEdits` is its history when it issued the run: a grid
+ * edit it sent just before runs here first, while its answer has not reached
+ * the page. Cleared by every message that starts or ends with no transaction
+ * open (onmessage), so it never outlives its transaction there.
+ */
+let transactionHoldsWork = false;
+
 /** engine-history.js settleDrops, after a call that may have ended a transaction; logged, never thrown. */
 function settleHistoryDrops(context) {
   try {
@@ -3130,6 +3142,8 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   // cancels as it did.
   const stop = consoleStopControl(cancellationFlag);
   const transactionAtStart = connectionInTransaction() === true;
+  // Work earlier messages left in that transaction, whatever the page knew.
+  const transactionWorkAtStart = transactionAtStart && transactionHoldsWork;
   // The baseline just read, with nothing run since.
   const consoleTransaction = trackConsoleTransaction(countersBefore);
   // The mark's write is not the run's change: the baseline and the tracker
@@ -3338,9 +3352,12 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           // engine's state: a write discards unsaved work when the transaction
           // open at the run's start, which the page says holds unsaved edits,
           // is still the one open. On the WebAssembly engine that transaction
-          // is a console BEGIN's, natively the session's.
+          // is a console BEGIN's, natively the session's. Work the engine saw
+          // land in it counts as unsaved even where the page had not recorded
+          // it yet (transactionHoldsWork).
           stop?.publish(read ? STATEMENT_READ
-            : transactionAtStart && consoleTransaction.state.ended === null && options.unsavedEdits === true
+            : transactionAtStart && consoleTransaction.state.ended === null
+              && (options.unsavedEdits === true || transactionWorkAtStart)
               && connectionInTransaction() === true ? STATEMENT_WRITE_DISCARDS : STATEMENT_WRITE);
           consoleTransaction.before();
           if (read) {
@@ -8135,6 +8152,17 @@ const SCHEMA_STABLE_METHODS = new Set([
   dropHistoryEntries, historyEntriesHeld, getCellMetadata, fetchTableData, fetchTableCount,
   getTableInfo, ping
 ]);
+/**
+ * The methods whose success leaves work in the transaction open after them:
+ * what the page records as an unsaved change (desktop-host.js
+ * UNDOABLE_METHODS, the barrier methods but setPragma, the cell and row
+ * routes, undo and redo). The handlers, as SCHEMA_STABLE_METHODS keeps them.
+ */
+const RECORDED_WRITE_METHODS = new Set([
+  updateCellBatch, updateCell, replaceOversizedCell, insertRowWithHistory, insertRow, importRows, deleteRows,
+  deleteColumns, addColumn, createTable, createView, editView, dropView,
+  undoHistoryEntry, redoHistoryEntry, undoModification, redoModification
+]);
 const MAX_SCHEMA_FACTS = 512;
 let schemaFactsEpoch = 0;
 /** Messages in flight that are not SCHEMA_STABLE_METHODS: while any is, nothing is kept. */
@@ -8929,9 +8957,18 @@ self.onmessage = async (event) => {
   schemaFactsMessage += 1;
   const keepsSchemaFacts = SCHEMA_STABLE_METHODS.has(handler);
   if (!keepsSchemaFacts) schemaFactsUnsafe += 1;
+  if (connectionInTransaction() !== true) transactionHoldsWork = false;
   try {
     assertCellReadSessionAllowsMethod(targetMethod);
     const result = await handler(...payload);
+    // What this message left in the open transaction (transactionHoldsWork).
+    // A console run keeps what was there unless it ended that transaction.
+    if (RECORDED_WRITE_METHODS.has(handler)) {
+      transactionHoldsWork = true;
+    } else if (handler === runConsole) {
+      transactionHoldsWork = result?.pendingAtEnd === true
+        || (transactionHoldsWork && result?.committed !== true && result?.rolledBackTo !== 'transaction');
+    }
 
     const response = {
       channel: 'rpc',
@@ -8990,6 +9027,7 @@ self.onmessage = async (event) => {
       schemaFactsUnsafe -= 1;
       schemaFactsEpoch += 1;
     }
+    if (connectionInTransaction() !== true) transactionHoldsWork = false;
   }
 };
 
