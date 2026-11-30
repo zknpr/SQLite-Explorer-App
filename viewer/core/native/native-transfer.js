@@ -344,9 +344,11 @@ let transferSequence = 0;
  * @param {(json: string) => Promise<string>} call.send
  * @param {() => boolean} call.alive - false once the call was failed (database
  *   closed or retired): the exchange stops before its next frame
+ * @param {boolean} [call.inSession] - the envelope's inSession, kept on the
+ *   invoke that names a request sent in pieces
  * @returns {Promise<object>} the decoded response envelope for `messageId`
  */
-export async function exchangeNativeCall({ method, messageId, args, envelopeJson, send, alive }) {
+export async function exchangeNativeCall({ method, messageId, args, envelopeJson, send, alive, inSession = false }) {
     const roundTrip = async (envelope, what) => {
         if (!alive()) throw new Error(`${method} was abandoned before its ${what}: the database is no longer open`);
         return decodeFrameValue(JSON.parse(await send(JSON.stringify(encodeFrameValue(envelope)))));
@@ -389,7 +391,8 @@ export async function exchangeNativeCall({ method, messageId, args, envelopeJson
                 channel: 'rpc',
                 content: {
                     kind: 'invoke', messageId, targetMethod: method,
-                    payloadTransfer: { id, length: text.length, parts: pieces.length }
+                    payloadTransfer: { id, length: text.length, parts: pieces.length },
+                    ...(inSession ? { inSession: true } : {})
                 }
             }));
         }

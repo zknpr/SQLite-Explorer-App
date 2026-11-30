@@ -1256,8 +1256,16 @@ async function runConsoleInFrame(content) {
   consoleReply = { reserveBytes: session === undefined ? 0 : NATIVE_SESSION_RESERVE_BYTES, measured: null };
   let captured;
   let measured;
+  // Whether this frame's BEGIN ran: only a transaction it began is its to
+  // commit. One already open is someone else's (a change whose own frame
+  // opened the session, desktop-host.js callMutationGuarded inSession), and
+  // committing it would write that change to the file before any Save.
+  let began = false;
   try {
-    if (session?.begin === true && !activeDb.inTransaction) activeDb.run('BEGIN');
+    if (session?.begin === true && !activeDb.inTransaction) {
+      activeDb.run('BEGIN');
+      began = true;
+    }
     // The run's stop channel for the worker (consoleStop), for exactly as long as it runs.
     activeConsoleRun = consoleRuns.get(messageId) ?? null;
     try {
@@ -1282,7 +1290,7 @@ async function runConsoleInFrame(content) {
   let nativeSession;
   if (session !== undefined) {
     nativeSession = sessionState();
-    if (captured.success === true && session.begin && !captured.data?.mutated && nativeSession.open) {
+    if (captured.success === true && began && !captured.data?.mutated && nativeSession.open) {
       try {
         activeDb.run('COMMIT');
         nativeSession = sessionState();
@@ -1372,9 +1380,19 @@ async function dispatchFrame(event) {
         kind: 'invoke',
         messageId: content.messageId,
         targetMethod: content.targetMethod,
-        payload: takeAssembledPayload(content)
+        payload: takeAssembledPayload(content),
+        ...(content.inSession === true ? { inSession: true } : {})
       };
       event = { data: { channel: 'rpc', content } };
+    }
+    // A change the page runs inside its session transaction (desktop-host.js
+    // callMutationGuarded) opens one when none is open, here in its own frame:
+    // a console run or a Save the page queued before it may have ended the
+    // transaction its BEGIN opened, and a change run with none open is written
+    // to the file at once, before any Save.
+    if (content?.kind === 'invoke' && content.inSession === true && activeDb !== null
+      && !activeDb.isReadOnly && !activeDb.inTransaction) {
+      activeDb.run('BEGIN');
     }
     if (content?.kind === 'invoke' && content.targetMethod === 'exportDatabase') {
       await handleExportDatabase(content.messageId);

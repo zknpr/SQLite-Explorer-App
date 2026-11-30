@@ -987,7 +987,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return turn;
     }
 
-    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId } = {}) {
+    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession } = {}) {
         // A retired connection answers every call with the reason it was
         // retired (the VS Code host rethrows its invalidated error the same
         // way) — never "closed", which would read as a host bug.
@@ -1005,7 +1005,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         onMessageId?.(messageId);
         const message = {
             channel: 'rpc',
-            content: { kind: 'invoke', messageId, targetMethod: method, payload: args }
+            content: {
+                kind: 'invoke', messageId, targetMethod: method, payload: args,
+                // Run inside the session transaction, which the sidecar opens
+                // in this frame when none is open (callMutationGuarded).
+                ...(inSession === true && entry.engine === 'native' ? { inSession: true } : {})
+            }
         };
         assertWebviewTransportPayload(message, {
             surface: WEBVIEW_TRANSPORT_SURFACES.demoWorkerRequest,
@@ -1062,6 +1067,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         method,
                         messageId,
                         args,
+                        inSession: inSession === true,
                         envelopeJson: nativeJson,
                         send: (json) => bridge.nativeRpc(nativeDbId, json),
                         alive: () => pendingCalls.has(messageId)
@@ -1746,8 +1752,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * reconcileConsoleTxnState instead.
      */
     async function callMutationGuarded(entry, method, args, callOptions) {
+        // Natively every change but setPragma runs inside the session
+        // transaction. ensureSessionTxn decided whether to BEGIN when the change
+        // was issued, but a console run or a Save queued ahead of it can end
+        // that transaction before its turn (Stop and discard, a ROLLBACK, a
+        // read's frame COMMIT, a Save's COMMIT), and a change run with no
+        // transaction open is written to the file at once. So the change's own
+        // frame asks the sidecar to open one if none is open (native-host.js),
+        // and once it is answered the session is open.
+        const inSession = entry.engine === 'native' && method !== 'setPragma';
         try {
-            return await callWorker(entry, method, args, callOptions);
+            const answer = await callWorker(entry, method, args, inSession ? { ...callOptions, inSession: true } : callOptions);
+            if (inSession) entry.nativeTxnOpen = true;
+            return answer;
         } catch (error) {
             // The failure may have taken the whole session transaction with
             // it — reconcile BEFORE the error surfaces so the grid the user

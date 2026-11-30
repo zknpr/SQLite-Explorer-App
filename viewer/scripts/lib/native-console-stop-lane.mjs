@@ -149,6 +149,113 @@ const CASES = [
         return [same(outcome, { stop: 'stopped', stopped: true, edit: 'refused', db: 'a,b', disk: 'a,b' }), JSON.stringify(outcome)];
     }],
 
+    // A change waits its turn behind the console run in flight (runNativeTurn),
+    // its session transaction decided when it was issued (ensureSessionTxn):
+    // open, so no BEGIN. A run that ends that transaction before the change's
+    // turn (Stop and discard, a ROLLBACK, the frame's COMMIT of a read) left
+    // the change to run with no transaction open: written to the file at once,
+    // before any Save. It runs in a session transaction its own frame opens
+    // (native-host.js), pending until Save.
+    ['an-edit-queued-behind-a-stopped-write-reaches-the-file-only-at-save', async ({ host, edit, consoleRun, values, disk }) => {
+        await edit('x', 'y');
+        const running = consoleRun(ENDLESS_WRITE);
+        await sleep(300);
+        const editing = settled(host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'v', value: 'during' }], 'Edit 1 cell', 1048576]));
+        const ask = await host.stopConsoleRun(false);
+        const stop = await host.stopConsoleRun(true);
+        const run = await running;
+        const edited = await editing;
+        const beforeSave = { db: await values(), unsaved: host.hasUnsavedChanges(), disk: disk() };
+        await host.saveToDisk();
+        const outcome = { ask: ask.outcome, stop: stop.outcome, rolledBackTo: run.rolledBackTo, edited: edited?.refused ?? 'applied', beforeSave, afterSave: disk() };
+        return [same(outcome, {
+            ask: 'confirm', stop: 'stopped', rolledBackTo: 'transaction', edited: 'applied',
+            beforeSave: { db: 'during,b', unsaved: true, disk: 'a,b' }, afterSave: 'during,b'
+        }), JSON.stringify(outcome)];
+    }],
+
+    ['an-edit-queued-behind-a-console-rollback-reaches-the-file-only-at-save', async ({ host, edit, consoleRun, values, disk }) => {
+        await edit('x', 'y');
+        const running = consoleRun(finiteWrite(3000000) + '; ROLLBACK');
+        await sleep(150);
+        const editing = settled(host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'v', value: 'during' }], 'Edit 1 cell', 1048576]));
+        const run = await running;
+        const edited = await editing;
+        const beforeSave = { db: await values(), unsaved: host.hasUnsavedChanges(), disk: disk() };
+        await host.saveToDisk();
+        const outcome = { error: run.error ?? null, rolledBackTo: run.rolledBackTo, edited: edited?.refused ?? 'applied', beforeSave, afterSave: disk() };
+        return [same(outcome, {
+            error: null, rolledBackTo: 'transaction', edited: 'applied',
+            beforeSave: { db: 'during,b', unsaved: true, disk: 'a,b' }, afterSave: 'during,b'
+        }), JSON.stringify(outcome)];
+    }],
+
+    // The same behind a Save: its COMMIT ends the session while the change
+    // waits its turn.
+    ['an-edit-queued-behind-a-save-reaches-the-file-only-at-the-next-save', async ({ host, edit, values, disk, holdAnswer }) => {
+        await edit('x', 'y');
+        const held = holdAnswer('runQuery');
+        const saving = host.saveToDisk();
+        await held.answered;
+        const editing = settled(host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'v', value: 'during' }], 'Edit 1 cell', 1048576]));
+        held.release();
+        await saving;
+        const edited = await editing;
+        const afterFirstSave = { db: await values(), unsaved: host.hasUnsavedChanges(), disk: disk() };
+        await host.saveToDisk();
+        const outcome = { edited: edited?.refused ?? 'applied', afterFirstSave, afterSecondSave: disk() };
+        return [same(outcome, {
+            edited: 'applied', afterFirstSave: { db: 'during,y', unsaved: true, disk: 'x,y' }, afterSecondSave: 'during,y'
+        }), JSON.stringify(outcome)];
+    }],
+
+    // A console read issued, with the page believing no session open, while a
+    // change it queued behind a ROLLBACK is on its way: the change's frame
+    // opened the session transaction (inSession) and ran in it, and the
+    // read's frame found that transaction open. It must not commit what it did
+    // not begin.
+    ['a-read-after-a-change-reopened-the-session-leaves-it-pending', async ({ host, edit, consoleRun, values, disk, holdAnswer }) => {
+        await edit('x', 'y');
+        const rollingBack = consoleRun(finiteWrite(3000000) + '; ROLLBACK');
+        await sleep(150);
+        const held = holdAnswer('updateCellBatch');
+        const editing = settled(host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'v', value: 'during' }], 'Edit 1 cell', 1048576]));
+        // The page sees the ROLLBACK end the session; the change has not answered.
+        const rollback = await rollingBack;
+        await held.answered;
+        const reading = consoleRun('SELECT 1');
+        held.release();
+        const edited = await editing;
+        const read = await reading;
+        const beforeSave = { db: await values(), unsaved: host.hasUnsavedChanges(), disk: disk() };
+        await host.saveToDisk();
+        const outcome = { rolledBackTo: rollback.rolledBackTo, edited: edited?.refused ?? 'applied', read: read.error ?? null, beforeSave, afterSave: disk() };
+        return [same(outcome, {
+            rolledBackTo: 'transaction', edited: 'applied', read: null,
+            beforeSave: { db: 'during,b', unsaved: true, disk: 'a,b' }, afterSave: 'during,b'
+        }), JSON.stringify(outcome)];
+    }],
+
+    // The session's BEGIN is on its way when a console read is issued: the
+    // read is sent before the edit (which waits for the BEGIN's answer), with
+    // the frame told to begin a transaction for it; it finds the edit's open
+    // and, the read changing nothing, commits it.
+    ['an-edit-whose-begin-a-console-read-commits-reaches-the-file-only-at-save', async ({ host, edit, consoleRun, values, disk, holdAnswer }) => {
+        const held = holdAnswer('runQuery');
+        const editing = settled(edit('x', 'y'));
+        await held.answered;
+        const running = consoleRun('SELECT 1');
+        held.release();
+        const run = await running;
+        const edited = await editing;
+        const beforeSave = { db: await values(), unsaved: host.hasUnsavedChanges(), disk: disk() };
+        await host.saveToDisk();
+        const outcome = { error: run.error ?? null, edited: edited?.refused ?? 'applied', beforeSave, afterSave: disk() };
+        return [same(outcome, {
+            error: null, edited: 'applied', beforeSave: { db: 'x,y', unsaved: true, disk: 'a,b' }, afterSave: 'x,y'
+        }), JSON.stringify(outcome)];
+    }],
+
     // A script of short writes: a stop lands in one of them (the sidecar
     // reads it only while a statement runs on the pool), and the session
     // transaction this run began takes the run back; or, when the statement

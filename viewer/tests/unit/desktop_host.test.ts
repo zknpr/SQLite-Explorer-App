@@ -2496,6 +2496,37 @@ test('a pragma change whose engine answer has no reports counts as unsaved on We
   assert.equal(host.hasUnsavedChanges(), true);
 });
 
+// A change queued behind a console run or a Save that ends the session
+// transaction would run with none open and reach the file before Save; its
+// own frame asks the sidecar to open one (native-host.js). setPragma stays
+// outside the session.
+test('every native change but setPragma asks its own frame for the session transaction', async () => {
+  const { host, nativeLog } = makeNativeHost({
+    updateCell: () => 1,
+    deleteRows: () => ({ history: { id: 9, bytes: 64, rows: 1 } }),
+    undoHistoryEntry: () => ({}),
+    addColumn: () => ({}),
+    setPragma: (args) => ({ previous: null, value: args[1] })
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  await host.invoke('deleteRows', ['t', [2]]);
+  await host.invoke('triggerUndo', []);
+  await host.invoke('addColumn', ['t', 'n', 'TEXT']);
+  await host.saveToDisk();
+  await host.invoke('setPragma', ['synchronous', 1]);
+  const flags = nativeLog.envelopes
+    .filter(e => ['updateCellBatch', 'deleteRows', 'undoHistoryEntry', 'addColumn', 'setPragma', 'runQuery'].includes(e.content.targetMethod))
+    .map(e => [e.content.targetMethod, (e.content as { inSession?: boolean }).inSession === true]);
+  assert.deepEqual(flags.filter(([method]) => method !== 'runQuery'), [
+    ['updateCellBatch', true], ['deleteRows', true], ['undoHistoryEntry', true], ['addColumn', true], ['setPragma', false]
+  ]);
+  // The host's own statements (BEGIN, COMMIT) are not changes.
+  assert.equal(flags.filter(([method, flag]) => method === 'runQuery' && flag).length, 0);
+});
+
 test('native transport errors reject the pending call with the structured reason', async () => {
   const { members } = makeNativeBridgeMembers({
     initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }),
