@@ -40,7 +40,10 @@ since; nothing syncs from the extension). `npm run build:viewer` builds them int
   keypress, never by menu click (that is why Zoom In ships `CmdOrCtrl+Shift+Equal`,
   which AppKit renders as ⌘+; bare `=` is unreachable on some layouts).
 - Engine: native `tjs` sidecar first, with a sql.js WASM worker fallback. Both keep
-  edits pending until Save. A sidecar ends on stdin EOF, else on its orphan watchdog
+  edits pending until Save; natively in one session transaction, which a change's own frame
+  asks the sidecar to open when none is open (`inSession`, `native-host.js` `dispatchFrame`), so a
+  console ROLLBACK, Stop and discard or a Save's COMMIT queued ahead of it cannot put it on the file
+  before Save, and a console frame commits only a transaction it began. A sidecar ends on stdin EOF, else on its orphan watchdog
   (`parent-watch.js`). On Windows every sidecar is also in one app-wide kill-on-close
   job object (`native::SidecarJob`); only sidecars go in, never the shell.
   After each native open the shell starts the window's next sidecar with no database
@@ -72,11 +75,13 @@ since; nothing syncs from the extension). `npm run build:viewer` builds them int
   the deadline. The console's Stop interrupts a run (`src/core/console-stop.ts`; the controls are
   `console-run.js`, the host side `desktop-host.js` `stopConsoleRun`): the ENGINE classes each
   statement before it runs it (a read; a write; a write whose interrupt would discard unsaved
-  work, from `inTransaction` and the page's `unsavedEdits` for the transaction open at the run's
-  start) and decides a stop: "stop if safe" interrupts anything but the last class, which answers
+  work, from `inTransaction`, the page's `unsavedEdits` for the transaction open at the run's
+  start, and whether that transaction already held work the engine saw succeed in it,
+  `transactionHoldsWork`: the page's count can lag an edit queued ahead of the run) and decides a stop: "stop if safe" interrupts anything but the last class, which answers
   `confirm`; only the user's "Stop and discard" in the in-page question (never `window.confirm`)
   sends the forced stop. A stop between two statements interrupts nothing and the run ends
-  before the next one. Natively each console statement runs on the runtime's thread pool
+  before the next one; a Stop on a native run still waiting its turn behind an earlier call
+  takes it out of the queue (`callWorker`'s `beforeSend`), and none of it runs. Natively each console statement runs on the runtime's thread pool
   (`sqljs-shim.js` `materializeAsync`, and a read's JSON-line read `readFirstColumnAsync`; the
   fork's `allAsync` on the same connection, with an `AbortSignal`), so the sidecar reads the shell's out-of-band stop (`native_stop_console`,
   answered in `native-host.js` `answerConsoleStop` outside `frameChain`) while it runs; this costs
@@ -511,8 +516,10 @@ I/O via the bridge.
   (`AWAITING_RESTART`). An
   install asks Quit's unsaved-changes question before, and again before restarting
   (Linux and macOS wait on an authorization prompt meanwhile). Windows hides the windows after the
-  unsaved-work answer and reads the unsaved state again before the handoff
-  (`out_of_reach_for_install`), stops every sidecar in the
+  unsaved-work answer (a window that fails to hide or still reads visible fails the handoff: the
+  windows come back, nothing is closed, the user is told) and asks again before the handoff when a
+  window with unsaved work has reported since the answer (`out_of_reach_for_install`; the shell
+  keeps a count per window, not which databases), stops every sidecar in the
   plugin's `on_before_exit` (it exits the process with no `RunEvent::Exit`), and when
   the installer then fails to start, Restart relaunches from `finish_app_exit`
   (`relaunch_requested`); macOS

@@ -48,6 +48,9 @@
   such a file takes the copy the app kept.
 - Switching back to a database brings back its own scroll position; it showed
   the position of the database you had just left.
+- On the native engine, an edit made while a Save or a console `ROLLBACK` was
+  still finishing could reach the file before the next Save; it now stays
+  pending until you save.
 - Changing the journal mode or another pragma no longer marks a database with
   nothing to save as edited (Quit no longer asks about it); on the WebAssembly
   engine a change Save has to write, such as into or out of WAL, still does.
@@ -104,8 +107,9 @@
 
 ### Updates
 
-- Windows: the app hides its windows once you agree to install, and checks
-  again for unsaved work before the installer starts.
+- Windows: the app hides its windows once you agree to install, checks again
+  for unsaved work before the installer starts, and does not start it while a
+  window could not be hidden.
 - A download larger than 512 MiB is abandoned.
 - After you choose Later to restart into an installed update, the app checks
   for no further updates until it restarts.
