@@ -186,7 +186,17 @@ export function escapeLikePattern(pattern: string, escapeChar: string = '\\'): s
 const SQLITE_MIN_ROWID = -9223372036854775808n;
 const SQLITE_MAX_ROWID = 9223372036854775807n;
 
+/** A decimal of at most 15 digits: always within 2^53, so Number reads it exactly. */
+const SHORT_DECIMAL_ROWID = /^[+-]?\d{1,15}$/;
+
 export function validateRowId(rowId: RecordId | bigint): RecordId {
+  // The common string, a rowid read back as CAST(rowid AS TEXT): the BigInt
+  // parse and range check below answer the same number for it, and they were
+  // most of a 10,000-row batch's identity work. '-0' is rowid 0.
+  if (typeof rowId === 'string' && SHORT_DECIMAL_ROWID.test(rowId)) {
+    const value = Number(rowId);
+    return value === 0 ? 0 : value;
+  }
   // Only strings, numbers, and bigints are valid rowid inputs. RecordId is typed
   // string | number, but this runs against untyped runtime values (RPC payloads,
   // persisted history state), where null/boolean/array would otherwise sail

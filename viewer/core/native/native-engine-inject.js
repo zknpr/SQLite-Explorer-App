@@ -17,3 +17,6 @@
  * cycle-free by design; see its module docstring.
  */
 export { createNativeEngine as __desktopNativeCreateEngine } from './native-host.js';
+// The worker's catch names a failure the engine reports as a thrown null
+// (out of memory) with this (worker.js onmessage, native-host nameEngineFailure).
+export { nameEngineFailure as __desktopNativeNameFailure } from './native-host.js';

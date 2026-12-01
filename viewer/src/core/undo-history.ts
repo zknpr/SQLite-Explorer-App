@@ -32,6 +32,19 @@ const NEGATIVE_ZERO_SENTINEL = '~sqlite-explorer-negative-zero';
  * to an object like {"0": 1, "1": 2, ...} which loses the type information.
  * This replacer preserves the binary data as base64.
  */
+/**
+ * btoa() of the bytes, built a chunk at a time: spreading a whole BLOB into
+ * String.fromCharCode made every byte an argument of one call, which the
+ * webview's engine refuses for a large value.
+ */
+function bytesToBinaryString(bytes: Uint8Array): string {
+  const parts: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += 0x2000) {
+    parts.push(String.fromCharCode.apply(null, Array.from(bytes.subarray(offset, offset + 0x2000))));
+  }
+  return btoa(parts.join(''));
+}
+
 function binaryReplacer(_key: string, value: unknown): unknown {
   if (Object.is(value, -0)) return NEGATIVE_ZERO_SENTINEL;
   if (typeof value === 'number' && !Number.isFinite(value)) {
@@ -46,7 +59,7 @@ function binaryReplacer(_key: string, value: unknown): unknown {
     // Use Buffer in Node.js environment for efficiency
     const base64 = typeof Buffer !== 'undefined'
       ? Buffer.from(value).toString('base64')
-      : btoa(String.fromCharCode(...value));
+      : bytesToBinaryString(value);
     return { __type: 'Uint8Array', data: base64 };
   }
   return value;
@@ -148,6 +161,13 @@ export function estimateUndoMemoryBytes(value: unknown): number {
   return size;
 }
 
+/**
+ * Why entries left a tracker for good: evicted by its limits, cut from redo by
+ * a new edit, cleared from the revert entries by a checkpoint, a reset, or
+ * reverted to the checkpoint (revertToCheckpoint).
+ */
+export type TrackerDiscardReason = 'evicted' | 'cut' | 'cleared' | 'reset' | 'reverted';
+
 // ============================================================================
 // Tracker State
 // ============================================================================
@@ -233,9 +253,30 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    * @param maxEntries - Maximum number of modifications to track
    * @param maxMemory - Maximum memory usage in bytes (default 50MB)
    */
-  constructor(maxEntries: number = 100, maxMemory: number = 50 * 1024 * 1024) {
+  /**
+   * Told of every entry that leaves the tracker for good (evicted, cut from
+   * redo by a new edit, cleared by a checkpoint or a reset): an engine that
+   * keeps the entry's history (viewer/worker/engine-history.js) drops it then.
+   */
+  private readonly onDiscard: ((entries: T[], reason: TrackerDiscardReason) => void) | undefined;
+
+  constructor(
+    maxEntries: number = 100,
+    maxMemory: number = 50 * 1024 * 1024,
+    options: { onDiscard?: (entries: T[], reason: TrackerDiscardReason) => void } = {}
+  ) {
     this.maxEntries = maxEntries;
     this.maxMemory = maxMemory;
+    this.onDiscard = options.onDiscard;
+  }
+
+  private discard(entries: T[], reason: TrackerDiscardReason): void {
+    if (entries.length > 0) this.onDiscard?.(entries, reason);
+  }
+
+  /** Every entry the tracker holds: the timeline, the redo stack and the entries kept for a revert. */
+  allEntries(): T[] {
+    return [...this.timeline, ...this.futureStack, ...this.revertOnRestore];
   }
 
   /** Memory ceiling used by producers that must preflight before allocation. */
@@ -335,8 +376,13 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     this.ensureCanRecord();
     this.advanceMutationRevision();
 
-    // Calculate size of new entry
-    const entrySize = estimateUndoMemoryBytes(entry);
+    // Calculate size of new entry. An entry whose history the engine keeps
+    // (engine-history.js) is charged what the engine measured for it: the
+    // page holds only its handle.
+    const charged = (entry as { history?: { bytes?: unknown } }).history?.bytes;
+    const entrySize = typeof charged === 'number' && Number.isSafeInteger(charged) && charged >= 0
+      ? charged
+      : estimateUndoMemoryBytes(entry);
 
     const savedUndoneCount = this.checkpointIndex - this.timeline.length;
     if (savedUndoneCount > 0) {
@@ -366,8 +412,10 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     this.currentSize -= redoSize;
 
     // Discard redo history
+    const discarded = this.futureStack;
     this.futureStack = [];
     this.futureStackSizes = [];
+    this.discard(discarded, 'cut');
 
     // Add new entry
     this.timeline.push(entry);
@@ -379,6 +427,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
 
   /** Apply ordinary eviction, or saturate an unsaved replay-complete barrier segment. */
   private enforceRetentionLimits(): void {
+    const evicted: T[] = [];
     // Remove oldest entries until within both limits. An unsaved barrier and
     // every entry after it are one indivisible forward-replay segment: dropping
     // only part would make hot-exit restore silently lose database changes.
@@ -409,7 +458,8 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
 
       if (this.checkpointIndex === 0) this.uncommittedEntriesEvicted = true;
       const removedEntrySize = this.timelineSizes.shift();
-      this.timeline.shift();
+      const removed = this.timeline.shift();
+      if (removed !== undefined) evicted.push(removed);
 
       if (removedEntrySize !== undefined) {
         this.currentSize -= removedEntrySize;
@@ -419,6 +469,8 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
       this.timelineOffset++;
       this.invalidateCapturedCheckpointPositions();
     }
+
+    this.discard(evicted, 'evicted');
 
     // At equality the *next* entry would cross the cap. Stop before that entry's
     // backend write; the threshold-crossing entry itself remains fully retained.
@@ -491,14 +543,25 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
   }
 
   /**
+   * How many history steps the database stands from the checkpoint (the last
+   * Save): entries made since, saved entries undone since, and saved entries
+   * kept for a revert. 0 exactly when hasUncommittedChanges() is false.
+   */
+  uncommittedCount(): number {
+    return Math.abs(this.timeline.length - this.checkpointIndex) + this.revertOnRestore.length;
+  }
+
+  /**
    * Mark current position as checkpoint (saved state).
    */
   async createCheckpoint(): Promise<void> {
     this.checkpointIndex = this.timeline.length;
     this.uncommittedEntriesEvicted = false;
     this.currentSize -= this.revertOnRestoreSizes.reduce((a, b) => a + b, 0);
+    const reverted = this.revertOnRestore;
     this.revertOnRestore = [];
     this.revertOnRestoreSizes = [];
+    this.discard(reverted, 'cleared');
     this.enforceRetentionLimits();
   }
 
@@ -512,6 +575,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    * timeline.
    */
   resetToCleanState(): void {
+    const discarded = this.allEntries();
     this.timeline = [];
     this.timelineSizes = [];
     this.timelineOffset = 0;
@@ -524,6 +588,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     this.historyRecordingBlockedByBarrierLimit = false;
     this.uncommittedEntriesEvicted = false;
     this.invalidateCapturedCheckpointPositions();
+    this.discard(discarded, 'reset');
   }
 
   /**
@@ -567,8 +632,10 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     this.checkpointIndex = Math.max(0, Math.min(this.timeline.length, relativePosition));
     this.uncommittedEntriesEvicted = false;
     this.currentSize -= this.revertOnRestoreSizes.reduce((a, b) => a + b, 0);
+    const reverted = this.revertOnRestore;
     this.revertOnRestore = [];
     this.revertOnRestoreSizes = [];
+    this.discard(reverted, 'cleared');
     this.enforceRetentionLimits();
   }
 
@@ -664,6 +731,23 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
       this.invalidateCapturedCheckpointPositions();
     }
     this.historyRecordingBlockedByBarrierLimit = false;
+  }
+
+  /**
+   * The database went back to its last saved state behind the tracker (a
+   * ROLLBACK of the session transaction): the entries made since are gone
+   * from the engine, history and all, and the entries undone since are
+   * applied again. rollbackToCheckpoint's timeline, with the uncommitted
+   * entries discarded instead of kept for redo.
+   */
+  revertToCheckpoint(): void {
+    this.rollbackToCheckpoint();
+    const discarded = this.futureStack;
+    this.currentSize -= this.futureStackSizes.reduce((a, b) => a + b, 0);
+    this.futureStack = [];
+    this.futureStackSizes = [];
+    if (discarded.length > 0) this.invalidateCapturedCheckpointPositions();
+    this.discard(discarded, 'reverted');
   }
 
   /**

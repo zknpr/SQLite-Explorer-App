@@ -1,6 +1,6 @@
 {
   "name": "sqlite-explorer-desktop",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "SQLite Explorer: a desktop app for browsing and editing SQLite databases (Tauri v2 shell and web viewer)",
   "type": "module",
   "scripts": {
@@ -8,7 +8,7 @@
     "build:viewer": "node scripts/build-viewer.mjs",
     "check:viewer": "node scripts/build-viewer.mjs --check",
     "test": "node --test scripts/*.test.mjs scripts/release/*.test.mjs && npm run test:viewer",
-    "test:viewer": "cd viewer && tsx --tsconfig tsconfig.test.json --test tests/unit/*.test.ts",
+    "test:viewer": "cd viewer && tsx --tsconfig tsconfig.test.json --import ./tests/no-sparkplug.mjs --test tests/unit/*.test.ts",
     "typecheck:viewer": "tsc --noEmit -p viewer/tsconfig.json",
     "native-lane": "cd viewer && tsx scripts/native-lane.mjs",
     "native-frame-fixture": "cd viewer && tsx scripts/generate-native-frame-fixture.ts",

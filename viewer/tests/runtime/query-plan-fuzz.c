@@ -12,8 +12,11 @@
  *     REAL's text is SQLite's own CAST(x AS TEXT), for doubles and for
  *     integers SQLite holds as REAL (MEM_IntReal) of any magnitude;
  *   - cell_preview: equals the SQL it replaced (substr / whole value);
- *   - like_any: 1 or 0 agrees with OR-ed LIKE '%needle%' ESCAPE '\'.
- * The two SQL oracles run in UTF-8 databases only, where engines use them.
+ *   - like_any: 1 or 0 agrees with OR-ed LIKE '%needle%' ESCAPE '\';
+ *   - console_row: equals the SQL expression it stands in for
+ *     (core/native/console-json-rows.js cellSql, its REAL mark written as the
+ *     function writes it), and refuses a database that is not UTF-8.
+ * The SQL oracles run in UTF-8 databases only, where engines use them.
  */
 #include <math.h>
 #include <stdint.h>
@@ -34,7 +37,7 @@ static uint64_t rng(void) {
 }
 static unsigned pick(unsigned n) { return (unsigned) (rng() % n); }
 
-static long failures, statements, rows_checked, packs_checked, previews_checked, likes_checked, likes_decided, real_texts_checked;
+static long failures, statements, rows_checked, packs_checked, previews_checked, likes_checked, likes_decided, real_texts_checked, console_rows_checked;
 static uint64_t distinct_hash;
 static long distinct_inputs;
 #define SEEN_SLOTS (1u << 20)
@@ -237,7 +240,7 @@ static void run_statement(sqlite3 *db, int utf8_db) {
         add(&s, "sqlite_explorer_real_texts("); add(&s, limit);
         add_values(&s, value_count(), from_table, &binds);
         add(&s, ")");
-    } else if (kind < 97) {     /* like_any with the LIKE chain it stands in for; ?1 needle, ?2 pattern */
+    } else if (kind < 90) {     /* like_any with the LIKE chain it stands in for; ?1 needle, ?2 pattern */
         values = 1 + (int) pick(pick(6) ? 8 : 120);
         binds = 2;
         like_shape = 1;
@@ -255,6 +258,42 @@ static void run_statement(sqlite3 *db, int utf8_db) {
         add(&s, "), ("); add(&s, chain.text); add(&s, ")");
         free(chain.text);
         oracle = utf8_db && !column_needle ? 3 : 0;
+    } else if (kind < 97) {     /* console_row with the SQL expression it stands in for */
+        static const char *good_flags[] = { "0", "1", "2", "3" };
+        static const char *bad_flags[] = { "4", "-1", "'1'", "NULL", "1.0", "x'01'" };
+        static const char *bad_encodings[] = { "'UTF-16le'", "'utf-8'", "'UTF-8 '", "NULL", "x'5554462d38'", "8" };
+        int strict = pick(8) != 0;
+        int flags = (int) pick(4);
+        values = pick(6) ? 1 + (int) pick(pick(4) ? 8 : 100) : value_count();
+        add(&s, "sqlite_explorer_console_row(");
+        add(&s, strict ? good_flags[flags] : bad_flags[pick(6)]);
+        add(&s, ", ");
+        add(&s, strict ? "(SELECT encoding FROM pragma_encoding)" : bad_encodings[pick(6)]);
+        struct sql want = { 0, 0, 0 };
+        add(&want, flags & 1 ? "'['" : "','");
+        for (int i = 0; i < values; i++) {
+            char v[16];
+            if (from_table && pick(4)) snprintf(v, sizeof v, "%s", columns[pick(8)]);
+            else snprintf(v, sizeof v, "?%d", ++binds);
+            add(&s, ", "); add(&s, v);
+            char cell[2048];
+            snprintf(cell, sizeof cell,
+                " || %s || CASE typeof(%s) "
+                "WHEN 'text' THEN iif(sqlite_explorer_cell_text_check(%s, 2147483647) ISNULL, json_quote(iif(%s GLOB '~*', '~', '') || %s), "
+                "char(1) || 't' || hex(CAST(%s AS BLOB)) || char(2)) "
+                "WHEN 'integer' THEN iif(%s BETWEEN -9007199254740991 AND 9007199254740991, CAST(%s AS TEXT), char(1) || 'i' || CAST(%s AS TEXT) || char(2)) "
+                "WHEN 'real' THEN iif(%s = CAST(%s AS INTEGER) AND abs(%s) < 1e15 AND (%s <> 0 OR substr(hex(sqlite_explorer_cell_pack(1, 1, %s)), 29, 2) <> '80'), "
+                "CAST(CAST(%s AS INTEGER) AS TEXT), iif(abs(%s) >= 1e-4 AND abs(%s) < 1e15 AND CAST(printf('%%!.15g', %s) AS REAL) = %s, printf('%%!.15g', %s), "
+                "char(1) || 'r' || '01011000000002' || substr(hex(sqlite_explorer_cell_pack(1, 1, %s)), 15, 16) || '00' || char(2))) "
+                "WHEN 'null' THEN 'null' ELSE char(1) || 'b' || hex(%s) || char(2) END",
+                i == 0 ? "''" : "','", v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v);
+            add(&want, cell);
+        }
+        if (flags & 2) add(&want, " || ']'");
+        add(&s, "), ");
+        add(&s, want.text);
+        free(want.text);
+        oracle = strict && values >= 1 && values <= 100 ? (utf8_db ? 4 : 5) : 0;
     } else {                    /* arity and type misuse of every helper */
         static const char *misuse[] = {
             "sqlite_explorer_cell_pack()", "sqlite_explorer_cell_pack(1)", "sqlite_explorer_cell_pack(1, 1)",
@@ -266,7 +305,9 @@ static void run_statement(sqlite3 *db, int utf8_db) {
             "sqlite_explorer_query_plan('SELECT sqlite_explorer_cell_pack(1, 1, a) FROM t')",
             "sqlite_explorer_query_plan('DELETE FROM t')", "sqlite_explorer_query_plan('SELECT ' || zeroblob(10))",
             "sqlite_explorer_cell_pack(8, 8, zeroblob(100000), zeroblob(0), CAST(zeroblob(9) AS TEXT))",
-            "sqlite_explorer_cell_preview(zeroblob(100000), 16, 4)", "sqlite_explorer_cell_text_check(CAST(zeroblob(9) AS TEXT), 100)" };
+            "sqlite_explorer_cell_preview(zeroblob(100000), 16, 4)", "sqlite_explorer_cell_text_check(CAST(zeroblob(9) AS TEXT), 100)",
+            "sqlite_explorer_console_row()", "sqlite_explorer_console_row(3)", "sqlite_explorer_console_row(3, 'UTF-8')",
+            "sqlite_explorer_console_row(3, 'UTF-8', zeroblob(100000), CAST(zeroblob(9) AS TEXT), printf('%.*c', 70000, char(1)))" };
         add(&s, misuse[pick(sizeof misuse / sizeof *misuse)]);
     }
     add(&s, sources[source]);
@@ -275,8 +316,9 @@ static void run_statement(sqlite3 *db, int utf8_db) {
     statements++;
     int rc = sqlite3_prepare_v2(db, s.text, -1, &stmt, 0);
     if (rc != SQLITE_OK) {
-        /* Wrong arity for a fixed-arity helper and over-long argument lists fail here by design. */
-        if (oracle) fail(sqlite3_errmsg(db), s.text);
+        /* Wrong arity for a fixed-arity helper and over-long argument lists fail here by design,
+         * as does a console row oracle's own SQL past a lowered SQLITE_LIMIT_LENGTH. */
+        if (oracle && !(oracle >= 4 && rc == SQLITE_TOOBIG)) fail(sqlite3_errmsg(db), s.text);
         note_input(s.text, 0);
         free(s.text);
         return;
@@ -314,6 +356,17 @@ static void run_statement(sqlite3 *db, int utf8_db) {
             const char *got = (const char *) sqlite3_column_text(stmt, 0), *got_type = (const char *) sqlite3_column_text(stmt, 1);
             const char *want = (const char *) sqlite3_column_text(stmt, 2), *want_type = (const char *) sqlite3_column_text(stmt, 3);
             if (strcmp(got ? got : "", want ? want : "") || strcmp(got_type, want_type)) fail("cell_preview differs from its SQL equivalent", s.text);
+        } else if (oracle == 4) {
+            console_rows_checked++;
+            const unsigned char *got = sqlite3_column_text(stmt, 0);
+            int got_size = sqlite3_column_bytes(stmt, 0);
+            const unsigned char *want = sqlite3_column_text(stmt, 1);
+            int want_size = sqlite3_column_bytes(stmt, 1);
+            if (sqlite3_column_type(stmt, 0) != SQLITE_TEXT || !got || !want || got_size != want_size || memcmp(got, want, (size_t) got_size)) {
+                fail("console_row differs from its SQL expression", s.text);
+            }
+        } else if (oracle == 5) {
+            fail("console_row read a database that is not UTF-8", s.text);
         } else if (oracle == 3) {
             likes_checked++;
             if (sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
@@ -322,7 +375,10 @@ static void run_statement(sqlite3 *db, int utf8_db) {
             }
         }
     }
-    if (rc != SQLITE_ROW && rc != SQLITE_DONE && oracle) {
+    if (oracle == 5 && rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        /* Or SQLite's own size limits, met before the function ran (a sorter's record). */
+        if (rc != SQLITE_TOOBIG && rc != SQLITE_NOMEM && !strstr(sqlite3_errmsg(db), "reads a UTF-8 database only")) fail(sqlite3_errmsg(db), s.text);
+    } else if (rc != SQLITE_ROW && rc != SQLITE_DONE && oracle) {
         /* The only accepted failures on well-formed calls are SQLite's own size limits. */
         if (rc != SQLITE_TOOBIG && rc != SQLITE_NOMEM && !strstr(sqlite3_errmsg(db), "pattern too complex")) fail(sqlite3_errmsg(db), s.text);
     }
@@ -426,9 +482,10 @@ int main(int argc, char **argv) {
         check_real_texts(db, 400);
         if (sqlite3_close(db) != SQLITE_OK) { fprintf(stderr, "close: %s\n", sqlite3_errmsg(db)); failures++; }
     }
-    printf("seed %llu: %ld statements (%ld distinct inputs), %ld rows; packs %ld, previews %ld, likes %ld (%ld decided), REAL texts %ld; failures %ld\n",
+    if (!console_rows_checked) { fprintf(stderr, "FAIL: no console row was checked against its SQL expression\n"); failures++; }
+    printf("seed %llu: %ld statements (%ld distinct inputs), %ld rows; packs %ld, previews %ld, likes %ld (%ld decided), REAL texts %ld, console rows %ld; failures %ld\n",
         (unsigned long long) seed, statements, distinct_inputs, rows_checked, packs_checked, previews_checked, likes_checked, likes_decided,
-        real_texts_checked, failures);
+        real_texts_checked, console_rows_checked, failures);
     free(seen);
     /* Release SQLite's own allocations so a leak report names only real leaks. */
     sqlite3_reset_auto_extension();

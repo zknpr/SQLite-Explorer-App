@@ -8,11 +8,13 @@ import {
     buildTableIdentityMap,
     buildRecordIdentityPredicate,
     buildRecordIdentitiesPredicate,
+    buildRecordIdentityPredicateChunks,
     classifyTableIdentity,
     decodePrimaryKeyRecordId,
     encodePrimaryKeyRecordId,
     encodePrimaryKeyValue
 } from '../../src/core/row-identity';
+import { SQLITE_MAX_VARIABLE_NUMBER } from '../../src/core/integer-utils';
 import type { PrimaryKeyColumn } from '../../src/core/types';
 
 const integerColumn: PrimaryKeyColumn[] = [
@@ -196,6 +198,39 @@ describe('bulk primary-key predicates', () => {
             buildRecordIdentitiesPredicate([1, '9007199254740993'], { kind: 'rowid' }),
             { sql: 'rowid IN (?, ?)', params: [1, '9007199254740993'] }
         );
+    });
+
+    it('decodes each identity once when it chunks a list, into the predicates of its chunks', () => {
+        const columns: PrimaryKeyColumn[] = [{ identifier: 'key', declaredType: '', position: 1 }];
+        const identity = { kind: 'primaryKey' as const, columns };
+        // More than one chunk: a chunk holds SQLITE_MAX_VARIABLE_NUMBER - 1.
+        const ids = Array.from({ length: 40000 }, (_, index) => (
+            encodePrimaryKeyRecordId(columns, [index % 3 === 0 ? `k${index}` : BigInt(index)])
+        ));
+        // A record id's decode starts with decodeURIComponent, once a decode.
+        const decodeURIComponentOf = globalThis.decodeURIComponent;
+        let decodes = 0;
+        globalThis.decodeURIComponent = (text: string) => {
+            decodes++;
+            return decodeURIComponentOf(text);
+        };
+        let chunks: ReturnType<typeof buildRecordIdentityPredicateChunks>;
+        try {
+            chunks = buildRecordIdentityPredicateChunks(ids, identity);
+        } finally {
+            globalThis.decodeURIComponent = decodeURIComponentOf;
+        }
+        // Twice an identity before: once to refuse duplicates, once to build.
+        assert.strictEqual(decodes, ids.length);
+        const perChunk = SQLITE_MAX_VARIABLE_NUMBER - 1;
+        assert.deepStrictEqual(
+            chunks,
+            Array.from({ length: chunks.length }, (_, index) => buildRecordIdentitiesPredicate(
+                ids.slice(index * perChunk, (index + 1) * perChunk),
+                identity
+            ))
+        );
+        assert.ok(chunks.length > 1);
     });
 });
 

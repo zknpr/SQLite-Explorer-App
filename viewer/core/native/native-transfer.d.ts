@@ -8,6 +8,18 @@ export const NATIVE_TRANSFER_ROLLED_BACK: 'ERR_NATIVE_TRANSFER_ROLLED_BACK';
 export const NATIVE_TRANSFER_UNKNOWN: 'ERR_NATIVE_TRANSFER_UNKNOWN';
 /** The most one transfer may hold, in UTF-16 code units of JSON text. */
 export const MAX_NATIVE_TRANSFER_UNITS: number;
+/** What a transfer's structure is counted at once parsed, in bytes: each container, string and value slot. */
+export const TRANSFER_CONTAINER_BYTES: number;
+export const TRANSFER_STRING_BYTES: number;
+export const TRANSFER_SLOT_BYTES: number;
+/** The most structure one transfer may carry, counted at those weights. */
+export const MAX_NATIVE_TRANSFER_STRUCTURE_BYTES: number;
+export const NATIVE_TRANSFER_TOO_COMPLEX: 'ERR_NATIVE_TRANSFER_TOO_COMPLEX';
+/** Counts the structure of JSON text given in pieces cut anywhere; add() returns the bytes so far. */
+export function createTransferStructureCounter(): { add(piece: string): number; readonly bytes: number };
+export function transferStructureBytes(text: string): number;
+/** The most text of `units` units can count (a container a unit). */
+export function maxTransferStructureBytes(units: number): number;
 /** The longest piece, in UTF-16 code units. */
 export const TRANSFER_PIECE_UNITS: number;
 /** Methods whose answer may cross as a transfer. */

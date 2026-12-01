@@ -4,6 +4,8 @@ import { createDesktopHost, MAX_OPEN_DATABASES } from '../../core/ui/modules/des
 import { estimateUndoMemoryBytes as estimateEntryBytes } from '../../src/core/undo-history.ts';
 import { MAX_FRAME_BYTES as FRAME_CAP, encodeFrameValue as encodeWire, decodeFrameValue as decodeWire } from '../../core/native/frame-codec.js';
 import { encodeTransferText as transferText, sliceTransferText as slicePieces } from '../../core/native/native-transfer.js';
+import { HISTORY_VALUE_TAG } from '../../src/core/history-codec.ts';
+import { encodePackedPageFrame } from '../../core/native/packed-page-frame.js';
 
 // Untyped UI modules: resolved through a path variable inside a hook, so tsc
 // does not demand declaration files for them — the same convention the other
@@ -50,6 +52,10 @@ function makeFakeWorker(handlers: Record<string, (args: unknown[]) => unknown>, 
     onmessage: null as null | ((ev: { data: unknown }) => void),
     onerror: null as null | ((err: unknown) => void),
     postMessage(msg: Envelope) {
+      // The RPC channel only. The host's check for shared memory
+      // (probeSharedWords) goes unanswered, as by a worker that never saw it:
+      // the console's Stop stays unavailable on these fakes.
+      if (msg?.channel !== 'rpc') return;
       posted.push(msg);
       const { messageId, targetMethod, payload } = msg.content;
       queueMicrotask(() => {
@@ -101,45 +107,89 @@ function makeFakeBridge(overrides: Record<string, unknown> = {}) {
   };
 }
 
+/** A cell of a batch edit's request, as the test's fakes read it back. */
+type DecodedCellEdit = { rowId: number | string; column: string; value: unknown; operation: 'set' | 'json_patch' };
+
+/**
+ * The test's decoder of the request history-codec.ts encodeCellEdits makes
+ * (worker.js decodes it for real): each cell's rowid, column, value and
+ * operation. Rowid identities only; these fakes edit no WITHOUT ROWID table.
+ */
+function decodeCellEditsForTest(request: { identity: string; columns: string[]; edits: string; n: number }): DecodedCellEdit[] {
+  assert.equal(request.identity, 'rowid', 'the fake worker decodes rowid identities only');
+  const tag = HISTORY_VALUE_TAG;
+  const hexBytes = (text: string) => Uint8Array.from(text.match(/../g) ?? [], pair => parseInt(pair, 16));
+  const value = (element: unknown[], at: number): unknown => {
+    switch (element[at]) {
+      case tag.NULL: return null;
+      case tag.INTEGER: return typeof element[at + 1] === 'number' ? element[at + 1] : BigInt(element[at + 1] as string);
+      case tag.REAL: return (element[at + 1] as number) * 2 ** (element[at + 2] as number);
+      case tag.NEG_ZERO: return -0;
+      case tag.POS_INF: return Infinity;
+      case tag.NEG_INF: return -Infinity;
+      case tag.TEXT: return element[at + 1];
+      case tag.TEXT_BYTES: return new TextDecoder().decode(hexBytes(element[at + 1] as string));
+      case tag.BLOB: return hexBytes(element[at + 1] as string);
+      default: throw new Error(`the fake worker cannot decode value tag ${String(element[at])}`);
+    }
+  };
+  const edits = JSON.parse(request.edits) as unknown[][];
+  assert.equal(edits.length, request.n);
+  return edits.map(element => ({
+    rowId: typeof element[0] === 'number' ? element[0] : String(value(element[0] as unknown[], 0)),
+    column: request.columns[element[1] as number],
+    value: value(element, 2),
+    operation: element[5] === 1 ? 'json_patch' : 'set'
+  }));
+}
+
 /**
  * The host never sends `updateCell` or `insertRow` as themselves: single-cell
- * edits ride `updateCellBatch` and inserts ride `insertRowWithHistory`, the
- * two methods that answer with the exact stored states the worker's replay
- * requires. A fake written for the direct call answers the routed one on its
- * behalf, with the states a real worker would have captured, so a test can
- * keep describing the edit it makes rather than the wire it produces.
+ * edits ride `updateCellBatch` and inserts ride `insertRowWithHistory`. A
+ * batch edit crosses as the request history-codec.ts encodes and is answered
+ * as engine history answers it (worker/engine-history.js): a handle
+ * {id, bytes, cells, rows}, whose undo and redo the host sends as
+ * `undoHistoryEntry` / `redoHistoryEntry` with the id, and the rows whose
+ * identity the edit moved. A fake written for the direct call answers the
+ * routed one on its behalf (a different identity from `updateCell` is a moved
+ * row), and a test's `undoModification` / `redoModification` fake answers an
+ * engine-history replay too (its args are then `[id]`), so a test can keep
+ * describing the edit it makes rather than the wire it produces.
  */
 function withHistoryRoutes<T extends Record<string, (args: any[], ...rest: any[]) => unknown>>(handlers: T): T {
   const routed: Record<string, (args: any[], ...rest: any[]) => unknown> = { ...handlers };
+  let historyIds = 0;
   if (!routed.updateCellBatch && routed.updateCell) {
     routed.updateCellBatch = (args, ...rest) => {
-      const [table, updates] = args as [string, Array<Record<string, unknown>>];
-      return updates.map(update => {
-        const newRowId = routed.updateCell(
-          [table, update.rowId, update.column, update.value, update.originalValue], ...rest
-        );
-        return {
-          rowId: update.rowId,
-          newRowId: newRowId ?? update.rowId,
-          columnName: update.column,
-          priorValue: update.originalValue,
-          newValue: update.value,
-          operation: 'set',
-          priorState: { storageClass: 'text', value: update.originalValue },
-          postState: { storageClass: 'text', value: update.value }
-        };
+      const [table, request, , , , , limit] = args as [string, Parameters<typeof decodeCellEditsForTest>[0], ...unknown[]];
+      const updates = decodeCellEditsForTest(request);
+      const moved: Array<[number, unknown]> = [];
+      const rows = new Map<string, number>();
+      updates.forEach((update, index) => {
+        const answered = routed.updateCell([table, update.rowId, update.column, update.value], ...rest);
+        if (!rows.has(String(update.rowId))) rows.set(String(update.rowId), index);
+        const newRowId = typeof answered === 'number' || typeof answered === 'string' ? answered : update.rowId;
+        if (newRowId !== update.rowId && !moved.some(([first]) => first === rows.get(String(update.rowId)))) {
+          moved.push([rows.get(String(update.rowId))!, newRowId]);
+        }
       });
+      // What the engine charges: the host's reserve, the priors (none here) and a key a cell.
+      const reserved = (limit as { reservedBytes?: number } | null | undefined)?.reservedBytes ?? 0;
+      return {
+        history: { id: ++historyIds, bytes: reserved + 24 * updates.length, cells: updates.length, rows: rows.size },
+        moved
+      };
     };
   }
+  if (!routed.undoHistoryEntry && routed.undoModification) routed.undoHistoryEntry = routed.undoModification;
+  if (!routed.redoHistoryEntry && routed.redoModification) routed.redoHistoryEntry = routed.redoModification;
   if (!routed.insertRowWithHistory && routed.insertRow) {
+    // The engine keeps the inserted row's image: the answer is its identity
+    // and the entry's handle (charged the host's reserve and a row here).
     routed.insertRowWithHistory = (args, ...rest) => {
-      const [table, data] = args as [string, Record<string, unknown>];
+      const [table, data, , limit] = args as [string, Record<string, unknown>, unknown, { reservedBytes?: number } | null | undefined];
       const rowId = routed.insertRow([table, data], ...rest);
-      return {
-        rowId,
-        row: { ...data },
-        storageClasses: Object.keys(data).map(column => ({ column, storageClass: 'text' }))
-      };
+      return { rowId, history: { id: ++historyIds, bytes: (limit?.reservedBytes ?? 0) + 64, rows: 1 } };
     };
   }
   return routed as T;
@@ -202,6 +252,370 @@ test('shell-open names handle Windows paths without splitting a literal Unix bac
     await host.openFromShellPath(file);
     const result = await host.invoke('initialize', []) as { filename: string };
     assert.equal(result.filename, name);
+  }
+});
+
+test('a WASM database over the single-message aggregate bound still opens: its image crosses by transfer', async () => {
+  // 30 MiB, past the 32 MiB aggregate bound once the estimator counts the
+  // image as base64 (about 40 MiB). The bytes are transferred to the worker,
+  // never encoded, so only the binary bound (maxFileSize) may refuse them.
+  const image = new Uint8Array(30 * 1024 * 1024);
+  const { host, posted } = makeHost({}, { readDatabaseBytes: async () => image });
+  await host.start();
+  await host.openFromShellPath('/tmp/large-wasm.db');
+  const init = posted.filter(envelope => envelope.content.targetMethod === 'initializeDatabase').at(-1)!;
+  const config = init.content.payload[1] as { content?: Uint8Array };
+  assert.equal(config.content?.byteLength, image.byteLength);
+  const result = await host.invoke('initialize', []) as { filename: string; engine: string };
+  assert.equal(result.filename, 'large-wasm.db');
+  assert.equal(result.engine, 'wasm');
+});
+
+/**
+ * A host whose boot placeholder the first open replaced, and the bridge's
+ * readDatabaseBytes for the open after it (`read`): a WebAssembly open then
+ * starts a worker of its own while the shell reads the file.
+ */
+async function hostWithDatabaseOpen(read: (path: string) => Promise<Uint8Array>, overrides: Record<string, unknown> = {}) {
+  let reading: (path: string) => Promise<Uint8Array> = async () => new Uint8Array([9, 9, 9]);
+  const made = makeHost({}, { readDatabaseBytes: (path: string) => reading(path), ...overrides });
+  await made.host.start();
+  await made.host.openFromShellPath('/tmp/first.db');
+  assert.deepEqual(made.host.listDatabases().map(entry => entry.name), ['first.db']);
+  reading = read;
+  return made;
+}
+
+test('a WebAssembly open with a database already open starts its worker while the shell reads the file', async () => {
+  let workersAtRead = -1;
+  let postedAtRead = -1;
+  const { host, posted, workers } = await hostWithDatabaseOpen(async () => {
+    workersAtRead = workers.length;
+    postedAtRead = posted.length;
+    return new Uint8Array([1, 2, 3]);
+  });
+  assert.equal(workers.length, 1);
+  const postedBefore = posted.length;
+  await host.openFromShellPath('/tmp/early.db');
+  // first.db's worker and the open's, created before the read; nothing sent
+  // to the new one until the bytes are there.
+  assert.equal(workersAtRead, 2);
+  assert.equal(postedAtRead, postedBefore);
+  const init = posted.filter(envelope => envelope.content.targetMethod === 'initializeDatabase').at(-1)!;
+  assert.deepEqual([...(init.content.payload[1] as { content: Uint8Array }).content], [1, 2, 3]);
+  assert.equal(workers[1].terminated, false);
+  assert.equal(workers[0].terminated, false);
+  assert.equal((await host.invoke('initialize', []) as { filename: string }).filename, 'early.db');
+});
+
+test('a WebAssembly open whose read the shell refuses ends the worker it started and fails with the refusal', async () => {
+  const { host, posted, workers } = await hostWithDatabaseOpen(async () => {
+    throw new Error('ERR_DATABASE_LOG_BESIDE: a log beside the database');
+  });
+  const postedBefore = posted.length;
+  await assert.rejects(host.openFromShellPath('/tmp/refused.db'), /ERR_DATABASE_LOG_BESIDE/);
+  assert.equal(workers.length, 2);
+  assert.equal(workers[1].terminated, true);
+  assert.equal(workers[0].terminated, false);
+  // Nothing reached the open's worker, and the open database stays.
+  assert.equal(posted.length, postedBefore);
+  assert.equal((await host.invoke('initialize', []) as { filename: string }).filename, 'first.db');
+  assert.deepEqual(host.listDatabases().map(entry => entry.name), ['first.db']);
+});
+
+test('a WebAssembly open whose worker fails during the read fails, ends the worker and says the file is not held', async () => {
+  const pushes: unknown[][] = [];
+  let workers: FakeWorker[] = [];
+  const made = await hostWithDatabaseOpen(async () => {
+    // A worker error with no call in flight yet.
+    workers.at(-1)!.onerror?.({ message: 'the worker script did not load' });
+    return new Uint8Array([1, 2, 3]);
+  }, { setUnsavedState: async (...args: unknown[]) => { pushes.push(args); } });
+  workers = made.workers;
+  const before = pushes.length;
+  const inits = made.posted.filter(envelope => envelope.content.targetMethod === 'initializeDatabase').length;
+  await assert.rejects(made.host.openFromShellPath('/tmp/crashed.db'), /Worker crashed: the worker script did not load/);
+  assert.equal(workers[1].terminated, true);
+  assert.equal(made.posted.filter(envelope => envelope.content.targetMethod === 'initializeDatabase').length, inits);
+  // The read took the shell's hold on the file; the push without it releases it.
+  assert.ok(pushes.length > before);
+  assert.deepEqual(pushes.at(-1)![2], ['/tmp/first.db']);
+  assert.deepEqual(made.host.listDatabases().map(entry => entry.name), ['first.db']);
+});
+
+test("a WebAssembly open takes the clean boot placeholder's worker once the bytes are there", async () => {
+  let workersAtRead = -1;
+  const { host, posted, workers } = makeHost({ fetchSchema: () => ({ tables: [], views: [], indexes: [] }) }, {
+    readDatabaseBytes: async () => { workersAtRead = workers.length; return new Uint8Array([4, 5, 6]); }
+  });
+  await host.start();
+  await host.openFromShellPath('/tmp/adopted.db');
+  // No worker started: the placeholder's, which has sql.js loaded, opened the file.
+  assert.equal(workersAtRead, 1);
+  assert.equal(workers.length, 1);
+  assert.equal(workers[0].terminated, false);
+  const inits = posted.filter(envelope => envelope.content.targetMethod === 'initializeDatabase');
+  assert.equal(inits.length, 2);
+  assert.deepEqual([...(inits[1].content.payload[1] as { content: Uint8Array }).content], [4, 5, 6]);
+  // The placeholder is gone; its worker answers for the new database.
+  assert.deepEqual(host.listDatabases().map(entry => entry.name), ['adopted.db']);
+  assert.equal((await host.invoke('initialize', []) as { filename: string }).filename, 'adopted.db');
+  assert.deepEqual(await host.invoke('fetchSchema', []), { tables: [], views: [], indexes: [] });
+});
+
+test("a refused read leaves the boot placeholder its worker; an open that fails in the placeholder's worker gives it a new one", async () => {
+  let refuse = true;
+  let failInit = false;
+  const { host, posted, workers } = makeHost({
+    initializeDatabase: (args) => {
+      if (failInit && (args[1] as { content?: Uint8Array }).content) throw new Error('file is not a database');
+      return { isReadOnly: false, storage: 'memory' };
+    },
+    fetchSchema: () => ({ tables: [], views: [], indexes: [] })
+  }, {
+    readDatabaseBytes: async () => {
+      if (refuse) throw new Error('ERR_FILE_CHANGED: the file changed on disk');
+      return new Uint8Array([7]);
+    }
+  });
+  await host.start();
+  await assert.rejects(host.openFromShellPath('/tmp/changed.db'), /ERR_FILE_CHANGED/);
+  assert.equal(workers.length, 1);
+  assert.equal(workers[0].terminated, false);
+  assert.equal(posted.filter(envelope => envelope.content.targetMethod === 'initializeDatabase').length, 1);
+  assert.deepEqual(await host.invoke('fetchSchema', []), { tables: [], views: [], indexes: [] });
+
+  refuse = false;
+  failInit = true;
+  await assert.rejects(host.openFromShellPath('/tmp/garbage.db'), /file is not a database/);
+  // The placeholder's worker went with the open; the placeholder has a new
+  // one, with its empty database again.
+  assert.equal(workers.length, 2);
+  assert.equal(workers[0].terminated, true);
+  assert.equal(workers[1].terminated, false);
+  const inits = posted.filter(envelope => envelope.content.targetMethod === 'initializeDatabase');
+  assert.equal(inits.length, 3);
+  assert.equal((inits[2].content.payload[1] as { content?: Uint8Array }).content, undefined);
+  assert.deepEqual(host.listDatabases().map(entry => entry.name), ['untitled.db']);
+  assert.equal((await host.invoke('initialize', []) as { filename: string }).filename, 'untitled.db');
+  assert.deepEqual(await host.invoke('fetchSchema', []), { tables: [], views: [], indexes: [] });
+});
+
+test("two WebAssembly opens racing for the boot placeholder: one takes its worker, the other starts one after its read", async () => {
+  // A cold-start Finder multi-selection: both opens see the clean placeholder
+  // before their reads, so neither starts a worker then.
+  const { host, posted, workers } = makeHost({ fetchSchema: () => ({ tables: [], views: [], indexes: [] }) });
+  await host.start();
+  await Promise.all([host.openFromShellPath('/tmp/one.db'), host.openFromShellPath('/tmp/two.db')]);
+  assert.equal(workers.length, 2);
+  assert.equal(workers[0].terminated, false);
+  assert.equal(workers[1].terminated, false);
+  assert.deepEqual(host.listDatabases().map(entry => entry.name).sort(), ['one.db', 'two.db']);
+  // Each worker opened exactly one of the files after the placeholder's boot.
+  const inits = posted.filter(envelope => envelope.content.targetMethod === 'initializeDatabase');
+  assert.equal(inits.length, 3);
+  for (const entry of host.listDatabases()) {
+    await host.setActiveDb(entry.dbId);
+    assert.deepEqual(await host.invoke('fetchSchema', []), { tables: [], views: [], indexes: [] });
+  }
+});
+
+/** A host whose page asks for a spare WebAssembly worker, as desktop-viewer.js does; `messages` lists what each worker was sent, by its index in `workers`. */
+function makeSpareHost(handlers: Record<string, (args: unknown[]) => unknown>, bridgeOverrides: Record<string, unknown> = {}) {
+  const messages: unknown[][] = [];
+  const made = makeHost(handlers, bridgeOverrides, { prepareSpareWorker: true });
+  const host = createDesktopHost({
+    bridge: made.bridge,
+    createWorker: () => {
+      const worker = makeFakeWorker(withHistoryRoutes({ initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }), ping: () => true, ...handlers }), made.posted);
+      const index = made.workers.length;
+      messages[index] = [];
+      const post = worker.postMessage.bind(worker);
+      worker.postMessage = (msg: Envelope) => { messages[index].push(msg); post(msg); };
+      made.workers.push(worker);
+      return worker as unknown as Worker;
+    },
+    confirmAction: async () => true,
+    prepareSpareWorker: true
+  } as Parameters<typeof createDesktopHost>[0]);
+  return { ...made, host, messages };
+}
+const rpcTargets = (sent: unknown[]) => sent.filter((msg: any) => msg?.channel === 'rpc').map((msg: any) => msg.content.targetMethod);
+
+test('a spare WebAssembly worker: none at start, one once a WebAssembly database is open, holding no database', async () => {
+  const { host, workers, messages } = makeSpareHost({});
+  await host.start();
+  assert.equal(workers.length, 1, 'the boot placeholder only');
+  await host.openFromShellPath('/tmp/a.db');
+  // a.db took the placeholder's worker; a spare is ready for the next open.
+  assert.equal(workers.length, 2);
+  assert.deepEqual(rpcTargets(messages[1]), [], 'the spare was sent no RPC: no database');
+  assert.equal(messages[1].length, 1, 'only the check for shared memory');
+  // Closing the last WebAssembly database ends it (the new placeholder is replaced by the next open).
+  await host.closeDatabase(host.listDatabases()[0].dbId);
+  assert.equal(workers[1].terminated, true);
+  assert.deepEqual(host.listDatabases().map(entry => entry.name), ['untitled.db']);
+});
+
+test('a window with native databases only keeps no spare WebAssembly worker', async () => {
+  const { members } = makeNativeBridgeMembers({ initializeDatabase: () => ({ isReadOnly: false, storage: 'memory', moduleCandidates: 0 }), ping: () => true });
+  const { host, workers } = makeSpareHost({}, members);
+  await host.start();
+  await host.openFromShellPath('/tmp/a.db');
+  await host.openFromShellPath('/tmp/b.db');
+  assert.deepEqual(host.listDatabases().map(entry => entry.engine), ['native', 'native']);
+  // The boot placeholder's worker, ended when the first open replaced it; nothing since.
+  assert.equal(workers.length, 1);
+  assert.equal(workers[0].terminated, true);
+});
+
+test('an open beside another WebAssembly database takes the spare once the read answered, and a new one is made', async () => {
+  let workersAtRead = -1;
+  const made = makeSpareHost({}, {
+    readDatabaseBytes: async (path: string) => {
+      if (path === '/tmp/b.db') workersAtRead = made.workers.length;
+      return new Uint8Array([1, 2, 3]);
+    }
+  });
+  const { host, workers, messages } = made;
+  await host.start();
+  await host.openFromShellPath('/tmp/a.db');
+  assert.equal(workers.length, 2);
+  await host.openFromShellPath('/tmp/b.db');
+  // No worker started for b.db: the spare (worker 1) opened it, and worker 2 is the next spare.
+  assert.equal(workersAtRead, 2);
+  assert.deepEqual(rpcTargets(messages[1]), ['initializeDatabase']);
+  assert.equal(workers.length, 3);
+  assert.deepEqual(rpcTargets(messages[2]), []);
+  assert.equal((await host.invoke('initialize', []) as { filename: string }).filename, 'b.db');
+});
+
+test('a refused read leaves the spare as it was; a spare that failed is not taken', async () => {
+  let refuse = false;
+  const made = makeSpareHost({}, {
+    readDatabaseBytes: async () => {
+      if (refuse) throw new Error('ERR_DATABASE_LOG_BESIDE: a log beside the database');
+      return new Uint8Array([1]);
+    }
+  });
+  const { host, workers, messages } = made;
+  await host.start();
+  await host.openFromShellPath('/tmp/a.db');
+  refuse = true;
+  await assert.rejects(host.openFromShellPath('/tmp/refused.db'), /ERR_DATABASE_LOG_BESIDE/);
+  // The open's own worker was never started: the spare was there to take.
+  assert.equal(workers.length, 2);
+  assert.equal(workers[1].terminated, false);
+  assert.deepEqual(rpcTargets(messages[1]), []);
+  // The spare reports an error: the next open starts a worker of its own,
+  // the failed spare is ended, and none is started again this session.
+  workers[1].onerror?.({ message: 'the worker script did not load' });
+  refuse = false;
+  await host.openFromShellPath('/tmp/c.db');
+  assert.deepEqual(rpcTargets(messages[1]), [], 'the failed spare was not used');
+  assert.equal(workers[1].terminated, true);
+  assert.deepEqual(rpcTargets(messages[2]), ['initializeDatabase']);
+  assert.equal(workers.length, 3);
+});
+
+test('a boot placeholder kept as a tab is not taken by an open made from another database', async () => {
+  // Edited, so the first open keeps it; its edit undone, so it is clean again;
+  // another database active, so the open's commit does not replace it.
+  const { host, workers } = makeHost({
+    updateCell: () => 1,
+    undoModification: () => ({ success: true }),
+    fetchSchema: () => ({ tables: [], views: [], indexes: [] })
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  await host.openFromShellPath('/tmp/a.db');
+  const placeholder = host.listDatabases().find(entry => entry.name === 'untitled.db')!;
+  const a = host.listDatabases().find(entry => entry.name === 'a.db')!;
+  await host.setActiveDb(placeholder.dbId);
+  await host.invoke('triggerUndo', []);
+  assert.equal(host.listDatabases().find(entry => entry.name === 'untitled.db')!.isDirty, false);
+  await host.setActiveDb(a.dbId);
+  await host.openFromShellPath('/tmp/b.db');
+  assert.deepEqual(host.listDatabases().map(entry => entry.name).sort(), ['a.db', 'b.db', 'untitled.db']);
+  // The placeholder still has its engine: it answers.
+  await host.setActiveDb(placeholder.dbId);
+  assert.deepEqual(await host.invoke('fetchSchema', []), { tables: [], views: [], indexes: [] });
+  assert.equal(workers[0].terminated, false);
+});
+
+test('a boot placeholder an open took the worker of is removed at its commit, whichever database is active then', async () => {
+  let host: ReturnType<typeof makeHost>['host'];
+  let firstDbId: string | null = null;
+  const made = makeHost({
+    initializeDatabase: (args) => {
+      // The user moves to another database while the open's initializeDatabase runs.
+      if ((args[0] as string) === 'b.db' && firstDbId !== null) void host.setActiveDb(firstDbId);
+      return { isReadOnly: false, storage: 'memory' };
+    },
+    updateCell: () => 1,
+    undoModification: () => ({ success: true }),
+    fetchSchema: () => ({ tables: [], views: [], indexes: [] })
+  });
+  host = made.host;
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  await host.openFromShellPath('/tmp/a.db');
+  firstDbId = host.listDatabases().find(entry => entry.name === 'a.db')!.dbId;
+  const placeholder = host.listDatabases().find(entry => entry.name === 'untitled.db')!;
+  // The placeholder clean again, and the active database: the open takes its worker.
+  await host.setActiveDb(placeholder.dbId);
+  await host.invoke('triggerUndo', []);
+  const workersBefore = made.workers.length;
+  await host.openFromShellPath('/tmp/b.db');
+  assert.equal(made.workers.length, workersBefore);
+  // Gone, not left as a tab with no engine.
+  assert.deepEqual(host.listDatabases().map(entry => entry.name).sort(), ['a.db', 'b.db']);
+  for (const entry of host.listDatabases()) {
+    await host.setActiveDb(entry.dbId);
+    assert.deepEqual(await host.invoke('fetchSchema', []), { tables: [], views: [], indexes: [] });
+  }
+});
+
+test('a boot placeholder with a call in flight or an edit keeps its worker, and is refused as closed once an open took it', async () => {
+  // A call in flight: the open starts a worker of its own.
+  {
+    const { host, workers } = makeHost({ fetchSchema: () => NO_REPLY });
+    await host.start();
+    void host.invoke('fetchSchema', []).catch(() => {});
+    await host.openFromShellPath('/tmp/busy.db');
+    assert.equal(workers.length, 2);
+  }
+  // An edit (the tracker records it): kept, with its worker.
+  {
+    const { host, workers } = makeHost({ updateCell: () => 1 });
+    await host.start();
+    host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+    await host.invoke('updateCell', ['t', 1, 'c', 'v', 'old', 1048576]);
+    assert.equal(host.hasUnsavedChanges(), true);
+    await host.openFromShellPath('/tmp/edited.db');
+    assert.equal(workers.length, 2);
+    assert.equal(workers[0].terminated, false);
+    assert.deepEqual(host.listDatabases().map(entry => entry.name).sort(), ['edited.db', 'untitled.db']);
+  }
+  // Taken: while the open's initializeDatabase runs, a call on the
+  // placeholder (still the active database) is refused, never sent.
+  {
+    let during: Promise<unknown> | null = null;
+    let host: ReturnType<typeof makeHost>['host'];
+    const made = makeHost({
+      initializeDatabase: (args) => {
+        if ((args[1] as { content?: Uint8Array }).content) during = host.invoke('fetchSchema', []).then(() => 'answered', (error: Error) => error.message);
+        return { isReadOnly: false, storage: 'memory' };
+      },
+      fetchSchema: () => ({ tables: [], views: [], indexes: [] })
+    });
+    host = made.host;
+    await host.start();
+    await host.openFromShellPath('/tmp/taken.db');
+    assert.match(String(await during), /Cannot run fetchSchema: the database "untitled.db" is closed/);
+    assert.equal(made.posted.filter(envelope => envelope.content.targetMethod === 'fetchSchema').length, 0);
   }
 });
 
@@ -275,7 +689,7 @@ test('cell-edit behavior is pushed to the webview at start and on change', async
 
 test('updateCell records an undoable modification; triggerUndo replays it and refreshes the UI', async () => {
   const calls: unknown[][] = [];
-  const { host } = makeHost({
+  const { host, posted } = makeHost({
     updateCell: () => 7,                       // worker returns (possibly new) rowId
     undoModification: (args) => { calls.push(args); return { success: true }; }
   });
@@ -285,27 +699,26 @@ test('updateCell records an undoable modification; triggerUndo replays it and re
 
   await host.invoke('updateCell', ['users', 7, 'name', 'Alice2', 'Alice', 1048576]);
   assert.equal(host.hasUnsavedChanges(), true);
+  // A single-cell edit rides updateCellBatch (the host never sends updateCell
+  // itself), as the one request history-codec.ts encodes: one cell, its new
+  // value, and nothing of the page's prior ('Alice'). The old record kept the
+  // worker's exact prior and post states (once); the engine keeps them now.
+  const edit = posted.filter(envelope => envelope.content.targetMethod === 'updateCellBatch').at(-1)!.content;
+  const request = edit.payload[1] as { identity: string; columns: string[]; edits: string; n: number };
+  assert.equal(edit.payload[0], 'users');
+  assert.deepEqual(request.columns, ['name']);
+  assert.equal(request.n, 1);
+  assert.deepEqual(decodeCellEditsForTest(request), [{ rowId: 7, column: 'name', value: 'Alice2', operation: 'set' }]);
+  assert.equal(request.edits.includes('Alice"'), false);
 
   await host.invoke('triggerUndo', []);
   assert.equal(refreshed, 1);
-  const mod = (calls[0] as unknown[])[0] as Record<string, unknown>;
-  assert.equal(mod.modificationType, 'cell_update');
-  assert.equal(mod.targetTable, 'users');
-  // A single-cell edit rides updateCellBatch (the host never sends updateCell
-  // itself), so the record is the batch shape: one affected cell carrying the
-  // worker's exact prior/post states, which the replay refuses to run without.
-  const cells = mod.affectedCells as Array<Record<string, unknown>>;
-  assert.equal(cells.length, 1);
-  assert.equal(cells[0].rowId, 7);
-  assert.equal(cells[0].columnName, 'name');
-  // The prior is kept once, as priorState: the answer's priorValue repeats it.
-  assert.equal('priorValue' in cells[0], false);
-  assert.equal(cells[0].newValue, 'Alice2');
-  assert.deepEqual(cells[0].priorState, { storageClass: 'text', value: 'Alice' });
-  assert.deepEqual(cells[0].postState, { storageClass: 'text', value: 'Alice2' });
+  // The undo sends only the entry's handle: the id the edit's answer named.
+  assert.equal(posted.at(-1)!.content.targetMethod, 'undoHistoryEntry');
+  assert.deepEqual(calls, [[1]]);
 });
 
-test('triggerRedo replays the undone modification via redoModification', async () => {
+test('triggerRedo replays the undone modification via redoHistoryEntry', async () => {
   const redone: unknown[][] = [];
   const { host } = makeHost({
     updateCell: () => 7,
@@ -317,80 +730,78 @@ test('triggerRedo replays the undone modification via redoModification', async (
   await host.invoke('updateCell', ['users', 7, 'name', 'B', 'A', 1048576]);
   await host.invoke('triggerUndo', []);
   await host.invoke('triggerRedo', []);
-  assert.equal(redone.length, 1);
+  assert.deepEqual(redone, [[1]]);
 });
 
-// updateCellBatch's descriptor must be built from the worker's authoritative
-// CellUpdateResult[] (per-cell rowId/newRowId/columnName/priorValue/newValue/
-// operation — src/core/types.ts:531), not echoed from the caller's request
-// array (CellUpdate[] — src/core/types.ts:522, which uses different field
-// names entirely: `column`/`originalValue` instead of `columnName`/
-// `priorValue`, and has no newRowId concept at all).
+// updateCellBatch's entry is built from the worker's answer (the engine's
+// history handle and the rows it moved), never from the caller's request
+// beyond what the request is: the request carries no prior (a caller's
+// `originalValue` can be stale and is not sent), and only the engine knows
+// which rows a key write moved and where to. (The row-at-a-time worker
+// answered a CellUpdateResult a cell, with prior and post states the entry
+// kept; those states live in the engine's TEMP history now.)
 test('updateCellBatch descriptor carries the worker\'s authoritative per-cell result, not the caller\'s stale args', async () => {
   const undone: unknown[][] = [];
-  const { host } = makeHost({
-    // Primary-key branch result shape (worker.js updateCellBatch ~line 2353):
-    // rowId/newRowId/columnName/priorValue/newValue/operation all present.
-    updateCellBatch: () => ([
-      {
-        rowId: 5, newRowId: 9, columnName: 'sku', priorValue: 'A', newValue: 'B', operation: 'set',
-        priorState: { storageClass: 'text', value: 'A' }, postState: { storageClass: 'text', value: 'B' }
-      }
-    ]),
+  const answered: unknown[] = [];
+  const { host, posted } = makeHost({
+    // The engine's answer: a handle, and the row it moved (the first cell's
+    // row, from rowid 5 to 9: a rowid-alias write).
+    updateCellBatch: () => ({ history: { id: 41, bytes: 96, cells: 1, rows: 1 }, moved: [[0, 9]] }),
     undoModification: (args) => { undone.push(args); return { success: true }; }
   });
   await host.start();
-  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  host.setWebviewMethods({
+    refreshContent: async (...args: unknown[]) => { answered.push(args); return { success: true }; }
+  });
 
   // Caller-supplied args deliberately disagree with the worker's result
-  // (stale originalValue, no newRowId at all) to prove the descriptor is
-  // built from the RESULT, not the request.
-  await host.invoke('updateCellBatch', ['items', [
+  // (stale originalValue, no newRowId at all) to prove the entry is built
+  // from the RESULT, not the request.
+  const outcomes = await host.invoke('updateCellBatch', ['items', [
     { rowId: 5, column: 'sku', value: 'B', originalValue: 'STALE' }
   ]]);
+  // The page's answer, one outcome a cell, rebuilt from the request and the
+  // engine's moved rows: newRowId from the worker, args had no such field.
+  assert.deepEqual(outcomes, [{ rowId: 5, newRowId: 9, columnName: 'sku' }]);
+  const request = posted.filter(envelope => envelope.content.targetMethod === 'updateCellBatch').at(-1)!.content.payload[1] as {
+    identity: string; columns: string[]; edits: string; n: number;
+  };
+  assert.deepEqual(decodeCellEditsForTest(request), [{ rowId: 5, column: 'sku', value: 'B', operation: 'set' }]);
+  // Not args' stale 'STALE': the request carries no prior at all.
+  assert.equal(JSON.stringify(request).includes('STALE'), false);
   await host.invoke('triggerUndo', []);
-
-  const mod = (undone[0] as unknown[])[0] as Record<string, unknown>;
-  const cells = mod.affectedCells as Array<Record<string, unknown>>;
-  assert.equal(cells.length, 1);
-  assert.equal(cells[0].rowId, 5);
-  assert.equal(cells[0].newRowId, 9);        // from the worker result — args had no such field
-  assert.equal(cells[0].columnName, 'sku');
-  // From the worker's fresh read, not args' stale 'STALE'.
-  assert.deepEqual(cells[0].priorState, { storageClass: 'text', value: 'A' });
-  assert.equal(cells[0].newValue, 'B');
-  assert.equal(cells[0].operation, 'set');
+  // The undo names the worker's handle, and its refresh the row the edit moved
+  // (back from 9 to 5).
+  assert.deepEqual(undone, [[41]]);
+  assert.deepEqual((answered.at(-1) as unknown[])[2], {
+    modificationType: 'cell_update',
+    rowIdentity: { table: 'items', removedRowIds: [], movedRowIds: [[9, 5]] }
+  });
 });
 
 test('updateCellBatch defaults newRowId to the unchanged rowId when the worker result omits it (rowid-table path)', async () => {
   const undone: unknown[][] = [];
   const { host } = makeHost({
-    // Non-PK (rowid) branch result shape (worker.js updateCellBatch ~line 2430)
-    // never reports newRowId — only a changed primary key produces one.
-    updateCellBatch: () => ([
-      { rowId: 3, columnName: 'name', priorValue: 'old', newValue: 'new', operation: 'set' }
-    ]),
+    // The engine names only rows whose identity changed: a rowid table's
+    // plain edit moves none.
+    updateCellBatch: () => ({ history: { id: 3, bytes: 30, cells: 1, rows: 1 }, moved: [] }),
     undoModification: (args) => { undone.push(args); return { success: true }; }
   });
   await host.start();
   host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
-  await host.invoke('updateCellBatch', ['items', [{ rowId: 3, column: 'name', value: 'new' }]]);
+  const outcomes = await host.invoke('updateCellBatch', ['items', [{ rowId: 3, column: 'name', value: 'new' }]]);
+  assert.deepEqual(outcomes, [{ rowId: 3, newRowId: 3, columnName: 'name' }]);   // defaulted to rowId, not left undefined
   await host.invoke('triggerUndo', []);
-  const mod = (undone[0] as unknown[])[0] as Record<string, unknown>;
-  const cells = mod.affectedCells as Array<Record<string, unknown>>;
-  assert.equal(cells[0].newRowId, 3);   // defaulted to rowId, not left undefined
+  assert.deepEqual(undone, [[3]]);
 });
 
-// Redo-direction coverage: the recorded descriptor must survive
-// undo→redo intact and reach redoModification's cell_update case (worker.js
-// ~line 2166), which maps affectedCells[].rowId/columnName/newValue/operation
-// back into updateCellBatch's update shape.
-test('updateCellBatch descriptor survives undo→redo intact: affectedCells (incl. newRowId/operation) reach redoModification', async () => {
+// Redo-direction coverage: the recorded entry must survive undo→redo intact:
+// its redo names the same handle the edit's answer did (the engine replays
+// the edit's post states from it).
+test('updateCellBatch descriptor survives undo→redo intact: the history handle reaches redoHistoryEntry', async () => {
   const redone: unknown[][] = [];
-  const { host } = makeHost({
-    updateCellBatch: () => ([
-      { rowId: 5, newRowId: 9, columnName: 'sku', priorValue: 'A', newValue: 'B', operation: 'set' }
-    ]),
+  const { host, posted } = makeHost({
+    updateCellBatch: () => ({ history: { id: 41, bytes: 96, cells: 1, rows: 1 }, moved: [[0, 9]] }),
     undoModification: () => ({ success: true }),
     redoModification: (args) => { redone.push(args); return { success: true }; }
   });
@@ -402,27 +813,28 @@ test('updateCellBatch descriptor survives undo→redo intact: affectedCells (inc
   await host.invoke('triggerUndo', []);
   await host.invoke('triggerRedo', []);
 
-  assert.equal(redone.length, 1);
-  const mod = (redone[0] as unknown[])[0] as Record<string, unknown>;
-  const cells = mod.affectedCells as Array<Record<string, unknown>>;
-  assert.equal(cells.length, 1);
-  assert.equal(cells[0].rowId, 5);
-  assert.equal(cells[0].newRowId, 9);
-  assert.equal(cells[0].columnName, 'sku');
-  assert.equal(cells[0].newValue, 'B');
-  assert.equal(cells[0].operation, 'set');
+  assert.deepEqual(redone, [[41]]);
+  assert.deepEqual(
+    posted.map(envelope => envelope.content.targetMethod).filter(method => /HistoryEntry|Modification$/.test(method)),
+    ['undoHistoryEntry', 'redoHistoryEntry']
+  );
 });
 
-test('insertRow rides insertRowWithHistory and records the exact inserted image for undo and redo', async () => {
+// The inserted row's image stays in the engine (worker/engine-history.js):
+// the entry keeps the handle and the row's identity, undone and redone by the
+// handle's id. (The row-at-a-time worker answered the post-image, which the
+// entry carried, once, as insertedRow, and sent back with the undo and redo.)
+test('insertRow rides insertRowWithHistory and records the engine\'s handle for undo and redo', async () => {
   const undone: unknown[][] = [];
   const redone: unknown[][] = [];
+  const refreshes: unknown[][] = [];
   const { host, posted } = makeHost({
-    insertRow: () => 42,   // the direct call's answer; the routed fake wraps it in the post-image
+    insertRow: () => 42,   // the direct call's answer; the routed fake answers it with a handle
     undoModification: (args) => { undone.push(args); return { success: true }; },
     redoModification: (args) => { redone.push(args); return { success: true }; }
   });
   await host.start();
-  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  host.setWebviewMethods({ refreshContent: async (...args: unknown[]) => { refreshes.push(args); return { success: true }; } });
 
   assert.equal(await host.invoke('insertRow', ['users', { name: 'Bob' }]), 42);
   assert.equal(host.hasUnsavedChanges(), true);
@@ -437,52 +849,60 @@ test('insertRow rides insertRowWithHistory and records the exact inserted image 
   assert.ok(Number.isSafeInteger(insertLimit.reservedBytes) && insertLimit.reservedBytes > 0);
 
   await host.invoke('triggerUndo', []);
-  const undoMod = (undone[0] as unknown[])[0] as Record<string, unknown>;
-  assert.equal(undoMod.modificationType, 'row_insert');
-  assert.equal(undoMod.targetTable, 'users');
-  assert.equal(undoMod.targetRowId, 42);
-  // The row rides the entry once, inside insertedRow: the entry is the undo
-  // request, and a duplicate would double it.
-  assert.equal('rowData' in undoMod, false);
-  // The worker's replay deletes by exact state: it refuses an entry without
-  // the post-image (LegacyRowHistoryError), so the record must carry it.
-  assert.deepEqual(undoMod.insertedRow, {
-    rowId: 42, row: { name: 'Bob' }, storageClasses: [{ column: 'name', storageClass: 'text' }]
+  // The undo names the handle and carries nothing of the row; its refresh
+  // names the row it removed.
+  assert.equal(posted.at(-1)!.content.targetMethod, 'undoHistoryEntry');
+  assert.deepEqual(undone, [[1]]);
+  assert.deepEqual((refreshes.at(-1) as unknown[])[2], {
+    modificationType: 'row_insert', rowIdentity: { table: 'users', removedRowIds: [42], movedRowIds: [] }
   });
 
   await host.invoke('triggerRedo', []);
-  assert.equal(redone.length, 1);
-  const redoMod = (redone[0] as unknown[])[0] as Record<string, unknown>;
-  assert.equal(redoMod.modificationType, 'row_insert');
-  assert.deepEqual((redoMod.insertedRow as Record<string, unknown>).row, { name: 'Bob' });
+  assert.equal(posted.at(-1)!.content.targetMethod, 'redoHistoryEntry');
+  assert.deepEqual(redone, [[1]]);
 });
 
-test('deleteRows records deletedRows from the worker result for undo', async () => {
+/**
+ * The test's decoder of the identities history-codec.ts encodeRowIds encodes
+ * (worker.js decodes them for real). Rowid identities only.
+ */
+function decodeRowIdsForTest(request: { identity: string; ids: string; n: number }): Array<number | string> {
+  assert.equal(request.identity, 'rowid', 'the fake worker decodes rowid identities only');
+  const ids = JSON.parse(request.ids) as unknown[][];
+  assert.equal(ids.length, request.n);
+  return ids.map(([id]) => (typeof id === 'number' ? id : String((id as unknown[])[1])));
+}
+
+// A delete's images stay in the engine (worker/engine-history.js): the host
+// sends the identities as history-codec.ts encodes them, records the engine's
+// handle and the page's identities, and undoes and redoes by the handle's id.
+// (The row-at-a-time worker answered, and the entry kept, a compact snapshot
+// of the rows: asked for with 'snapshots', and sent back with the undo.)
+test('deleteRows sends the encoded identities and records the engine\'s handle for undo', async () => {
   const undone: unknown[][] = [];
-  // Ground truth (worker.js deleteRows, both rowid and primary-key branches):
-  // each entry is { rowId, row }, not { rowId, values }.
-  const deleted = [{ rowId: 1, row: { name: 'Alice' } }];
-  const { host } = makeHost({
-    deleteRows: () => deleted,
+  const asked: unknown[][] = [];
+  const { host, posted } = makeHost({
+    deleteRows: (args) => { asked.push(args); return { history: { id: 17, bytes: 120, rows: 1 } }; },
     undoModification: (args) => { undone.push(args); return { success: true }; }
   });
   await host.start();
   host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
   await host.invoke('deleteRows', ['users', [1]]);
+  assert.equal(asked[0].length, 3);
+  assert.equal(asked[0][0], 'users');
+  assert.deepEqual(decodeRowIdsForTest(asked[0][1] as Parameters<typeof decodeRowIdsForTest>[0]), [1]);
   await host.invoke('triggerUndo', []);
-  const mod = (undone[0] as unknown[])[0] as Record<string, unknown>;
-  assert.equal(mod.modificationType, 'row_delete');
-  assert.deepEqual(mod.deletedRows, deleted);
+  // The undo names the handle, and carries nothing of the row.
+  assert.equal(posted.at(-1)!.content.targetMethod, 'undoHistoryEntry');
+  assert.deepEqual(undone, [[17]]);
 });
 
-// redoModification's row_delete case re-deletes by matching the exact
-// `deletedRows` images (the 1.7.2 replay), so the same recorded entry must
-// reach it intact after an undo.
-test('deleteRows keeps its exact images through undo→redo so triggerRedo can re-delete', async () => {
+// The recorded entry must survive undo→redo intact: its redo names the same
+// handle (the engine re-deletes only rows still exactly their images).
+test('deleteRows keeps its handle through undo→redo so triggerRedo can re-delete', async () => {
   const redone: unknown[][] = [];
-  const deleted = [{ rowId: 1, row: { name: 'Alice' }, storageClasses: [{ column: 'name', storageClass: 'text' }] }];
-  const { host } = makeHost({
-    deleteRows: () => deleted,
+  const { host, posted } = makeHost({
+    deleteRows: () => ({ history: { id: 17, bytes: 120, rows: 1 } }),
     undoModification: () => ({ success: true }),
     redoModification: (args) => { redone.push(args); return { success: true }; }
   });
@@ -491,10 +911,11 @@ test('deleteRows keeps its exact images through undo→redo so triggerRedo can r
   await host.invoke('deleteRows', ['users', [1]]);
   await host.invoke('triggerUndo', []);
   await host.invoke('triggerRedo', []);
-  assert.equal(redone.length, 1);
-  const mod = (redone[0] as unknown[])[0] as Record<string, unknown>;
-  assert.deepEqual(mod.deletedRows, deleted);
-  assert.equal('affectedRowIds' in mod, false);
+  assert.deepEqual(redone, [[17]]);
+  assert.deepEqual(
+    posted.map(envelope => envelope.content.targetMethod).filter(method => /HistoryEntry|Modification$/.test(method)),
+    ['undoHistoryEntry', 'redoHistoryEntry']
+  );
 });
 
 test('DDL operations are barriers: undo stops at them', async () => {
@@ -1052,13 +1473,14 @@ function makeNativeBridgeMembers(
       log.envelopeIds.push(dbId);
       const { messageId, targetMethod, payload } = envelope.content;
       const handler = handlers[targetMethod];
-      const respond = (success: boolean, data: unknown, errorMessage?: string) =>
-        JSON.stringify({ channel: 'rpc', content: { kind: 'response', messageId, success, data, errorMessage } });
+      const respond = (success: boolean, data: unknown, errorMessage?: string, more?: Record<string, unknown>) =>
+        JSON.stringify({ channel: 'rpc', content: { kind: 'response', messageId, success, data, errorMessage, ...more } });
       if (!handler) return respond(false, undefined, `no native fake for ${targetMethod}`);
       try {
-        return respond(true, handler(payload, dbId));
+        const answer = handler(payload, dbId);
+        return answer instanceof WithContent ? respond(true, answer.data, undefined, answer.more) : respond(true, answer);
       } catch (error) {
-        return respond(false, undefined, error instanceof Error ? error.message : String(error));
+        return respond(false, undefined, error instanceof Error ? error.message : String(error), (error as { more?: Record<string, unknown> })?.more);
       }
     },
     // Deliberately NOT idempotent, matching the shell: a second close of the
@@ -1181,6 +1603,49 @@ function makeTxnFake(flavor: 'classic' | 'fork' = 'classic') {
   return { txn, exec, mutate };
 }
 
+/** A fake's answer that carries more in its response content than its data (runConsole's nativeSession). */
+class WithContent {
+  constructor(readonly data: unknown, readonly more: Record<string, unknown>) {}
+}
+
+/**
+ * The sidecar's runConsoleInFrame (core/native/native-host.js) over the txn
+ * fake: a run that carries `nativeSession: { begin }` gets the BEGIN when none
+ * is open before it, the COMMIT of a still-open transaction after a run that
+ * changed nothing, and the engine's state after the frame in the response
+ * content, refusal or not. The handler sees the options without nativeSession,
+ * as the worker does.
+ */
+function inFrameConsole(
+  run: (args: unknown[], dbId: string) => unknown,
+  txn: { open: boolean },
+  exec: (sql: unknown) => unknown
+) {
+  return (args: unknown[], dbId: string) => {
+    const options = args[1] as Record<string, unknown> | undefined;
+    const session = options?.nativeSession as { begin: boolean } | undefined;
+    if (session === undefined) return run(args, dbId);
+    const { nativeSession: _session, ...runOptions } = options!;
+    let data: unknown;
+    try {
+      if (session.begin && !txn.open) exec('BEGIN');
+      data = run([args[0], runOptions, ...args.slice(2)], dbId);
+    } catch (error) {
+      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { more: { nativeSession: { open: txn.open } } });
+    }
+    let state: Record<string, unknown> = { open: txn.open };
+    if (session.begin && !(data as { mutated?: boolean } | undefined)?.mutated && txn.open) {
+      try {
+        exec('COMMIT');
+        state = { open: txn.open };
+      } catch (error) {
+        state = { open: txn.open, commitError: { name: 'Error', message: (error as Error).message } };
+      }
+    }
+    return new WithContent(data, { nativeSession: state });
+  };
+}
+
 function makeNativeHost(
   nativeHandlers: Record<string, (args: unknown[]) => unknown> = {},
   workerHandlers: Record<string, (args: unknown[]) => unknown> = {},
@@ -1189,13 +1654,17 @@ function makeNativeHost(
   hostOptions: Record<string, unknown> = {}
 ) {
   const { txn, exec } = makeTxnFake(nativeOpts.txnFlavor);
-  const { members, log } = makeNativeBridgeMembers({
+  const handlers: Record<string, (args: unknown[], dbId: string) => unknown> = {
     // Re-init opens a fresh engine session: any transaction is implicitly gone.
     initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
     runQuery: (args) => exec(args[0]),
     ping: () => true,
     ...nativeHandlers
-  }, nativeOpts);
+  };
+  // The frame runs its BEGIN and COMMIT as the statements runQuery runs, so a
+  // test's runQuery fake (a failing COMMIT) answers them too.
+  if (handlers.runConsole) handlers.runConsole = inFrameConsole(handlers.runConsole, txn, (sql) => handlers.runQuery([sql], ''));
+  const { members, log } = makeNativeBridgeMembers(handlers, nativeOpts);
   const made = makeHost(workerHandlers, { ...members, ...bridgeOverrides }, hostOptions);
   return { ...made, nativeLog: log, txn, execTxnSql: exec };
 }
@@ -1483,10 +1952,11 @@ test('undo/redo replay through the native engine inside the open session transac
   await host.invoke('triggerUndo', []);
   await host.invoke('triggerRedo', []);
   // Replay rides the SAME transaction: no extra BEGIN, and both replay
-  // envelopes went over the native transport.
+  // envelopes (a cell edit's: its engine-history handle) went over the
+  // native transport.
   assert.deepEqual(nativeSql(nativeLog), ['BEGIN']);
-  assert.equal(nativeMethods(nativeLog).includes('undoModification'), true);
-  assert.equal(nativeMethods(nativeLog).includes('redoModification'), true);
+  assert.equal(nativeMethods(nativeLog).includes('undoHistoryEntry'), true);
+  assert.equal(nativeMethods(nativeLog).includes('redoHistoryEntry'), true);
 });
 
 test('undo after a save opens a fresh transaction before replaying', async () => {
@@ -1501,8 +1971,9 @@ test('undo after a save opens a fresh transaction before replaying', async () =>
   await host.saveToDisk();
   await host.invoke('triggerUndo', []);
   assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'COMMIT', 'BEGIN']);
-  const undoIndex = nativeMethods(nativeLog).lastIndexOf('undoModification');
+  const undoIndex = nativeMethods(nativeLog).lastIndexOf('undoHistoryEntry');
   const beginIndex = nativeMethods(nativeLog).lastIndexOf('runQuery');
+  assert.equal(undoIndex >= 0, true);
   assert.equal(beginIndex < undoIndex, true);           // BEGIN precedes the replay
 });
 
@@ -1535,6 +2006,118 @@ test('a read-only console run closes the transaction it opened; a mutating run l
   await host.invoke('runConsole', ['SELECT 2', {}]);    // txn was already open: not this run's to close
   assert.equal(txn.open, true);
   assert.equal(host.hasUnsavedChanges(), true);
+});
+
+test('a native console run is one round trip: its session transaction rides the run', async () => {
+  const { host, txn, nativeLog } = makeNativeHost({
+    runConsole: (args) => (String(args[0]).startsWith('SELECT')
+      ? { results: [{ headers: ['1'], rows: [[1]], truncated: false }], mutated: false, changes: 0, durationMs: 1 }
+      : { results: [], mutated: true, changes: 1, durationMs: 1 })
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  const sentBefore = nativeLog.envelopes.length;
+
+  const read = await host.invoke('runConsole', ['SELECT 1', { maxRows: 10 }]) as Record<string, unknown>;
+  // The page gets the worker's answer as it was, and no session field.
+  assert.deepEqual(read, { results: [{ headers: ['1'], rows: [[1]], truncated: false }], mutated: false, changes: 0, durationMs: 1 });
+  await host.invoke('runConsole', ['INSERT INTO t DEFAULT VALUES', {}]);
+  await host.invoke('runConsole', ['SELECT 2', {}]);
+  const sent = nativeLog.envelopes.slice(sentBefore);
+  assert.deepEqual(sent.map(e => e.content.targetMethod), ['runConsole', 'runConsole', 'runConsole']);
+  // begin is the host's "no session transaction": asked for the first two,
+  // not once the write left one open; the page's own options ride along.
+  assert.deepEqual(sent.map(e => (e.content.payload[1] as Record<string, unknown>).nativeSession), [{ begin: true }, { begin: true }, { begin: false }]);
+  assert.equal((sent[0].content.payload[1] as Record<string, unknown>).maxRows, 10);
+  assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT', 'BEGIN']);
+  assert.equal(txn.open, true);
+  assert.equal(host.hasUnsavedChanges(), true);
+});
+
+test('a refused native console run keeps the transaction its frame opened, as the host-sent BEGIN was kept', async () => {
+  const { host, txn, nativeLog } = makeNativeHost({
+    runConsole: () => { throw new Error('SQL contains a NUL byte; SQLite stops compiling at the first NUL, so the rest of the script would be silently skipped'); },
+    updateCell: () => 1
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  await assert.rejects(() => host.invoke('runConsole', ['SELECT 1\u0000', {}]), /NUL byte/);
+  assert.equal(txn.open, true);
+  // The flag says so: the next edit adopts the open transaction, no second BEGIN.
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  assert.deepEqual(nativeSql(nativeLog), []);
+  assert.deepEqual(txn.applied, ['BEGIN']);
+});
+
+test("a native console run's failed COMMIT is the host's: kept open it is retryable, rolled back it says what was discarded", async () => {
+  let failCommit = false;
+  let refreshed = 0;
+  const { host, txn, execTxnSql } = makeNativeHost({
+    runQuery: (args) => {
+      if (failCommit && String(args[0]).trim().toUpperCase() === 'COMMIT') {
+        failCommit = false;
+        throw new Error('database is locked');
+      }
+      return execTxnSql(args[0]);
+    },
+    runConsole: () => ({ results: [{ headers: ['1'], rows: [[1]], truncated: false }], mutated: false, changes: 0, durationMs: 1 })
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => { refreshed++; return { success: true }; } });
+  await host.openFromShellPath('/tmp/y.db');
+
+  failCommit = true;
+  await assert.rejects(() => host.invoke('runConsole', ['SELECT 1', {}]), { message: 'database is locked' });
+  assert.equal(txn.open, true);                                   // kept: the flag says open
+  await host.invoke('runConsole', ['SELECT 1', {}]);              // begin false: nothing to close
+  assert.equal(txn.open, true);
+  assert.equal((await host.saveToDisk()).success, true);          // the retry is the save's COMMIT
+  assert.equal(txn.open, false);
+
+  txn.autoRollbackNextCommit = true;
+  refreshed = 0;
+  await assert.rejects(() => host.invoke('runConsole', ['SELECT 1', {}]), /COMMIT failed and SQLite rolled the transaction back/);
+  assert.equal(txn.open, false);
+  assert.equal(refreshed, 1);
+  await host.invoke('runConsole', ['SELECT 1', {}]);              // flag false: the next run begins again
+  assert.deepEqual(txn.applied.slice(-3), ['AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+});
+
+test('a native console answer with no session state falls back to the probe', async () => {
+  // A sidecar that ignores nativeSession (none ships so: the page and the
+  // sidecar are built together) ran the script as it came, with no BEGIN of
+  // its own: the host asks the engine, as it did after every run before.
+  const warnings: string[] = [];
+  const warn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(String(args[0])); };
+  try {
+    const { txn, exec } = makeTxnFake();
+    const { members, log } = makeNativeBridgeMembers({
+      initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
+      runQuery: (args) => exec(args[0]),
+      runConsole: () => ({ results: [], mutated: true, changes: 1, durationMs: 1 }),
+      updateCell: () => 1,
+      fetchSchema: () => ({ tables: [], views: [], indexes: [] })
+    });
+    const { host } = makeHost({}, members);
+    await host.start();
+    host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+    await host.openFromShellPath('/tmp/y.db');
+    const sentBefore = log.envelopes.length;
+    const result = await host.invoke('runConsole', ['INSERT INTO t DEFAULT VALUES', {}]) as Record<string, unknown>;
+    assert.equal(result.mutated, true);
+    assert.ok(warnings.some(w => /did not report its session transaction/.test(w)), warnings.join('\n'));
+    const sent = log.envelopes.slice(sentBefore);
+    assert.deepEqual(sent.map(e => e.content.targetMethod === 'runQuery' ? e.content.payload[0] : e.content.targetMethod),
+      ['runConsole', 'BEGIN', 'COMMIT']);                        // the probe pair: the engine was in autocommit
+    assert.equal(txn.open, false);
+    await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+    assert.equal(txn.open, true);                                 // the flag was false: the edit began its own
+  } finally {
+    console.warn = warn;
+  }
 });
 
 test('a console run on a read-only native database opens no session transaction', async () => {
@@ -1853,7 +2436,95 @@ test('setPragma on native does not open the session transaction (pragmas are unt
   await host.openFromShellPath('/tmp/y.db');
   await host.invoke('setPragma', ['journal_mode', 'wal']);
   assert.deepEqual(nativeSql(nativeLog), []);           // no BEGIN wrapped around it
-  assert.equal(host.hasUnsavedChanges(), true);         // still a history barrier
+  // Still a history barrier, but on the file already: nothing for Save to write.
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'setPragma' });
+});
+
+// A pragma change on a native database runs outside the session transaction
+// when none is open, in autocommit: whatever it writes (journal_mode's header,
+// auto_vacuum's flag) is on the file when it answers. A clean database stays
+// clean; the history barrier stays, because a replay across a foreign_keys or
+// temp_store change would not do what the entry recorded (temp_store drops the
+// TEMP tables that hold the engine's history).
+test('a pragma change on a clean native database is on the file already: it stays clean, and undo still stops at it', async () => {
+  const pushes: unknown[][] = [];
+  const { host, txn } = makeNativeHost(
+    { updateCell: () => 1, setPragma: (args) => ({ previous: null, value: args[1] }) },
+    {},
+    { setUnsavedState: async (...args: unknown[]) => { pushes.push(args); } }
+  );
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  await host.saveToDisk();
+  assert.equal(host.hasUnsavedChanges(), false);
+  for (const [pragma, value] of [
+    ['journal_mode', 'wal'], ['foreign_keys', false], ['synchronous', 1], ['cache_size', -4000],
+    ['locking_mode', 'normal'], ['temp_store', 2], ['auto_vacuum', 2]
+  ] as Array<[string, unknown]>) {
+    await host.invoke('setPragma', [pragma, value]);
+    assert.equal(txn.open, false, `${pragma} opened a transaction`);
+    assert.equal(host.hasUnsavedChanges(), false, `${pragma} left the database unsaved`);
+    // What ⌘Q and the window close read.
+    assert.deepEqual(pushes.at(-1)?.slice(0, 2), [false, 0], `${pragma} told the shell there is unsaved work`);
+  }
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'setPragma' });
+});
+
+test('a pragma change on a native database with unsaved edits leaves it unsaved until Save', async () => {
+  const { host, txn } = makeNativeHost({ updateCell: () => 1, setPragma: (args) => ({ previous: null, value: args[1] }) });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);   // txn open
+  await host.invoke('setPragma', ['synchronous', 1]);
+  assert.equal(txn.open, true);
+  assert.equal(host.hasUnsavedChanges(), true);
+  await host.saveToDisk();
+  assert.equal(host.hasUnsavedChanges(), false);
+});
+
+test('a pragma change whose engine answer has no reports counts as unsaved on WebAssembly', async () => {
+  const { host } = makeHost({ setPragma: () => undefined });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/x.db');
+  assert.equal(host.hasUnsavedChanges(), false);
+  await host.invoke('setPragma', ['foreign_keys', true]);
+  assert.equal(host.hasUnsavedChanges(), true);
+});
+
+// A change queued behind a console run or a Save that ends the session
+// transaction would run with none open and reach the file before Save; its
+// own frame asks the sidecar to open one (native-host.js). setPragma stays
+// outside the session.
+test('every native change but setPragma asks its own frame for the session transaction', async () => {
+  const { host, nativeLog } = makeNativeHost({
+    updateCell: () => 1,
+    deleteRows: () => ({ history: { id: 9, bytes: 64, rows: 1 } }),
+    undoHistoryEntry: () => ({}),
+    addColumn: () => ({}),
+    setPragma: (args) => ({ previous: null, value: args[1] })
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  await host.invoke('deleteRows', ['t', [2]]);
+  await host.invoke('triggerUndo', []);
+  await host.invoke('addColumn', ['t', 'n', 'TEXT']);
+  await host.saveToDisk();
+  await host.invoke('setPragma', ['synchronous', 1]);
+  const flags = nativeLog.envelopes
+    .filter(e => ['updateCellBatch', 'deleteRows', 'undoHistoryEntry', 'addColumn', 'setPragma', 'runQuery'].includes(e.content.targetMethod))
+    .map(e => [e.content.targetMethod, (e.content as { inSession?: boolean }).inSession === true]);
+  assert.deepEqual(flags.filter(([method]) => method !== 'runQuery'), [
+    ['updateCellBatch', true], ['deleteRows', true], ['undoHistoryEntry', true], ['addColumn', true], ['setPragma', false]
+  ]);
+  // The host's own statements (BEGIN, COMMIT) are not changes.
+  assert.equal(flags.filter(([method, flag]) => method === 'runQuery' && flag).length, 0);
 });
 
 test('native transport errors reject the pending call with the structured reason', async () => {
@@ -1887,10 +2558,12 @@ test('outbound native envelopes are frame-codec encoded: Uint8Array args become 
     runQuery: () => [],
     ping: () => true
   });
+  let editJson = '';
   const innerRpc = members.nativeRpc;
   members.nativeRpc = async (dbId: string, json: string) => {
     const envelope = JSON.parse(json) as Envelope;
-    if (envelope.content.targetMethod === 'updateCellBatch') rawJson = json;
+    if (envelope.content.targetMethod === 'insertRowWithHistory') rawJson = json;
+    if (envelope.content.targetMethod === 'updateCellBatch') editJson = json;
     return innerRpc(dbId, json);
   };
   const { host } = makeHost({}, {
@@ -1901,14 +2574,20 @@ test('outbound native envelopes are frame-codec encoded: Uint8Array args become 
   host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
   await host.openFromShellPath('/tmp/y.db');
 
-  // A blob write: the bytes must cross as the codec's exact-two-key marker,
+  // A blob in a row: the bytes must cross as the codec's exact-two-key marker,
   // which is what the sidecar's reader decodes back into a Uint8Array.
+  await host.invoke('insertRow', ['t', { c: new Uint8Array([7, 8]) }])
+    .catch(() => { /* no insertRowWithHistory fake — the send is what matters */ });
+  const parsed = JSON.parse(rawJson) as { content: { payload: [string, Record<string, unknown>] } };
+  assert.deepEqual(parsed.content.payload[1].c, { __type: 'Uint8Array', base64: 'Bwg=' });
+  // A blob cell edit crosses inside the request's one JSON text, as
+  // history-codec.ts tags it (BLOB, hex), with no byte array beside it.
+  // (This test used the cell edit for the marker until edits crossed so.)
   await host.invoke('updateCell', ['t', 1, 'c', new Uint8Array([7, 8]), null, 1048576])
     .catch(() => { /* no updateCellBatch fake — the send is what matters */ });
-  // The single edit rides updateCellBatch: the value sits inside the first
-  // update entry rather than at the updateCell argument position.
-  const parsed = JSON.parse(rawJson) as { content: { payload: [string, Array<{ value: unknown }>] } };
-  assert.deepEqual(parsed.content.payload[1][0].value, { __type: 'Uint8Array', base64: 'Bwg=' });
+  const edit = JSON.parse(editJson) as { content: { payload: [string, { edits: string }] } };
+  assert.deepEqual(JSON.parse(edit.content.payload[1].edits), [[1, 0, HISTORY_VALUE_TAG.BLOB, '0708']]);
+  assert.equal(editJson.includes('__type'), false);
 });
 
 // ============================================================================
@@ -2042,10 +2721,10 @@ test('console COMMIT divergence: the next grid edit still runs inside a fresh tr
   assert.equal(ok.success, true);
   assert.equal(txn.open, false);
   assert.equal(host.hasUnsavedChanges(), false);
-  // Engine-side truth, in order: edit#1's BEGIN, the script's COMMIT, the
-  // reconciliation probe pair (BEGIN + immediate COMMIT of the empty probe
-  // txn), edit#2's fresh BEGIN, then the real ⌘S COMMIT.
-  assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+  // Engine-side truth, in order: edit#1's BEGIN, the script's COMMIT, edit#2's
+  // fresh BEGIN, then the real ⌘S COMMIT. The run's frame read the engine's
+  // state (inTransaction), so no probe transaction was opened in between.
+  assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
 });
 
 test('console ROLLBACK divergence reconciles the same way: later edits are pending again, not autocommitted', async () => {
@@ -2275,7 +2954,9 @@ test('fork messages: console COMMIT divergence reconciles through the state prob
   const ok = await host.saveToDisk();
   assert.equal(ok.success, true);
   assert.equal(txn.open, false);
-  assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+  // No probe transaction between the script's COMMIT and edit#2's BEGIN: the
+  // run's frame reported the engine's state.
+  assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
 });
 
 test('fork messages: a genuine COMMIT failure is still separated from the generic no-txn answer by probing the engine', async () => {
@@ -2661,15 +3342,11 @@ test('an undo replay failure that KEEPS the transaction restores the stepped ent
   assert.equal(refreshes, 0);
 
   // The stepped entry went BACK: the retry pops the SAME modification (the
-  // v2 edit), not its predecessor — history and database stayed in step.
+  // v2 edit, the second history handle), not its predecessor — history and
+  // database stayed in step.
   const res = await host.invoke('triggerUndo', []) as Record<string, unknown>;
   assert.equal(res.performed, true);
-  assert.equal(undoPayloads.length, 2);
-  assert.deepEqual(undoPayloads[1], undoPayloads[0]);
-  assert.equal(
-    (undoPayloads[0] as { affectedCells: Array<{ newValue?: unknown }> }).affectedCells[0].newValue,
-    'v2'
-  );
+  assert.deepEqual(undoPayloads, [2, 2]);
   assert.deepEqual(txn.applied, ['BEGIN']);               // one txn throughout
 });
 
@@ -3231,9 +3908,9 @@ test('the cap holds when opens RACE, not only when they are awaited one at a tim
   // matter how the opens interleaved.
   assert.equal(host.listDatabases().length, MAX_OPEN_DATABASES);
 
-  // …and the refusals cost nothing: one worker for the boot placeholder plus
-  // one per opened database, none for the four that were turned away.
-  assert.equal(workers.length, MAX_OPEN_DATABASES + 1);
+  // …and the refusals cost nothing: one worker per opened database (the
+  // first took the boot placeholder's), none for the four turned away.
+  assert.equal(workers.length, MAX_OPEN_DATABASES);
 
   // The cap is not merely sticky: closing one makes room for exactly one more,
   // so the in-flight accounting released every reservation it took.
@@ -3478,7 +4155,9 @@ test('the empty boot database is replaced by the first real open, not left behin
 
   await host.openFromShellPath('/tmp/a.db');
   assert.deepEqual(host.listDatabases().map(d => [d.name, d.isActive]), [['a.db', true]]);
-  assert.equal(scratchWorker.terminated, true);            // its engine was reclaimed
+  // Its engine was reclaimed: the open took its worker, and started none.
+  assert.equal(scratchWorker.terminated, false);
+  assert.equal(workers.length, 1);
 });
 
 test('an EDITED boot database is kept: it has no path, so dropping it would destroy the work', async () => {
@@ -3967,7 +4646,7 @@ test('the maxInlineCellBytes setting reaches the engine on every page fetch', as
   );
   await host.start();
   await host.invoke('fetchTableData', ['t', { limit: 10 }]);
-  assert.deepEqual(seen[0], { limit: 10, maxInlineCellBytes: 4096 });
+  assert.deepEqual(seen[0], { limit: 10, maxInlineCellBytes: 4096, pageTransport: 'columns' });
 
   // Default when unset, and the caller's own options are preserved.
   const { host: plain } = makeHost({
@@ -3975,7 +4654,47 @@ test('the maxInlineCellBytes setting reaches the engine on every page fetch', as
   });
   await plain.start();
   await plain.invoke('fetchTableData', ['t', undefined]);
-  assert.deepEqual(seen[1], { maxInlineCellBytes: 1048576 });
+  assert.deepEqual(seen[1], { maxInlineCellBytes: 1048576, pageTransport: 'columns' });
+});
+
+test('a WebAssembly page asks for columns and reaches its caller as rows; a native page asks as before', async () => {
+  // The worker sends a plain page as columns (src/core/grid-page-columns.ts):
+  // the caller gets the rows, where the rows are in every other answer.
+  const seen: unknown[] = [];
+  const columns = {
+    rowCount: 2, columnCount: 2,
+    kinds: new Uint8Array([3, 1, 0, 3]), numbers: new Float64Array([5]), units: new Uint32Array([2, 1]), text: 'abc'
+  };
+  const answers: unknown[] = [
+    { headers: ['a', 'b'], columns, exactIntegerTexts: undefined, oversizedCells: { 1: { 1: { storageClass: 'text', byteLength: 70000 } } }, keysetAnchors: { first: 'f' } },
+    { headers: ['a'], rows: [[1]], exactIntegerTexts: undefined },
+    { headers: ['a', 'b'], columns: { ...columns, text: 'abcd' } }
+  ];
+  const { host } = makeHost({ fetchTableData: (args) => { seen.push(args[1]); return answers.shift(); } });
+  await host.start();
+  const page = await host.invoke('fetchTableData', ['t', { limit: 10 }]) as Record<string, unknown>;
+  assert.deepEqual(seen[0], { limit: 10, maxInlineCellBytes: 1048576, pageTransport: 'columns' });
+  assert.deepEqual(page, {
+    headers: ['a', 'b'], rows: [['ab', 5], [null, 'c']], exactIntegerTexts: undefined,
+    oversizedCells: { 1: { 1: { storageClass: 'text', byteLength: 70000 } } }, keysetAnchors: { first: 'f' }
+  });
+  assert.deepEqual(Object.keys(page), ['headers', 'rows', 'exactIntegerTexts', 'oversizedCells', 'keysetAnchors']);
+  // A page sent as rows reaches the caller as it came.
+  assert.deepEqual(await host.invoke('fetchTableData', ['t', { limit: 10 }]), { headers: ['a'], rows: [[1]], exactIntegerTexts: undefined });
+  // Columns that do not describe their cells exactly are refused, not rendered.
+  await assert.rejects(() => host.invoke('fetchTableData', ['t', { limit: 10 }]), /Grid page columns are malformed/);
+
+  const nativeSeen: unknown[] = [];
+  const { host: native, nativeLog } = makeNativeHost({
+    fetchTableData: (args) => { nativeSeen.push(args[1]); return { headers: [], rows: [] }; },
+    fetchSchema: () => ({ tables: [], views: [], indexes: [] })
+  });
+  await native.start();
+  native.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await native.openFromShellPath('/tmp/a.db');
+  await native.invoke('fetchTableData', ['t', { limit: 10 }]);
+  assert.equal(nativeMethods(nativeLog).includes('fetchTableData'), true);
+  assert.deepEqual(nativeSeen.at(-1), { limit: 10, maxInlineCellBytes: 1048576 });
 });
 
 test('the sidebar width persists, and a nonsense one is refused', async () => {
@@ -4025,17 +4744,16 @@ test('a refused undo says WHY: a barrier is not an empty history', async () => {
 // CSV/JSON import: one worker call, one history entry, host-owned budgets
 // ---------------------------------------------------------------------------
 
-const IMPORT_SNAPSHOTS = {
-  columns: ['id', 'name'],
-  storageClassPatterns: [['integer', 'text']],
-  rows: [{ rowId: 1, values: [1, 'a'], pattern: 0 }, { rowId: 2, values: [2, 'b'], pattern: 0 }]
-};
+// The engine's answer to a two-row import: the count, the entry's handle and
+// the rows' identities. (The row-at-a-time worker answered the rows' compact
+// post-images, which the entry carried as importedRows.)
+const IMPORTED = { rowCount: 2, history: { id: 31, bytes: 300, rows: 2 }, rowIds: [1, 2] };
 
-test('importRows is ONE undoable entry: host budgets replace the page\'s, importedRows is recorded, undo/redo replay it', async () => {
+test('importRows is ONE undoable entry: host budgets replace the page\'s, the engine\'s handle is recorded, undo/redo replay it', async () => {
   const undone: unknown[][] = [];
   const redone: unknown[][] = [];
   const { host, posted } = makeHost({
-    importRows: () => ({ rowCount: 2, snapshots: IMPORT_SNAPSHOTS }),
+    importRows: () => IMPORTED,
     undoModification: (args) => { undone.push(args); return { success: true }; },
     redoModification: (args) => { redone.push(args); return { success: true }; }
   });
@@ -4048,7 +4766,7 @@ test('importRows is ONE undoable entry: host budgets replace the page\'s, import
     maxUndoSnapshotBytes: 1,
     maxSnapshotTransportBytes: 1
   }]);
-  assert.deepEqual(result, { rowCount: 2, snapshots: IMPORT_SNAPSHOTS });
+  assert.deepEqual(result, IMPORTED);
   assert.equal(host.hasUnsavedChanges(), true);
 
   const sent = posted.at(-1)!.content;
@@ -4061,22 +4779,18 @@ test('importRows is ONE undoable entry: host budgets replace the page\'s, import
   const importLimit = options.maxUndoSnapshotBytes as { limitBytes: number; reservedBytes: number };
   assert.equal(importLimit.limitBytes, 50 * 1024 * 1024);
   assert.ok(importLimit.reservedBytes > 0 && importLimit.reservedBytes < 4096);
-  // WASM answers cross a structured clone, not a frame: no transport cap.
+  // The answer carries no images: no transport cap is asked for.
   assert.equal('maxSnapshotTransportBytes' in options, false);
 
+  // One entry, replayed by the handle: a single undo clears the import, and
+  // its label is the import's (what a refused undo names).
   await host.invoke('triggerUndo', []);
-  const undoMod = (undone[0] as unknown[])[0] as Record<string, unknown>;
-  assert.equal(undoMod.modificationType, 'row_insert');
-  assert.equal(undoMod.targetTable, 'users');
-  assert.equal(undoMod.label, 'Import 2 rows');
-  assert.equal(undoMod.description, 'Import 2 rows into users');
-  assert.deepEqual(undoMod.importedRows, IMPORT_SNAPSHOTS);
-  assert.equal(undoMod.insertedRow, undefined);
+  assert.equal(posted.at(-1)!.content.targetMethod, 'undoHistoryEntry');
+  assert.deepEqual(undone, [[31]]);
   assert.equal(host.hasUnsavedChanges(), false, 'one entry: a single undo clears the import');
 
   await host.invoke('triggerRedo', []);
-  assert.equal(redone.length, 1);
-  assert.deepEqual(((redone[0] as unknown[])[0] as Record<string, unknown>).importedRows, IMPORT_SNAPSHOTS);
+  assert.deepEqual(redone, [[31]]);
   assert.equal(host.hasUnsavedChanges(), true);
 });
 
@@ -4090,9 +4804,9 @@ test('a refused importRows records nothing', async () => {
   assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
 });
 
-test('importRows on a native database carries the transfer ceiling as its transport cap and opens the session transaction first', async () => {
+test('importRows on a native database asks for no transport cap and opens the session transaction first', async () => {
   const { host, nativeLog, txn } = makeNativeHost({
-    importRows: () => ({ rowCount: 1, snapshots: { ...IMPORT_SNAPSHOTS, rows: IMPORT_SNAPSHOTS.rows.slice(0, 1) } })
+    importRows: () => ({ rowCount: 1, history: { id: 4, bytes: 200, rows: 1 }, rowIds: [1] })
   });
   await host.start();
   host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
@@ -4104,14 +4818,64 @@ test('importRows on a native database carries the transfer ceiling as its transp
   const options = envelope!.content.payload[2] as Record<string, unknown>;
   assert.equal(options.maxEditValueBytes, 10);
   assert.equal((options.maxUndoSnapshotBytes as { limitBytes: number }).limitBytes, 50 * 1024 * 1024);
-  // The native answer may cross in pieces (native-transfer.js), so its cap is
-  // one transfer, not one frame: the worker still refuses an answer over it
-  // BEFORE releasing the import, so no rows stay behind without history.
-  assert.equal(options.maxSnapshotTransportBytes, 256 * 1024 * 1024);
+  // The native answer carried the rows' images and was held to one transfer
+  // (256 MiB); the images stay in the sidecar now, and nothing crosses back
+  // that a transport cap would bound.
+  assert.equal('maxSnapshotTransportBytes' in options, false);
   // Pending until Save, like every other native mutation.
   assert.deepEqual(nativeSql(nativeLog), ['BEGIN']);
   assert.equal(txn.open, true);
   assert.equal(host.hasUnsavedChanges(), true);
+});
+
+// 7 Mi control characters: 14 MiB of undo memory (two bytes a character),
+// about 42 MiB once each is escaped as \u0001 — past the 32 MiB a single
+// webview message may hold, within the 50 MiB maxUndoMemory default.
+const OVER_THE_MESSAGE_BOUND = '\u0001'.repeat(7 * 1024 * 1024);
+
+test('on the WebAssembly engine a history-bearing request is bounded by the undo budget, not the 32 MiB message bound', async () => {
+  const replayed: string[] = [];
+  const { host, posted } = makeHost({
+    importRows: () => ({ rowCount: 1, history: { id: 8, bytes: 14 * 1024 * 1024, rows: 1 }, rowIds: [1] }),
+    undoModification: () => { replayed.push('undo'); return undefined; },
+    redoModification: () => { replayed.push('redo'); return undefined; },
+    runQuery: () => []
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+
+  // The import's request was refused before it was sent (aggregate-payload);
+  // its undo and redo, which carried the row back, are a handle now.
+  const imported = await host.invoke('importRows', ['t', [{ v: OVER_THE_MESSAGE_BOUND }], {}]) as { rowCount: number };
+  assert.equal(imported.rowCount, 1);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+  assert.deepEqual(await host.invoke('triggerRedo', []), { performed: true });
+  assert.deepEqual(replayed, ['undo', 'redo']);
+
+  // A request that carries no undo limit keeps the single-message bound:
+  // one with no history, a view's (the worker takes no undo budget for it),
+  // and a history-bearing call the page sends without the host's limit.
+  const sentBefore = posted.length;
+  for (const [method, args] of [
+    ['runQuery', [`SELECT '${OVER_THE_MESSAGE_BOUND}'`]],
+    ['createView', ['v', `SELECT '${OVER_THE_MESSAGE_BOUND}'`]],
+    ['insertRowWithHistory', ['t', { v: OVER_THE_MESSAGE_BOUND }]]
+  ] as const) {
+    await assert.rejects(host.invoke(method, [...args]), /exceeds the 33554432-byte aggregate-payload limit/, method);
+  }
+  assert.equal(posted.length, sentBefore, 'refused before they were sent');
+});
+
+test('the native engine keeps its request bounds: a request that cannot cross in pieces is held to the message bound', async () => {
+  const { host, nativeLog } = makeNativeHost({ runQuery: () => [] });
+  await host.start();
+  await host.openFromShellPath('/tmp/native-bounds.db');
+  const sentBefore = nativeLog.envelopes.length;
+  await assert.rejects(
+    host.invoke('runQuery', [`SELECT '${OVER_THE_MESSAGE_BOUND}'`]),
+    /exceeds the 33554432-byte aggregate-payload limit/
+  );
+  assert.equal(nativeLog.envelopes.length, sentBefore, 'refused before it was sent');
 });
 
 test('the import source pick and read ride the bridge, and refuse loudly on a shell without them', async () => {
@@ -4454,7 +5218,7 @@ function makeConsoleOutcomeHost() {
     initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
     runQuery: (args) => exec(args[0]),
     updateCell: () => mutate(),
-    runConsole: () => { mutate(); return { results: [], mutated: true, changes: 1, durationMs: 1 }; },
+    runConsole: inFrameConsole(() => { mutate(); return { results: [], mutated: true, changes: 1, durationMs: 1 }; }, txn, exec),
     fetchSchema: () => ({ tables: [], views: [], indexes: [] }),
     ping: () => true
   });
@@ -4518,7 +5282,9 @@ for (const [label, answer, causeMessage] of [
     // unsaved, as after a mutating run, and the page was refreshed.
     assert.deepEqual(txn.mutationsInTxn, [true]);
     const sent = nativeSql({ ...nativeLog, envelopes: nativeLog.envelopes.slice(sentBefore) } as NativeLog);
-    assert.deepEqual(sent, ['BEGIN', 'BEGIN'], 'the session BEGIN, then the probe after the run');
+    // The session BEGIN rode the run's own frame (nativeSession); the probe is
+    // the one round trip after it.
+    assert.deepEqual(sent, ['BEGIN'], 'only the probe after the run');
     assert.equal(txn.open, true);
     assert.equal(host.hasUnsavedChanges(), true);
     assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'runConsole' });
@@ -4656,15 +5422,16 @@ test('an undo whose answer was lost leaves its entry on neither side of the hist
   await host.start();
   await host.openFromShellPath('/tmp/a.db');
   await host.invoke('updateCell', EDIT_CELL);
-  shell.next = { method: 'undoModification', ran: true, answer: rejectedWith(RPC_TIMEOUT_REFUSAL) };
+  // A cell edit's undo is its engine-history handle's.
+  shell.next = { method: 'undoHistoryEntry', ran: true, answer: rejectedWith(RPC_TIMEOUT_REFUSAL) };
   const failure = await host.invoke('triggerUndo', []).then(() => null, (error: Error) => error);
   assert.equal((failure as { code?: string } | null)?.code, 'ERR_MUTATION_OUTCOME_UNKNOWN');
   assert.match(failure!.message, /^The undo got no usable answer/);
   // Neither replayed again: the undo may already have happened.
-  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'undoModification' });
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'undoHistoryEntry' });
   assert.deepEqual(await host.invoke('triggerRedo', []), { performed: false, reason: 'empty' });
-  assert.equal(sentFor(nativeLog, 'undoModification'), 1);
-  assert.equal(sentFor(nativeLog, 'redoModification'), 0);
+  assert.equal(sentFor(nativeLog, 'undoHistoryEntry'), 1);
+  assert.equal(sentFor(nativeLog, 'redoHistoryEntry'), 0);
   assert.equal(host.hasUnsavedChanges(), true);
 });
 
@@ -4674,14 +5441,14 @@ test('a redo whose answer was lost leaves its entry on neither side of the histo
   await host.openFromShellPath('/tmp/a.db');
   await host.invoke('updateCell', EDIT_CELL);
   assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
-  shell.next = { method: 'redoModification', ran: true, answer: rejectedWith(RPC_TIMEOUT_REFUSAL) };
+  shell.next = { method: 'redoHistoryEntry', ran: true, answer: rejectedWith(RPC_TIMEOUT_REFUSAL) };
   const failure = await host.invoke('triggerRedo', []).then(() => null, (error: Error) => error);
   assert.equal((failure as { code?: string } | null)?.code, 'ERR_MUTATION_OUTCOME_UNKNOWN');
   assert.match(failure!.message, /^The redo got no usable answer/);
-  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'redoModification' });
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'redoHistoryEntry' });
   assert.deepEqual(await host.invoke('triggerRedo', []), { performed: false, reason: 'empty' });
-  assert.equal(sentFor(nativeLog, 'undoModification'), 1);
-  assert.equal(sentFor(nativeLog, 'redoModification'), 1);
+  assert.equal(sentFor(nativeLog, 'undoHistoryEntry'), 1);
+  assert.equal(sentFor(nativeLog, 'redoHistoryEntry'), 1);
   assert.equal(host.hasUnsavedChanges(), true);
 });
 
@@ -4766,6 +5533,11 @@ function makeReplaceableNativeHost(nativeOpts: { available?: boolean; openError?
     nativeRpc: async (dbId: string, json: string) => {
       if (shell.replaced) throw new Error(FILE_CHANGED_REFUSAL);
       return members.nativeRpc(dbId, json);
+    },
+    // The page route, refused alike; otherwise the sidecar's JSON answer.
+    nativeReadPage: async (dbId: string, json: string) => {
+      if (shell.replaced) throw new Error(FILE_CHANGED_REFUSAL);
+      return new TextEncoder().encode(await members.nativeRpc(dbId, json));
     },
     readDatabaseBytes: async (...args: unknown[]) => {
       reads.push(args);
@@ -5083,7 +5855,7 @@ test('empty stored-cell download and cancelled dialog produce an honest cancella
 // until the WebAssembly engine has the file, so every reason not to switch
 // keeps the native session.
 
-function moduleCheckNative(opts: { tables?: string[]; errors?: Record<string, string>; journal?: string; readOnly?: boolean } = {}) {
+function moduleCheckNative(opts: { tables?: string[]; errors?: Record<string, string>; journal?: string; readOnly?: boolean; candidates?: number } = {}) {
   const log: string[] = [];
   const answer = (sql: string) => {
     log.push(sql);
@@ -5105,7 +5877,12 @@ function moduleCheckNative(opts: { tables?: string[]; errors?: Record<string, st
   return {
     log,
     handlers: {
-      initializeDatabase: () => ({ isReadOnly: opts.readOnly === true, storage: 'memory' }),
+      initializeDatabase: () => ({
+        isReadOnly: opts.readOnly === true,
+        storage: 'memory',
+        // The native worker's count of the check's first query (worker.js countModuleCandidates).
+        ...(opts.candidates !== undefined ? { moduleCandidates: opts.candidates } : {})
+      }),
       // As the real worker: runQuery refuses every statement on a read-only
       // session; the read workspace (executeReadQuery) answers one SELECT on
       // any session and rejects with SQLite's own message.
@@ -5190,6 +5967,37 @@ test('every reason not to switch keeps the native session and reads nothing', as
   const ordinary = moduleCheckNative();
   await openWithModuleCheck(ordinary);
   assert.deepEqual(ordinary.log.map(sql => sql.startsWith(MODULE_CHECK_PREFIX)), [true]);
+});
+
+test('an open whose engine counted no candidate tables runs no module check; any other count runs it', async () => {
+  const ordinary = moduleCheckNative({ candidates: 0 });
+  const plain = await openWithModuleCheck(ordinary);
+  assert.equal(plain.engine, 'native');
+  assert.deepEqual(ordinary.log, [], 'no catalog query: the open answered it');
+  const fts = moduleCheckNative({ tables: ['docs'], errors: { docs: 'no such module: fts4' }, candidates: 1 });
+  const switched = await openWithModuleCheck(fts);
+  assert.equal(switched.engine, 'wasm');
+  assert.equal(fts.log.filter(sql => sql.startsWith(MODULE_CHECK_PREFIX)).length, 1);
+});
+
+test('a native open asks the shell whether the native engine is there until it says it is', async () => {
+  let asked = 0;
+  let available = false;
+  const { members } = makeNativeBridgeMembers({
+    initializeDatabase: () => ({ isReadOnly: false, storage: 'memory', moduleCandidates: 0 }),
+    ping: () => true
+  });
+  const { host } = makeHost({}, { ...members, nativeAvailable: async () => { asked++; return available; } });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/no-native.db');
+  assert.equal((await host.invoke('initialize', []) as { engine: string }).engine, 'wasm');
+  available = true;
+  await host.openFromShellPath('/tmp/a.db');
+  await host.openFromShellPath('/tmp/b.db');
+  assert.equal((await host.invoke('initialize', []) as { engine: string }).engine, 'native');
+  // Asked for the first two opens (no, then yes), not for the third.
+  assert.equal(asked, 2);
 });
 
 test('a file the WebAssembly engine cannot take stays on native', async () => {
@@ -5288,11 +6096,9 @@ function recordRefreshes(host: { setWebviewMethods(methods: Record<string, (...a
 
 test('undo and redo of a key-changing cell edit refresh with the move and no connection object', async () => {
   const { host } = makeHost({
-    updateCellBatch: () => ([
-      { rowId: 5, newRowId: 9, columnName: 'sku', priorValue: 'A', newValue: 'B', operation: 'set' },
-      // An unchanged identity is not a move.
-      { rowId: 6, newRowId: 6, columnName: 'name', priorValue: 'x', newValue: 'y', operation: 'set' }
-    ]),
+    // The engine names the moved row (5 -> 9) by its first cell; row 6's
+    // identity is unchanged, which is not a move, and is not named.
+    updateCellBatch: () => ({ history: { id: 1, bytes: 48, cells: 2, rows: 2 }, moved: [[0, 9]] }),
     undoModification: () => ({ success: true }),
     redoModification: () => ({ success: true })
   });
@@ -5319,14 +6125,13 @@ test('undo and redo of a key-changing cell edit refresh with the move and no con
 });
 
 test('undo and redo of row changes name the rows each direction removed', async () => {
-  const deleted = [
-    { rowId: 3, row: { name: 'c' }, storageClasses: [{ column: 'name', storageClass: 'text' }] },
-    { rowId: 4, row: { name: 'd' }, storageClasses: [{ column: 'name', storageClass: 'text' }] }
-  ];
+  // The engine's answer to a delete: a handle. The rows a redo removes are
+  // the identities the page asked to delete, which the entry keeps.
+  const deleted = { history: { id: 5, bytes: 200, rows: 2 } };
   const { host } = makeHost({
     insertRow: () => 12,
     deleteRows: () => deleted,
-    importRows: () => ({ rowCount: 2, snapshots: IMPORT_SNAPSHOTS }),
+    importRows: () => IMPORTED,
     undoModification: () => ({ success: true }),
     redoModification: () => ({ success: true })
   });
@@ -5347,14 +6152,34 @@ test('undo and redo of row changes name the rows each direction removed', async 
   assert.deepEqual(change(2), [undefined, { modificationType: 'row_delete', rowIdentity: { table: 'users', ...removes([]) } }]);
   assert.deepEqual(change(3), [undefined, { modificationType: 'row_delete', rowIdentity: { table: 'users', ...removes([3, 4]) } }]);
 
-  // A desktop import records its rows as importedRows, which the extension's
-  // history never carries: undoing it removes those rows all the same.
+  // A desktop import records the rows' identities the engine answered (the
+  // extension's history never carries an import): undoing it removes them.
   await host.invoke('importRows', ['users', [{ id: 1, name: 'a' }, { id: 2, name: 'b' }], {}]);
   await host.invoke('triggerUndo', []);
   await host.invoke('triggerRedo', []);
   assert.deepEqual(change(4), [undefined, { modificationType: 'row_insert', rowIdentity: { table: 'users', ...removes([1, 2]) } }]);
   assert.deepEqual(change(5), [undefined, { modificationType: 'row_insert', rowIdentity: { table: 'users', ...removes([]) } }]);
   assert.equal(refreshes.length, 6);
+});
+
+test('an import whose answer could not name its rows refreshes its undo without naming any', async () => {
+  // Past 1 MiB of record ids the engine answers no rowIds (worker.js), and
+  // the entry says the rows are unknown: the page then clears what it pins
+  // rather than keep identities that may be gone.
+  const { host } = makeHost({
+    importRows: () => ({ rowCount: 2, history: { id: 6, bytes: 300, rows: 2 } }),
+    undoModification: () => ({ success: true }),
+    redoModification: () => ({ success: true })
+  });
+  await host.start();
+  const refreshes = recordRefreshes(host);
+  await host.invoke('importRows', ['users', [{ id: 1, name: 'a' }, { id: 2, name: 'b' }], {}]);
+  await host.invoke('triggerUndo', []);
+  await host.invoke('triggerRedo', []);
+  assert.deepEqual(refreshes.map(refresh => refresh.slice(1)), [
+    [undefined, { modificationType: 'row_insert' }],
+    [undefined, { modificationType: 'row_insert', rowIdentity: { table: 'users', removedRowIds: [], movedRowIds: [] } }]
+  ]);
 });
 
 test('refreshes that are not a history step still pass the connection and no change', async () => {
@@ -5569,13 +6394,10 @@ test('a call queued behind one the shell refuses as ERR_NATIVE_FILE_CHANGED answ
 test('cell edits, deletes, inserts and imports carry the configured undo limit and what the rest of their entry takes', async () => {
   const sent: Envelope[] = [];
   const { host, posted } = makeHost({
-    updateCellBatch: (args) => (args[1] as Array<Record<string, unknown>>).map(update => ({
-      rowId: update.rowId, columnName: update.column, priorValue: 'old', newValue: update.value, operation: 'set',
-      priorState: { storageClass: 'text', value: 'old' }, postState: { storageClass: 'text', value: update.value }
-    })),
-    deleteRows: () => [{ rowId: 3, row: { name: 'gone' }, storageClasses: [{ column: 'name', storageClass: 'text' }] }],
+    updateCellBatch: () => ({ history: { id: 1, bytes: 100, cells: 1, rows: 1 }, moved: [] }),
+    deleteRows: () => ({ history: { id: 2, bytes: 100, rows: 1 } }),
     insertRow: () => 9,
-    importRows: () => ({ rowCount: 2, snapshots: IMPORT_SNAPSHOTS })
+    importRows: () => IMPORTED
   }, { loadSettings: async () => ({ maxUndoMemory: 4 * 1024 * 1024 }) });
   await host.start();
   host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
@@ -5613,11 +6435,17 @@ test('cell edits, deletes, inserts and imports carry the configured undo limit a
   assert.equal(batch.length, 7);
   assert.equal(batch[2], 'Paste');
   assert.deepEqual(batch[6], limit(cellShape(8, 'Cy', 'Paste')));
+  // The encoded identities and the limit: no answer shape any more (the
+  // images stay in the engine, which measures them, and the identities'
+  // cost rides the request as identityBytes).
   assert.equal(removal.length, 3);
+  assert.deepEqual(decodeRowIdsForTest(removal[1] as Parameters<typeof decodeRowIdsForTest>[0]), [3]);
+  assert.equal((removal[1] as { identityBytes: number }).identityBytes, 8);
   // The rows, images and identities are the worker's to measure; the entry's
   // metadata and the keys that will hold them are reserved.
   assert.deepEqual(removal[2], limit({
-    label: 'Delete rows', description: 'Delete rows', modificationType: 'row_delete', targetTable: 'users', deletedRows: []
+    label: 'Delete rows', description: 'Delete rows', modificationType: 'row_delete', targetTable: 'users',
+    deletedRowSnapshots: { columns: [], storageClassPatterns: [], rows: [] }
   }));
   assert.deepEqual(insert[3], limit({
     label: 'Insert row', description: 'Insert row', modificationType: 'row_insert', targetTable: 'users',
@@ -5690,43 +6518,45 @@ function makePiecesNativeHost(
   return { ...made, frames, txn };
 }
 
-test('an edit whose answer and whose undo are each larger than the web limits crosses the native transport in pieces', async () => {
+// The row-at-a-time worker answered an edit with its priors and took them
+// back with the undo, so a 40 MiB prior crossed twice, in pieces. The engine
+// keeps the priors: what can pass one frame is the edit's request (its new
+// values), and what crosses back is a handle, which the undo sends alone.
+test('an edit whose request is larger than the web limits crosses the native transport in pieces; its answer and its undo are a handle', async () => {
   const MiB = 1024 * 1024;
-  // 40 MiB of prior TEXT: over the 32 MiB aggregate a single request may hold.
-  const prior = 'p'.repeat(40 * MiB);
+  // Three 14 MiB new values, each under the 16 MiB edit limit: 42 MiB of
+  // request, over the 32 MiB aggregate a single request may hold.
+  const value = 'n'.repeat(14 * MiB);
+  const edited: unknown[] = [];
   const undone: unknown[] = [];
   const { host, frames } = makePiecesNativeHost({
-    updateCellBatch: (args) => (args[1] as Array<Record<string, unknown>>).map(update => ({
-      rowId: update.rowId, newRowId: update.rowId, columnName: update.column, priorValue: prior, newValue: update.value,
-      operation: 'set', priorState: { storageClass: 'text', value: prior }, postState: { storageClass: 'text', value: update.value }
-    })),
-    undoModification: (args) => { undone.push(args[0]); return undefined; }
+    updateCellBatch: (args) => { edited.push(args[1]); return { history: { id: 7, bytes: 3 * 24, cells: 3, rows: 3 }, moved: [] }; },
+    undoHistoryEntry: (args) => { undone.push(args[0]); return { performed: true }; }
   });
   await host.start();
   await host.openFromShellPath('/tmp/pieces.db');
 
-  await host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'v', value: 'x' }], 'Edit 1 cells', 16 * MiB]);
+  await host.invoke('updateCellBatch', ['t', [1, 2, 3].map(rowId => ({ rowId, column: 'v', value })), 'Edit 3 cells', 16 * MiB]);
   const editFrames = frames.splice(0);
-  assert.ok(editFrames.filter(frame => frame.op === 'pull').length > 1, 'the answer was pulled in pieces');
-  assert.equal(editFrames.at(-1)!.op, 'commit');
+  assert.ok(editFrames.filter(frame => frame.op === 'push').length > 1, 'the request was pushed in pieces');
+  assert.equal(editFrames.filter(frame => frame.op === 'pull').length, 0, 'the answer crossed in one frame');
+  assert.equal(editFrames.at(-1)!.method, 'updateCellBatch');
+  // The request arrived whole.
+  assert.deepEqual(
+    decodeCellEditsForTest(edited[0] as Parameters<typeof decodeCellEditsForTest>[0]).map(cell => (cell.value as string).length),
+    [14 * MiB, 14 * MiB, 14 * MiB]
+  );
 
   assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
   const undoFrames = frames.splice(0);
-  assert.ok(undoFrames.filter(frame => frame.op === 'push').length > 1, 'the undo request was pushed in pieces');
-  assert.equal(undoFrames.at(-1)!.method, 'undoModification');
+  assert.deepEqual(undoFrames.map(frame => frame.method), ['undoHistoryEntry'], 'the undo is one frame');
+  assert.ok(undoFrames[0].bytes < 1024);
   assert.ok([...editFrames, ...undoFrames].every(frame => frame.bytes <= FRAME_CAP));
-  const entry = undone[0] as { affectedCells: Array<{ priorState: { value: string } }> };
-  assert.equal(entry.affectedCells[0].priorState.value.length, prior.length);
-  assert.equal(entry.affectedCells[0].priorState.value, prior);
+  assert.deepEqual(undone, [7]);
 });
 
 test('the undo setting a refusal names is the settings.json key the desktop persists and reads', async () => {
-  const { host, posted, saved } = makeHost({
-    updateCellBatch: (args) => (args[1] as Array<Record<string, unknown>>).map(update => ({
-      rowId: update.rowId, columnName: update.column, priorValue: 'old', newValue: update.value, operation: 'set',
-      priorState: { storageClass: 'text', value: 'old' }, postState: { storageClass: 'text', value: update.value }
-    }))
-  });
+  const { host, posted, saved } = makeHost({ updateCell: () => 1 });
   await host.start();
   host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
   // The Configuration modal has no undo field; the value is this key of
@@ -5742,12 +6572,13 @@ test('the undo setting a refusal names is the settings.json key the desktop pers
 
 test('a commit the sidecar cannot account for retires the database instead of recording or dropping the edit', async () => {
   const MiB = 1024 * 1024;
-  const prior = 'p'.repeat(20 * MiB);
+  const movedTo = 'p'.repeat(20 * MiB);
   const { host } = makePiecesNativeHost({
-    updateCellBatch: (args) => (args[1] as Array<Record<string, unknown>>).map(update => ({
-      rowId: update.rowId, newRowId: update.rowId, columnName: update.column, priorValue: prior, newValue: update.value,
-      operation: 'set', priorState: { storageClass: 'text', value: prior }, postState: { storageClass: 'text', value: update.value }
-    }))
+    // An answer past one frame, which crosses as a transfer the host must
+    // commit: the edit moved its row to a 20 MiB identity. (The row-at-a-time
+    // worker's answer was this large with a 20 MiB prior in it; the engine
+    // keeps priors, and only the moved identities can make its answer large.)
+    updateCellBatch: () => ({ history: { id: 1, bytes: 24, cells: 1, rows: 1 }, moved: [[0, movedTo]] })
   }, 512 * MiB, {
     commit: (messageId, id) => JSON.stringify({ channel: 'rpc', content: {
       kind: 'response', messageId, success: false,
@@ -5769,12 +6600,13 @@ test('a commit the sidecar cannot account for retires the database instead of re
 
 test('a commit refused because the file was replaced retires the database with that reason', async () => {
   const MiB = 1024 * 1024;
-  const prior = 'p'.repeat(20 * MiB);
+  const movedTo = 'p'.repeat(20 * MiB);
   const { host } = makePiecesNativeHost({
-    updateCellBatch: (args) => (args[1] as Array<Record<string, unknown>>).map(update => ({
-      rowId: update.rowId, newRowId: update.rowId, columnName: update.column, priorValue: prior, newValue: update.value,
-      operation: 'set', priorState: { storageClass: 'text', value: prior }, postState: { storageClass: 'text', value: update.value }
-    }))
+    // An answer past one frame, which crosses as a transfer the host must
+    // commit: the edit moved its row to a 20 MiB identity. (The row-at-a-time
+    // worker's answer was this large with a 20 MiB prior in it; the engine
+    // keeps priors, and only the moved identities can make its answer large.)
+    updateCellBatch: () => ({ history: { id: 1, bytes: 24, cells: 1, rows: 1 }, moved: [[0, movedTo]] })
   }, 512 * MiB, {
     commit: () => { throw new Error('ERR_NATIVE_FILE_CHANGED: the file at the bound path is not the file this sidecar opened'); }
   });
@@ -5824,4 +6656,393 @@ test('a maxUndoMemory settings.json cannot hold as a byte count is read the way 
   } finally {
     console.warn = realWarn;
   }
+});
+
+
+// ---------------------------------------------------------------------------
+// Engine-side history's lifetime: the host drops what the tracker lets go of
+// (dropHistoryEntries), and reconciles its history with what the engine still
+// holds after a console run ended the session transaction (historyEntriesHeld)
+// ---------------------------------------------------------------------------
+
+/** Let the host's unawaited dropHistoryEntries calls reach the fake and answer. */
+const settleDrops = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+
+test('an entry evicted for undo memory leaves the engine before the next edit, whatever the batch', async () => {
+  // maxUndoMemory 4 MiB, entries of 3 MiB: each delete evicts the one before.
+  // The evicted entry's TEMP rows are what the limit is for, so the host must
+  // not hold its drop for the 64-id batch.
+  const MiB = 1024 * 1024;
+  const drops: number[][] = [];
+  let ids = 0;
+  const { host } = makeHost({
+    deleteRows: () => ({ history: { id: ++ids, bytes: 3 * MiB, rows: 1 } }),
+    dropHistoryEntries: (args) => { drops.push(args[0] as number[]); return { dropped: (args[0] as number[]).length }; }
+  }, { loadSettings: async () => ({ maxUndoMemory: 4 * MiB }) });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.invoke('deleteRows', ['users', [1]]);
+  await host.invoke('deleteRows', ['users', [2]]);
+  await settleDrops();
+  assert.deepEqual(drops, [[1]]);
+  await host.invoke('deleteRows', ['users', [3]]);
+  await settleDrops();
+  assert.deepEqual(drops, [[1], [2]]);
+});
+
+test('edits past the 100-entry history send dropHistoryEntries with exactly the evicted ids, 64 at a time, as no mutation', async () => {
+  const drops: number[][] = [];
+  const { host, posted } = makeHost({
+    updateCell: () => 1,
+    undoModification: () => ({ success: true }),
+    dropHistoryEntries: (args) => { drops.push(args[0] as number[]); return { dropped: (args[0] as number[]).length }; }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  for (let edit = 1; edit <= 100; edit++) await host.invoke('updateCell', ['users', 1, 'name', `v${edit}`, null, 1048576]);
+  await settleDrops();
+  assert.deepEqual(drops, [], 'nothing evicted at 100 entries');
+  // Each further edit evicts the oldest entry; the host batches the
+  // evictions (a drop an edit was a second round trip for every edit).
+  for (let edit = 101; edit <= 163; edit++) await host.invoke('updateCell', ['users', 1, 'name', `v${edit}`, null, 1048576]);
+  await settleDrops();
+  assert.deepEqual(drops, [], '63 evictions wait for the batch');
+  await host.invoke('updateCell', ['users', 1, 'name', 'v164', null, 1048576]);
+  await settleDrops();
+  // The fake numbers the handles 1, 2, 3...: the 64 oldest go, in one call.
+  assert.deepEqual(drops, [Array.from({ length: 64 }, (_, index) => index + 1)]);
+  // The drops ride the worker as plain calls, after the edits that evicted them.
+  const methods = posted.map(envelope => envelope.content.targetMethod).filter(method => method === 'dropHistoryEntries');
+  assert.equal(methods.length, 1);
+  // A new edit cutting the redo stack waits with the evictions.
+  await host.invoke('triggerUndo', []);
+  await host.invoke('updateCell', ['users', 1, 'name', 'v165', null, 1048576]);
+  await settleDrops();
+  assert.equal(drops.length, 1, 'the cut entry waits with the next evictions');
+});
+
+test('an edit after an undo sends the cut redo entries\' ids once they hold a MiB of history, with what waits', async () => {
+  // A cut entry is unreachable, so a small one waits for the batch
+  // (dropEngineHistory); a large one is sent with the edit that cut it.
+  const drops: number[][] = [];
+  const { host } = makeHost({
+    updateCell: () => 1,
+    undoModification: () => ({ success: true }),
+    dropHistoryEntries: (args) => { drops.push(args[0] as number[]); return { dropped: (args[0] as number[]).length }; }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  for (const value of ['a', 'b', 'c']) await host.invoke('updateCell', ['users', 1, 'name', value, null, 1048576]);
+  await host.invoke('triggerUndo', []);
+  await host.invoke('triggerUndo', []);
+  await settleDrops();
+  assert.deepEqual(drops, [], 'an undo keeps the entry for redo');
+  await host.invoke('updateCell', ['users', 1, 'name', 'd', null, 1048576]);
+  await settleDrops();
+  assert.deepEqual(drops, [], 'two small cut entries wait');
+  await host.invoke('updateCell', ['users', 1, 'name', 'x'.repeat(600000), null, 1048576]);
+  await host.invoke('triggerUndo', []);
+  await host.invoke('updateCell', ['users', 1, 'name', 'e', null, 1048576]);
+  await settleDrops();
+  assert.deepEqual(drops, [[3, 2, 5]]);
+});
+
+test('a native drop opens no transaction and leaves the database clean', async () => {
+  const drops: number[][] = [];
+  const { host, nativeLog } = makeNativeHost({
+    updateCell: () => 1,
+    undoModification: () => ({ success: true }),
+    redoModification: () => ({ success: true }),
+    dropHistoryEntries: (args) => { drops.push(args[0] as number[]); return { dropped: (args[0] as number[]).length }; }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/drops.db');
+  // An entry of a MiB or more: its cut is sent with the edit that cuts it.
+  await host.invoke('updateCell', ['t', 1, 'c', 'a'.repeat(600000), 'o', 1048576]);
+  await host.saveToDisk();
+  await host.invoke('triggerUndo', []);
+  await host.invoke('triggerRedo', []);
+  assert.equal(host.hasUnsavedChanges(), false);
+  await host.invoke('triggerUndo', []);
+  await host.saveToDisk();
+  assert.equal(host.hasUnsavedChanges(), false);
+  const sqlBefore = nativeSql(nativeLog).length;
+  // The redo entry is cut by a new edit's record, after the edit's own BEGIN.
+  await host.invoke('updateCell', ['t', 1, 'c', 'b', 'o', 1048576]);
+  await settleDrops();
+  assert.deepEqual(drops, [[1]]);
+  assert.deepEqual(nativeSql(nativeLog).slice(sqlBefore), ['BEGIN'], 'the drop itself sent no SQL');
+  assert.equal(nativeMethods(nativeLog).includes('dropHistoryEntries'), true);
+});
+
+test('a refresh or reopen sends no drops for the old connection: its history went with it', async () => {
+  const drops: number[][] = [];
+  const handlers = {
+    updateCell: () => 1,
+    dropHistoryEntries: (args: unknown[]) => { drops.push(args[0] as number[]); return { dropped: (args[0] as number[]).length }; }
+  };
+  // Native: Refresh From Disk reopens the bound path on a new session.
+  const native = makeNativeHost(handlers);
+  await native.host.start();
+  native.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await native.host.openFromShellPath('/tmp/refresh-native.db');
+  for (const value of ['a', 'b']) await native.host.invoke('updateCell', ['t', 1, 'c', value, 'o', 1048576]);
+  await native.host.refreshFromDisk();
+  await settleDrops();
+  assert.equal(native.host.hasUnsavedChanges(), false);
+  assert.equal(nativeMethods(native.nativeLog).includes('dropHistoryEntries'), false);
+  // WebAssembly: the same refresh over a reread image.
+  const wasm = makeHost(handlers, { readDatabaseBytes: async () => new Uint8Array([1]) });
+  await wasm.host.start();
+  wasm.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await wasm.host.openFromShellPath('/tmp/refresh-wasm.db');
+  for (const value of ['a', 'b']) await wasm.host.invoke('updateCell', ['t', 1, 'c', value, 'o', 1048576]);
+  await wasm.host.refreshFromDisk();
+  await settleDrops();
+  assert.equal(wasm.posted.some(envelope => envelope.content.targetMethod === 'dropHistoryEntries'), false);
+  assert.deepEqual(drops, []);
+});
+
+test('an auto-rolled-back mutation drops the old entries\' history: the connection lives on and holds it', async () => {
+  const { txn, exec, mutate } = makeTxnFake('fork');
+  const drops: number[][] = [];
+  const { host } = makeNativeHost({
+    initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
+    runQuery: (args) => exec(args[0]),
+    updateCell: () => mutate(),
+    dropHistoryEntries: (args) => { drops.push(args[0] as number[]); return { dropped: (args[0] as number[]).length }; }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/auto-rollback.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v1', 'o', 1048576]);
+  await host.saveToDisk();
+  await host.invoke('updateCell', ['t', 1, 'c', 'v2', 'v1', 1048576]);
+  txn.autoRollbackNextMutation = true;
+  await assert.rejects(() => host.invoke('updateCell', ['t', 1, 'c', 'v3', 'v2', 1048576]), /disk is full/);
+  await settleDrops();
+  // Both entries the fresh history no longer holds: the saved one and the
+  // one the rollback took back.
+  assert.deepEqual(drops.flat().sort(), [1, 2]);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
+});
+
+/**
+ * A native host whose console run ends the session transaction (its script's
+ * COMMIT or ROLLBACK, executed on the txn fake), and whose engine answers
+ * historyEntriesHeld from `held`.
+ */
+function makeConsoleHistoryHost() {
+  const drops: number[][] = [];
+  const undone: unknown[][] = [];
+  const asked: number[][] = [];
+  const state = { held: null as Set<number> | null, fail: false };
+  const made = makeNativeHost({
+    updateCell: () => 1,
+    undoModification: (args) => { undone.push(args); return { success: true }; },
+    redoModification: () => ({ success: true }),
+    dropHistoryEntries: (args) => { drops.push(args[0] as number[]); return { dropped: (args[0] as number[]).length }; },
+    historyEntriesHeld: (args) => {
+      asked.push(args[0] as number[]);
+      if (state.fail) throw new Error('engine gone');
+      return { held: (args[0] as number[]).filter(id => state.held === null || state.held.has(id)) };
+    },
+    runConsole: (args) => {
+      made.execTxnSql(String(args[0]));
+      return { results: [], mutated: false, changes: 0, durationMs: 1 };
+    }
+  });
+  made.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  return { ...made, drops, undone, asked, state };
+}
+
+test('a console ROLLBACK that took back an entry\'s history reverts the undo history to the last Save', async () => {
+  const { host, drops, undone, asked, state, txn } = makeConsoleHistoryHost();
+  await host.start();
+  await host.openFromShellPath('/tmp/console-rollback.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'a', 'o', 1048576]);   // entry 1
+  await host.saveToDisk();
+  await host.invoke('updateCell', ['t', 1, 'c', 'b', 'a', 1048576]);   // entry 2, in the new session
+  // The engine took back entry 2's history with the ROLLBACK.
+  state.held = new Set([1]);
+  await host.invoke('runConsole', ['ROLLBACK', {}]);
+  assert.equal(txn.open, false);
+  assert.deepEqual(asked, [[1, 2]]);
+  await settleDrops();
+  assert.deepEqual(drops, [[2]]);
+  assert.equal(host.hasUnsavedChanges(), false, 'the database is at its last Save, and so is the history');
+  // Undo reaches the saved entry only, then nothing; no redo of entry 2.
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+  assert.deepEqual(undone, [[1]]);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
+  assert.deepEqual(await host.invoke('triggerRedo', []), { performed: true });
+  assert.deepEqual(await host.invoke('triggerRedo', []), { performed: false, reason: 'empty' });
+});
+
+test('a console ROLLBACK before any Save empties the history the engine no longer holds', async () => {
+  const { host, drops, state } = makeConsoleHistoryHost();
+  await host.start();
+  await host.openFromShellPath('/tmp/console-rollback-unsaved.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'a', 'o', 1048576]);   // entry 1
+  await host.invoke('updateCell', ['t', 1, 'c', 'b', 'a', 1048576]);   // entry 2
+  state.held = new Set();
+  await host.invoke('runConsole', ['ROLLBACK', {}]);
+  await settleDrops();
+  assert.deepEqual(drops.flat().sort(), [1, 2]);
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
+});
+
+test('a console run that ended the session with every entry held changes nothing (a COMMIT)', async () => {
+  const { host, drops, undone, asked } = makeConsoleHistoryHost();
+  await host.start();
+  await host.openFromShellPath('/tmp/console-commit.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'a', 'o', 1048576]);   // entry 1
+  await host.invoke('updateCell', ['t', 1, 'c', 'b', 'a', 1048576]);   // entry 2
+  await host.invoke('runConsole', ['COMMIT', {}]);                    // every id held
+  assert.deepEqual(asked, [[1, 2]]);
+  await settleDrops();
+  assert.deepEqual(drops, []);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+  assert.deepEqual(undone, [[2]]);
+});
+
+test('a console run that leaves the session open, or none was open, does not ask', async () => {
+  const { host, asked } = makeConsoleHistoryHost();
+  await host.start();
+  await host.openFromShellPath('/tmp/console-open.db');
+  await host.invoke('runConsole', ['SELECT 1', {}]);                  // no session yet
+  await host.invoke('updateCell', ['t', 1, 'c', 'a', 'o', 1048576]);
+  await host.invoke('runConsole', ['SELECT 1', {}]);                  // session stays open
+  assert.deepEqual(asked, []);
+});
+
+test('a failed historyEntriesHeld leaves the history as it was and the console answer intact', async () => {
+  const { host, state, txn } = makeConsoleHistoryHost();
+  const warnings: unknown[][] = [];
+  const warn = console.warn;
+  console.warn = (...args: unknown[]) => { warnings.push(args); };
+  try {
+    await host.start();
+    await host.openFromShellPath('/tmp/console-held-fails.db');
+    await host.invoke('updateCell', ['t', 1, 'c', 'a', 'o', 1048576]);   // entry 1
+    state.held = new Set();
+    // The engine cannot answer: the reconcile gives up, loudly, and changes nothing.
+    state.fail = true;
+    const answer = await host.invoke('runConsole', ['ROLLBACK', {}]);
+    assert.deepEqual(answer, { results: [], mutated: false, changes: 0, durationMs: 1 });
+    assert.equal(txn.open, false);
+    assert.equal(warnings.some(args => /history entries survive failed/.test(String(args[0]))), true);
+    assert.equal(host.hasUnsavedChanges(), true, 'history not reverted on a failed read');
+  } finally {
+    console.warn = warn;
+  }
+});
+
+// ============================================================================
+// The native grid page as packed bytes (native_read_page)
+// ============================================================================
+//
+// A native page read goes over bridge.nativeReadPage with pageTransport
+// 'packed'; the sidecar answers a plain page as packed rows
+// (core/native/packed-page-frame.js), which the page reads into the rows that
+// page would have carried. A page the reader declines is asked for again over
+// nativeRpc, as rows; any JSON answer settles the call as native_rpc's does.
+
+/** One packed row (sqlite_explorer_cell_pack's format): an INTEGER, then TEXT or a BLOB. */
+function packedRow(integer: number, second: string | Uint8Array) {
+  const text = typeof second === 'string' ? new TextEncoder().encode(second) : undefined;
+  const blob = typeof second === 'string' ? undefined : second;
+  const descriptors = 9 + (text ? 9 : 5 + blob!.length);
+  const bytes = new Uint8Array(6 + descriptors + (text?.length ?? 0));
+  const view = new DataView(bytes.buffer);
+  bytes[0] = 1;
+  bytes[1] = 2;
+  view.setUint32(2, 6 + descriptors, true);
+  bytes[6] = 1;
+  view.setUint32(7, integer >>> 0, true);
+  view.setInt32(11, integer < 0 ? -1 : 0, true);
+  if (text) {
+    bytes[15] = 3;
+    view.setUint32(16, (second as string).length, true);
+    view.setUint32(20, text.length, true);
+    bytes.set(text, 24);
+  } else {
+    bytes[15] = 7;
+    view.setUint32(16, blob!.length, true);
+    bytes.set(blob!, 20);
+  }
+  return bytes;
+}
+
+function packedAnswer(messageId: string, rows: Uint8Array[]) {
+  const head = { messageId, headers: ['a', 'b'], inlineCellBytes: 65, realTextChunks: 1, maxPageResponseBytes: 16 * 1024 * 1024 };
+  const bytes = rows.reduce((sum, row) => sum + row.length, 0);
+  return encodePackedPageFrame(head, rows.map((row) => [row]), 1, bytes, 16 * 1024 * 1024).subarray(4);
+}
+
+test('a native page crosses as packed bytes; a page the reader declines is asked for again as rows', async () => {
+  const reads: Envelope[] = [];
+  const asRows: unknown[] = [];
+  let answer: (envelope: Envelope) => Uint8Array = () => new Uint8Array(0);
+  const { host, nativeLog } = makeNativeHost({
+    fetchTableData: (args) => { asRows.push(args[1]); return { headers: ['a', 'b'], rows: [[9, 'json']] }; },
+    fetchSchema: () => ({ tables: [], views: [], indexes: [] })
+  }, {}, {
+    nativeReadPage: async (_dbId: string, json: string) => {
+      const envelope = JSON.parse(json) as Envelope;
+      reads.push(envelope);
+      return answer(envelope);
+    }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/a.db');
+
+  answer = (envelope) => packedAnswer(envelope.content.messageId, [packedRow(5, 'ab'), packedRow(-3, '東京😀')]);
+  const page = await host.invoke('fetchTableData', ['t', { limit: 10 }]);
+  assert.deepEqual(page, { headers: ['a', 'b'], rows: [[5, 'ab'], [-3, '東京😀']], exactIntegerTexts: undefined });
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].content.targetMethod, 'fetchTableData');
+  assert.deepEqual(reads[0].content.payload, ['t', { limit: 10, maxInlineCellBytes: 1048576, pageTransport: 'packed' }]);
+  assert.equal(nativeMethods(nativeLog).includes('fetchTableData'), false, 'one round trip, over the page route');
+
+  // A BLOB on the second row: declined, and asked for again as rows.
+  answer = (envelope) => packedAnswer(envelope.content.messageId, [packedRow(5, 'ab'), packedRow(6, new Uint8Array([0, 255]))]);
+  assert.deepEqual(await host.invoke('fetchTableData', ['t', { limit: 10 }]), { headers: ['a', 'b'], rows: [[9, 'json']] });
+  assert.deepEqual(asRows, [{ limit: 10, maxInlineCellBytes: 1048576 }]);
+  // The rest of that table's pages go as rows at once; another table's are still packed.
+  assert.deepEqual(await host.invoke('fetchTableData', ['t', { limit: 10, offset: 10 }]), { headers: ['a', 'b'], rows: [[9, 'json']] });
+  assert.equal(reads.length, 2, 'the declined table is not asked for packed rows again');
+  assert.deepEqual(asRows.at(-1), { limit: 10, offset: 10, maxInlineCellBytes: 1048576 });
+  answer = (envelope) => packedAnswer(envelope.content.messageId, [packedRow(7, 'cd')]);
+  assert.deepEqual(await host.invoke('fetchTableData', ['u', { limit: 10 }]), { headers: ['a', 'b'], rows: [[7, 'cd']], exactIntegerTexts: undefined });
+  assert.equal(reads.length, 3);
+  asRows.length = 0;
+
+  // The sidecar's JSON answer settles the call: an error is the caller's.
+  answer = (envelope) => new TextEncoder().encode(JSON.stringify({
+    channel: 'rpc', content: { kind: 'response', messageId: envelope.content.messageId, success: false, errorMessage: 'no such table: t' }
+  }));
+  await assert.rejects(() => host.invoke('fetchTableData', ['v', {}]), /no such table: t/);
+  assert.equal(asRows.length, 0, 'an error is not a decline');
+
+  // A packed page for some other request is refused, never shown.
+  answer = () => packedAnswer('rpc_other', [packedRow(1, 'x')]);
+  await assert.rejects(() => host.invoke('fetchTableData', ['w', {}]), /answers another request/);
+});
+
+test('the page route\'s ERR_NATIVE_FILE_CHANGED retires the database as native_rpc\'s does', async () => {
+  const { host, nativeLog, shell } = makeReplaceableNativeHost();
+  await host.start();
+  await host.openFromShellPath('/tmp/a.db');
+  const [firstId] = nativeLog.openedIds;
+  shell.replaced = true;
+  await assert.rejects(() => host.invoke('fetchTableData', ['t', { limit: 10 }]), { name: 'DatabaseFileChangedError' });
+  await settle();
+  assert.deepEqual(nativeLog.closedIds, [firstId]);
+  const envelopes = nativeLog.envelopes.length;
+  await assert.rejects(() => host.invoke('fetchTableData', ['t', { limit: 10 }]), { name: 'DatabaseFileChangedError' });
+  assert.equal(nativeLog.envelopes.length, envelopes, 'nothing more reaches the bridge');
 });

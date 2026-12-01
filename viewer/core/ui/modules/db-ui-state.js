@@ -56,7 +56,6 @@ const perDbStateDefaults = () => ({
     selectedTable: null,
     selectedTableType: 'table',
     selectedTableIdentity: null,
-    renderedTable: null,
     currentPageIndex: 0,
     // Rows per page of the page on screen, lowered for a wide table
     // (grid-data.js pageSizeForColumns); currentPageIndex counts in it.
@@ -125,6 +124,13 @@ const transientStateDefaults = () => ({
     // cannot survive a switch, because its DOM cannot.
     editingCellInfo: null,
     activeCellInput: null,
+    // The table whose grid is in the DOM (grid-data.js commitRows). It
+    // describes the DOM, not a database: after a switch the grid on screen is
+    // the OUTGOING database's until the incoming one's rows commit. Carried
+    // per database, it made the incoming reload take that grid for its own
+    // (a same-table refetch, when both had a table selected) and copy its
+    // scroll offsets into the incoming database's scrollPosition.
+    renderedTable: null,
     isSavingCell: false,
     isLoadingData: false,
     // "A column-metadata fetch / a host content broadcast is in flight" —

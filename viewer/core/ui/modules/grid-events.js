@@ -409,7 +409,11 @@ function handleScroll(event) {
     // overwrite the reset and reopen the new page at a stale offset. Same-table
     // filter/sort refetches still preserve scroll via the post-await re-capture
     // in loadTableData, which reads the live DOM position directly.
-    if (state.isGridReloading) return;
+    // Nor is a grid that is not the selection's own recorded: a database
+    // switch leaves the other database's grid mounted (renderedTable is reset,
+    // db-ui-state.js) until this one's rows commit, and its offsets would
+    // replace the scroll position this database is about to restore.
+    if (state.isGridReloading || state.renderedTable !== state.selectedTable) return;
     const container = event.currentTarget;
     state.scrollPosition.left = container.scrollLeft;
     state.scrollPosition.top = container.scrollTop;

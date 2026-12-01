@@ -1,7 +1,23 @@
 import type { CellTextEncoding } from './types';
 
+/**
+ * One decoder per encoding: every TEXT cell of a page or a batch is decoded
+ * whole (decode() without `stream` keeps no state between calls), so the
+ * decoder need not be built again for each.
+ */
+const decoders = new Map<CellTextEncoding, { decode(bytes: Uint8Array): string }>();
+
 /** Whole-value, fatal decoding that preserves a leading BOM as stored data. */
 export function createCellTextDecoder(encoding: CellTextEncoding): { decode(bytes: Uint8Array): string } {
+  let decoder = decoders.get(encoding);
+  if (!decoder) {
+    decoder = buildCellTextDecoder(encoding);
+    decoders.set(encoding, decoder);
+  }
+  return decoder;
+}
+
+function buildCellTextDecoder(encoding: CellTextEncoding): { decode(bytes: Uint8Array): string } {
   if (encoding === 'utf-8') return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
   // The desktop's txiki runtime only implements UTF-8 TextDecoder. SQLite

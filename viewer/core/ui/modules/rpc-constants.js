@@ -29,7 +29,14 @@ const INTERACTIVE_RPC_METHODS = new Set([
     // history entry to undo them.
     'pickImportSource',
     'readImportSource',
-    'importRows'
+    'importRows',
+    // The desktop SQL console: its engine bounds a read by the query timeout,
+    // and a write inside the open transaction runs untimed until it ends or
+    // the user stops it (worker.js runConsole, desktop-host.js
+    // stopConsoleRun). A client deadline here rejected the run at 60 s while
+    // it went on, so the console showed an error, its Stop vanished, and the
+    // run's real outcome reached nobody.
+    'runConsole'
 ]);
 
 /**

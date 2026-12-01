@@ -25,18 +25,21 @@ export const BATCH_PRIOR_ROWID_CHUNK_SIZE = SQLITE_MAX_VARIABLE_NUMBER - 1;
 const RAW_TEXT_HISTORY_SIDECAR_KEY_BYTES = 'rawTextBytes'.length * 2;
 
 /**
- * Build metadata-only guards for rowid batches without one query per cell.
+ * Build metadata-only guards for batches without one query per cell.
  * Distinct row identities are checked once per column and no prior value is
  * materialized before the caller has confirmed that every value is bounded.
+ * A query finds no row it was not asked about, and a missing row is no
+ * refusal here: the caller's read of the priors refuses it.
  */
 export function buildBatchPriorLimitQueries(
   table: string,
   updates: readonly CellUpdate[],
-  editLimitBytes: number
+  editLimitBytes: number,
+  identity: TableIdentity = { kind: 'rowid' }
 ): BatchPriorLimitQuery[] {
-  const rowIdsByColumn = new Map<string, Map<string, CellValue>>();
+  const rowIdsByColumn = new Map<string, Map<string, CellUpdate['rowId']>>();
   for (const update of updates) {
-    const rowId = validateRowId(update.rowId);
+    const rowId = identity.kind === 'rowid' ? validateRowId(update.rowId) : update.rowId;
     let rowIds = rowIdsByColumn.get(update.column);
     if (!rowIds) {
       rowIds = new Map();
@@ -49,6 +52,23 @@ export function buildBatchPriorLimitQueries(
   for (const [column, rowIdMap] of rowIdsByColumn) {
     const rowIds = [...rowIdMap.values()];
     const escapedColumn = escapeIdentifier(column);
+    if (identity.kind === 'primaryKey') {
+      // The chunks keep one bind free, which the limit takes.
+      for (const predicate of buildRecordIdentityPredicateChunks(rowIds, identity)) {
+        queries.push({
+          column,
+          sql:
+            `SELECT typeof(${escapedColumn}) AS "storage_class", ` +
+            `length(CAST(${escapedColumn} AS BLOB)) AS "byte_length" ` +
+            `FROM ${escapeMainIdentifier(table)} ` +
+            `WHERE (${predicate.sql}) ` +
+            `AND typeof(${escapedColumn}) IN ('text', 'blob') ` +
+            `AND length(CAST(${escapedColumn} AS BLOB)) > ? LIMIT 1`,
+          params: [...predicate.params, editLimitBytes]
+        });
+      }
+      continue;
+    }
     for (let offset = 0; offset < rowIds.length; offset += BATCH_PRIOR_ROWID_CHUNK_SIZE) {
       const chunk = rowIds.slice(offset, offset + BATCH_PRIOR_ROWID_CHUNK_SIZE);
       queries.push({

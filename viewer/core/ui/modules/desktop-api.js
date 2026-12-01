@@ -337,6 +337,10 @@ export const backendApi = {
     // the undo barrier before forwarding it to the worker; the default
     // `{}` keeps the worker's own maxRows clamp in charge of the row cap.
     runConsole: (sql, options) => sendRpcRequest('runConsole', [sql, options ?? {}]),
+    // The console's Stop (desktop-host.js stopConsoleRun): never a worker
+    // call, so it is not held behind the run it stops.
+    stopConsoleRun: (force) => sendRpcRequest('stopConsoleRun', [force === true]),
+    consoleStopAvailability: () => sendRpcRequest('consoleStopAvailability', []),
     getTableInfo: (table) => sendRpcRequest('getTableInfo', [table]),
     getImportTarget: (table) => sendRpcRequest('getImportTarget', [table]),
     // Desktop-only CSV/JSON import (modules/import-data.js). The pick and the

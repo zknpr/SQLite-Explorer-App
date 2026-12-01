@@ -68,6 +68,117 @@ export const NATIVE_TRANSFER_UNKNOWN = 'ERR_NATIVE_TRANSFER_UNKNOWN';
  */
 export const MAX_NATIVE_TRANSFER_UNITS = 256 * 1024 * 1024;
 
+/**
+ * WHAT A TRANSFER COSTS ONCE PARSED. MAX_NATIVE_TRANSFER_UNITS bounds the text,
+ * not what JSON.parse and the frame decode build from it. In the sidecar's
+ * QuickJS every object, array and string is its own allocation and every value
+ * a slot, and the decode copies the structure once more, so text that is
+ * nearly all structure costs far more than its length. Measured on the pinned
+ * aarch64-macos tjs (allocator peak, through the real push, join, parse and
+ * decode, per element and its comma): an empty object 285-316 bytes, an empty
+ * array 261, a one-character string 161 (a ~-escaped one 210), a null 61-77, a
+ * float 74, an integer 34, an empty string 35, {"a":0} 289, an object with a
+ * key of its own 476, a Uint8Array marker 872, an Error marker 2,090 with
+ * the backtrace a new Error records and about 500 without it (native-host
+ * decodes a transfer with none). Empty objects at the length cap would take
+ * about 26 GiB (4.8 GiB measured at 48 Mi units, under a fifth of it); text
+ * that is one 16-bit string takes about 3.8 GiB at the cap, its copies and the
+ * worker's own measure of it included, which the length cap already admits.
+ *
+ * So the structure is counted, at the push of each piece and before the piece
+ * is kept, and held to MAX_NATIVE_TRANSFER_STRUCTURE_BYTES: each container
+ * outside a string at TRANSFER_CONTAINER_BYTES, each string at
+ * TRANSFER_STRING_BYTES, each comma or colon (a value's slot) at
+ * TRANSFER_SLOT_BYTES. Every shape above (the Error marker without its
+ * backtrace) measured at most 82% of what it is counted at. String bodies are
+ * skipped with indexOf, so a TEXT cell full of JSON or CSV counts as one
+ * string: one string at the cap counts in 0.4 s in QuickJS (1.6 ms/MiB). An
+ * escaped quote, or the run of backslashes before a quote, is visited a
+ * character at a time, as structure is: a cell of nothing but quotes at the
+ * cap, the worst case, takes 11.8 s (46 ms/MiB), the largest import's request
+ * 0.7 s, and dense text is refused long before the cap.
+ *
+ * The budget is 2 GiB. The largest import the app allows (IMPORT_MAX_ROWS
+ * rows, IMPORT_MAX_CELLS one-character cells: the most objects, keys and
+ * strings an import carries) counts 0.98 GiB, under half of it; edits at the
+ * default 50 MiB undo budget's own limit (deletes of 345,000 rows of big
+ * integers and 365,000 of empty BLOBs, pastes over 180,000 text and 176,000
+ * big-integer cells) pass, answer and undo. A request past
+ * the budget is refused by name and nothing runs; a write whose answer would
+ * be past it (the answer comes back as its undo request) is refused while its
+ * savepoint is still open (native-host measureReply), so the sidecar never
+ * keeps an edit whose history it would refuse to take back.
+ */
+export const TRANSFER_CONTAINER_BYTES = 320;
+export const TRANSFER_STRING_BYTES = 160;
+export const TRANSFER_SLOT_BYTES = 96;
+export const MAX_NATIVE_TRANSFER_STRUCTURE_BYTES = 2 * 1024 * 1024 * 1024;
+
+/** A request was refused for its structure (WHAT A TRANSFER COSTS ONCE PARSED). */
+export const NATIVE_TRANSFER_TOO_COMPLEX = 'ERR_NATIVE_TRANSFER_TOO_COMPLEX';
+
+const QUOTE = 0x22;
+const BACKSLASH = 0x5c;
+
+/**
+ * Counts the structure of JSON text given in pieces, cut anywhere (see WHAT A
+ * TRANSFER COSTS ONCE PARSED): add(piece) returns the bytes counted so far.
+ * Valid JSON has no backslash outside a string, and inside one a quote ends it
+ * unless an odd run of backslashes stands before it, a run that may begin in
+ * the piece before.
+ */
+export function createTransferStructureCounter() {
+    let inString = false;
+    // The backslashes that ended the last piece inside a string.
+    let trailingBackslashes = 0;
+    let bytes = 0;
+    return {
+        get bytes() { return bytes; },
+        add(piece) {
+            const end = piece.length;
+            let at = 0;
+            while (at < end) {
+                if (inString) {
+                    // Here `at` is 0 or follows a quote, so a run of
+                    // backslashes reaches back past it only from 0.
+                    const quote = piece.indexOf('"', at);
+                    if (quote === -1) {
+                        let run = 0;
+                        while (run < end - at && piece.charCodeAt(end - 1 - run) === BACKSLASH) run++;
+                        trailingBackslashes = at === 0 && run === end ? trailingBackslashes + run : run;
+                        return bytes;
+                    }
+                    let run = 0;
+                    while (quote - run > at && piece.charCodeAt(quote - 1 - run) === BACKSLASH) run++;
+                    if (quote - run === 0) run += trailingBackslashes;
+                    trailingBackslashes = 0;
+                    at = quote + 1;
+                    if (run % 2 === 0) inString = false;
+                    continue;
+                }
+                const code = piece.charCodeAt(at++);
+                if (code === QUOTE) {
+                    inString = true;
+                    trailingBackslashes = 0;
+                    bytes += TRANSFER_STRING_BYTES;
+                } else if (code === 0x2c || code === 0x3a) bytes += TRANSFER_SLOT_BYTES;      // , :
+                else if (code === 0x7b || code === 0x5b) bytes += TRANSFER_CONTAINER_BYTES;   // { [
+            }
+            return bytes;
+        }
+    };
+}
+
+/** The structure of whole JSON text (createTransferStructureCounter). */
+export const transferStructureBytes = (text) => createTransferStructureCounter().add(text);
+
+/**
+ * The most text of `units` UTF-16 units can count: no unit counts more than a
+ * container. Text that cannot reach a limit is not read for it (a 10,000-cell
+ * answer, 2.3 M units, takes 40 ms to count in QuickJS).
+ */
+export const maxTransferStructureBytes = (units) => units * TRANSFER_CONTAINER_BYTES;
+
 /** Room in a piece frame for its envelope: ids, counts, keys, the codec's `~` escape. */
 const PIECE_ENVELOPE_RESERVE_BYTES = 4096;
 
@@ -75,8 +186,10 @@ const PIECE_ENVELOPE_RESERVE_BYTES = 4096;
 export const TRANSFER_PIECE_UNITS = Math.floor((MAX_FRAME_BYTES - PIECE_ENVELOPE_RESERVE_BYTES) / 3);
 
 /**
- * Methods whose ANSWER may be a transfer: the writing methods whose answer is
- * the history that undoes them. Each runs only SAVEPOINT/RELEASE inside, never
+ * Methods whose ANSWER may be a transfer: the writing methods. Their history
+ * stays in the engine (viewer/worker/engine-history.js), but an answer can
+ * still pass a frame: the rows a key edit moved, an import's row identities.
+ * Each runs only SAVEPOINT/RELEASE inside, never
  * BEGIN, COMMIT or ROLLBACK, so native-host may wrap it in an outer savepoint
  * of its own. The worker's per-frame answer check is lifted for exactly these
  * (native-host measureReply); every other method still answers in one frame.
@@ -87,12 +200,13 @@ export const REPLY_TRANSFER_METHODS = Object.freeze(new Set([
 
 /**
  * Methods whose REQUEST may be a transfer: the same writes (a paste, an insert
- * or an import carries new values) and the history replays (they carry the
- * prior values back). Never initializeDatabase: the shell checks its path and
+ * or an import carries new values). Not the replays: undoHistoryEntry and
+ * redoHistoryEntry carry an id, and undoModification and redoModification only
+ * a view's definitions. Never initializeDatabase: the shell checks its path and
  * query timeout on the payload, which must therefore cross in one frame.
  */
 export const REQUEST_TRANSFER_METHODS = Object.freeze(new Set([
-    ...REPLY_TRANSFER_METHODS, 'undoModification', 'redoModification'
+    'updateCellBatch', 'deleteRows', 'insertRowWithHistory', 'importRows'
 ]));
 
 const TRANSFER_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -230,9 +344,11 @@ let transferSequence = 0;
  * @param {(json: string) => Promise<string>} call.send
  * @param {() => boolean} call.alive - false once the call was failed (database
  *   closed or retired): the exchange stops before its next frame
+ * @param {boolean} [call.inSession] - the envelope's inSession, kept on the
+ *   invoke that names a request sent in pieces
  * @returns {Promise<object>} the decoded response envelope for `messageId`
  */
-export async function exchangeNativeCall({ method, messageId, args, envelopeJson, send, alive }) {
+export async function exchangeNativeCall({ method, messageId, args, envelopeJson, send, alive, inSession = false }) {
     const roundTrip = async (envelope, what) => {
         if (!alive()) throw new Error(`${method} was abandoned before its ${what}: the database is no longer open`);
         return decodeFrameValue(JSON.parse(await send(JSON.stringify(encodeFrameValue(envelope)))));
@@ -275,7 +391,8 @@ export async function exchangeNativeCall({ method, messageId, args, envelopeJson
                 channel: 'rpc',
                 content: {
                     kind: 'invoke', messageId, targetMethod: method,
-                    payloadTransfer: { id, length: text.length, parts: pieces.length }
+                    payloadTransfer: { id, length: text.length, parts: pieces.length },
+                    ...(inSession ? { inSession: true } : {})
                 }
             }));
         }

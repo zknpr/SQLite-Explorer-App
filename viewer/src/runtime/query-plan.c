@@ -630,6 +630,216 @@ static void cell_pack(sqlite3_context *context, int argc, sqlite3_value **argv) 
     else sqlite3_result_blob64(context, output, total, sqlite3_free);
 }
 
+#ifndef __EMSCRIPTEN__
+/*
+ * The SQL console's JSON line for a row, a chunk of at most 100 cells at a
+ * time (core/native/console-json-rows.js consoleRowFunctionSql): for each
+ * cell the text its SQL expression writes (cellSql there), so a line
+ * statement compiles one call per chunk instead of an expression per column,
+ * whose compile was most of a small read of a wide table. Native builds only:
+ * the WebAssembly engine reads its console rows through sql.js.
+ *
+ *   flags     1: the chunk opens the line with '[', 2: it closes it with ']';
+ *             a chunk that does not open it starts with ','
+ *   encoding  the database's, as PRAGMA encoding names it: only "UTF-8" is
+ *             read, where a TEXT value's bytes are the bytes the database
+ *             stores (a TEXT mark carries those); any other is refused, and
+ *             the caller reads those rows the usual way
+ *   cells     1 to 100 values
+ *
+ * Each cell, as cellSql writes it: NULL as null; an INTEGER within
+ * +/-(2^53 - 1) as its decimal; a REAL that is +0, or integral and non-zero
+ * under 1e15 in magnitude, as its integer's decimal, and one in [1e-4, 1e15)
+ * whose "%!.15g" text reads back as the same double as that text; plain
+ * UTF-8 TEXT (is_plain_utf8) as json_quote writes it, after a '~' where the
+ * text starts with one. Marked (U+0001, a letter, the payload, U+0002): any
+ * other INTEGER ('i', its decimal), REAL ('r', the hex of a one-REAL
+ * cell_pack header: version, count, text offset, tag 2, the double, an empty
+ * text), BLOB ('b', its hex) and TEXT ('t', the hex of its bytes).
+ */
+#define CONSOLE_ROW_MAX_CELLS 100
+
+/* 10^0 to 10^22: every one is an exact double. */
+static const double console_powers_of_ten[] = {
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+};
+
+/*
+ * The double a positional decimal of at most 15 significant digits reads back
+ * as, which is what "%!.15g" prints in [1e-4, 1e15). Its digits make an
+ * integer below 2^53 and its fraction a power of ten of at most 10^22, both
+ * exact doubles, so one IEEE division rounds correctly and gives the double
+ * every correct reader gives (Clinger's fast path), SQLite's CAST(... AS REAL)
+ * and JavaScript's alike. 0 for any other text (an exponent, more digits).
+ */
+static int console_read_decimal(const char *text, double *out) {
+    int index = 0, negative = 0, digits = 0, fraction = 0, point = 0;
+    sqlite3_int64 mantissa = 0;
+    if (text[index] == '-') { negative = 1; index++; }
+    for (; text[index]; index++) {
+        char c = text[index];
+        if (c == '.') {
+            if (point) return 0;
+            point = 1;
+            continue;
+        }
+        if (c < '0' || c > '9') return 0;
+        if (mantissa != 0 || c != '0') digits++;
+        if (digits > 15) return 0;
+        mantissa = mantissa * 10 + (c - '0');
+        if (point) fraction++;
+    }
+    if (fraction > 22) return 0;
+    double value = (double) mantissa / console_powers_of_ten[fraction];
+    *out = negative ? -value : value;
+    return 1;
+}
+
+static void console_append_hex(sqlite3_str *out, const unsigned char *bytes, int length) {
+    static const char digits[] = "0123456789ABCDEF";
+    char buffer[256];
+    int used = 0;
+    for (int index = 0; index < length; index++) {
+        buffer[used++] = digits[bytes[index] >> 4];
+        buffer[used++] = digits[bytes[index] & 15];
+        if (used == (int) sizeof buffer) {
+            sqlite3_str_append(out, buffer, used);
+            used = 0;
+        }
+    }
+    if (used) sqlite3_str_append(out, buffer, used);
+}
+
+/* json_quote's string, as SQLite's JSON writer escapes it (and JSON.stringify
+ * does): the quote, the backslash, \b \t \n \f \r, every other C0 control as
+ * \u00xx in lower case, everything else as it is. */
+static void console_append_json_text(sqlite3_str *out, const unsigned char *text, int length) {
+    static const char digits[] = "0123456789abcdef";
+    sqlite3_str_appendchar(out, 1, '"');
+    if (length > 0 && text[0] == '~') sqlite3_str_appendchar(out, 1, '~');
+    int start = 0;
+    for (int index = 0; index < length; index++) {
+        unsigned char c = text[index];
+        if (c >= 0x20 && c != '"' && c != '\\') continue;
+        sqlite3_str_append(out, (const char *) text + start, index - start);
+        sqlite3_str_appendchar(out, 1, '\\');
+        if (c == '"' || c == '\\') sqlite3_str_appendchar(out, 1, (char) c);
+        else if (c == 8) sqlite3_str_appendchar(out, 1, 'b');
+        else if (c == 9) sqlite3_str_appendchar(out, 1, 't');
+        else if (c == 10) sqlite3_str_appendchar(out, 1, 'n');
+        else if (c == 12) sqlite3_str_appendchar(out, 1, 'f');
+        else if (c == 13) sqlite3_str_appendchar(out, 1, 'r');
+        else {
+            sqlite3_str_appendall(out, "u00");
+            sqlite3_str_appendchar(out, 1, digits[c >> 4]);
+            sqlite3_str_appendchar(out, 1, digits[c & 15]);
+        }
+        start = index + 1;
+    }
+    sqlite3_str_append(out, (const char *) text + start, length - start);
+    sqlite3_str_appendchar(out, 1, '"');
+}
+
+/* SQLITE_OK, or SQLITE_NOMEM when the binding could not give a value's bytes. */
+static int console_append_cell(sqlite3_str *out, sqlite3_value *value) {
+    int type = sqlite3_value_type(value);
+    if (type == SQLITE_INTEGER) {
+        sqlite3_int64 integer = sqlite3_value_int64(value);
+        if (integer >= -9007199254740991LL && integer <= 9007199254740991LL) {
+            sqlite3_str_appendf(out, "%lld", integer);
+        } else {
+            sqlite3_str_appendall(out, "\001i");
+            sqlite3_str_appendf(out, "%lld", integer);
+            sqlite3_str_appendchar(out, 1, '\002');
+        }
+    } else if (type == SQLITE_FLOAT) {
+        union { double real; sqlite3_uint64 bits; } number;
+        number.real = sqlite3_value_double(value);
+        double real = number.real;
+        int negative_zero = real == 0.0 && (number.bits >> 63) != 0;
+        if (real > -1e15 && real < 1e15 && !negative_zero && real == (double) (sqlite3_int64) real) {
+            sqlite3_str_appendf(out, "%lld", (sqlite3_int64) real);
+            return SQLITE_OK;
+        }
+        double magnitude = real < 0 ? -real : real;
+        char text[48];
+        double back = 0;
+        if (magnitude >= 1e-4 && magnitude < 1e15) {
+            sqlite3_snprintf((int) sizeof text, text, "%!.15g", real);
+            if (console_read_decimal(text, &back) && back == real) {
+                sqlite3_str_appendall(out, text);
+                return SQLITE_OK;
+            }
+        }
+        unsigned char pack[16];
+        pack[0] = 1;
+        pack[1] = 1;
+        put_u32(pack + 2, 16);
+        pack[6] = 2;
+        put_u64(pack + 7, number.bits);
+        pack[15] = 0;
+        sqlite3_str_appendall(out, "\001r");
+        console_append_hex(out, pack, (int) sizeof pack);
+        sqlite3_str_appendchar(out, 1, '\002');
+    } else if (type == SQLITE_TEXT) {
+        const unsigned char *text = sqlite3_value_text(value);
+        int length = sqlite3_value_bytes(value);
+        if (!text) return SQLITE_NOMEM;
+        if (is_plain_utf8(text, length)) {
+            console_append_json_text(out, text, length);
+        } else {
+            sqlite3_str_appendall(out, "\001t");
+            console_append_hex(out, text, length);
+            sqlite3_str_appendchar(out, 1, '\002');
+        }
+    } else if (type == SQLITE_BLOB) {
+        const unsigned char *blob = sqlite3_value_blob(value);
+        int length = sqlite3_value_bytes(value);
+        if (!blob && length > 0) return SQLITE_NOMEM;
+        sqlite3_str_appendall(out, "\001b");
+        console_append_hex(out, blob, length);
+        sqlite3_str_appendchar(out, 1, '\002');
+    } else {
+        sqlite3_str_appendall(out, "null");
+    }
+    return SQLITE_OK;
+}
+
+static void console_row(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    int count = argc - 2;
+    if (count < 1 || count > CONSOLE_ROW_MAX_CELLS || sqlite3_value_type(argv[0]) != SQLITE_INTEGER) {
+        sqlite3_result_error(context, "sqlite_explorer_console_row requires flags, an encoding and 1 to 100 values.", -1);
+        return;
+    }
+    sqlite3_int64 flags = sqlite3_value_int64(argv[0]);
+    const unsigned char *encoding = sqlite3_value_text(argv[1]);
+    if (flags < 0 || flags > 3 || !encoding || sqlite3_value_bytes(argv[1]) != 5
+        || encoding[0] != 'U' || encoding[1] != 'T' || encoding[2] != 'F' || encoding[3] != '-' || encoding[4] != '8') {
+        sqlite3_result_error(context, "sqlite_explorer_console_row reads a UTF-8 database only.", -1);
+        return;
+    }
+    sqlite3_str *out = sqlite3_str_new(sqlite3_context_db_handle(context));
+    sqlite3_str_appendchar(out, 1, (flags & 1) ? '[' : ',');
+    int rc = SQLITE_OK;
+    for (int index = 0; index < count && rc == SQLITE_OK; index++) {
+        if (index > 0) sqlite3_str_appendchar(out, 1, ',');
+        rc = console_append_cell(out, argv[index + 2]);
+    }
+    if (flags & 2) sqlite3_str_appendchar(out, 1, ']');
+    if (rc == SQLITE_OK) rc = sqlite3_str_errcode(out);
+    int length = sqlite3_str_length(out);
+    char *line = sqlite3_str_finish(out);
+    if (rc != SQLITE_OK || !line) {
+        sqlite3_free(line);
+        if (rc == SQLITE_TOOBIG) sqlite3_result_error_toobig(context);
+        else sqlite3_result_error_nomem(context);
+        return;
+    }
+    sqlite3_result_text64(context, line, (sqlite3_uint64) length, sqlite3_free, SQLITE_UTF8);
+}
+#endif
+
 #ifdef _WIN32
 __declspec(dllexport)
 #endif
@@ -650,6 +860,10 @@ int sqlite3_sqliteexplorer_init(sqlite3 *db, char **error, const sqlite3_api_rou
         SQLITE_UTF8 | SQLITE_DIRECTONLY | SQLITE_DETERMINISTIC, 0, real_texts, 0, 0, 0);
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_cell_pack", -1,
         SQLITE_UTF8 | SQLITE_DIRECTONLY | SQLITE_DETERMINISTIC, 0, cell_pack, 0, 0, 0);
+#ifndef __EMSCRIPTEN__
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_console_row", -1,
+        SQLITE_UTF8 | SQLITE_DIRECTONLY | SQLITE_DETERMINISTIC, 0, console_row, 0, 0, 0);
+#endif
     /* Non-NULL user data: this SQLite's LIKE can match a BLOB. */
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_like_any", -1,
         SQLITE_UTF8 | SQLITE_DIRECTONLY | SQLITE_DETERMINISTIC,

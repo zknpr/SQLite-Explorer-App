@@ -3,6 +3,8 @@
 // bundle never touches Tauri directly.
 (function () {
   const invoke = (...args) => window.__TAURI__.core.invoke(...args);
+  let utf8 = null;
+  const decodeUtf8 = (bytes) => (utf8 ??= new TextDecoder()).decode(bytes);
   // Native menu accelerators do not reliably reach a focused Windows WebView,
   // and GTK's Equal accelerator misses layout-resolved plus keys. Handle keys
   // delivered to this page; a native accelerator that consumes a key never
@@ -68,6 +70,16 @@
         ...(Number.isFinite(maxBytes) && maxBytes >= 0 ? { maxBytes: Math.floor(maxBytes) } : {})
       });
       return data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data);
+    },
+    // Whether the file is still exactly what this window's last read of `path`
+    // (spelled so) took: true lets the page open the image it kept from that read
+    // instead of reading it again. The read's own checks run first and refuse as the
+    // read would; any other answer is false.
+    async databaseUnchanged(path, maxBytes) {
+      return (await invoke('database_unchanged', {
+        path,
+        ...(Number.isFinite(maxBytes) && maxBytes >= 0 ? { maxBytes: Math.floor(maxBytes) } : {})
+      })) === true;
     },
     // In-place save of a WASM image. The shell REFUSES (ERR_FILE_CHANGED) when the
     // file's generation is not the one this window last read or wrote there —
@@ -185,8 +197,31 @@
       readOnly: !!readOnly,
       ...(Number.isFinite(maxBytes) && maxBytes >= 0 ? { maxBytes: Math.floor(maxBytes) } : {})
     }),
-    nativeRpc: (dbId, envelopeJson) => invoke('native_rpc', { dbId, envelope: envelopeJson }),
+    // The answer arrives as its UTF-8 bytes (native_rpc's tauri::ipc::Response),
+    // not as a JSON string literal of it; the text is the same.
+    async nativeRpc(dbId, envelopeJson) {
+      const data = await invoke('native_rpc', { dbId, envelope: envelopeJson });
+      return decodeUtf8(data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data));
+    },
+    // The grid's page read (fetchTableData only), answered as bytes: the
+    // native engine's packed page (viewer/core/native/packed-page-frame.js),
+    // which the shell has checked frame by frame and never parses, or the
+    // sidecar's JSON answer as its UTF-8 bytes. The same DbId routing, gate
+    // and file-identity checks as nativeRpc; the page reads and checks every
+    // byte itself (viewer/core/native/native-page.js).
+    async nativeReadPage(dbId, envelopeJson) {
+      const data = await invoke('native_read_page', { dbId, envelope: envelopeJson });
+      return data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data);
+    },
     nativeClose: (dbId) => invoke('native_close', { dbId }),
+    // Stops the SQL console's statement running on dbId, out of band (a
+    // nativeRpc would wait behind it). `run` is the messageId of that run's
+    // runConsole envelope; the shell routes by dbId within this window only and
+    // sends the sidecar nothing else. force false stops a read, or a write with
+    // nothing unsaved to lose, and answers 'confirm' for a write that would
+    // discard unsaved edits; force true is the user's confirmation. Resolves
+    // 'stopped', 'confirm' or 'idle' (no such run in flight: it ended).
+    nativeStopConsole: (dbId, run, force) => invoke('native_stop_console', { dbId, run, force: force === true }),
     // Out-of-band exports: the shell owns the save dialog, the temp path, and
     // the atomic move — no path arguments exist on this surface. Resolves to
     // {success:false} on dialog cancel or {success:true, savedAs}. argsJson is

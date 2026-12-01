@@ -308,10 +308,29 @@ test('row deletes and inserts report the rows each direction removes', async () 
   assert.deepEqual(historyRowIdentityChange(deleted, 'undo'), { table: 't', removedRowIds: [], movedRowIds: [] });
   // affectedRowIds, when an entry has it, names the rows.
   assert.deepEqual(historyRowIdentityChange({ ...deleted, affectedRowIds: [9] }, 'forward').removedRowIds, [9]);
+  // The entry desktop-host.js records for an engine-history delete holds no
+  // images: deletedRowIds (the page's identities) names the rows.
+  const engineDeleted = {
+    modificationType: 'row_delete', targetTable: 't', history: { id: 3, bytes: 64, rows: 2 }, deletedRowIds: [4, 'pk:x']
+  };
+  assert.deepEqual(historyRowIdentityChange(engineDeleted, 'forward'), { table: 't', removedRowIds: [4, 'pk:x'], movedRowIds: [] });
+  assert.deepEqual(historyRowIdentityChange(engineDeleted, 'undo'), { table: 't', removedRowIds: [], movedRowIds: [] });
 
   const inserted = { modificationType: 'row_insert', targetTable: 't', insertedRow: { rowId: 6 }, insertedRows: [{ rowId: 7 }] };
   assert.deepEqual(historyRowIdentityChange(inserted, 'undo'), { table: 't', removedRowIds: [6, 7], movedRowIds: [] });
   assert.deepEqual(historyRowIdentityChange(inserted, 'forward'), { table: 't', removedRowIds: [], movedRowIds: [] });
+  // The entries desktop-host.js records for an engine-history insert or import
+  // hold no images: insertedRowIds names the rows, or insertedRowIdsUnknown
+  // says the import's answer could not (past its identities' cap), and the
+  // change names none so the page clears its pins.
+  const engineInserted = { modificationType: 'row_insert', targetTable: 't', history: { id: 2, bytes: 80, rows: 1 }, targetRowId: 8, insertedRowIds: [8] };
+  assert.deepEqual(historyRowIdentityChange(engineInserted, 'undo'), { table: 't', removedRowIds: [8], movedRowIds: [] });
+  assert.deepEqual(historyRowIdentityChange(engineInserted, 'forward'), { table: 't', removedRowIds: [], movedRowIds: [] });
+  const engineImported = { modificationType: 'row_insert', targetTable: 't', history: { id: 3, bytes: 90, rows: 2 }, insertedRowIds: [9, 'pk:y'] };
+  assert.deepEqual(historyRowIdentityChange(engineImported, 'undo'), { table: 't', removedRowIds: [9, 'pk:y'], movedRowIds: [] });
+  const unnamed = { modificationType: 'row_insert', targetTable: 't', history: { id: 4, bytes: 90, rows: 2 }, insertedRowIdsUnknown: true };
+  assert.equal(historyRowIdentityChange(unnamed, 'undo'), undefined);
+  assert.deepEqual(historyRowIdentityChange(unnamed, 'forward'), { table: 't', removedRowIds: [], movedRowIds: [] });
 
   const imported = {
     modificationType: 'row_insert', targetTable: 't',
@@ -339,6 +358,10 @@ test('a change naming more than the size cap of record ids names none', async ()
   assert.equal(historyRowIdentityChange(at, 'forward')?.removedRowIds.length, 1024);
   const over = { ...at, deletedRows: [...rows(1024), { rowId: 1 }] };
   assert.equal(historyRowIdentityChange(over, 'forward'), undefined);
+  // The same cap holds an engine-history delete's identities.
+  const ids = (count: number) => Array.from({ length: count }, () => id);
+  assert.equal(historyRowIdentityChange({ modificationType: 'row_delete', targetTable: 't', deletedRowIds: ids(1024) }, 'forward')?.removedRowIds.length, 1024);
+  assert.equal(historyRowIdentityChange({ modificationType: 'row_delete', targetTable: 't', deletedRowIds: [...ids(1024), 1] }, 'forward'), undefined);
 });
 
 test('historyContentChange carries the entry type, and the record ids when they are known', async () => {

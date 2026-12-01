@@ -31,7 +31,9 @@ export interface DesktopHostBridge {
      * shell refuses a larger file BEFORE reading it (`ERR_FILE_TOO_LARGE`),
      * so the cap never means "read it all, then refuse". The shell also
      * records the file's on-disk generation (device, inode, size, mtime,
-     * ctime) for this window; `saveDatabase` compares against it.
+     * ctime) for this window, with a digest of the bytes it returns;
+     * `saveDatabase` compares against it (a change to ctime alone passes
+     * when the file still holds those bytes).
      */
     readDatabaseBytes(path: string, maxBytes?: number): Promise<Uint8Array>;
     /**
@@ -177,6 +179,14 @@ export interface DesktopHostBridge {
      * per sidecar (the host takes the id out of its entry before closing).
      */
     nativeClose?(dbId: string): Promise<void>;
+    /**
+     * Stops the console run in flight on `dbId`, out of band (src-tauri
+     * native.rs native_stop_console). `run` is the messageId of that run's
+     * runConsole envelope. `force` false stops it unless the running statement
+     * is a write that would discard unsaved work ('confirm'); 'idle' when no
+     * such run is in flight.
+     */
+    nativeStopConsole?(dbId: string, run: string, force: boolean): Promise<'stopped' | 'confirm' | 'idle'>;
 
     // ---- native out-of-band export (tjs sidecar) — the whole-DB image / the
     // ---- table bytes would exceed the 16 MiB stdio frame cap if framed back,
@@ -321,6 +331,20 @@ export interface DesktopHost {
      */
     hasUnsavedChanges(): boolean;
     currentFilename(): string | null;
+    /**
+     * Asks the engine to stop the console run in flight (src/core/console-stop.ts):
+     * `force` false stops it unless the running statement is a write that would
+     * discard unsaved work, which answers 'confirm' and keeps running; `force`
+     * true is the user's confirmation. Never queued behind the run.
+     */
+    stopConsoleRun(force: boolean): Promise<{
+        outcome: 'stopped' | 'confirm' | 'idle' | 'unavailable' | 'error';
+        engine?: 'native' | 'wasm';
+        databaseName?: string;
+        edits?: number;
+    }>;
+    /** Whether a console run is in flight, and whether it can be stopped. */
+    consoleRunState(): { running: false } | { running: true; stoppable: boolean };
 }
 
 export function createDesktopHost(options: CreateDesktopHostOptions): DesktopHost;

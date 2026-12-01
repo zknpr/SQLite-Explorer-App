@@ -87,6 +87,11 @@ export interface StdioTransport {
      * @throws {import('./frame-codec.js').NativeFrameError}
      */
     postMessage(message: unknown): Promise<void>;
+    /**
+     * Queue a frame already encoded, in order with every other write.
+     * @throws {RangeError} when it is over the cap or not one whole frame; nothing is written.
+     */
+    postFrame(frame: Uint8Array): Promise<void>;
     /** Begin reading stdin. Resolves at EOF. */
     start(): Promise<void>;
     /** Resolves when every queued write has been attempted. */

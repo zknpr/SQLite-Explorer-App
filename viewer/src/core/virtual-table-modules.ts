@@ -16,6 +16,22 @@ export const MAX_MODULE_CHECK_TABLES = 256;
 /** Longest table name, in bytes, that a check reads and prepares. */
 export const MAX_MODULE_CHECK_NAME_BYTES = 1024;
 
+/**
+ * The query that narrows a check to the tables it prepares (see
+ * findTablesWithMissingModules): one row a main-schema virtual table whose
+ * stored SQL mentions one of `modules`, its name, or NULL for a name past
+ * MAX_MODULE_CHECK_NAME_BYTES; at most MAX_MODULE_CHECK_TABLES + 1 rows.
+ */
+export function moduleCandidatesSql(modules: readonly string[]): string {
+  if (!modules.every(module => /^[a-z0-9_]+$/.test(module))) {
+    throw new Error('Virtual-table module names to check must be lower-case identifiers');
+  }
+  const mentions = modules.map(module => `sql LIKE '%${module}%'`).join(' OR ');
+  return `SELECT CASE WHEN length(CAST(name AS BLOB)) <= ${MAX_MODULE_CHECK_NAME_BYTES} THEN name END ` +
+    "FROM main.sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' " +
+    `AND (${mentions}) LIMIT ${MAX_MODULE_CHECK_TABLES + 1}`;
+}
+
 export interface ModuleCheckAdapter {
   queryRows(sql: string): Promise<readonly (readonly unknown[])[]>;
   /** One error message per statement, undefined where it compiled. */
@@ -62,15 +78,7 @@ export async function findTablesWithMissingModules(
   adapter: ModuleCheckAdapter,
   modules: readonly string[]
 ): Promise<ModuleCheckResult> {
-  if (!modules.every(module => /^[a-z0-9_]+$/.test(module))) {
-    throw new Error('Virtual-table module names to check must be lower-case identifiers');
-  }
-  const mentions = modules.map(module => `sql LIKE '%${module}%'`).join(' OR ');
-  const rows = await adapter.queryRows(
-    `SELECT CASE WHEN length(CAST(name AS BLOB)) <= ${MAX_MODULE_CHECK_NAME_BYTES} THEN name END ` +
-    "FROM main.sqlite_schema WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL TABLE%' " +
-    `AND (${mentions}) LIMIT ${MAX_MODULE_CHECK_TABLES + 1}`
-  );
+  const rows = await adapter.queryRows(moduleCandidatesSql(modules));
   if (rows.length > MAX_MODULE_CHECK_TABLES) {
     return { checked: false, reason: `more than ${MAX_MODULE_CHECK_TABLES} virtual tables might use them` };
   }

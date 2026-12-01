@@ -28,9 +28,12 @@
  */
 
 import {
+    FRAME_HEADER_BYTES,
+    MAX_FRAME_BYTES,
     createFrameReader,
     encodeFrame,
-    frameErrorResponse
+    frameErrorResponse,
+    readFrameHeader
 } from './frame-codec.js';
 
 /**
@@ -182,6 +185,24 @@ export function createStdioTransport(options = {}) {
          */
         postMessage(message) {
             return writeBytes(encodeFrame(message, frameOptions));
+        },
+
+        /**
+         * Queue one frame already encoded (encodeResponseFrame), in order with
+         * every other write. The cap holds as for postMessage: a frame over it,
+         * or bytes that are not one whole frame, throw synchronously and
+         * nothing is written.
+         *
+         * @param {Uint8Array} frame
+         * @returns {Promise<void>} resolves when stdout accepted the frame
+         */
+        postFrame(frame) {
+            const limit = options.maxFrameBytes ?? MAX_FRAME_BYTES;
+            const payloadBytes = frame.length - FRAME_HEADER_BYTES;
+            if (payloadBytes < 0 || readFrameHeader(frame) !== payloadBytes || payloadBytes > limit) {
+                throw new RangeError(`stdio transport: a prebuilt frame must be one whole frame within the ${limit}-byte cap`);
+            }
+            return writeBytes(frame);
         },
 
         /** Begin reading stdin. Resolves at EOF. */

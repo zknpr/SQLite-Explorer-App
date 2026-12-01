@@ -73,7 +73,7 @@ function createOperations(overrides: Partial<DatabaseOperations> = {}): Database
         }),
         getTableInfo: async () => [],
         getPragmas: async () => ({}),
-        setPragma: async () => {},
+        setPragma: async () => ({ previous: null, value: null }),
         ping: async () => true,
         writeToFile: async () => {}
     };

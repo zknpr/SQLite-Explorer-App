@@ -1,5 +1,147 @@
 # Changelog
 
+## 0.4.1
+
+### Speed
+
+- Batch edits (a multi-cell paste), their undo and redo, and large deletes
+  and their undo are much faster on both engines. Each statement is compiled
+  once per edit instead of once per cell, and a batch is replayed in a few
+  set-based statements where the table allows it.
+- `WITHOUT ROWID` tables are edited and replayed in fewer statements a row.
+- The SQL console reads a `SELECT` only as far as its row limit, so a query
+  over a large table answers at once.
+- The WebAssembly engine reads grid pages as packed rows. On the native
+  engine SQLite packs each grid page itself, and a page and the next ones in
+  a table open several times faster.
+- Editing a cell, deleting a row and inserting a row are faster on both
+  engines.
+- Console reads answer faster: a console run is one round trip, and on the
+  native engine SQLite writes each row of a read as it goes. A small read
+  such as `SELECT count(*)` takes a fraction of a millisecond.
+- CSV, JSON and SQL export are faster on both engines, most of all on the
+  native engine: SQLite writes each line, and the file is synced once.
+- Opening a database is faster on the WebAssembly engine, which also opens
+  the FTS3/FTS4 files the native engine hands it: its worker starts while the
+  file is read, the first open after launch uses the worker that is already
+  running, and while a WebAssembly database is open each window keeps a spare
+  worker ready (about 10 MB of memory, Activity Monitor's Memory column).
+- Reopening a database is faster on both engines. After a native open the
+  window keeps the next engine process ready (about 12 MB); the WebAssembly
+  engine reopens a file that has not changed since you closed it from the
+  copy it read (at most 64 MiB a file and 128 MiB a window, kept for 5
+  minutes after the close), and reads the file again if anything changed it.
+- Undo history is kept by the engine that holds the database. An edit, a row
+  delete, an insert or an import records what its undo needs there, once;
+  undo and redo name the entry and the engine replays it in a few statements.
+  Batch edits, large deletes and imports, and their undo and redo, are faster
+  on both engines, and their history no longer passes between the page and
+  the engine.
+
+### Fixes
+
+- A WebAssembly save is no longer refused as changed on disk after macOS hands
+  the app a file it already has open (Finder, `open`), or after anything else
+  changes only the file's attributes. As in the VS Code extension, when only
+  the file's change time moved, the save compares the file's contents with
+  what the app read or last saved, and goes ahead if they match; a reopen of
+  such a file takes the copy the app kept.
+- Switching back to a database brings back its own scroll position; it showed
+  the position of the database you had just left.
+- On the native engine, an edit made while a Save or a console `ROLLBACK` was
+  still finishing could reach the file before the next Save; it now stays
+  pending until you save.
+- Changing the journal mode or another pragma no longer marks a database with
+  nothing to save as edited (Quit no longer asks about it); on the WebAssembly
+  engine a change Save has to write, such as into or out of WAL, still does.
+- Undo and redo of a batch edit that moved a unique value from one row to
+  another (or along a chain of rows) were refused with a UNIQUE constraint
+  error. Undo now replays the edit backwards and redo forwards.
+- A batch edit on a `WITHOUT ROWID` table could be refused with a UNIQUE
+  constraint error where the same edit on an ordinary table went through; it
+  now writes its cells in the order the edit names them.
+- The native engine exports tables of more than 65,535 rows.
+- The WebAssembly engine opens databases larger than 24 MiB, deletes more
+  than a few thousand rows of a wide table, and imports as many rows as the
+  undo memory setting allows (a fixed 32 MiB message limit refused a
+  100,000-row import).
+- The native engine keeps a REAL zero's sign (`-0.0`) in the history of row
+  deletes and inserts, and on both engines their undo and redo are refused
+  when a zero's sign changed outside the app's history.
+- A SQL console script that rolls back changes made before it ran (`ROLLBACK`,
+  also with a `BEGIN` after it, or `ROLLBACK TO` a savepoint made in the
+  console) now refreshes the grid, and the undo history follows it: back to
+  the last Save, or, where the app cannot tell how far the rollback went,
+  ending at the console run, as after any console change. The history could
+  keep the rolled-back edits, or an undo the rollback took back, and Save
+  then wrote values the grid did not show.
+  A console `COMMIT` on the native engine counts as a Save, and a change made
+  after a `ROLLBACK` in the same script keeps the database marked unsaved.
+- The SQL console has a Stop button while a statement runs. A read stops at
+  once and keeps your unsaved edits. A statement that writes inside an open
+  transaction (on the native engine, any write while there are unsaved edits;
+  on the WebAssembly engine, inside a console `BEGIN`) is no longer stopped by
+  the query timeout, since stopping it rolls the whole transaction back with
+  the unsaved edits: past the timeout the console says it is still running,
+  and Stop first asks "Stopping this statement discards all unsaved changes to
+  <database> (N edits since the last Save). Stop anyway?", with Keep running
+  as the default. Stop and discard takes the database and its undo history
+  back to the last Save (on the WebAssembly engine, to the console's `BEGIN`)
+  and the console says what was discarded. A write with nothing unsaved to
+  lose stops without asking. Reads still stop at the timeout. On the
+  WebAssembly engine Stop is offered only where the page's memory reaches
+  its worker shared; elsewhere it says why.
+- A SQL console run is no longer abandoned by the page after 60 seconds while
+  it keeps running: the console waits for its answer, or for Stop.
+- On the native engine, a SQL console that set `PRAGMA query_only = 1` no
+  longer refuses every later run: `PRAGMA query_only = 0` lifts it, and a
+  `ROLLBACK` takes the database and its undo history back to the last Save.
+  While it is set, reads still answer an error.
+- Closing a database no longer switches away from a tab you selected while
+  the close was finishing.
+- Undoing a row delete, an insert or an import no longer leaves columns empty
+  when the SQL console made a TEMP table of the same name.
+- On the native engine, a SQL console value with no placeholder to land in is
+  refused naming the count, as on the WebAssembly engine ("cannot bind 1
+  positional parameter: …"), for a run and for a plan.
+
+### Updates
+
+- Windows: the app hides its windows once you agree to install, checks again
+  for unsaved work before the installer starts, and does not start it while a
+  window could not be hidden.
+- A download larger than 512 MiB is abandoned.
+- After you choose Later to restart into an installed update, the app checks
+  for no further updates until it restarts.
+
+### Windows
+
+- The native engine's processes end with the app, even when the app is ended
+  from outside (Task Manager, a crash), so no engine process keeps a database
+  open after it.
+- A native query that reached its time limit was sometimes reported as
+  interrupted instead of timed out.
+
+### Linux
+
+- The SQL console's Stop works on the WebAssembly engine too. WebKitGTK
+  shares memory with a page's worker only when JavaScriptCore's
+  SharedArrayBuffer option is on, so the app turns it on for its own pages
+  (`JSC_useSharedArrayBuffer=1`, never passed to the programs it starts). A
+  value you set yourself is kept; with `0` the console works and Stop says
+  why it is unavailable.
+
+### Native engine
+
+- The engine refuses the `temp_store_directory`, `data_store_directory` and
+  `lock_proxy_file` pragmas, which name a file or directory outside the
+  database. The runtime's own authorizer refuses them as well as the app.
+- One request can make the engine use only a bounded amount of memory.
+- txiki.js runtime `b9415b58`.
+- The query-plan library writes the console's rows
+  (`sqlite_explorer_console_row`); every platform's library was rebuilt from
+  the pinned toolchains.
+
 ## 0.4.0
 
 ### One repository

@@ -61,6 +61,13 @@ export const FRAME_CELL_WIRE: import('../../src/core/cell-containment').CellWire
 
 /** Tag the values JSON cannot carry (BigInt, binary, non-finite REALs, Errors). */
 export function encodeFrameValue(value: unknown): unknown;
+/** encodeResponseFrame with the data as text and UTF-8 byte parts (console-json-rows.js). */
+export function encodeResponseFrameParts(
+    messageId: string | number,
+    dataParts: Array<string | Uint8Array>,
+    options?: FrameLimitOptions,
+    more?: Record<string, unknown>
+): Uint8Array;
 /** Inverse of `encodeFrameValue`; throws on a marker with an invalid payload. */
 export function decodeFrameValue(value: unknown): unknown;
 
@@ -87,6 +94,18 @@ export interface FrameReaderOptions extends FrameLimitOptions {
 
 /** @throws {NativeFrameError} when the encoded payload exceeds the cap. */
 export function encodeFrame(message: unknown, options?: FrameLimitOptions): Uint8Array;
+/**
+ * encodeFrame's frame for a success response whose data is already encoded as
+ * `dataText` (JSON.stringify(encodeFrameValue(data))), byte for byte; `more`
+ * is what the content carries after `data`.
+ * @throws {NativeFrameError} when the encoded payload exceeds the cap.
+ */
+export function encodeResponseFrame(
+    messageId: string | number,
+    dataText: string,
+    options?: FrameLimitOptions,
+    more?: Record<string, unknown>
+): Uint8Array;
 
 export interface FrameReader {
     /** Feed one pipe chunk. Invokes the callbacks synchronously. Ignored once `fatal`. */

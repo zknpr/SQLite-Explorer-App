@@ -14,6 +14,14 @@ import { sql, SQLite } from '@codemirror/lang-sql';
 import { autocompletion } from '@codemirror/autocomplete';
 import { modLabel } from './platform.js';
 import { parseQueryParameters } from '../../../src/core/sql-workspace.ts';
+import { consoleRunReducer, consoleRunView, initialConsoleRunState, stopConfirmation } from './console-run.js';
+
+/**
+ * Past the query timeout, how long a run may still be answering before the
+ * console says it is still running: a read stops at the timeout itself, and
+ * its answer then has a frame and a render to cross.
+ */
+const OVERDUE_GRACE_MS = 1000;
 
 export const HISTORY_CAP = 50;
 export const HISTORY_ENTRY_MAX = 4096;
@@ -129,10 +137,18 @@ const consoleTheme = EditorView.theme({
  *   loadHistory: () => string[],
  *   saveHistory: (list: string[]) => void,
  *   getSchema: () => Record<string, string[]>,
- *   onClose: () => void
- * }} deps
+ *   onClose: () => void,
+ *   stop?: {
+ *     availability: () => Promise<{ stoppable: boolean, reason?: string, queryTimeoutMs?: number }>,
+ *     request: (force: boolean) => Promise<{ outcome: string, engine?: string, databaseName?: string, edits?: number }>,
+ *     confirm: (dialog: { title: string, message: string, confirmLabel: string, cancelLabel: string }) => Promise<boolean>,
+ *     dismiss: (answer: Promise<boolean>) => void
+ *   }
+ * }} deps `stop` is the Stop control's engine side (desktop-viewer.js wires
+ *   desktop-host.js stopConsoleRun and the in-page confirmation); without it
+ *   a run shows no Stop.
  */
-export function createConsole({ container, runSql, loadHistory, saveHistory, getSchema, onClose }) {
+export function createConsole({ container, runSql, loadHistory, saveHistory, getSchema, onClose, stop }) {
     const schemaCompartment = new Compartment();
     const sqlExtension = () => sql({ dialect: SQLite, schema: getSchema() });
 
@@ -157,6 +173,14 @@ export function createConsole({ container, runSql, loadHistory, saveHistory, get
     explainButton.title = 'Show the query plan (EXPLAIN QUERY PLAN) for the statement, with the parameters bound; nothing is executed and nothing is recorded in history';
     explainButton.textContent = 'EXPLAIN';
 
+    // Shown while a run is in flight (console-run.js). A read stops at once; a
+    // write that would discard unsaved changes asks first (stopConfirmation).
+    const stopButton = document.createElement('button');
+    stopButton.type = 'button';
+    stopButton.className = 'sql-console-stop';
+    stopButton.textContent = 'Stop';
+    stopButton.hidden = true;
+
     const prevButton = document.createElement('button');
     prevButton.type = 'button';
     prevButton.className = 'sql-console-history-prev';
@@ -176,7 +200,7 @@ export function createConsole({ container, runSql, loadHistory, saveHistory, get
     hint.className = 'sql-console-hint';
     hint.textContent = `${modLabel('↩')} to run · first ${DEFAULT_ROW_CAP.toLocaleString()} rows per result set`;
 
-    controls.append(runButton, explainButton, prevButton, historySelect, nextButton, hint);
+    controls.append(runButton, explainButton, stopButton, prevButton, historySelect, nextButton, hint);
 
     // Positional parameters, bound to the statement instead of pasted into it.
     // A plain field rather than a second editor: the value is a small JSON
@@ -206,7 +230,14 @@ export function createConsole({ container, runSql, loadHistory, saveHistory, get
     notice.className = 'sql-console-notice';
     notice.hidden = true;
 
-    container.append(controls, paramsRow, editorRoot, notice);
+    // The run's own line while it runs (console-run.js): past the query
+    // timeout, and what a stop request answered.
+    const liveNotice = document.createElement('div');
+    liveNotice.className = 'sql-console-live';
+    liveNotice.setAttribute('role', 'status');
+    liveNotice.hidden = true;
+
+    container.append(controls, paramsRow, editorRoot, liveNotice, notice);
 
     // -1 = editing a fresh draft (not browsing history); 0..N-1 indexes into
     // loadHistory()'s newest-first list.
@@ -217,6 +248,75 @@ export function createConsole({ container, runSql, loadHistory, saveHistory, get
     function setNotice(text) {
         notice.textContent = text;
         notice.hidden = !text;
+    }
+
+    let runState = initialConsoleRunState;
+    let queryTimeoutMs = 0;
+    /** What the last stop request said, shown under the live notice while the run lasts. */
+    let stopNote = '';
+    /** The open Stop question (stop.confirm's promise), dismissed when its run ends. */
+    let stopQuestion = null;
+    /**
+     * A run is starting: execute() has taken the console and waits on
+     * stop.availability() before it marks the run started. Held until then,
+     * and released on every path, errors included.
+     */
+    let starting = false;
+
+    function dispatch(event) {
+        runState = consoleRunReducer(runState, event);
+        const view = consoleRunView(runState, { queryTimeoutMs });
+        runButton.disabled = !view.runEnabled;
+        explainButton.disabled = !view.runEnabled;
+        stopButton.hidden = !view.stopVisible;
+        stopButton.disabled = !view.stopEnabled;
+        stopButton.textContent = view.stopLabel;
+        stopButton.title = view.stopTitle;
+        const live = [view.notice, view.stopVisible ? stopNote : ''].filter(Boolean).join('\n');
+        liveNotice.textContent = live;
+        liveNotice.hidden = !live;
+    }
+
+    /**
+     * Stop: asks the engine to stop unless the running statement is a write
+     * that would discard unsaved work, which it answers 'confirm' for; then
+     * the question, and only the user's "Stop and discard" stops that write.
+     * Everything is keyed to the run it was asked for: a run that ends
+     * meanwhile closes the question and nothing acts on the next run.
+     */
+    async function requestStop() {
+        if (!stop || runState.phase !== 'running') return;
+        const runId = runState.runId;
+        const ask = async (force) => {
+            try {
+                return await stop.request(force);
+            } catch (err) {
+                stopNote = `Stop failed: ${err instanceof Error ? err.message : String(err)}`;
+                return { outcome: 'error' };
+            }
+        };
+        stopNote = '';
+        dispatch({ type: 'stop' });
+        const answer = await ask(false);
+        dispatch({ type: 'answer', runId, outcome: answer.outcome });
+        if (answer.outcome !== 'confirm' || runState.runId !== runId || runState.phase !== 'confirming') return;
+        let confirmed = false;
+        try {
+            stopQuestion = stop.confirm(stopConfirmation(answer));
+            confirmed = await stopQuestion;
+        } catch (err) {
+            stopNote = `Stop could not ask: ${err instanceof Error ? err.message : String(err)}`;
+        } finally {
+            stopQuestion = null;
+        }
+        if (runState.runId !== runId || runState.phase !== 'confirming') return;
+        if (!confirmed) {
+            dispatch({ type: 'keep', runId });
+            return;
+        }
+        dispatch({ type: 'discard', runId });
+        const forced = await ask(true);
+        dispatch({ type: 'answer', runId, outcome: forced.outcome });
     }
 
     function populateHistorySelect() {
@@ -267,6 +367,7 @@ export function createConsole({ container, runSql, loadHistory, saveHistory, get
     }
 
     runButton.addEventListener('click', () => { void runCurrent(); });
+    stopButton.addEventListener('click', () => { void requestStop(); });
     explainButton.addEventListener('click', () => { void runExplain(); });
     prevButton.addEventListener('click', goOlder);
     nextButton.addEventListener('click', goNewer);
@@ -281,6 +382,31 @@ export function createConsole({ container, runSql, loadHistory, saveHistory, get
 
     async function execute(sqlText, options) {
         setNotice('');
+        // One run at a time: Run and EXPLAIN are disabled while one is in
+        // flight, and Mod-Enter is refused the same way. The run is taken
+        // before availability is awaited: a second Run (a double-click, a
+        // repeated Mod-Enter) arriving while it is pending would find the
+        // console still idle and run the script again. Today's host answers
+        // availability at once, which is all that kept that check true.
+        if (runState.phase !== 'idle' || starting) return false;
+        starting = true;
+        try {
+            let availability = { stoppable: false, reason: '' };
+            try {
+                if (stop) availability = await stop.availability();
+            } catch (err) {
+                availability = { stoppable: false, reason: err instanceof Error ? err.message : String(err) };
+            }
+            queryTimeoutMs = Number(availability.queryTimeoutMs) > 0 ? Number(availability.queryTimeoutMs) : 0;
+            stopNote = '';
+            dispatch({ type: 'start', stoppable: stop !== undefined && availability.stoppable === true, reason: availability.reason ?? '' });
+        } finally {
+            starting = false;
+        }
+        const runId = runState.runId;
+        const overdue = queryTimeoutMs > 0
+            ? setTimeout(() => dispatch({ type: 'overdue', runId }), queryTimeoutMs + OVERDUE_GRACE_MS)
+            : null;
         try {
             await runSql(sqlText, options);
         } catch (err) {
@@ -289,7 +415,14 @@ export function createConsole({ container, runSql, loadHistory, saveHistory, get
             // defense-in-depth so a throwing/rejecting callback still
             // surfaces somewhere instead of failing silently.
             setNotice(err instanceof Error ? err.message : String(err));
+        } finally {
+            if (overdue !== null) clearTimeout(overdue);
+            // The question asked about this run, which has answered.
+            if (stopQuestion !== null) stop?.dismiss(stopQuestion);
+            stopNote = '';
+            dispatch({ type: 'end', runId });
         }
+        return true;
     }
 
     /**
@@ -317,7 +450,7 @@ export function createConsole({ container, runSql, loadHistory, saveHistory, get
         if (!text.trim()) return;
         const options = readRunOptions();
         if (options === null) return;
-        await execute(text, options);
+        if (!(await execute(text, options))) return;
         // History records the attempt regardless of outcome — a failed
         // query is exactly the kind of thing a user wants to recall and fix.
         saveHistory(pushHistory(loadHistory(), text));

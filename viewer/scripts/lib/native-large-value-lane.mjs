@@ -44,9 +44,24 @@ const SHELL_METHODS = new Set([
     'setPragma', 'updateCell', 'replaceOversizedCell', 'insertRow', 'insertRowWithHistory', 'importRows',
     'deleteRows', 'deleteColumns', 'findDependentIndexes', 'createTable', 'getViewDefinition',
     'validateViewDefinition', 'previewViewDefinition', 'createView', 'editView', 'dropView',
-    'undoModification', 'redoModification', 'updateCellBatch', 'addColumn', 'ping', 'refreshFile',
+    'undoModification', 'redoModification', 'undoHistoryEntry', 'redoHistoryEntry', 'dropHistoryEntries',
+    'historyEntriesHeld', 'updateCellBatch', 'addColumn', 'ping', 'refreshFile',
     'nativeTransfer'
 ]);
+
+/**
+ * The shell's gate on the engine-history methods (src-tauri/src/native.rs
+ * check_history_payload): ids only, each an integer from 1 to 2^53 - 1;
+ * undoHistoryEntry and redoHistoryEntry exactly one, dropHistoryEntries and
+ * historyEntriesHeld one array of at most 4096.
+ */
+const historyIdOk = (value) => Number.isSafeInteger(value) && value >= 1;
+function checkHistoryPayload(method, payload) {
+    const ok = Array.isArray(payload) && payload.length === 1 && (method === 'dropHistoryEntries' || method === 'historyEntriesHeld'
+        ? Array.isArray(payload[0]) && payload[0].length <= 4096 && payload[0].every(historyIdOk)
+        : historyIdOk(payload[0]));
+    if (!ok) throw new Error(`ERR_NATIVE_ENVELOPE_MALFORMED: ${method} payload refused by the shell's gate`);
+}
 
 /**
  * The shell's `nativeTransfer` gate (src-tauri/src/native.rs
@@ -98,6 +113,7 @@ function startShellSidecar(binary, dbPath, mode) {
         stdio: ['pipe', 'pipe', 'pipe']
     });
     const pending = new Map();
+    let stopSequence = 0;
     let stderr = '';
     let exit = null;
     const exitWaiters = [];
@@ -192,6 +208,14 @@ function startShellSidecar(binary, dbPath, mode) {
                     return Promise.reject(error);
                 }
             }
+            if (['undoHistoryEntry', 'redoHistoryEntry', 'dropHistoryEntries', 'historyEntriesHeld'].includes(content.targetMethod)) {
+                try {
+                    if (content.payloadTransfer !== undefined) throw new Error(`ERR_NATIVE_ENVELOPE_MALFORMED: ${content.targetMethod} never crosses in pieces`);
+                    checkHistoryPayload(content.targetMethod, content.payload);
+                } catch (error) {
+                    return Promise.reject(error);
+                }
+            }
             if (content.targetMethod === 'initializeDatabase' && content.payload?.[1]?.path !== dbPath) {
                 return Promise.reject(new Error('ERR_NATIVE_PATH_MISMATCH: initializeDatabase path is not the bound path'));
             }
@@ -202,6 +226,43 @@ function startShellSidecar(binary, dbPath, mode) {
                 }, RPC_TIMEOUT_MS);
                 pending.set(content.messageId, {
                     resolve: (text) => { clearTimeout(timer); resolve(text); },
+                    reject: (error) => { clearTimeout(timer); reject(error); }
+                });
+                const header = Buffer.alloc(4);
+                header.writeUInt32BE(bytes.length, 0);
+                child.stdin.write(Buffer.concat([header, bytes]));
+            });
+        },
+        /**
+         * native_stop_console (src-tauri native.rs stop_console_awaited): a run
+         * with no request pending sends nothing and is 'idle'; else one
+         * shell-built frame, answered out of band within the bound.
+         */
+        stopConsole(run, force, { unchecked = false } = {}) {
+            if (typeof run !== 'string' || run.length === 0 || run.length > 256 || run.startsWith('__shell')) {
+                return Promise.reject(new Error('ERR_NATIVE_STOP_MALFORMED: lane: the run to stop is not a page messageId'));
+            }
+            if (exit !== null) return Promise.reject(new Error('ERR_NATIVE_SIDECAR_EXITED: the sidecar is gone'));
+            // `unchecked` sends the frame whatever is pending, for a case that
+            // holds the sidecar to its own rule.
+            if (!unchecked && !pending.has(run)) return Promise.resolve('idle');
+            const messageId = `__shell_stop_${stopSequence++}`;
+            const bytes = Buffer.from(JSON.stringify({ channel: 'shell', content: { kind: 'stop-console', messageId, run, force: force === true } }), 'utf8');
+            return new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    pending.delete(messageId);
+                    reject(new Error('ERR_NATIVE_STOP_TIMEOUT: lane: the sidecar did not answer the stop within 5s'));
+                }, 5000);
+                pending.set(messageId, {
+                    resolve: (text) => {
+                        clearTimeout(timer);
+                        const content = JSON.parse(text)?.content;
+                        if (content?.kind !== 'stop-console-result' || !['stopped', 'confirm', 'idle'].includes(content.outcome)) {
+                            reject(new Error('ERR_NATIVE_STOP_FAILED: lane: malformed stop-console-result ' + text.slice(0, 200)));
+                        } else {
+                            resolve(content.outcome);
+                        }
+                    },
                     reject: (error) => { clearTimeout(timer); reject(error); }
                 });
                 const header = Buffer.alloc(4);
@@ -220,11 +281,15 @@ function startShellSidecar(binary, dbPath, mode) {
 }
 
 /** The bridge members the host uses, over real sidecars. `intercept` sees every native_rpc. */
-function makeLaneBridge(binary, { maxUndoMemory, intercept }) {
+export function makeLaneBridge(binary, { maxUndoMemory, intercept, queryTimeout }) {
     const sidecars = new Map();
+    // A closed sidecar leaves the map at once, before its process has exited
+    // (rolled its session back and released its locks): these settle then.
+    const exits = [];
     let sequence = 0;
     return {
         sidecars,
+        exits,
         bridge: {
             nativeAvailable: async () => true,
             nativeOpen: async (dbPath, readOnly) => {
@@ -237,13 +302,20 @@ function makeLaneBridge(binary, { maxUndoMemory, intercept }) {
                 if (!sidecar) throw new Error(`ERR_NATIVE_UNKNOWN_DB: ${dbId}`);
                 return intercept ? intercept(json, () => sidecar.rpc(json)) : sidecar.rpc(json);
             },
+            nativeStopConsole: async (dbId, run, force) => {
+                const sidecar = sidecars.get(dbId);
+                if (!sidecar) throw new Error(`ERR_NATIVE_UNKNOWN_DB: ${dbId}`);
+                return sidecar.stopConsole(run, force);
+            },
             nativeClose: async (dbId) => {
                 const sidecar = sidecars.get(dbId);
                 if (!sidecar) throw new Error(`ERR_NATIVE_UNKNOWN_DB: ${dbId}`);
                 sidecars.delete(dbId);
-                await sidecar.close();
+                const exited = sidecar.close();
+                exits.push(exited);
+                await exited;
             },
-            loadSettings: async () => ({ maxUndoMemory }),
+            loadSettings: async () => ({ maxUndoMemory, ...(queryTimeout === undefined ? {} : { queryTimeout }) }),
             saveSettings: async () => {},
             setTitle: async () => {},
             setUnsavedState: async () => {},
@@ -257,7 +329,7 @@ function makeLaneBridge(binary, { maxUndoMemory, intercept }) {
 }
 
 /** The boot placeholder's engine: answers its own open and nothing else. */
-function scratchWorker() {
+export function scratchWorker() {
     const worker = {
         onmessage: null,
         onerror: null,
@@ -276,7 +348,11 @@ function scratchWorker() {
 async function contents(host, table) {
     const columns = (await host.invoke('runQuery', [`SELECT name FROM pragma_table_info('${table}') ORDER BY cid`]))[0].rows
         .map(row => String(row[0]));
-    const key = columns.includes('k') ? 'k' : 'CAST(rowid AS TEXT)';
+    // A long key is named by its length and ends (the full key is in its
+    // column's cells below): a moved key can be past a frame on its own.
+    const key = columns.includes('k')
+        ? "CASE WHEN length(k) <= 64 THEN k ELSE length(k) || ':' || substr(k, 1, 16) || ':' || substr(k, -16) END"
+        : 'CAST(rowid AS TEXT)';
     const projection = [`${key} AS r`, ...columns.map((column, index) => (
         `typeof("${column}") AS t${index}, length(CAST("${column}" AS BLOB)) AS l${index}, ` +
         `hex(substr(CAST("${column}" AS BLOB), 1, 8)) AS h${index}, hex(substr(CAST("${column}" AS BLOB), -8)) AS e${index}`
@@ -290,6 +366,22 @@ const rows = (count, value) =>
     `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count}) INSERT INTO t (rowid, v) SELECT i, ${value} FROM n`;
 const keyOne = encodePrimaryKeyRecordId([{ identifier: 'k', declaredType: 'INTEGER', position: 1 }], [1n]);
 const tenEdits = (value = 'x') => Array.from({ length: 10 }, (_, index) => ({ rowId: index + 1, column: 'v', value }));
+/**
+ * A write whose answer is a transfer. Every history stays in the engine (a
+ * cell edit's, then a delete's, an insert's and an import's answers carried
+ * their values or images and were the transfers here), so the one answer that
+ * can still pass a frame names rows by identities the write just changed: four
+ * WITHOUT ROWID keys moved to long values, each answered as its new record id
+ * (9 URI characters a CJK character, 18 MB for 500,000 apiece). Its undo and
+ * redo send only the handle.
+ */
+const keyedTable = (rows, value = "NULL") => [
+    'CREATE TABLE t (k TEXT PRIMARY KEY, v) WITHOUT ROWID',
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${rows}) INSERT INTO t (k, v) SELECT 'k' || i, ${value} FROM n`
+];
+const keyOf = (name) => encodePrimaryKeyRecordId([{ identifier: 'k', declaredType: 'TEXT', position: 1 }], [name]);
+const keysPastTheFrame = (host, unit = '\u4e2d', length = 500000) => host.invoke('updateCellBatch', ['t',
+    [1, 2, 3, 4].map(i => ({ rowId: keyOf(`k${i}`), column: 'k', value: unit.repeat(length) + i })), 'Edit 4 cells', EDIT_LIMIT]);
 /**
  * The budget refusal names what the whole history entry needs against the
  * configured limit (never what is left of it), and what the user can raise.
@@ -310,12 +402,14 @@ const budgetRefusal = /^Editing \d+ cells in t needs (\d+) bytes of undo memory;
 const SCENARIOS = [
     {
         name: 'ten-4mib-text-priors-raised-budget',
+        engineHistory: true,
         setup: ['CREATE TABLE t (v)', rows(10, text(4 * MiB))],
         undoBudget: RAISED_UNDO_BUDGET,
         edit: (host) => host.invoke('updateCellBatch', ['t', tenEdits(), 'Edit 10 cells', EDIT_LIMIT])
     },
     {
         name: 'ten-4mib-blob-priors-raised-budget',
+        engineHistory: true,
         setup: ['CREATE TABLE t (v)', rows(10, 'randomblob(4194304)')],
         undoBudget: RAISED_UNDO_BUDGET,
         edit: (host) => host.invoke('updateCellBatch', ['t', tenEdits(), 'Edit 10 cells', EDIT_LIMIT])
@@ -332,6 +426,7 @@ const SCENARIOS = [
         // A BLOB prior is charged byte for byte: ten 4 MiB BLOBs (40 MiB) fit
         // the default 50 MiB budget and are edited, undone and redone ...
         name: 'ten-4mib-blob-priors-default-budget',
+        engineHistory: true,
         setup: ['CREATE TABLE t (v)', rows(10, 'randomblob(4194304)')],
         undoBudget: DEFAULT_UNDO_BUDGET,
         edit: (host) => host.invoke('updateCellBatch', ['t', tenEdits(), 'Edit 10 cells', EDIT_LIMIT])
@@ -361,6 +456,7 @@ const SCENARIOS = [
     },
     ...['rowid', 'withoutRowid', 'alias'].map((kind) => ({
         name: `five-6mib-blob-cells-of-one-${kind}-row`,
+        engineHistory: true,
         setup: [
             kind === 'rowid' ? 'CREATE TABLE t (a, b, c, d, e)'
                 : kind === 'alias' ? 'CREATE TABLE t (k INTEGER PRIMARY KEY, a, b, c, d, e)'
@@ -377,8 +473,10 @@ const SCENARIOS = [
         ], 'Edit one row', EDIT_LIMIT])
     })),
     {
-        // One value past a frame on its own, in the answer and in the undo request.
+        // One value past a frame on its own: it crossed in the answer and in
+        // the undo request; the engine keeps it, and every frame is small.
         name: 'one-20mib-cell-edited-to-x',
+        engineHistory: true,
         setup: ['CREATE TABLE t (v)', 'INSERT INTO t (rowid, v) VALUES (1, randomblob(20971520)), (2, 1)'],
         undoBudget: DEFAULT_UNDO_BUDGET,
         edit: (host) => host.invoke('updateCell', ['t', 1, 'v', 'x', null, 64 * MiB])
@@ -386,6 +484,8 @@ const SCENARIOS = [
     {
         // The request direction: the paste itself is over a frame.
         name: 'paste-of-ten-2mib-values-into-small-cells',
+        engineHistory: true,
+        paste: true,
         setup: ['CREATE TABLE t (v)', rows(10, "'small'")],
         undoBudget: RAISED_UNDO_BUDGET,
         edit: (host) => host.invoke('updateCellBatch', ['t',
@@ -393,16 +493,22 @@ const SCENARIOS = [
             'Paste', EDIT_LIMIT])
     },
     {
+        // 14 MiB of BLOB images: they crossed in pieces both ways; they stay
+        // in the engine now, and every frame is small.
         name: 'delete-of-two-rows-holding-7mib-blobs',
+        engineHistory: true,
         setup: ['CREATE TABLE t (v, w)', 'INSERT INTO t (rowid, v, w) VALUES (1, randomblob(7340032), 1), (2, randomblob(7340032), 2), (3, 3, 3)'],
         undoBudget: DEFAULT_UNDO_BUDGET,
         edit: (host) => host.invoke('deleteRows', ['t', [1, 2]])
     },
     {
-        // An insert past the frame in both directions: its 13 MiB value and
-        // 1 MB key go out in pieces, and its answer (key twice, value) comes
-        // back in pieces; its undo and redo carry the row image back.
+        // An insert past the frame: its 13 MiB value and 1 MB key go out in
+        // pieces. Its answer (the key and a handle) and its undo and redo
+        // crossed in pieces too while they carried the row's image; the
+        // image stays in the engine now.
         name: 'insert-of-a-row-past-the-frame',
+        engineHistory: true,
+        paste: true,
         setup: ['CREATE TABLE t (k TEXT PRIMARY KEY, v BLOB) WITHOUT ROWID'],
         undoBudget: DEFAULT_UNDO_BUDGET,
         edit: (host) => {
@@ -431,6 +537,7 @@ const SCENARIOS = [
     {
         // The same bytes past a frame: three 6 MiB TEXT cells that are not UTF-8.
         name: 'large-malformed-utf8-text-priors',
+        engineHistory: true,
         setup: ['CREATE TABLE t (v)', rows(3, "CAST(X'80FF41' || randomblob(6291453) AS TEXT)")],
         undoBudget: RAISED_UNDO_BUDGET,
         edit: (host) => host.invoke('updateCellBatch', ['t',
@@ -440,15 +547,23 @@ const SCENARIOS = [
         // Pieces that start with '~' at the cut, in both directions: the codec
         // escapes a leading '~' with one more, and the shell's gate counts the
         // piece as sent. The answer is pulled in such pieces, and the undo and
-        // redo requests are pushed in them.
-        name: 'cells-of-tildes-edited-undone-redone',
-        setup: ['CREATE TABLE t (v)', rows(2, "replace(hex(zeroblob(4500000)), '0', '~')")],
+        // redo requests were pushed in them. (This was a cell edit, a delete,
+        // then an insert of rows of '~' until their histories stayed in the
+        // engine; their undo and redo carry only the handle now.) Four keys
+        // moved to 4.5M '~' each: the request and the answer are pieces of
+        // '~' both ways.
+        name: 'keys-of-tildes-moved-undone-redone',
+        setup: keyedTable(4),
         undoBudget: RAISED_UNDO_BUDGET,
-        edit: (host) => host.invoke('updateCellBatch', ['t', [1, 2].map(rowId => ({ rowId, column: 'v', value: 'y' })), 'Edit 2 cells', EDIT_LIMIT])
+        handleReplay: true,
+        paste: true,
+        edit: (host) => keysPastTheFrame(host, '~', 4500000)
     },
     {
         // The request direction alone: a paste of two 9M-character runs of '~'.
         name: 'paste-of-tildes',
+        engineHistory: true,
+        paste: true,
         setup: ['CREATE TABLE t (v)', rows(2, "'small'")],
         undoBudget: RAISED_UNDO_BUDGET,
         edit: (host) => host.invoke('updateCellBatch', ['t', [1, 2].map(rowId => ({ rowId, column: 'v', value: '~'.repeat(9000000) })), 'Paste', EDIT_LIMIT])
@@ -456,10 +571,12 @@ const SCENARIOS = [
     {
         // The commit's answer is lost once: the page asks again, and the
         // sidecar, which did commit, says so (a commit is idempotent by id).
+        // A write whose answer is a transfer: keys moved past the frame.
         name: 'commit-answer-lost-once',
-        setup: ['CREATE TABLE t (v)', rows(10, text(4 * MiB))],
+        setup: keyedTable(10, text(4 * MiB)),
         undoBudget: RAISED_UNDO_BUDGET,
-        edit: (host) => host.invoke('updateCellBatch', ['t', tenEdits(), 'Edit 10 cells', EDIT_LIMIT]),
+        handleReplay: true,
+        edit: (host) => keysPastTheFrame(host),
         intercept: (state) => async (json, forward) => {
             const content = JSON.parse(json).content;
             const reply = await forward();
@@ -475,10 +592,10 @@ const SCENARIOS = [
         // unknown, so the host closes the connection (the session rolls back)
         // and the file keeps its saved bytes.
         name: 'commit-answers-lost-twice',
-        setup: ['CREATE TABLE t (v)', rows(10, text(4 * MiB))],
+        setup: keyedTable(10, text(4 * MiB)),
         undoBudget: RAISED_UNDO_BUDGET,
         unconfirmed: true,
-        edit: (host) => host.invoke('updateCellBatch', ['t', tenEdits(), 'Edit 10 cells', EDIT_LIMIT]),
+        edit: (host) => keysPastTheFrame(host),
         intercept: () => async (json, forward) => {
             const content = JSON.parse(json).content;
             const reply = await forward();
@@ -510,7 +627,8 @@ const SCENARIOS = [
     // The shell abandons the method's own request after the sidecar ran it
     // (RPC_TIMEOUT, rejected as Tauri rejects a command: with the string).
     // The edit, or the undo, is in the session with no history to say so.
-    ...[['edit', 'updateCellBatch'], ['undo', 'undoModification']].map(([step, method]) => ({
+    // A cell edit's undo is its engine-history handle's (undoHistoryEntry).
+    ...[['edit', 'updateCellBatch'], ['undo', 'undoHistoryEntry']].map(([step, method]) => ({
         name: `${step}-answer-lost-after-it-ran`,
         what: `the shell abandons ${method} after the sidecar ran it`,
         setup: ['CREATE TABLE t (v)', rows(10, "'small'")],
@@ -540,10 +658,12 @@ const SCENARIOS = [
     ...[['refused', 'the shell refuses the pull of piece 2'], ['lost', 'the answer to the pull of piece 2 is lost']].map(([mode, what]) => ({
         name: `abandoned-transfer-${mode}`,
         what,
-        setup: ['CREATE TABLE t (v)', rows(10, text(4 * MiB))],
+        setup: keyedTable(10, text(4 * MiB)),
         undoBudget: RAISED_UNDO_BUDGET,
         abandoned: true,
-        edit: (host) => host.invoke('updateCellBatch', ['t', tenEdits(), 'Edit 10 cells', EDIT_LIMIT]),
+        nextRowId: keyOf('k5'),
+        // An answer that is a transfer: keys moved past the frame.
+        edit: (host) => keysPastTheFrame(host),
         intercept: (state) => async (json, forward) => {
             const content = JSON.parse(json).content;
             if (content.targetMethod === 'nativeTransfer' && content.payload?.[0] === 'pull' && content.payload?.[2] === 1) {
@@ -582,7 +702,7 @@ export async function runLargeValueCase(binary, scratch, note, options = {}) {
         // every frame to the cap, so these say the transfer was what carried it.
         const pieces = { phase: 'open', counts: {} };
         const injected = scenario.intercept?.(state);
-        const { bridge, sidecars } = makeLaneBridge(binary, {
+        const { bridge, sidecars, exits } = makeLaneBridge(binary, {
             maxUndoMemory: scenario.undoBudget,
             intercept: (json, forward) => {
                 const content = JSON.parse(json).content;
@@ -624,11 +744,18 @@ export async function runLargeValueCase(binary, scratch, note, options = {}) {
                 const after = await host.invoke('initialize', []).catch(messageOf);
                 check(typeof after?.reloadRequiredReason === 'string' && sidecars.size === 0, label('connection-closed'),
                     JSON.stringify({ after, sidecars: sidecars.size }));
-                const disk = new DatabaseSync(dbPath, { readOnly: true });
-                const lengths = disk.prepare('SELECT length(CAST(v AS BLOB)) AS l FROM t ORDER BY rowid').all().map(row => row.l);
+                // Read the file once the closed sidecar's process has exited:
+                // until then it may still hold the session it rolls back. The
+                // write may have spilled pages to the file past the cache, so
+                // the sidecar can leave a hot journal behind; the next open
+                // rolls it back, as SQLite always does, and a read-only one
+                // could not. Open as the next session would.
+                await Promise.all(exits);
+                const disk = new DatabaseSync(dbPath);
+                const saved = disk.prepare('SELECT k, length(CAST(v AS BLOB)) AS l FROM t ORDER BY k').all();
                 disk.close();
-                check(lengths.length === 10 && lengths.every(length => length === 4 * MiB), label('file-keeps-its-saved-bytes'),
-                    JSON.stringify(lengths));
+                check(saved.length === 10 && saved.every(row => row.l === 4 * MiB && /^k\d+$/.test(row.k)), label('file-keeps-its-saved-bytes'),
+                    JSON.stringify(saved.map(row => [String(row.k).slice(0, 8), row.l])));
                 continue;
             }
             if (scenario.unknown) {
@@ -657,7 +784,7 @@ export async function runLargeValueCase(binary, scratch, note, options = {}) {
                 check(state.injected === 1, label('piece-2-was-attempted'), `${state.injected ?? 0} injected; ${scenario.what}`);
                 check(!outcome.ok, label('edit-fails'), outcome.ok ? 'the edit was reported as done' : messageOf(outcome.error));
                 check(await contents(host, 't') === before, label('edit-is-not-applied-in-the-session'));
-                const next = await host.invoke('updateCell', ['t', 1, 'v', 'next', null, EDIT_LIMIT]).then(() => null, messageOf);
+                const next = await host.invoke('updateCell', ['t', scenario.nextRowId ?? 1, 'v', 'next', null, EDIT_LIMIT]).then(() => null, messageOf);
                 const afterNext = await contents(host, 't');
                 const undone = await host.invoke('triggerUndo', []).then((value) => value, messageOf);
                 check(next === null && afterNext !== before && undone?.performed === true && await contents(host, 't') === before,
@@ -683,6 +810,23 @@ export async function runLargeValueCase(binary, scratch, note, options = {}) {
             if (scenario.inOneFrame) {
                 check(Object.keys(pieces.counts).every(phase => phase === 'open' || phase === 'check'),
                     label('crossed-in-single-frames'), summary);
+            } else if (scenario.engineHistory) {
+                // A cell edit's history stays in the engine: its answer is a
+                // handle (nothing pulled or committed) and its undo and redo
+                // send the handle's id (nothing pushed). Only a paste's
+                // request, its new values, crosses in pieces. (The values
+                // undo restores crossed both ways in pieces before.)
+                const none = (phase) => ['push', 'pull', 'commit'].every(op => crossed(phase, op) === 0);
+                check((scenario.paste ? crossed('edit', 'push') > 1 : crossed('edit', 'push') === 0)
+                    && crossed('edit', 'pull') === 0 && crossed('edit', 'commit') === 0 && none('undo') && none('redo'),
+                    label('history-stays-in-the-engine'), summary);
+            } else if (scenario.handleReplay) {
+                // The answer came in pieces and was committed; the undo and
+                // redo send the handle in one frame each.
+                const none = (phase) => ['push', 'pull', 'commit'].every(op => crossed(phase, op) === 0);
+                check(crossed('edit', 'pull') > 1 && crossed('edit', 'commit') >= 1
+                    && (scenario.paste ? crossed('edit', 'push') > 1 : true) && none('undo') && none('redo'),
+                    label('crossed-in-pieces'), summary);
             } else {
                 // The answer came in pieces and was committed; the undo and
                 // redo requests carried the values back in pieces.

@@ -9,7 +9,7 @@
 //!     tjs run native-worker-desktop.js <dbPath> ro|rw
 //!
 //! (`tjs.args.slice(3)` — two positional args, NO `--` separator. Exit codes:
-//! 0 clean stdin EOF, 1 transport-fatal, 2 usage, 3 ppid-watchdog orphan.)
+//! 0 clean stdin EOF, 1 transport-fatal, 2 usage, 3 orphan watchdog.)
 //!
 //! SECURITY MODEL. The webview renders untrusted DB content, so every byte of
 //! every `native_rpc` envelope is attacker-controlled in the threat model. A
@@ -155,6 +155,10 @@ const SHELL_MESSAGE_ID_PREFIX: &str = "__shell";
 /// for the webview to aim at it) — and inside the reserved `__shell`
 /// namespace like every shell-originated id.
 const HANDSHAKE_MESSAGE_ID: &str = "__shell_init_ping";
+/// The argv of a sidecar started before its database is known (`spawn_unbound`),
+/// in place of `<path> ro|rw`: native-host.js waits for the shell's bind frame
+/// (`bind_frame`) and opens nothing before it.
+const UNBOUND_ARGUMENT: &str = "--unbound";
 
 /// Shell-side backstop on ONE `native_rpc` await (`rpc_awaited`).
 ///
@@ -339,7 +343,7 @@ fn message_key_of(id: &serde_json::Value) -> Option<MessageKey> {
 /// assembled by the sidecar. Methods NOT in this list are refused, not forwarded:
 /// a method added to the worker must be re-audited here before the shell will
 /// carry it (drift fails loud instead of silently widening the boundary).
-const KNOWN_METHODS: [&str; 38] = [
+const KNOWN_METHODS: [&str; 42] = [
     "initializeDatabase",
     "runQuery",
     "runConsole",
@@ -386,15 +390,21 @@ const KNOWN_METHODS: [&str; 38] = [
     // `maxUndoSnapshotBytes`, now the undo limit described at insertRowWithHistory,
     // and `maxSnapshotTransportBytes`). It runs every row
     // inside one savepoint and answers the compact post-image set the host
-    // records as one undo entry. The FILE never reaches the worker: the shell
+    // records as one undo entry (now its history handle: the rows' images stay in
+    // the sidecar's TEMP tables, viewer/worker/engine-history.js, and the answer
+    // carries the rows' ids at most). The FILE never reaches the worker: the shell
     // reads it through `read_import_text` (lib.rs, its own read-only allowlist)
     // and the page parses it. NO filesystem path in the payload, so layer 3
-    // needs no path check beyond DbId resolution. On the native engine the host
-    // sets `maxSnapshotTransportBytes` to 268435456, the transfer ceiling, where
-    // it was 14 MiB: still a byte count.
+    // needs no path check beyond DbId resolution. `maxSnapshotTransportBytes`
+    // is no longer sent or read (no snapshot crosses): a byte count if present.
     "importRows",
-    // `deleteRows(table, rowIds, undoLimit)`: the third argument is the undo limit
-    // (see insertRowWithHistory), covering the deleted rows. No path.
+    // `deleteRows(table, request, undoLimit)`: `request` is
+    // `{identity, keyColumns?, ids, n, identityBytes}` (src/core/history-codec.ts
+    // encodeRowIds): `ids` one JSON text of tagged row identities, bound as a
+    // value and expanded by SQLite (jsonb_each), never SQL text; the rest kinds,
+    // column names and counts. The third argument is the undo limit (see
+    // insertRowWithHistory). The answer is the history handle; the rows' images
+    // stay in the sidecar. No path.
     "deleteRows",
     "deleteColumns",
     // Audited on admission (the drift pin refused the sync until this entry
@@ -412,11 +422,32 @@ const KNOWN_METHODS: [&str; 38] = [
     "createView",
     "editView",
     "dropView",
+    // A view's history only (its definitions before and after): `gate_envelope`
+    // refuses any other entry (check_view_history_payload). Cell and row history
+    // is replayed by id (below).
     "undoModification",
     "redoModification",
-    // `updateCellBatch(table, updates, label, maxEditValueBytes,
-    // historyReplayToken, answerToken, undoLimit)`: the seventh argument is the
-    // undo limit (see insertRowWithHistory), covering the batch's prior values.
+    // Engine-side history (viewer/worker/engine-history.js): the history of a
+    // batch edit, a delete, an insert or an import stays in the sidecar's own
+    // TEMP tables, and the page holds a handle. `undoHistoryEntry(id)` and
+    // `redoHistoryEntry(id)` take ONE positive safe integer the worker minted;
+    // `dropHistoryEntries(ids)` and `historyEntriesHeld(ids)` (which of them
+    // the connection still holds, after a ROLLBACK the page did not make) an
+    // array of them. No path, no SQL, no values: `gate_envelope` holds each
+    // payload to exactly that shape.
+    "undoHistoryEntry",
+    "redoHistoryEntry",
+    "dropHistoryEntries",
+    "historyEntriesHeld",
+    // `updateCellBatch(table, request, label, maxEditValueBytes,
+    // historyReplayToken, answerToken, undoLimit)`: `request` is
+    // `{identity, keyColumns?, columns, edits, n, patch?}` (src/core/history-codec.ts
+    // encodeCellEdits): `columns` identifiers the worker validates and quotes,
+    // `edits` one JSON text of tagged values bound as a value and expanded by
+    // SQLite (jsonb_each), never SQL text. The seventh argument is the undo limit
+    // (see insertRowWithHistory), covering the batch's prior values, which stay in
+    // the sidecar's TEMP tables; the answer is the history handle and the rows a
+    // key write moved.
     // The two token slots are worker-internal Symbols a page cannot
     // produce: they cross the JSON lane as null, and null never matches. A null
     // maxEditValueBytes reads as absent. No path.
@@ -454,14 +485,7 @@ const TRANSPORT_METHODS: [&str; 1] = ["nativeTransfer"];
 /// against the bundle by build-viewer. Never `initializeDatabase`: the gate reads
 /// that method's `config.path` and `config.queryTimeout` from its payload, and a
 /// payload in pieces would hide both.
-const REQUEST_TRANSFER_METHODS: [&str; 6] = [
-    "updateCellBatch",
-    "deleteRows",
-    "insertRowWithHistory",
-    "importRows",
-    "undoModification",
-    "redoModification",
-];
+const REQUEST_TRANSFER_METHODS: [&str; 4] = ["updateCellBatch", "deleteRows", "insertRowWithHistory", "importRows"];
 
 /// The longest value one transfer carries, in UTF-16 code units of JSON text (the
 /// sidecar's bound; not pinned by build-viewer).
@@ -541,6 +565,72 @@ fn check_native_transfer_bounded(payload: Option<&serde_json::Value>, piece_boun
              [\"pull\", id, index] or [\"commit\", id], with id 1-64 of [A-Za-z0-9_-], 1 <= length <= \
              {MAX_TRANSFER_UNITS}, 1 <= parts <= length, index < parts, and a non-empty text piece of at \
              most {piece_bound} UTF-16 units on the wire"
+        ))
+    }
+}
+
+/// The most entry ids one `dropHistoryEntries` carries: what the worker takes
+/// (viewer/worker/worker.js dropHistoryEntries).
+const MAX_DROPPED_HISTORY_ENTRIES: usize = 4096;
+
+/// The largest id the worker mints and JavaScript holds exactly: 2^53 - 1.
+const MAX_HISTORY_ENTRY_ID: u64 = (1 << 53) - 1;
+
+/// An engine-history entry id as the worker mints one: a positive JSON integer
+/// JavaScript holds exactly (`as_u64` refuses `1.0`, a sign and a string).
+fn history_id_ok(value: &serde_json::Value) -> bool {
+    value.as_u64().is_some_and(|id| (1..=MAX_HISTORY_ENTRY_ID).contains(&id))
+}
+
+/// The engine-history methods carry ids only: `undoHistoryEntry` and
+/// `redoHistoryEntry` exactly one, `dropHistoryEntries` one array of at most
+/// MAX_DROPPED_HISTORY_ENTRIES. The history itself (prior values, row images)
+/// stays in the sidecar's TEMP tables and never crosses the shell, so the gate
+/// admits nothing else on these methods.
+fn check_history_payload(method: &str, payload: Option<&serde_json::Value>) -> Result<(), String> {
+    let args = payload.and_then(|p| p.as_array());
+    let ok = match (method, args) {
+        ("dropHistoryEntries" | "historyEntriesHeld", Some(args)) => args.len() == 1
+            && args[0].as_array().is_some_and(|ids| ids.len() <= MAX_DROPPED_HISTORY_ENTRIES && ids.iter().all(history_id_ok)),
+        (_, Some(args)) => args.len() == 1 && history_id_ok(&args[0]),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else if method == "dropHistoryEntries" || method == "historyEntriesHeld" {
+        Err(format!(
+            "ERR_NATIVE_ENVELOPE_MALFORMED: {method} payload must be [ids] with at most \
+             {MAX_DROPPED_HISTORY_ENTRIES} ids, each an integer from 1 to {MAX_HISTORY_ENTRY_ID}"
+        ))
+    } else {
+        Err(format!(
+            "ERR_NATIVE_ENVELOPE_MALFORMED: {method} payload must be [id], an integer from 1 to {MAX_HISTORY_ENTRY_ID}"
+        ))
+    }
+}
+
+/// What `undoModification` and `redoModification` still replay: a view's
+/// history entry (its definitions before and after, SQL text the worker
+/// compares with sqlite_schema before it writes). Cell and row history is the
+/// sidecar's own (the history methods above); an entry that carries cell or
+/// row states is refused here, before the worker would refuse it as the old
+/// wire form.
+const VIEW_HISTORY_TYPES: [&str; 3] = ["view_create", "view_edit", "view_drop"];
+
+fn check_view_history_payload(method: &str, payload: Option<&serde_json::Value>) -> Result<(), String> {
+    let ok = payload.and_then(|p| p.as_array()).is_some_and(|args| {
+        args.len() == 1
+            && args[0]
+                .get("modificationType")
+                .and_then(|t| t.as_str())
+                .is_some_and(|t| VIEW_HISTORY_TYPES.contains(&t))
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "ERR_NATIVE_ENVELOPE_MALFORMED: {method} replays only a view's history entry \
+             (modificationType view_create, view_edit or view_drop); cell and row history is replayed by id"
         ))
     }
 }
@@ -638,6 +728,10 @@ pub(crate) fn gate_envelope(envelope_json: &str, bound_path: &str) -> Result<Mes
     check_payload_transfer(method, content)?;
     match method {
         "nativeTransfer" => check_native_transfer(content.get("payload"))?,
+        "undoHistoryEntry" | "redoHistoryEntry" | "dropHistoryEntries" | "historyEntriesHeld" => {
+            check_history_payload(method, content.get("payload"))?
+        }
+        "undoModification" | "redoModification" => check_view_history_payload(method, content.get("payload"))?,
         // A transport method admitted without a payload check of its own would
         // reach the sidecar unjudged.
         _ if TRANSPORT_METHODS.contains(&method) => {
@@ -712,7 +806,15 @@ type RpcOutcome = Result<String, String>;
 enum Responder {
     Blocking(mpsc::Sender<RpcOutcome>),
     Awaited(tokio::sync::oneshot::Sender<RpcOutcome>),
+    /// `native_read_page`: takes the sidecar's packed page (`route_packed_page`)
+    /// or its JSON answer, either one as bytes. The only waiter a packed page
+    /// may reach; awaited like `Awaited`.
+    AwaitedPage(tokio::sync::oneshot::Sender<PageOutcome>),
 }
+
+/// What `native_read_page` hands the page: a packed page, or the sidecar's
+/// JSON answer as its UTF-8 bytes (an error, or a page that went as rows).
+type PageOutcome = Result<Vec<u8>, String>;
 
 impl Responder {
     /// Hands the outcome to whoever is waiting. A waiter that already gave up
@@ -726,6 +828,24 @@ impl Responder {
             Responder::Awaited(tx) => {
                 let _ = tx.send(outcome);
             }
+            Responder::AwaitedPage(tx) => {
+                let _ = tx.send(outcome.map(String::into_bytes));
+            }
+        }
+    }
+
+    /// Hands a packed page (already checked by `packed_page_key`) to its
+    /// waiter. Any other waiter asked for JSON and gets a refusal instead: a
+    /// packed page never reaches `native_rpc`'s caller, nor the shell's own
+    /// requests, and no waiter is left hanging.
+    fn respond_page(self, page: Vec<u8>) {
+        match self {
+            Responder::AwaitedPage(tx) => {
+                let _ = tx.send(Ok(page));
+            }
+            other => other.respond(Err(
+                "ERR_NATIVE_PAGE_ROUTE: the sidecar answered a JSON request with a packed page".into(),
+            )),
         }
     }
 }
@@ -836,6 +956,18 @@ impl SidecarCore {
         Ok(rx)
     }
 
+    /// `submit_awaited` for `native_read_page`: the same registration and
+    /// refusals, with a waiter that takes a packed page.
+    fn submit_awaited_page(
+        &self,
+        key: MessageKey,
+        envelope: &str,
+    ) -> Result<tokio::sync::oneshot::Receiver<PageOutcome>, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.submit_with(key, envelope, Responder::AwaitedPage(tx))?;
+        Ok(rx)
+    }
+
     /// Unregisters a pending entry whose waiter gave up (an `rpc_awaited`
     /// that hit `RPC_TIMEOUT`, an export that hit `EXPORT_TIMEOUT`). Without
     /// this the map would leak an entry per abandoned request and the
@@ -844,6 +976,22 @@ impl SidecarCore {
     /// `route_payload`.
     fn cancel(&self, key: &MessageKey) {
         self.pending.lock().unwrap().remove(key);
+    }
+
+    /// A frame that has no answer (the bind, `bind_frame`), queued as
+    /// `submit_with` queues one, with no pending entry.
+    fn send_unanswered(&self, envelope: &str) -> Result<(), String> {
+        if let Some(reason) = self.dead.lock().unwrap().as_ref() {
+            return Err(reason.clone());
+        }
+        let sender = match self.writer_tx.lock().unwrap().as_ref() {
+            Some(sender) => sender.clone(),
+            None => return Err("ERR_NATIVE_SIDECAR_EXITED: the sidecar's write channel is closed".into()),
+        };
+        sender.try_send(envelope.as_bytes().to_vec()).map_err(|e| match e {
+            mpsc::TrySendError::Full(_) => "ERR_NATIVE_WRITE_BACKPRESSURE: the sidecar is not draining its pipe".to_string(),
+            mpsc::TrySendError::Disconnected(_) => "ERR_NATIVE_SIDECAR_EXITED: the sidecar's writer has stopped".to_string(),
+        })
     }
 
     fn submit_with(
@@ -928,11 +1076,128 @@ fn excerpt(text: &str) -> &str {
     }
 }
 
+/// What `route_payload` reads of a sidecar's JSON answer: `content.messageId`
+/// and, for the log line of an answer it cannot route, `content.error.code`.
+/// The rest is checked as JSON (`IgnoredAny`) and never built: a
+/// `serde_json::Value` of a 2.7 MB console answer took about 6 ms to build,
+/// only to be dropped once its id was read. Read as `Value::pointer` read the
+/// whole answer, and as the page's JSON.parse reads it: of a repeated key the
+/// last one counts, and a `content` or `error` that is not an object holds
+/// nothing. Unlike `Value`, skipping has no nesting limit and does not convert
+/// numbers, so an answer nested past 128 levels or holding a number past f64's
+/// range now reaches its waiter instead of being dropped; the page parses it
+/// either way, and the sidecar writes neither.
+#[derive(Default)]
+struct AnswerHead {
+    content: ContentHead,
+}
+
+#[derive(Default)]
+struct ContentHead {
+    message_id: Option<serde_json::Value>,
+    error_code: Option<String>,
+}
+
+#[derive(Default)]
+struct ErrorHead {
+    code: Option<String>,
+}
+
+/// The fields one level of an answer's head takes; every other key is skipped.
+trait HeadFields: Default {
+    fn field<'de, A: serde::de::MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error>;
+}
+
+impl HeadFields for AnswerHead {
+    fn field<'de, A: serde::de::MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
+        if key == "content" {
+            self.content = map.next_value::<ObjectOr<ContentHead>>()?.0;
+        } else {
+            map.next_value::<serde::de::IgnoredAny>()?;
+        }
+        Ok(())
+    }
+}
+
+impl HeadFields for ContentHead {
+    fn field<'de, A: serde::de::MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
+        match key {
+            "messageId" => self.message_id = Some(map.next_value::<serde_json::Value>()?),
+            "error" => self.error_code = map.next_value::<ObjectOr<ErrorHead>>()?.0.code,
+            _ => {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl HeadFields for ErrorHead {
+    fn field<'de, A: serde::de::MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
+        if key == "code" {
+            self.code = map.next_value::<serde_json::Value>()?.as_str().map(str::to_owned);
+        } else {
+            map.next_value::<serde::de::IgnoredAny>()?;
+        }
+        Ok(())
+    }
+}
+
+/// A JSON value read as an object of `T`'s fields, or as `T::default()` when
+/// it is any other value (which is then only checked, as `IgnoredAny` is).
+struct ObjectOr<T>(T);
+
+impl<'de, T: HeadFields> serde::Deserialize<'de> for ObjectOr<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: HeadFields> serde::de::Visitor<'de> for Fields<T> {
+            type Value = ObjectOr<T>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON value")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut fields = T::default();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    fields.field(&key, &mut map)?;
+                }
+                Ok(ObjectOr(fields))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(ObjectOr(T::default()))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(ObjectOr(T::default()))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(ObjectOr(T::default()))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(ObjectOr(T::default()))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(ObjectOr(T::default()))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(ObjectOr(T::default()))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(ObjectOr(T::default()))
+            }
+        }
+        deserializer.deserialize_any(Fields(std::marker::PhantomData))
+    }
+}
+
 /// Routes one inbound payload to its pending request, verbatim. Unroutable
 /// frames (messageId null on the sidecar's transport-level error frames —
 /// codes ERR_NATIVE_FRAME_TOO_LARGE / _MALFORMED / _DESYNC — or an id nothing
 /// is waiting on) are LOGGED, never dropped silently and never fatal.
 pub(crate) fn route_payload(core: &SidecarCore, payload: Vec<u8>) {
+    if payload.starts_with(PACKED_PAGE_MAGIC) {
+        route_packed_page(core, payload);
+        return;
+    }
     let text = match String::from_utf8(payload) {
         Ok(text) => text,
         Err(_) => {
@@ -940,16 +1205,14 @@ pub(crate) fn route_payload(core: &SidecarCore, payload: Vec<u8>) {
             return;
         }
     };
-    let value: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(value) => value,
+    let head = match serde_json::from_str::<ObjectOr<AnswerHead>>(&text) {
+        Ok(ObjectOr(head)) => head,
         Err(e) => {
             eprintln!("[native] unparseable sidecar frame ({e}): {}", excerpt(&text));
             return;
         }
     };
-    let key = value
-        .pointer("/content/messageId")
-        .and_then(message_key_of);
+    let key = head.content.message_id.as_ref().and_then(message_key_of);
     match key {
         Some(key) => {
             let tx = core.pending.lock().unwrap().remove(&key);
@@ -964,14 +1227,116 @@ pub(crate) fn route_payload(core: &SidecarCore, payload: Vec<u8>) {
             }
         }
         None => {
-            let code = value
-                .pointer("/content/error/code")
-                .and_then(|v| v.as_str())
-                .unwrap_or("no code");
+            let code = head.content.error_code.as_deref().unwrap_or("no code");
             eprintln!(
                 "[native] unroutable sidecar frame (messageId null/invalid, {code}): {}",
                 excerpt(&text)
             );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Packed grid pages: the one sidecar answer that crosses as bytes
+// ---------------------------------------------------------------------------
+
+/// A packed page payload starts with this (viewer/core/native/packed-page-frame.js);
+/// a JSON payload starts with `{`. The format, field by field:
+/// magic, u8 version 1, 3 zero bytes, u32be head length, head (a UTF-8 JSON
+/// object carrying the request's `messageId`), u32be rows, u32be chunks per
+/// row, a u32be length per chunk, then the chunks, ending exactly at the end.
+const PACKED_PAGE_MAGIC: &[u8] = b"SXPK";
+const PACKED_PAGE_VERSION: u8 = 1;
+const PACKED_PAGE_PREFIX_BYTES: usize = 12;
+/// The only part of a packed page the shell parses as JSON.
+const MAX_PACKED_PAGE_HEAD_BYTES: usize = 64 * 1024;
+/// SQLite's widest result (32,767 columns) at 100 values a chunk.
+const MAX_PACKED_PAGE_CHUNKS: u64 = 328;
+/// A `sqlite_explorer_cell_pack` BLOB's own header.
+const PACKED_CHUNK_MIN_BYTES: u64 = 6;
+/// The hard bound on what `native_read_page` hands the page, packed page or
+/// JSON: one frame, which is also the most `read_frame` ever delivers.
+pub(crate) const MAX_PAGE_ANSWER_BYTES: usize = MAX_FRAME_BYTES as usize;
+/// The one worker method `native_read_page` forwards.
+const PAGE_METHOD: &str = "fetchTableData";
+
+/// Checks a packed page's whole structure and returns the messageId its head
+/// names. `Err((Some(key), why))` when the head names a request but the rest
+/// is malformed, so that request is answered with the refusal instead of
+/// waiting out `RPC_TIMEOUT`. Nothing in the chunks is read: the page reads
+/// every cell itself (cell-pack.ts `readPlainRow` bounds every read), and
+/// what it is handed is, by this check, exactly rows x chunks byte ranges that
+/// tile the payload.
+fn packed_page_key(payload: &[u8]) -> Result<MessageKey, (Option<MessageKey>, String)> {
+    let bad = |key: Option<MessageKey>, what: &str| {
+        (key, format!("ERR_NATIVE_PAGE_MALFORMED: the sidecar's packed page {what}"))
+    };
+    let u32_at = |at: usize| -> Option<u64> {
+        payload.get(at..at + 4).map(|b| u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+    };
+    if payload.len() > MAX_PAGE_ANSWER_BYTES {
+        return Err(bad(None, "is over the frame cap"));
+    }
+    if !payload.starts_with(PACKED_PAGE_MAGIC)
+        || payload.len() < PACKED_PAGE_PREFIX_BYTES
+        || payload[4] != PACKED_PAGE_VERSION
+        || payload[5..8] != [0, 0, 0]
+    {
+        return Err(bad(None, "has an unknown header"));
+    }
+    let head_length = u32_at(8).unwrap_or(0) as usize;
+    let head_end = PACKED_PAGE_PREFIX_BYTES + head_length;
+    if !(2..=MAX_PACKED_PAGE_HEAD_BYTES).contains(&head_length) || head_end + 8 > payload.len() {
+        return Err(bad(None, "has a head out of bounds"));
+    }
+    let head: serde_json::Value = serde_json::from_slice(&payload[PACKED_PAGE_PREFIX_BYTES..head_end])
+        .map_err(|_| bad(None, "has a head that is not JSON"))?;
+    let key = head
+        .as_object()
+        .and_then(|head| head.get("messageId"))
+        .and_then(message_key_of)
+        .ok_or_else(|| bad(None, "names no request"))?;
+    let rows = u32_at(head_end).unwrap_or(0);
+    let chunks = u32_at(head_end + 4).unwrap_or(0);
+    let table = (head_end + 8) as u64;
+    if !(1..=MAX_PACKED_PAGE_CHUNKS).contains(&chunks) {
+        return Err(bad(Some(key), "has a chunk count out of bounds"));
+    }
+    let cells = rows * chunks;
+    let total = payload.len() as u64;
+    // Each chunk takes four bytes of table and at least six of its own.
+    if cells * (4 + PACKED_CHUNK_MIN_BYTES) > total - table {
+        return Err(bad(Some(key), "counts more chunks than it holds"));
+    }
+    let mut end = table + 4 * cells;
+    for index in 0..cells {
+        let length = u32_at((table + 4 * index) as usize).unwrap_or(0);
+        if length < PACKED_CHUNK_MIN_BYTES || length > total - end {
+            return Err(bad(Some(key), "has a chunk out of bounds"));
+        }
+        end += length;
+    }
+    if end != total {
+        return Err(bad(Some(key), "has bytes after its last chunk"));
+    }
+    Ok(key)
+}
+
+/// `route_payload` for a packed page: checked, then handed whole to the
+/// `native_read_page` waiter its head names (`Responder::respond_page`).
+/// Malformed or unroutable pages are logged, and a waiter a malformed page
+/// names is answered with the refusal.
+fn route_packed_page(core: &SidecarCore, payload: Vec<u8>) {
+    match packed_page_key(&payload) {
+        Ok(key) => match core.pending.lock().unwrap().remove(&key) {
+            Some(tx) => tx.respond_page(payload),
+            None => eprintln!("[native] sidecar packed page for unknown messageId {key:?}; dropped"),
+        },
+        Err((key, why)) => {
+            eprintln!("[native] {why}");
+            if let Some(tx) = key.and_then(|key| core.pending.lock().unwrap().remove(&key)) {
+                tx.respond(Err(why));
+            }
         }
     }
 }
@@ -1156,6 +1521,25 @@ fn native_dir_candidates(app: &AppHandle) -> Vec<PathBuf> {
 /// (never a shell), absolute binary and script paths, cwd pinned to the
 /// artifact dir, env REPLACED by the allowlist, all three stdio piped.
 fn spawn_sidecar(paths: &NativePaths, bound_path: &str, read_only: bool) -> Result<Child, String> {
+    #[cfg(windows)]
+    let bound_argument = format!(
+        "--path-utf8={}",
+        percent_encoding::utf8_percent_encode(bound_path, percent_encoding::NON_ALPHANUMERIC)
+    );
+    #[cfg(not(windows))]
+    let bound_argument = bound_path.to_string();
+    spawn_with(paths, &[bound_argument.as_str(), if read_only { "ro" } else { "rw" }])
+}
+
+/// A sidecar with no database yet (`UNBOUND_ARGUMENT`): it loads its runtime
+/// and bundle, about 15 ms of a cold open, and waits for `bind_frame`. The
+/// same binary, script, cwd, environment allowlist and (Windows) job as
+/// `spawn_sidecar`; only the argv differs.
+fn spawn_unbound(paths: &NativePaths) -> Result<Child, String> {
+    spawn_with(paths, &[UNBOUND_ARGUMENT])
+}
+
+fn spawn_with(paths: &NativePaths, script_args: &[&str]) -> Result<Child, String> {
     // Canonicalise so the argv paths are absolute with no `..` components
     // even when resolved from the dev-repo fallback.
     let dir = fs::canonicalize(&paths.dir)
@@ -1168,16 +1552,14 @@ fn spawn_sidecar(paths: &NativePaths, bound_path: &str, read_only: bool) -> Resu
         return Err("ERR_NATIVE_UNAVAILABLE: sidecar paths must be absolute".into());
     }
     let mut cmd = Command::new(&binary);
-    #[cfg(windows)]
-    let (script_argument, bound_argument) = (
-        PathBuf::from(SIDECAR_SCRIPT),
-        format!("--path-utf8={}", percent_encoding::utf8_percent_encode(bound_path, percent_encoding::NON_ALPHANUMERIC)),
-    );
-    #[cfg(not(windows))]
-    let (script_argument, bound_argument) = (script, bound_path.to_string());
     // The Windows runtime's argv loses non-ANSI characters. The database path
-    // is encoded explicitly; the fixed script name resolves under the pinned cwd.
-    // CreateProcessW still receives the binary and cwd as their original paths.
+    // is encoded explicitly (spawn_sidecar); the fixed script name resolves
+    // under the pinned cwd. CreateProcessW still receives the binary and cwd
+    // as their original paths.
+    #[cfg(windows)]
+    let script_argument = PathBuf::from(SIDECAR_SCRIPT);
+    #[cfg(not(windows))]
+    let script_argument = script;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1185,8 +1567,7 @@ fn spawn_sidecar(paths: &NativePaths, bound_path: &str, read_only: bool) -> Resu
     }
     cmd.arg("run")
         .arg(&script_argument)
-        .arg(&bound_argument)
-        .arg(if read_only { "ro" } else { "rw" })
+        .args(script_args)
         .env_clear()
         .current_dir(&dir)
         .stdin(Stdio::piped())
@@ -1197,8 +1578,125 @@ fn spawn_sidecar(paths: &NativePaths, bound_path: &str, read_only: bool) -> Resu
             cmd.env(key, value);
         }
     }
-    cmd.spawn()
-        .map_err(|e| format!("ERR_NATIVE_SPAWN_FAILED: could not spawn {}: {e}", binary.display()))
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("ERR_NATIVE_SPAWN_FAILED: could not spawn {}: {e}", binary.display()))?;
+    #[cfg(windows)]
+    confine_to_app_job(&child);
+    Ok(child)
+}
+
+/// Windows: every sidecar goes into ONE app-wide job object created with
+/// JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. A sidecar ends on stdin EOF when the
+/// shell dies only if no other process holds its stdin's write end, and its
+/// own watchdog cannot see a Windows parent's death until the parent's PID
+/// stops naming a process (viewer/core/native/parent-watch.js). The shell
+/// holds the job's only handle (unnamed, created with no security attributes,
+/// so not inheritable), so however the shell process ends, a crash or
+/// taskkill /F included, the kernel closes that handle and ends every process
+/// still in the job, whatever holds its pipes.
+///
+/// Only sidecars go in, never the shell: what the shell starts (the update
+/// installer, a relaunch, WebView2) must outlive it. tjs starts no process of
+/// its own, so assigning after the spawn returns leaves nothing outside.
+/// Where the shell itself runs inside a job (a terminal's, a scheduler's, a
+/// CI runner's), the sidecar starts in that job too and this one nests inside
+/// it (Windows 8 and later).
+///
+/// A quit is unchanged: it closes every sidecar and waits for each before the
+/// process exits (`close_all_sidecars`, and the updater's `on_before_exit`).
+/// When the shell dies instead, the job ends a sidecar without its clean
+/// close, so a WAL database keeps its -wal and -shm, which SQLite reads on
+/// the next open.
+#[cfg(windows)]
+pub(crate) struct SidecarJob(windows_sys::Win32::Foundation::HANDLE);
+
+// A job handle is a kernel handle, usable from any thread; it is only closed
+// in Drop.
+#[cfg(windows)]
+unsafe impl Send for SidecarJob {}
+#[cfg(windows)]
+unsafe impl Sync for SidecarJob {}
+
+#[cfg(windows)]
+impl SidecarJob {
+    pub(crate) fn new() -> io::Result<SidecarJob> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        // No security attributes and no name: a handle no child inherits and no
+        // other process can open by name.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = SidecarJob(handle);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // The job handle is live; the buffer and size are the struct the class names.
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    pub(crate) fn assign(&self, child: &Child) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // Both handles are live: the job's is owned here, the process's by `child`.
+        let ok = unsafe { AssignProcessToJobObject(self.0, child.as_raw_handle()) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SidecarJob {
+    fn drop(&mut self) {
+        // Owned since `new`; closing the last handle ends every process in the job.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// Puts a freshly spawned sidecar in the app's job (see `SidecarJob`), made on
+/// first use and never dropped, so its handle lives exactly as long as the
+/// shell process. A failure is logged and the sidecar is kept: it still ends
+/// on stdin EOF and through its own watchdog, as every sidecar did before the
+/// job existed, while refusing the open would leave the user no native
+/// engine at all.
+#[cfg(windows)]
+fn confine_to_app_job(child: &Child) {
+    static APP_JOB: std::sync::OnceLock<Option<SidecarJob>> = std::sync::OnceLock::new();
+    let job = APP_JOB.get_or_init(|| match SidecarJob::new() {
+        Ok(job) => Some(job),
+        Err(e) => {
+            eprintln!(
+                "[native] could not create the job object that ends sidecars with the shell; \
+                 they end on stdin EOF and their own watchdog only: {e}"
+            );
+            None
+        }
+    });
+    if let Some(job) = job {
+        if let Err(e) = job.assign(child) {
+            eprintln!(
+                "[native] could not put sidecar {} in the shell's job object; it ends on stdin EOF \
+                 and its own watchdog only: {e}",
+                child.id()
+            );
+        }
+    }
 }
 
 /// Takes a spawned child's pipes and wires the three service threads
@@ -1248,7 +1746,51 @@ pub(crate) fn launch_sidecar(
 ) -> Result<(Arc<SidecarCore>, Arc<Mutex<Child>>), String> {
     let child = spawn_sidecar(paths, bound_path, read_only)?;
     let (core, child) = wire_child(child, bound_path, identity)?;
+    handshake(core, child)
+}
 
+/// The frame that binds a sidecar started unbound (`spawn_unbound`) to its
+/// database, exactly as `spawn_sidecar`'s argv would have: the canonical
+/// path `open_inner` resolved, allowlisted and pinned, and the mode. Built
+/// here only; the page cannot send a shell-channel frame (`gate_envelope`
+/// forwards channel "rpc" alone), and the sidecar takes one bind, as the
+/// first frame it reads, and exits on any other first frame or a second bind
+/// (native-host.js bindFromShell).
+fn bind_frame(bound_path: &str, read_only: bool) -> String {
+    serde_json::json!({
+        "channel": "shell",
+        "content": { "kind": "bind", "path": bound_path, "mode": if read_only { "ro" } else { "rw" } }
+    })
+    .to_string()
+}
+
+/// A started sidecar (`take_spare`) bound to `bound_path` and checked as a
+/// spawned one is: its core built now, so `bound_path` and the identity pin
+/// are fixed from the start of its life as a database's sidecar, then the bind
+/// frame, then the same handshake. A failure reaps it (handshake), and the
+/// caller spawns a sidecar for the open as before.
+fn bind_spare(
+    child: Child,
+    bound_path: &str,
+    read_only: bool,
+    identity: Option<FileIdentity>,
+) -> Result<(Arc<SidecarCore>, Arc<Mutex<Child>>), String> {
+    let (core, child) = wire_child(child, bound_path, identity)?;
+    if let Err(e) = core.send_unanswered(&bind_frame(bound_path, read_only)) {
+        let status = wait_or_kill(&child, SHUTDOWN_WAIT, true);
+        core.fail_all(&e);
+        eprintln!("[native] could not bind the started sidecar ({e}); reaped: {status}");
+        return Err(e);
+    }
+    handshake(core, child)
+}
+
+/// The init ping every sidecar answers before the shell hands out its DbId;
+/// a failure reaps the child before the error returns.
+fn handshake(
+    core: Arc<SidecarCore>,
+    child: Arc<Mutex<Child>>,
+) -> Result<(Arc<SidecarCore>, Arc<Mutex<Child>>), String> {
     // Init handshake: `ping` is a real worker method that answers without a
     // database, so one routed response proves the whole pipeline — process
     // up, transport framing intact in both directions, dispatch and method
@@ -2347,17 +2889,23 @@ pub(crate) fn next_db_id() -> DbId {
 /// most MAX_FRAME_BYTES. Their memory is inside each sidecar process, one
 /// transfer per connection of at most MAX_TRANSFER_UNITS (2^28) UTF-16 units of
 /// JSON text, freed on commit, on the first frame that does not continue it, and
-/// at exit. Holding the text is the small part (512 MiB as two-byte JS strings,
-/// derived); decoding it is not. The review measured tjs at about 45 bytes per
-/// character of object-dense JSON after JSON.parse, and about 93 with the decode's
-/// copy (synthetic `[[],[],…]` text, not a real payload): about 11 to 23 GiB for
-/// one sidecar decoding a request at the 2^28-unit ceiling, against about 0.7 to
-/// 1.4 GiB for one 16 MiB frame. Reaching it needs a compromised page, which can
-/// push such a request to every sidecar it opens and then send the invoke that
-/// decodes it: local memory exhaustion of the sidecars and the machine, with no
-/// file read or written. The shell's own 1 GiB buffering bound above is
-/// unchanged; the shell does not bound sidecar memory, which a page could already
-/// grow with SQL alone.
+/// at exit. What decoding it builds is the sidecar's to bound
+/// (viewer/core/native/native-transfer.js, WHAT A TRANSFER COSTS ONCE PARSED):
+/// empty objects at the 2^28-unit ceiling would have taken about 26 GiB of the
+/// sidecar's heap (4.8 GiB measured at 48 Mi units, aarch64-macos), so each
+/// piece's structure is counted as it is pushed, before it is kept, and a
+/// request past 2 GiB by that count is refused by name with nothing parsed; a
+/// write whose answer would be past it is refused before it is kept. A single
+/// frame is not counted: 16 Mi units of empty objects in one took 1.7 GiB. What an
+/// admitted request can still take is about what text at the ceiling takes:
+/// 3.8 GiB measured for one 2^28-unit 16-bit string, and 3.7 GiB for 5 million
+/// empty objects (counted just under the budget) followed by such a string. The sidecar runs without tjs --memory-limit:
+/// the flag is a u32 (2^32 bytes wraps to no limit), a legitimate import's redo
+/// already failed under a 2 GiB limit, and most allocations that fail under it
+/// end the process with an error no catch sees. The shell's own 1 GiB
+/// buffering bound above is unchanged; the shell does not bound sidecar memory,
+/// which a page could already grow with SQL alone (a console read of one 900 MB
+/// cell peaked at 6.7 GiB resident).
 ///
 /// PER WINDOW, not app-wide. Two reasons, in order:
 ///   1. The host's own `MAX_OPEN_DATABASES = 16` is per registry, and a
@@ -2419,6 +2967,76 @@ struct Registry {
 pub struct NativeSidecar {
     registry: Mutex<Registry>,
     open_serial: Mutex<()>,
+    /// A sidecar started unbound (`spawn_unbound`) for this window's next
+    /// native open, at most one, started after each open (`replenish_spare`)
+    /// and taken by the next (`take_spare`), which binds it to its file
+    /// (`bind_spare`) instead of spawning one: a spawned sidecar spends about
+    /// 15 ms starting its runtime and compiling its bundle before it answers.
+    /// It holds no database, has no DbId and nothing but the shell writes to
+    /// it. Killed with the window's sidecars (`drain_registry`). Lock order:
+    /// `registry` before `spare`.
+    spare: Mutex<Option<Child>>,
+}
+
+/// The window's started sidecar, if one is there and still running; one that
+/// has exited is reaped and dropped.
+fn take_spare(manager: &NativeSidecar) -> Option<Child> {
+    let mut child = manager.spare.lock().unwrap().take()?;
+    match child.try_wait() {
+        Ok(None) => Some(child),
+        Ok(Some(status)) => {
+            eprintln!("[native] the started sidecar had exited ({status}); spawning one for this open");
+            None
+        }
+        Err(e) => {
+            eprintln!("[native] the started sidecar could not be checked ({e}); spawning one for this open");
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+}
+
+/// Ends a started sidecar that will not be bound: it has no database, so no
+/// grace period is owed.
+fn kill_spare(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Starts the window's next sidecar, unbound, unless one is there or the
+/// registry is latched shut. Called after a native open succeeded, off the
+/// open's path (`native_open`), so only a window that opens native
+/// databases keeps one.
+pub(crate) fn replenish_spare(app: &AppHandle, manager: &NativeSidecar) {
+    if manager.spare.lock().unwrap().is_some() {
+        return;
+    }
+    let Some(paths) = locate_native_dir(&native_dir_candidates(app)) else {
+        return;
+    };
+    let child = match spawn_unbound(&paths) {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("[native] could not start a sidecar ahead of the next open: {e}");
+            return;
+        }
+    };
+    store_spare(manager, child);
+}
+
+/// Keeps `child` as the window's started sidecar, unless the registry is
+/// latched shut or one is there already, when it is killed instead.
+fn store_spare(manager: &NativeSidecar, child: Child) {
+    let registry = manager.registry.lock().unwrap();
+    let mut spare = manager.spare.lock().unwrap();
+    if registry.shutting_down || spare.is_some() {
+        drop(spare);
+        drop(registry);
+        kill_spare(child);
+        return;
+    }
+    *spare = Some(child);
 }
 
 fn shutdown_handle(handle: SidecarHandle, reason: &str) {
@@ -2670,7 +3288,17 @@ pub(crate) fn open_inner(
     // silently take a database away from the page that opened it. The entry
     // appears only after the handshake passed, so an id is never handed out
     // for a sidecar that is not answering.
-    let (core, child) = launch_sidecar(&paths, &bound_str, read_only, Some(identity))?;
+    let launched = match take_spare(manager) {
+        // Bound to this file now, after every check above, as the argv of
+        // a spawned one would have bound it; a spare that fails is reaped and
+        // the open spawns its own, as it did before there were spares.
+        Some(spare) => bind_spare(spare, &bound_str, read_only, Some(identity)).or_else(|e| {
+            eprintln!("[native] the started sidecar was not bound ({e}); spawning one for this open");
+            launch_sidecar(&paths, &bound_str, read_only, Some(identity))
+        }),
+        None => launch_sidecar(&paths, &bound_str, read_only, Some(identity)),
+    };
+    let (core, child) = launched?;
     let db_id = register_sidecar(
         manager,
         SidecarHandle {
@@ -2796,6 +3424,68 @@ pub(crate) fn rpc_inner(
     }
 }
 
+/// Layer 3 for `native_read_page`: `gate_envelope` itself, and then only the
+/// grid's page read. The answer is the one a packed page may stand in for;
+/// every other method keeps `native_rpc`, the route its answer is JSON on.
+fn gate_page_envelope(envelope_json: &str, bound_path: &str) -> Result<MessageKey, String> {
+    let key = gate_envelope(envelope_json, bound_path)?;
+    // The gate has parsed this text already and refused anything it could not
+    // classify, so this second parse reads the same targetMethod it judged.
+    let envelope: serde_json::Value = serde_json::from_str(envelope_json)
+        .map_err(|e| format!("ERR_NATIVE_ENVELOPE_MALFORMED: envelope is not valid JSON: {e}"))?;
+    let method = envelope.pointer("/content/targetMethod").and_then(|v| v.as_str());
+    if method != Some(PAGE_METHOD) {
+        return Err(format!(
+            "ERR_NATIVE_METHOD_UNLISTED: native_read_page forwards {PAGE_METHOD:?} only, not {:?}",
+            method.map(excerpt).unwrap_or("")
+        ));
+    }
+    Ok(key)
+}
+
+/// The `native_read_page` body: `native_rpc`'s authority (the sidecar by DbId,
+/// layer 3, the identity re-`stat` before and after, `RPC_TIMEOUT`) with
+/// the gate narrowed to the page read and an answer handed back as bytes.
+/// The gate and both `stat`s run on the blocking pool (`crate::blocking`):
+/// a `stat` of a stalled volume must not hold one of tauri's shared runtime
+/// workers. The wait for the answer is a query's, which the shell does not
+/// bound short of `RPC_TIMEOUT`, so it is awaited and parks no thread at all.
+async fn page_awaited(manager: &NativeSidecar, db_id: &str, envelope: String) -> Result<Vec<u8>, String> {
+    let core = core_for(manager, db_id)?; // ROUTING (by id, never by content)
+    let (core, key, envelope) = crate::blocking(move || {
+        let key = gate_page_envelope(&envelope, &core.bound_path)?; // LAYER 3, per sidecar
+        assert_file_current(&core)?; // the file is still the one this sidecar opened
+        Ok((core, key, envelope))
+    })
+    .await?;
+    let rx = core.submit_awaited_page(key.clone(), &envelope)?;
+    let outcome = match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => {
+            return Err("ERR_NATIVE_SIDECAR_EXITED: the sidecar closed before answering".into())
+        }
+        Err(_elapsed) => {
+            core.cancel(&key);
+            return Err(format!(
+                "ERR_NATIVE_RPC_TIMEOUT: the sidecar did not answer within {}s; the request was abandoned",
+                RPC_TIMEOUT.as_secs()
+            ));
+        }
+    };
+    // Post-check, as rpc_awaited's: a replacement that landed during the read
+    // is the answer, whatever the sidecar said.
+    let checked = Arc::clone(&core);
+    crate::blocking(move || assert_file_current(&checked)).await?;
+    let answer = outcome?;
+    if answer.len() > MAX_PAGE_ANSWER_BYTES {
+        return Err(format!(
+            "ERR_NATIVE_FRAME_TOO_LARGE: the page answer is {} bytes; the cap is {MAX_PAGE_ANSWER_BYTES}",
+            answer.len()
+        ));
+    }
+    Ok(answer)
+}
+
 /// Closes exactly the named database. Unlike the old single-slot close this
 /// is NOT a silent no-op when the id is unknown: with N sidecars, "close
 /// whatever" is precisely the ambiguity the DbId exists to remove, and a
@@ -2826,7 +3516,16 @@ fn drain_registry(manager: &NativeSidecar, latch_shut: bool) -> Vec<SidecarHandl
     if latch_shut {
         registry.shutting_down = true;
     }
-    registry.sidecars.drain().map(|(_id, handle)| handle).collect()
+    // The started sidecar goes with the window's databases (a page reload,
+    // the window's end, the app's exit): it holds no database, so it is
+    // killed at once.
+    let spare = manager.spare.lock().unwrap().take();
+    let handles = registry.sidecars.drain().map(|(_id, handle)| handle).collect();
+    drop(registry);
+    if let Some(child) = spare {
+        kill_spare(child);
+    }
+    handles
 }
 
 /// Shuts a batch of handles down CONCURRENTLY — a thread each, then join.
@@ -2933,7 +3632,8 @@ fn detach_shutdown(
 /// period. The returned handle is for tests; the call site drops it
 /// deliberately. If the process exits before a detached reaper finishes, the
 /// children are covered by their own orphan paths (stdin EOF when the shell's
-/// fds close, then the ppid watchdog).
+/// fds close, then the orphan watchdog; on Windows the job object ends them
+/// with the process, see `SidecarJob`).
 pub(crate) fn reap_orphaned_sidecars(
     manager: &NativeSidecar,
     reason: &str,
@@ -3315,7 +4015,7 @@ pub(crate) async fn native_open(
     let label = window.label().to_string();
     let state = crate::window_state(&app.state::<crate::Windows>(), &label);
     crate::blocking(move || {
-        open_inner(
+        let opened = open_inner(
             &app,
             &app.state::<crate::SessionAllowlist>(),
             &app.state::<crate::OpenFiles>(),
@@ -3324,22 +4024,181 @@ pub(crate) async fn native_open(
             &path,
             read_only,
             max_bytes,
-        )
+        )?;
+        // The next open's sidecar starts now, on its own thread, so this
+        // open's answer does not wait for its spawn (replenish_spare).
+        std::thread::spawn(move || replenish_spare(&app, &state.sidecars));
+        Ok(opened)
     })
     .await
 }
 
-/// The one command that must NOT go to the blocking pool either: a query has
-/// no bound the shell controls, so `rpc_awaited` awaits rather than occupying
-/// any thread — see its doc comment and `RPC_TIMEOUT`.
+/// One of the two commands whose wait must NOT go to the blocking pool either
+/// (`native_read_page` is the other): a query has no bound the shell controls,
+/// so `rpc_awaited` awaits rather than occupying any thread — see its doc
+/// comment and `RPC_TIMEOUT`.
+///
+/// The answer goes to the page as the sidecar's JSON text in UTF-8 bytes
+/// (`tauri::ipc::Response`), which bridge.js decodes: a `String` result
+/// crosses as a JSON string literal, every quote of the answer escaped here
+/// and the literal parsed again by the page before the answer's own JSON.parse
+/// (in the in-app bench a 1 MiB answer took 3 ms down that way and 0.5 ms as
+/// bytes). The bytes are the same text, so nothing the page reads changes.
 #[tauri::command]
 pub(crate) async fn native_rpc(
     window: tauri::Window,
     db_id: String,
     envelope: String,
+) -> Result<tauri::ipc::Response, String> {
+    let state = crate::window_state(&window.state::<crate::Windows>(), window.label());
+    rpc_awaited(&state.sidecars, &db_id, &envelope)
+        .await
+        .map(|answer| tauri::ipc::Response::new(answer.into_bytes()))
+}
+
+/// How long `native_stop_console` waits for the sidecar's answer. The sidecar
+/// answers a stop as the frame arrives (native-host.js answerConsoleStop), out
+/// of band, while the console's statement runs on the runtime's thread pool;
+/// only JavaScript the sidecar is running at that moment (the worker between
+/// two statements, a statement step that does not go to the pool) delays it.
+/// Bounded so a page never waits on a stop longer than this, whatever the
+/// sidecar does.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Monotonic counter for the shell's stop messageIds (`__shell_stop_<n>`).
+static STOP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// The page's name for the console run to stop: the messageId of its
+/// `runConsole` envelope. Held to what the sidecar registers a run under
+/// (native-host.js isWorkerMessageId: a string of 1 to 256 UTF-16 units) and,
+/// like every webview messageId (`gate_envelope`), never in the shell's own
+/// `__shell` namespace, so a stop can only ever name a page's request.
+fn check_stop_run(run: &str) -> Result<MessageKey, String> {
+    let units = run.encode_utf16().count();
+    if units == 0 || units > 256 {
+        return Err(format!(
+            "ERR_NATIVE_STOP_MALFORMED: the run to stop must be a messageId of 1 to 256 characters; got {units}"
+        ));
+    }
+    if run.starts_with(SHELL_MESSAGE_ID_PREFIX) {
+        return Err(format!(
+            "ERR_NATIVE_STOP_MALFORMED: messageId prefix {SHELL_MESSAGE_ID_PREFIX:?} is reserved for shell-originated requests"
+        ));
+    }
+    Ok(MessageKey::Str(run.to_string()))
+}
+
+/// The sidecar's answer to a stop, held to its one shape (`stop-console-result`
+/// with one of three outcomes). Fail closed: anything else is version skew.
+fn parse_stop_result(text: &str) -> Result<String, String> {
+    let malformed = |what: &str| format!("ERR_NATIVE_STOP_FAILED: malformed stop-console-result from the sidecar ({what})");
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| malformed(&format!("not JSON: {e}")))?;
+    if value.get("channel").and_then(|v| v.as_str()) != Some("shell") {
+        return Err(malformed("channel is not shell"));
+    }
+    let content = value
+        .get("content")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| malformed("no content object"))?;
+    if content.get("kind").and_then(|v| v.as_str()) != Some("stop-console-result") {
+        return Err(malformed("kind is not stop-console-result"));
+    }
+    match content.get("outcome").and_then(|v| v.as_str()) {
+        Some(outcome @ ("stopped" | "confirm" | "idle")) => Ok(outcome.to_string()),
+        _ => Err(malformed("outcome is not stopped, confirm or idle")),
+    }
+}
+
+/// `native_stop_console`'s body, with its bound a parameter for the tests.
+///
+/// AUTHORITY. The sidecar is resolved by DbId within the CALLING window's own
+/// registry (`core_for` over that window's `sidecars`), exactly as
+/// `native_rpc` resolves it, so a page can stop only its own window's
+/// statements. The page supplies three values and the envelope is built here
+/// from them, never spliced: the DbId (routing only), the run's messageId
+/// (`check_stop_run`; compared by the sidecar with the console runs it holds,
+/// never executed or opened) and `force`. No path, no SQL, no method name:
+/// a stop can only interrupt a console statement the same page started, which
+/// it could equally end by closing the database.
+///
+/// IDEMPOTENT AND LATE-SAFE. A run that has no request pending here has
+/// ended (its answer was routed) or was never sent: nothing is sent and the
+/// answer is `idle`. The sidecar applies the same rule to the ids it holds,
+/// so a stop that crossed its run's answer finds nothing either: the next
+/// run has its own messageId and cannot be the one stopped.
+///
+/// BOUNDED AND NON-BLOCKING. The enqueue is `submit_awaited`'s `try_send`
+/// (a full queue is ERR_NATIVE_WRITE_BACKPRESSURE at once) and the answer is
+/// awaited on a oneshot for at most `timeout`, parking no thread
+/// (`crate::blocking`'s rule: nothing here blocks), after which the request is
+/// unregistered and a late answer is logged by `route_payload`.
+async fn stop_console_awaited(
+    manager: &NativeSidecar,
+    db_id: &str,
+    run: &str,
+    force: bool,
+    timeout: Duration,
+) -> Result<String, String> {
+    let run_key = check_stop_run(run)?;
+    let core = core_for(manager, db_id)?; // ROUTING (by id, never by content)
+    if !core.pending.lock().unwrap().contains_key(&run_key) {
+        return Ok("idle".into());
+    }
+    let message_id = format!(
+        "{SHELL_MESSAGE_ID_PREFIX}_stop_{}",
+        STOP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let envelope = serde_json::json!({
+        "channel": "shell",
+        "content": { "kind": "stop-console", "messageId": message_id, "run": run, "force": force }
+    })
+    .to_string();
+    let key = MessageKey::Str(message_id);
+    let rx = core.submit_awaited(key.clone(), &envelope)?;
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(outcome)) => parse_stop_result(&outcome?),
+        Ok(Err(_)) => Err("ERR_NATIVE_SIDECAR_EXITED: the sidecar closed before answering the stop".into()),
+        Err(_elapsed) => {
+            core.cancel(&key);
+            Err(format!(
+                "ERR_NATIVE_STOP_TIMEOUT: the sidecar did not answer the stop within {}s",
+                timeout.as_secs()
+            ))
+        }
+    }
+}
+
+/// Stops the SQL console's run in flight on one database (bridge.js
+/// `nativeStopConsole`; desktop-host.js stopConsoleRun), out of band: a
+/// `native_rpc` would wait behind the very statement it is meant to stop, at
+/// the page (one call per database in flight), and at the sidecar (one frame
+/// at a time). `force` false stops unless the running statement is a write
+/// that would discard unsaved work, which answers `confirm`; `force` true is
+/// the user's confirmation. Answers `stopped`, `confirm` or `idle`. See
+/// `stop_console_awaited` for the authority and the bounds.
+#[tauri::command]
+pub(crate) async fn native_stop_console(
+    window: tauri::Window,
+    db_id: String,
+    run: String,
+    force: bool,
 ) -> Result<String, String> {
     let state = crate::window_state(&window.state::<crate::Windows>(), window.label());
-    rpc_awaited(&state.sidecars, &db_id, &envelope).await
+    stop_console_awaited(&state.sidecars, &db_id, &run, force, STOP_TIMEOUT).await
+}
+
+/// The grid's page read, answered as bytes: a packed page
+/// (viewer/core/native/packed-page-frame.js), which only this route hands out,
+/// or the sidecar's JSON answer as its UTF-8 bytes. `fetchTableData` only;
+/// see `page_awaited` for the authority, the same as `native_rpc`'s.
+#[tauri::command]
+pub(crate) async fn native_read_page(
+    window: tauri::Window,
+    db_id: String,
+    envelope: String,
+) -> Result<tauri::ipc::Response, String> {
+    let state = crate::window_state(&window.state::<crate::Windows>(), window.label());
+    page_awaited(&state.sidecars, &db_id, envelope).await.map(tauri::ipc::Response::new)
 }
 
 /// Closes one database by id. Not idempotent by design — see `close_inner`.
@@ -4321,7 +5180,7 @@ mod tests {
             assert!(gate_envelope(&envelope, BOUND).is_ok(), "{method}");
         }
         // The audited list includes the 1.8 bounded read-query method.
-        assert_eq!(KNOWN_METHODS.len(), 38);
+        assert_eq!(KNOWN_METHODS.len(), 42);
 
         // Unknown methods are refused, not forwarded (drift fails loud).
         let err = gate_envelope(&invoke("openArbitraryFile", serde_json::json!([])), BOUND)
@@ -4442,7 +5301,7 @@ mod tests {
         assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED"), "no payload: {err}");
         // A transport method, not a worker one: the drift pin's list is unchanged.
         assert!(!KNOWN_METHODS.contains(&"nativeTransfer"));
-        assert_eq!(KNOWN_METHODS.len(), 38);
+        assert_eq!(KNOWN_METHODS.len(), 42);
     }
 
     /// Push envelopes encoded by the viewer's page codec itself
@@ -4500,17 +5359,77 @@ mod tests {
     }
 
     #[test]
+    fn the_gate_admits_history_entry_ids_and_nothing_else() {
+        use serde_json::json;
+        for method in ["undoHistoryEntry", "redoHistoryEntry"] {
+            for payload in [json!([1]), json!([42]), json!([MAX_HISTORY_ENTRY_ID])] {
+                let admitted = gate_envelope(&invoke(method, payload.clone()), BOUND);
+                assert!(admitted.is_ok(), "{method} {payload}: {admitted:?}");
+            }
+            for payload in [
+                json!([]),
+                json!([0]),
+                json!([-1]),
+                json!([1.5]),
+                json!([1.0]),
+                json!(["1"]),
+                json!([null]),
+                json!([1, 2]),
+                json!([MAX_HISTORY_ENTRY_ID + 1]),
+                json!([{ "modificationType": "cell_update", "affectedCells": [] }]),
+                json!(null),
+                json!({ "id": 1 }),
+            ] {
+                let err = gate_envelope(&invoke(method, payload.clone()), BOUND).unwrap_err();
+                assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED") && err.contains("[id]"), "{method} {payload}: {err}");
+            }
+            // Never in pieces: an id fits any frame.
+            let transfer = json!({ "payloadTransfer": { "id": "t", "length": 5, "parts": 1 } });
+            assert!(gate_envelope(&invoke_with(method, transfer), BOUND).is_err());
+        }
+        let many: Vec<u64> = (1..=MAX_DROPPED_HISTORY_ENTRIES as u64).collect();
+        let too_many: Vec<u64> = (1..=MAX_DROPPED_HISTORY_ENTRIES as u64 + 1).collect();
+        for method in ["dropHistoryEntries", "historyEntriesHeld"] {
+            for payload in [json!([[]]), json!([[1, 2, 3]]), json!([many])] {
+                assert!(gate_envelope(&invoke(method, payload), BOUND).is_ok(), "{method}");
+            }
+            for payload in [json!([]), json!([1]), json!([[0]]), json!([[1, "2"]]), json!([[1.5]]), json!([[1], [2]]), json!([too_many])] {
+                let err = gate_envelope(&invoke(method, payload.clone()), BOUND).unwrap_err();
+                assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED"), "{method} {payload}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gate_replays_only_view_entries_by_payload() {
+        use serde_json::json;
+        for method in ["undoModification", "redoModification"] {
+            for kind in ["view_create", "view_edit", "view_drop"] {
+                let entry = json!([{ "modificationType": kind, "targetTable": "v", "viewDefAfter": { "sql": "CREATE VIEW v AS SELECT 1" } }]);
+                assert!(gate_envelope(&invoke(method, entry), BOUND).is_ok(), "{method} {kind}");
+            }
+            for payload in [
+                json!([{ "modificationType": "cell_update", "targetTable": "t", "affectedCells": [] }]),
+                json!([{ "modificationType": "row_delete", "targetTable": "t", "deletedRows": [] }]),
+                json!([{ "modificationType": "row_insert", "targetTable": "t", "importedRows": {} }]),
+                json!([{ "targetTable": "t" }]),
+                json!([{ "modificationType": 7 }]),
+                json!([]),
+                json!([1]),
+                json!([{ "modificationType": "view_create" }, {}]),
+                json!(null),
+            ] {
+                let err = gate_envelope(&invoke(method, payload.clone()), BOUND).unwrap_err();
+                assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED") && err.contains("view"), "{method} {payload}: {err}");
+            }
+        }
+    }
+
+    #[test]
     fn the_gate_takes_a_payload_in_pieces_only_where_the_sidecar_assembles_one() {
         use serde_json::json;
         let transfer = json!({ "id": "req_3_1732500000000", "length": 20_000_000, "parts": 4 });
-        for method in [
-            "updateCellBatch",
-            "deleteRows",
-            "insertRowWithHistory",
-            "importRows",
-            "undoModification",
-            "redoModification",
-        ] {
+        for method in ["updateCellBatch", "deleteRows", "insertRowWithHistory", "importRows"] {
             let admitted = gate_envelope(&invoke_with(method, json!({ "payloadTransfer": transfer })), BOUND);
             assert!(admitted.is_ok(), "{method}: {admitted:?}");
         }
@@ -4528,7 +5447,11 @@ mod tests {
             );
         }
         // Any other method, a worker one or the transport itself.
-        for method in ["runQuery", "updateCell", "executeReadQuery", "exportTable", "nativeTransfer"] {
+        // The replays carry an id or a view's definitions now, never history in pieces.
+        for method in [
+            "runQuery", "updateCell", "executeReadQuery", "exportTable", "nativeTransfer",
+            "undoModification", "redoModification", "undoHistoryEntry", "redoHistoryEntry"
+        ] {
             let err = gate_envelope(&invoke_with(method, json!({ "payloadTransfer": transfer })), BOUND).unwrap_err();
             assert!(
                 err.contains("ERR_NATIVE_ENVELOPE_MALFORMED") && err.contains("cannot take its payload in pieces"),
@@ -5850,6 +6773,463 @@ mod tests {
         close_all_inner(&manager, "test over");
     }
 
+    // -- native_read_page: the packed grid page ------------------------------
+
+    /// A packed page as the sidecar writes one (packed-page-frame.js), every
+    /// chunk the same bytes.
+    fn packed_page(head: &serde_json::Value, rows: u32, chunks: u32, chunk: &[u8]) -> Vec<u8> {
+        let head = head.to_string().into_bytes();
+        let mut out = b"SXPK".to_vec();
+        out.extend([PACKED_PAGE_VERSION, 0, 0, 0]);
+        out.extend((head.len() as u32).to_be_bytes());
+        out.extend(&head);
+        out.extend(rows.to_be_bytes());
+        out.extend(chunks.to_be_bytes());
+        for _ in 0..rows * chunks {
+            out.extend((chunk.len() as u32).to_be_bytes());
+        }
+        for _ in 0..rows * chunks {
+            out.extend(chunk);
+        }
+        out
+    }
+
+    /// One NULL, as sqlite_explorer_cell_pack packs it: version, count, the
+    /// text area's offset, the tag.
+    const NULL_CHUNK: &[u8] = &[1, 1, 7, 0, 0, 0, 0];
+
+    // -- console stop (native_stop_console) ---------------------------------
+
+    /// A run the page names is held to what the sidecar registers a console
+    /// run under, and never to the shell's own namespace.
+    #[test]
+    fn a_console_stop_refuses_a_malformed_run() {
+        for bad in [
+            String::new(),
+            "a".repeat(257),
+            "\u{1F600}".repeat(129),
+            "__shell".to_string(),
+            "__shell_stop_0".to_string(),
+            "__shell_export_3".to_string(),
+        ] {
+            let err = check_stop_run(&bad).unwrap_err();
+            assert!(err.starts_with("ERR_NATIVE_STOP_MALFORMED"), "{bad:?}: {err}");
+        }
+        for good in ["rpc_1_1700000000000", &"a".repeat(256), &"\u{1F600}".repeat(128)] {
+            assert_eq!(check_stop_run(good).unwrap(), MessageKey::Str(good.to_string()));
+        }
+    }
+
+    /// Routing is the DbId within the calling window's own registry, as for
+    /// native_rpc: another window's id, an unknown id, the bound path itself,
+    /// and a malformed run are refused before anything is sent anywhere.
+    #[test]
+    fn a_console_stop_reaches_only_its_own_windows_sidecar() {
+        let window_a = NativeSidecar::default();
+        let window_b = NativeSidecar::default();
+        let (id_a, core_a, rx_a) = fake_entry(&window_a, BOUND_A);
+        let (tx, _run) = mpsc::channel();
+        core_a.pending.lock().unwrap().insert(MessageKey::Str("rpc_1_1".into()), Responder::Blocking(tx));
+        let stop = |manager: &NativeSidecar, db_id: &str, run: &str| {
+            tauri::async_runtime::block_on(stop_console_awaited(manager, db_id, run, true, Duration::from_millis(200)))
+        };
+        let err = stop(&window_b, &id_a, "rpc_1_1").unwrap_err();
+        assert!(err.starts_with("ERR_NATIVE_UNKNOWN_DB"), "{err}");
+        for bogus in ["", "db-999", BOUND_A] {
+            let err = stop(&window_a, bogus, "rpc_1_1").unwrap_err();
+            assert!(err.starts_with("ERR_NATIVE_UNKNOWN_DB"), "{bogus:?}: {err}");
+        }
+        let err = stop(&window_a, &id_a, "__shell_init_ping").unwrap_err();
+        assert!(err.starts_with("ERR_NATIVE_STOP_MALFORMED"), "{err}");
+        assert!(rx_a.try_recv().is_err(), "a refused stop reached the sidecar");
+        assert_eq!(core_a.pending.lock().unwrap().len(), 1, "only the run is pending");
+        close_all_inner(&window_a, "test over");
+    }
+
+    /// The race the stop must survive: a stop that arrives after its run's
+    /// answer was routed finds no request pending and sends nothing, so it
+    /// cannot interrupt the statement that runs next (whose id is another).
+    #[test]
+    fn a_console_stop_after_its_run_ended_sends_nothing() {
+        let manager = NativeSidecar::default();
+        let (id, core, rx) = fake_entry(&manager, BOUND_A);
+        let (tx, _run) = mpsc::channel();
+        core.pending.lock().unwrap().insert(MessageKey::Str("rpc_2_1".into()), Responder::Blocking(tx));
+        // The run's answer arrives, and the next run is in flight.
+        let answer = serde_json::json!({
+            "channel": "rpc",
+            "content": { "kind": "response", "messageId": "rpc_2_1", "success": true, "data": true }
+        });
+        route_payload(&core, answer.to_string().into_bytes());
+        assert!(!core.pending.lock().unwrap().contains_key(&MessageKey::Str("rpc_2_1".into())), "the answer was routed");
+        let (tx, _next) = mpsc::channel();
+        core.pending.lock().unwrap().insert(MessageKey::Str("rpc_3_1".into()), Responder::Blocking(tx));
+        for force in [false, true] {
+            let outcome = tauri::async_runtime::block_on(stop_console_awaited(&manager, &id, "rpc_2_1", force, Duration::from_millis(200)));
+            assert_eq!(outcome.as_deref(), Ok("idle"));
+        }
+        assert!(rx.try_recv().is_err(), "a late stop reached the sidecar");
+        assert!(core.pending.lock().unwrap().contains_key(&MessageKey::Str("rpc_3_1".into())));
+        close_all_inner(&manager, "test over");
+    }
+
+    /// A stop for a run in flight is one frame the shell builds itself, with
+    /// the run's messageId and the flag and nothing else, and its answer is
+    /// read back by its own `__shell` id.
+    #[test]
+    fn a_console_stop_sends_the_shell_built_frame_and_reads_its_answer() {
+        let manager = NativeSidecar::default();
+        let (id, core, mut rx) = fake_entry(&manager, BOUND_A);
+        let (tx, _run) = mpsc::channel();
+        core.pending.lock().unwrap().insert(MessageKey::Str("rpc_4_1".into()), Responder::Blocking(tx));
+        for (force, answer) in [(false, "confirm"), (true, "stopped")] {
+            let sidecar = Arc::clone(&core);
+            let responder = std::thread::spawn(move || {
+                let raw = rx.recv().expect("the stop is enqueued");
+                let env: serde_json::Value = serde_json::from_slice(&raw).expect("envelope parses");
+                let message_id = env.pointer("/content/messageId").and_then(|v| v.as_str()).expect("id").to_string();
+                let reply = serde_json::json!({
+                    "channel": "shell",
+                    "content": { "kind": "stop-console-result", "messageId": message_id, "outcome": answer }
+                });
+                route_payload(&sidecar, reply.to_string().into_bytes());
+                (env, rx)
+            });
+            let outcome = tauri::async_runtime::block_on(stop_console_awaited(&manager, &id, "rpc_4_1", force, Duration::from_secs(5)));
+            let (env, back) = responder.join().expect("responder");
+            rx = back;
+            assert_eq!(outcome.as_deref(), Ok(answer));
+            let content = env.get("content").and_then(|v| v.as_object()).expect("content");
+            assert_eq!(env.get("channel").and_then(|v| v.as_str()), Some("shell"));
+            assert_eq!(content.len(), 4, "{env}");
+            assert_eq!(content.get("kind").and_then(|v| v.as_str()), Some("stop-console"));
+            assert_eq!(content.get("run").and_then(|v| v.as_str()), Some("rpc_4_1"));
+            assert_eq!(content.get("force").and_then(|v| v.as_bool()), Some(force));
+            assert!(content.get("messageId").and_then(|v| v.as_str()).is_some_and(|m| m.starts_with("__shell_stop_")));
+            // Only the run is left pending: the stop's own entry was answered.
+            assert_eq!(core.pending.lock().unwrap().len(), 1);
+        }
+        close_all_inner(&manager, "test over");
+    }
+
+    /// Bounded: a sidecar that never answers costs the page at most the
+    /// bound, and the stop's entry is unregistered after it; a full write
+    /// queue is refused at once rather than waited on.
+    #[test]
+    fn an_unanswered_console_stop_times_out_and_a_full_queue_refuses_at_once() {
+        let manager = NativeSidecar::default();
+        let (id, core, rx) = fake_entry(&manager, BOUND_A);
+        let (tx, _run) = mpsc::channel();
+        core.pending.lock().unwrap().insert(MessageKey::Str("rpc_5_1".into()), Responder::Blocking(tx));
+        let started = Instant::now();
+        let err = tauri::async_runtime::block_on(stop_console_awaited(&manager, &id, "rpc_5_1", false, Duration::from_millis(100))).unwrap_err();
+        assert!(err.starts_with("ERR_NATIVE_STOP_TIMEOUT"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(core.pending.lock().unwrap().len(), 1, "the stop's entry was unregistered");
+        // The unanswered frame is still queued; fill the rest of the queue.
+        for _ in 1..WRITE_QUEUE_CAP {
+            let _ = tauri::async_runtime::block_on(stop_console_awaited(&manager, &id, "rpc_5_1", false, Duration::from_millis(1)));
+        }
+        let started = Instant::now();
+        let err = tauri::async_runtime::block_on(stop_console_awaited(&manager, &id, "rpc_5_1", true, Duration::from_secs(5))).unwrap_err();
+        assert!(err.starts_with("ERR_NATIVE_WRITE_BACKPRESSURE"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        drop(rx);
+        close_all_inner(&manager, "test over");
+    }
+
+    /// The sidecar's answer is held to its one shape.
+    #[test]
+    fn a_malformed_console_stop_answer_is_refused() {
+        let reply = |content: serde_json::Value| serde_json::json!({ "channel": "shell", "content": content }).to_string();
+        assert_eq!(parse_stop_result(&reply(serde_json::json!({ "kind": "stop-console-result", "messageId": "__shell_stop_1", "outcome": "idle" }))).as_deref(), Ok("idle"));
+        for bad in [
+            "not json".to_string(),
+            serde_json::json!({ "channel": "rpc", "content": { "kind": "stop-console-result", "outcome": "stopped" } }).to_string(),
+            reply(serde_json::json!({ "kind": "export-result", "outcome": "stopped" })),
+            reply(serde_json::json!({ "kind": "stop-console-result", "outcome": "interrupted" })),
+            reply(serde_json::json!({ "kind": "stop-console-result", "outcome": true })),
+            reply(serde_json::json!({ "kind": "stop-console-result" })),
+        ] {
+            let err = parse_stop_result(&bad).unwrap_err();
+            assert!(err.starts_with("ERR_NATIVE_STOP_FAILED"), "{bad}: {err}");
+        }
+    }
+
+    fn page_read(id: &str) -> String {
+        invoke_with_id("fetchTableData", id, serde_json::json!(["t", { "limit": 2, "offset": 0, "pageTransport": "packed" }]))
+    }
+
+    fn invoke_with_id(method: &str, id: &str, payload: serde_json::Value) -> String {
+        serde_json::json!({
+            "channel": "rpc",
+            "content": { "kind": "invoke", "messageId": id, "targetMethod": method, "payload": payload }
+        })
+        .to_string()
+    }
+
+    /// Plays the sidecar for one request: answers its messageId with what
+    /// `answer` builds from it.
+    fn answer_with(
+        core: Arc<SidecarCore>,
+        rx: mpsc::Receiver<Vec<u8>>,
+        answer: impl FnOnce(serde_json::Value) -> Vec<u8> + Send + 'static,
+    ) -> std::thread::JoinHandle<mpsc::Receiver<Vec<u8>>> {
+        std::thread::spawn(move || {
+            let raw = rx.recv().expect("a frame must be enqueued");
+            let env: serde_json::Value = serde_json::from_slice(&raw).expect("envelope parses");
+            let id = env.pointer("/content/messageId").expect("id").clone();
+            route_payload(&core, answer(id));
+            rx
+        })
+    }
+
+    /// The shell checks a packed page's whole structure before any byte of it
+    /// reaches the page, and parses no more than its head. A page whose head
+    /// names a request but whose rest is malformed still answers that request.
+    #[test]
+    fn a_packed_page_is_checked_whole_before_it_is_routed() {
+        let head = serde_json::json!({ "messageId": "p1", "headers": ["a"] });
+        let good = packed_page(&head, 3, 1, NULL_CHUNK);
+        assert_eq!(packed_page_key(&good).unwrap(), MessageKey::Str("p1".into()));
+        let empty = packed_page(&head, 0, 1, NULL_CHUNK);
+        assert_eq!(packed_page_key(&empty).unwrap(), MessageKey::Str("p1".into()), "an empty page is a page");
+        let wide = packed_page(&head, 2, MAX_PACKED_PAGE_CHUNKS as u32, NULL_CHUNK);
+        assert!(packed_page_key(&wide).is_ok(), "the widest result SQLite gives is a page");
+
+        let head_end = PACKED_PAGE_PREFIX_BYTES + head.to_string().len();
+        let set_u32 = |page: &mut Vec<u8>, at: usize, value: u32| page[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        type Mutation = Box<dyn Fn(&mut Vec<u8>)>;
+        let unrouted: Vec<(&str, Mutation)> = vec![
+            ("magic", Box::new(|p| p[0] = b'{')),
+            ("version", Box::new(|p| p[4] = 2)),
+            ("reserved", Box::new(|p| p[6] = 1)),
+            ("head too short", Box::new(move |p| set_u32(p, 8, 1))),
+            ("head past the end", Box::new(move |p| { let n = p.len() as u32; set_u32(p, 8, n) })),
+            ("head over its bound", Box::new(move |p| set_u32(p, 8, MAX_PACKED_PAGE_HEAD_BYTES as u32 + 1))),
+            ("head not JSON", Box::new(|p| p[PACKED_PAGE_PREFIX_BYTES] = b'x')),
+            ("truncated before the counts", Box::new(move |p| p.truncate(head_end + 4))),
+        ];
+        for (what, mutate) in unrouted {
+            let mut page = good.clone();
+            mutate(&mut page);
+            let (key, why) = packed_page_key(&page).expect_err(what);
+            assert!(key.is_none(), "{what}: no request can be named");
+            assert!(why.starts_with("ERR_NATIVE_PAGE_MALFORMED:"), "{what}: {why}");
+        }
+        for head in [serde_json::json!(["p1"]), serde_json::json!({ "messageId": 1.5 }), serde_json::json!({})] {
+            let (key, _) = packed_page_key(&packed_page(&head, 1, 1, NULL_CHUNK)).expect_err("names no request");
+            assert!(key.is_none());
+        }
+        let named: Vec<(&str, Mutation)> = vec![
+            ("no chunks a row", Box::new(move |p| set_u32(p, head_end + 4, 0))),
+            ("too many chunks a row", Box::new(move |p| set_u32(p, head_end + 4, MAX_PACKED_PAGE_CHUNKS as u32 + 1))),
+            ("more rows than bytes", Box::new(move |p| set_u32(p, head_end, 1_000_000))),
+            ("a chunk under a pack header", Box::new(move |p| set_u32(p, head_end + 8, 5))),
+            ("a chunk past the end", Box::new(move |p| set_u32(p, head_end + 8, 1 << 30))),
+            ("bytes after the last chunk", Box::new(|p| p.push(0))),
+            ("a chunk short of the end", Box::new(|p| { p.pop(); })),
+        ];
+        for (what, mutate) in named {
+            let mut page = good.clone();
+            mutate(&mut page);
+            let (key, why) = packed_page_key(&page).expect_err(what);
+            assert_eq!(key, Some(MessageKey::Str("p1".into())), "{what}: the request is answered, not stranded");
+            assert!(why.starts_with("ERR_NATIVE_PAGE_MALFORMED:"), "{what}: {why}");
+        }
+        // The hard bound: nothing over one frame, whatever it holds.
+        let chunk = vec![0u8; 1024 * 1024];
+        let over = packed_page(&head, 16, 1, &chunk);
+        assert!(over.len() > MAX_PAGE_ANSWER_BYTES);
+        assert!(packed_page_key(&over).unwrap_err().1.contains("frame cap"));
+        assert_eq!(MAX_PAGE_ANSWER_BYTES, MAX_FRAME_BYTES as usize);
+    }
+
+    /// A packed page reaches native_read_page's waiter and no other: a JSON
+    /// request answered with one fails with ERR_NATIVE_PAGE_ROUTE, a JSON
+    /// answer reaches the page route as its bytes, and a malformed page or a
+    /// crash ends the wait at once.
+    #[test]
+    fn a_packed_page_reaches_only_the_page_route() {
+        let manager = NativeSidecar::default();
+        let (id, core, rx) = fake_entry(&manager, BOUND_A);
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&sent);
+        let responder = answer_with(Arc::clone(&core), rx, move |id| {
+            let page = packed_page(&serde_json::json!({ "messageId": id, "headers": ["a"] }), 2, 1, NULL_CHUNK);
+            *kept.lock().unwrap() = page.clone();
+            page
+        });
+        let out = tauri::async_runtime::block_on(page_awaited(&manager, &id, page_read("p-1"))).expect("the page");
+        let rx = responder.join().unwrap();
+        assert_eq!(out, *sent.lock().unwrap(), "handed over byte for byte");
+
+        // The sidecar's JSON answer (an error, a page that went as rows).
+        let responder = answer_with(Arc::clone(&core), rx, |id| {
+            serde_json::json!({ "channel": "rpc", "content": { "kind": "response", "messageId": id, "success": false, "errorMessage": "no such table: t" } })
+                .to_string()
+                .into_bytes()
+        });
+        let out = tauri::async_runtime::block_on(page_awaited(&manager, &id, page_read("p-2"))).expect("the JSON answer");
+        let rx = responder.join().unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&out).expect("JSON bytes");
+        assert_eq!(answer["content"]["messageId"], "p-2");
+
+        // native_rpc never receives a packed page.
+        let responder = answer_with(Arc::clone(&core), rx, |id| {
+            packed_page(&serde_json::json!({ "messageId": id }), 1, 1, NULL_CHUNK)
+        });
+        let err = rpc_inner(&manager, &id, &invoke_with_id("fetchTableData", "r-1", serde_json::json!(["t", {}]))).unwrap_err();
+        let rx = responder.join().unwrap();
+        assert!(err.starts_with("ERR_NATIVE_PAGE_ROUTE:"), "{err}");
+        assert!(core.pending.lock().unwrap().is_empty());
+
+        // A malformed page that names its request answers it with the refusal.
+        let responder = answer_with(Arc::clone(&core), rx, |id| {
+            let mut page = packed_page(&serde_json::json!({ "messageId": id }), 1, 1, NULL_CHUNK);
+            page.push(0);
+            page
+        });
+        let err = tauri::async_runtime::block_on(page_awaited(&manager, &id, page_read("p-3"))).unwrap_err();
+        let _rx = responder.join().unwrap();
+        assert!(err.starts_with("ERR_NATIVE_PAGE_MALFORMED:"), "{err}");
+        assert!(core.pending.lock().unwrap().is_empty());
+
+        // A page nobody asked for is dropped and touches nothing.
+        route_payload(&core, packed_page(&serde_json::json!({ "messageId": "nobody" }), 1, 1, NULL_CHUNK));
+        assert!(core.pending.lock().unwrap().is_empty());
+
+        // Crash fanout ends a page wait as it ends an rpc.
+        let dying = Arc::clone(&core);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            dying.fail_all("ERR_NATIVE_SIDECAR_EXITED: the sidecar died");
+        });
+        let err = tauri::async_runtime::block_on(page_awaited(&manager, &id, page_read("p-4"))).unwrap_err();
+        assert!(err.contains("ERR_NATIVE_SIDECAR_EXITED"), "{err}");
+        close_all_inner(&manager, "test over");
+    }
+
+    /// native_read_page forwards the grid's page read and nothing else, after
+    /// everything native_rpc's gate checks; an id that resolves to no open
+    /// database is refused the same way. A refused envelope never reaches the
+    /// sidecar.
+    #[test]
+    fn the_page_route_forwards_the_page_read_only() {
+        assert!(gate_page_envelope(&page_read("p-1"), BOUND).is_ok());
+        let refused_here = [
+            invoke_with_id("runQuery", "q", serde_json::json!(["SELECT 1"])),
+            invoke_with_id("updateCellBatch", "q", serde_json::json!(["t", []])),
+            invoke_with_id("exportTable", "q", serde_json::json!(["t"])),
+            invoke_with_id("ping", "q", serde_json::json!([])),
+            invoke_with_id("initializeDatabase", "q", serde_json::json!(["app.sqlite", { "path": BOUND }])),
+            invoke_with_id("nativeTransfer", "q", serde_json::json!(["commit", "x1"])),
+        ];
+        for envelope in &refused_here {
+            assert!(gate_envelope(envelope, BOUND).is_ok(), "native_rpc forwards {envelope}");
+            let err = gate_page_envelope(envelope, BOUND).unwrap_err();
+            assert!(err.starts_with("ERR_NATIVE_METHOD_UNLISTED:") && err.contains("native_read_page"), "{err}");
+        }
+        // Whatever native_rpc's gate refuses, this one refuses as it does.
+        for (envelope, code) in [
+            ("{not json".to_string(), "ERR_NATIVE_ENVELOPE_MALFORMED"),
+            (invoke_with_id("fetchTableData", "__shell_x", serde_json::json!(["t", {}])), "ERR_NATIVE_ENVELOPE_MALFORMED"),
+            (invoke_with_id("readFile", "q", serde_json::json!(["/etc/passwd"])), "ERR_NATIVE_METHOD_UNLISTED"),
+            (
+                serde_json::json!({ "channel": "rpc", "content": { "kind": "invoke", "messageId": "q", "targetMethod": "fetchTableData",
+                    "payloadTransfer": { "id": "x1", "length": 2, "parts": 1 } } }).to_string(),
+                "ERR_NATIVE_ENVELOPE_MALFORMED",
+            ),
+        ] {
+            let err = gate_page_envelope(&envelope, BOUND).unwrap_err();
+            assert!(err.starts_with(code), "{envelope}: {err}");
+            assert_eq!(err, gate_envelope(&envelope, BOUND).unwrap_err());
+        }
+
+        let manager = NativeSidecar::default();
+        let (id, core, rx) = fake_entry(&manager, BOUND);
+        for envelope in refused_here {
+            let err = tauri::async_runtime::block_on(page_awaited(&manager, &id, envelope)).unwrap_err();
+            assert!(err.starts_with("ERR_NATIVE_METHOD_UNLISTED:"), "{err}");
+        }
+        assert!(rx.try_recv().is_err(), "a refused envelope must never reach the sidecar");
+        assert!(core.pending.lock().unwrap().is_empty());
+        let err = tauri::async_runtime::block_on(page_awaited(&manager, "db-999", page_read("p-1"))).unwrap_err();
+        assert!(err.starts_with("ERR_NATIVE_UNKNOWN_DB:"), "{err}");
+        close_all_inner(&manager, "test over");
+    }
+
+    /// The identity re-`stat` holds on the page route as on native_rpc: a file
+    /// replaced before the read is refused before the sidecar sees it, one
+    /// replaced during the read fails the answer, and an in-place write does
+    /// neither.
+    #[test]
+    fn the_page_route_checks_the_file_before_and_after() {
+        use std::io::Write;
+        let dir = scratch("page-identity");
+        let db = dir.join("bound.db");
+        fs::write(&db, b"SQLite format 3\0").unwrap();
+        let bound = fs::canonicalize(&db).unwrap();
+        let bound_str = bound.to_str().unwrap().to_string();
+        let manager = NativeSidecar::default();
+        let (id, core, rx) =
+            try_fake_entry_pinned(&manager, &bound_str, FileIdentity::of(&bound).unwrap()).expect("register");
+        let page = |id: serde_json::Value| packed_page(&serde_json::json!({ "messageId": id }), 1, 1, NULL_CHUNK);
+
+        let mut file = fs::OpenOptions::new().append(true).open(&bound).unwrap();
+        file.write_all(&[0u8; 512]).unwrap();
+        drop(file);
+        let responder = answer_with(Arc::clone(&core), rx, page);
+        tauri::async_runtime::block_on(page_awaited(&manager, &id, page_read("p-1")))
+            .expect("an in-place write is not a replacement");
+        let rx = responder.join().unwrap();
+
+        // Replaced during the read: the refusal wins over the page.
+        let replacing = {
+            let (bound, replacement) = (bound.clone(), dir.join("during.db"));
+            answer_with(Arc::clone(&core), rx, move |id| {
+                fs::write(&replacement, b"SQLite format 3\0during").unwrap();
+                fs::rename(&replacement, &bound).unwrap();
+                page(id)
+            })
+        };
+        let err = tauri::async_runtime::block_on(page_awaited(&manager, &id, page_read("p-2"))).unwrap_err();
+        let rx = replacing.join().unwrap();
+        assert!(err.starts_with("ERR_NATIVE_FILE_CHANGED:"), "{err}");
+        assert!(core.pending.lock().unwrap().is_empty(), "the answer was consumed, not stranded");
+
+        // Replaced before: refused at the gate, nothing enqueued.
+        let err = tauri::async_runtime::block_on(page_awaited(&manager, &id, page_read("p-3"))).unwrap_err();
+        assert!(err.starts_with("ERR_NATIVE_FILE_CHANGED:"), "{err}");
+        assert!(rx.try_recv().is_err(), "the refused envelope must never reach the sidecar");
+        assert!(core.pending.lock().unwrap().is_empty());
+        close_all_inner(&manager, "test over");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The shell and the viewer read one format: the constants the shell
+    /// checks are the ones packed-page-frame.js writes.
+    #[test]
+    fn the_packed_page_format_matches_the_viewers() {
+        let format = include_str!("../../viewer/core/native/packed-page-frame.js");
+        for (line, what) in [
+            ("export const PACKED_PAGE_MAGIC = [0x53, 0x58, 0x50, 0x4b];", "magic SXPK"),
+            ("export const PACKED_PAGE_VERSION = 1;", "version"),
+            ("export const PACKED_PAGE_PREFIX_BYTES = 12;", "prefix"),
+            ("export const MAX_PACKED_PAGE_HEAD_BYTES = 64 * 1024;", "head bound"),
+            ("export const MAX_PACKED_PAGE_CHUNKS = 328;", "chunk bound"),
+            ("export const PACKED_CHUNK_MIN_BYTES = 6;", "chunk floor"),
+        ] {
+            assert!(format.contains(line), "packed-page-frame.js no longer says {what}: {line}");
+        }
+        assert_eq!(PACKED_PAGE_MAGIC, &[0x53, 0x58, 0x50, 0x4b]);
+        assert_eq!((PACKED_PAGE_VERSION, PACKED_PAGE_PREFIX_BYTES, MAX_PACKED_PAGE_HEAD_BYTES), (1, 12, 64 * 1024));
+        assert_eq!((MAX_PACKED_PAGE_CHUNKS, PACKED_CHUNK_MIN_BYTES), (328, 6));
+        // The viewer sends its frames within the same cap the shell reads.
+        assert!(include_str!("../../viewer/core/native/native-host.js").contains("page.chunkBytes, MAX_FRAME_BYTES"));
+    }
+
     /// BUG-1(b), the gate half. The sidecar arms its query deadline from
     /// `initializeDatabase` `config.queryTimeout`, which arrives from the
     /// PAGE — so "the sidecar's own deadline bounds runaway SQL" was a bound
@@ -6625,6 +8005,192 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A sidecar started unbound, against the real binary: bound by the
+    /// shell's frame it opens exactly the file it was bound to (in a path with
+    /// non-ASCII characters and a space, which never crossed an argv), answers
+    /// as a spawned one does, and refuses another path (layer 2). One that
+    /// reads anything but the bind first, or a second bind, exits with the
+    /// usage code without opening anything.
+    #[test]
+    #[ignore = "needs viewer-dist/native artifacts (npm run build:viewer); run: cargo test --lib -- --ignored"]
+    fn live_started_sidecar_is_bound_by_the_shell_once() {
+        let native_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("viewer-dist").join("native");
+        let paths = locate_native_dir(&[native_dir]).expect("build the native artifacts first: npm run build:viewer");
+        let dir = scratch("live-started");
+        let db = dir.join("started 東京 space.db");
+        fs::write(&db, b"").unwrap();
+        let bound = fs::canonicalize(&db).unwrap().to_str().unwrap().to_string();
+        let identity = FileIdentity::of(Path::new(&bound)).expect("identity");
+
+        let (core, child) = bind_spare(spawn_unbound(&paths).expect("spawn unbound"), &bound, false, Some(identity))
+            .expect("bind + handshake");
+        let rpc = |method: &str, id: &str, payload: serde_json::Value| -> serde_json::Value {
+            let envelope = serde_json::json!({
+                "channel": "rpc",
+                "content": { "kind": "invoke", "messageId": id, "targetMethod": method, "payload": payload }
+            })
+            .to_string();
+            let key = gate_envelope(&envelope, &core.bound_path).expect("gate");
+            let rx = core.submit(key, &envelope).expect("submit");
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(15)).expect("answer").expect("rpc ok")).expect("parses")
+        };
+        let init = rpc("initializeDatabase", "s-init", serde_json::json!(["started.db", { "path": bound, "readOnlyMode": false }]));
+        assert_eq!(init["content"]["success"], serde_json::json!(true), "{init}");
+        assert_eq!(init["content"]["data"]["moduleCandidates"], serde_json::json!(0), "{init}");
+        let made = rpc("runQuery", "s-write", serde_json::json!(["CREATE TABLE started_here (x)"]));
+        assert_eq!(made["content"]["success"], serde_json::json!(true), "{made}");
+        // Layer 2 holds after a bind as after an argv: another path is refused
+        // by the sidecar itself (sent past the shell's gate on purpose).
+        let other = dir.join("other.db");
+        fs::write(&other, b"").unwrap();
+        let other_str = fs::canonicalize(&other).unwrap().to_str().unwrap().to_string();
+        let retarget = serde_json::json!({
+            "channel": "rpc",
+            "content": { "kind": "invoke", "messageId": "s-other", "targetMethod": "initializeDatabase",
+                          "payload": ["other.db", { "path": other_str, "readOnlyMode": false }] }
+        })
+        .to_string();
+        let refused: serde_json::Value = serde_json::from_str(
+            &core.submit(MessageKey::Str("s-other".into()), &retarget).expect("submit")
+                .recv_timeout(Duration::from_secs(15)).expect("answer").expect("rpc ok"),
+        )
+        .unwrap();
+        assert_eq!(refused["content"]["success"], serde_json::json!(false), "{refused}");
+        assert!(refused["content"]["errorMessage"].as_str().unwrap_or("").contains("other than the one this sidecar was"), "{refused}");
+        *core.writer_tx.lock().unwrap() = None;
+        let status = wait_or_kill(&child, Duration::from_secs(5), false);
+        assert!(status.contains("exit code 0"), "expected clean EOF exit, got: {status}");
+        core.fail_all("test over");
+
+        // A second bind, and an RPC before any bind: both end the process
+        // with the usage code (2), and the file stays as it was.
+        let before = fs::read(&other).unwrap();
+        for first in [
+            vec![bind_frame(&other_str, false), bind_frame(&other_str, false)],
+            vec![serde_json::json!({ "channel": "rpc", "content": { "kind": "invoke", "messageId": "early",
+                "targetMethod": "initializeDatabase", "payload": ["other.db", { "path": other_str }] } }).to_string()],
+            vec![serde_json::json!({ "channel": "shell", "content": { "kind": "bind", "path": "", "mode": "rw" } }).to_string()],
+        ] {
+            let (core, child) = wire_child(spawn_unbound(&paths).expect("spawn unbound"), &other_str, None).expect("wire");
+            for frame in &first {
+                let _ = core.send_unanswered(frame);
+            }
+            let status = wait_or_kill(&child, Duration::from_secs(10), false);
+            assert!(status.contains("exit code 2"), "a frame before a valid bind, or a second bind, ends the sidecar: {status}");
+            core.fail_all("test over");
+        }
+        assert_eq!(fs::read(&other).unwrap(), before, "nothing opened or wrote the file");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The window's started sidecar: kept once, killed with the window's
+    /// sidecars, never stored after the registry is latched shut, and a dead
+    /// one is dropped rather than bound.
+    #[cfg(unix)]
+    #[test]
+    fn a_started_sidecar_lives_with_its_window() {
+        let sleeper = || Command::new("sleep").arg("30").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let manager = NativeSidecar::default();
+        store_spare(&manager, sleeper());
+        let pid = manager.spare.lock().unwrap().as_ref().unwrap().id();
+        // A second is killed, not kept beside it.
+        let second = sleeper();
+        let second_pid = second.id();
+        store_spare(&manager, second);
+        assert_eq!(manager.spare.lock().unwrap().as_ref().unwrap().id(), pid);
+        // Killed and reaped: no process answers to its pid.
+        assert!(
+            !Command::new("kill").arg("-0").arg(second_pid.to_string()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()),
+            "the second started sidecar was killed"
+        );
+        // Taken alive.
+        let mut taken = take_spare(&manager).expect("alive");
+        assert_eq!(taken.id(), pid);
+        assert!(manager.spare.lock().unwrap().is_none());
+        let _ = taken.kill();
+        let _ = taken.wait();
+        // A dead one is dropped, not handed out.
+        let mut dead = Command::new("true").stdin(Stdio::piped()).spawn().unwrap();
+        let _ = dead.wait();
+        *manager.spare.lock().unwrap() = Some(dead);
+        assert!(take_spare(&manager).is_none());
+        // Killed by the drain, and refused once latched shut.
+        store_spare(&manager, sleeper());
+        let drained = drain_registry(&manager, true);
+        assert!(drained.is_empty());
+        assert!(manager.spare.lock().unwrap().is_none());
+        store_spare(&manager, sleeper());
+        assert!(manager.spare.lock().unwrap().is_none(), "no started sidecar after the window's registry is shut");
+    }
+
+    /// The bind frame is the shell channel's, carries the canonical path and
+    /// mode verbatim, and nothing a page sends can be one: the gate forwards
+    /// channel "rpc" alone.
+    #[test]
+    fn the_bind_frame_is_the_shells_alone() {
+        let frame: serde_json::Value = serde_json::from_str(&bind_frame("/tmp/a \"b\".db", true)).unwrap();
+        assert_eq!(frame, serde_json::json!({ "channel": "shell", "content": { "kind": "bind", "path": "/tmp/a \"b\".db", "mode": "ro" } }));
+        let err = gate_envelope(&bind_frame("/tmp/a.db", false), "/tmp/a.db").unwrap_err();
+        assert!(err.contains("envelope.channel must be"), "{err}");
+    }
+
+    /// The page route against the real sidecar, through the production
+    /// registry and `page_awaited`: a plain page comes back packed, with the
+    /// request's messageId and a structure the shell accepts; a page the
+    /// sidecar does not pack (no packed option, a WITHOUT ROWID table's
+    /// identity page) comes back as its JSON answer; a refused method never
+    /// reaches the sidecar.
+    #[test]
+    #[ignore = "needs viewer-dist/native artifacts (npm run build:viewer); run: cargo test --lib -- --ignored"]
+    fn live_page_route_end_to_end() {
+        let native_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("viewer-dist").join("native");
+        let paths = locate_native_dir(&[native_dir]).expect("build the native artifacts first: npm run build:viewer");
+        let dir = scratch("live-page");
+        let db = dir.join("page.db");
+        fs::write(&db, b"").unwrap();
+        let bound = fs::canonicalize(&db).unwrap().to_str().unwrap().to_string();
+        let manager = NativeSidecar::default();
+        let identity = FileIdentity::of(Path::new(&bound)).expect("identity");
+        let (core, child) = launch_sidecar(&paths, &bound, false, Some(identity)).expect("spawn");
+        let id = register_sidecar(&manager, SidecarHandle::unclaimed(Arc::clone(&core), Arc::clone(&child))).expect("register");
+        let rpc = |method: &str, mid: &str, payload: serde_json::Value| -> serde_json::Value {
+            let text = tauri::async_runtime::block_on(rpc_awaited(&manager, &id, &invoke_with_id(method, mid, payload)))
+                .unwrap_or_else(|e| panic!("{method} failed: {e}"));
+            let value: serde_json::Value = serde_json::from_str(&text).expect("response parses");
+            assert_eq!(value["content"]["success"], serde_json::json!(true), "{text}");
+            value
+        };
+        rpc("initializeDatabase", "init", serde_json::json!(["page.db", { "path": bound, "readOnlyMode": false }]));
+        rpc("runQuery", "ddl", serde_json::json!(["CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT, r REAL)"]));
+        rpc("runQuery", "rows", serde_json::json!(["INSERT INTO t VALUES (1, 'alpha', 1.5), (2, 'beta', NULL)"]));
+        rpc("runQuery", "ddl2", serde_json::json!(["CREATE TABLE k(a TEXT, b INTEGER, PRIMARY KEY(a, b)) WITHOUT ROWID"]));
+        let page = |mid: &str, table: &str, options: serde_json::Value| -> Vec<u8> {
+            tauri::async_runtime::block_on(page_awaited(&manager, &id, invoke_with_id("fetchTableData", mid, serde_json::json!([table, options]))))
+                .unwrap_or_else(|e| panic!("page {mid} failed: {e}"))
+        };
+
+        let packed = page("pg-1", "t", serde_json::json!({ "limit": 10, "offset": 0, "pageTransport": "packed" }));
+        assert!(packed.starts_with(PACKED_PAGE_MAGIC), "a plain page comes back packed");
+        assert_eq!(packed_page_key(&packed).expect("the shell's check"), MessageKey::Str("pg-1".into()));
+
+        let rows = page("pg-2", "t", serde_json::json!({ "limit": 10, "offset": 0 }));
+        let rows: serde_json::Value = serde_json::from_slice(&rows).expect("without the option the answer is JSON");
+        assert_eq!(rows["content"]["data"]["rows"].as_array().map(Vec::len), Some(2), "{rows}");
+
+        let keyed = page("pg-3", "k", serde_json::json!({ "columns": ["rowid", "a", "b"], "limit": 10, "offset": 0, "pageTransport": "packed" }));
+        let keyed: serde_json::Value = serde_json::from_slice(&keyed).expect("an identity page goes as JSON");
+        assert_eq!(keyed["content"]["success"], serde_json::json!(true), "{keyed}");
+
+        let err = tauri::async_runtime::block_on(page_awaited(&manager, &id, invoke_with_id("runQuery", "pg-4", serde_json::json!(["DELETE FROM t"]))))
+            .unwrap_err();
+        assert!(err.starts_with("ERR_NATIVE_METHOD_UNLISTED:"), "{err}");
+        let count = rpc("runQuery", "count", serde_json::json!(["SELECT count(*) AS n FROM t"]));
+        assert!(count.to_string().contains('2'), "the refused DELETE never ran: {count}");
+
+        close_all_inner(&manager, "test over");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// TWO real sidecars at once, driven through the production registry
     /// (`register_sidecar` → `rpc_awaited` → `close_inner`/`close_all_inner`):
     /// each answers ONLY its own database, an envelope routed by DbId never
@@ -6897,5 +8463,181 @@ mod tests {
         assert!(status.contains("exit code 0"), "expected clean EOF exit, got: {status}");
         core.fail_all("test over");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // -- Windows: the sidecar job --------------------------------------------
+
+    /// A process that runs until something ends it, its stdin piped and held
+    /// here the way the shell holds a sidecar's, so closing its stdin is not
+    /// what ends it. ping, not timeout: timeout fails without a console.
+    #[cfg(windows)]
+    fn long_running_child() -> Child {
+        Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ping")
+    }
+
+    #[cfg(windows)]
+    fn ended_within(child: &mut Child, limit: Duration) -> Option<Duration> {
+        let start = Instant::now();
+        while start.elapsed() < limit {
+            if child.try_wait().expect("try_wait").is_some() {
+                return Some(start.elapsed());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    fn this_process_is_in_a_job() -> bool {
+        use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut result = 0;
+        // The pseudo-handle needs no closing; a null job asks about any job.
+        let ok = unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut result) };
+        ok != 0 && result != 0
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_the_sidecar_job_ends_the_processes_in_it_and_only_those() {
+        let mut assigned = long_running_child();
+        let mut control = long_running_child();
+        let job = SidecarJob::new().expect("create the job");
+        job.assign(&assigned).expect("put the child in the job");
+        eprintln!("this test process runs inside a job: {}", this_process_is_in_a_job());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(assigned.try_wait().unwrap().is_none(), "the child ran while the job was open");
+        drop(job);
+        let ended = ended_within(&mut assigned, Duration::from_secs(5));
+        let control_running = control.try_wait().unwrap().is_none();
+        let _ = control.kill();
+        let _ = control.wait();
+        if ended.is_none() {
+            let _ = assigned.kill();
+            let _ = assigned.wait();
+        }
+        let ended = ended.expect("the child in the job was still running 5 s after the job's last handle closed");
+        assert!(control_running, "the control outside the job ended as well, so the job's close is not shown to be what ended the other");
+        eprintln!("the child in the job ended {ended:?} after the job's last handle closed");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_sidecar_job_nests_inside_a_job_the_child_is_already_in() {
+        // Where the shell runs inside a job, its children start in that job.
+        let outer = SidecarJob::new().expect("create the outer job");
+        let mut child = long_running_child();
+        outer.assign(&child).expect("put the child in the outer job");
+        let job = SidecarJob::new().expect("create the sidecar job");
+        job.assign(&child).expect("nest the sidecar job inside the outer one");
+        drop(job);
+        let ended = ended_within(&mut child, Duration::from_secs(5));
+        if ended.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        drop(outer);
+        let ended = ended.expect("the child was still running 5 s after the nested job's last handle closed");
+        eprintln!("the child in the nested job ended {ended:?} after its last handle closed");
+    }
+
+    /// route_payload reads an answer's head only (AnswerHead): it must route,
+    /// and name in its log, exactly what the whole parse did, and refuse what
+    /// it refused.
+    #[test]
+    fn the_answer_head_routes_as_the_whole_answer_did() {
+        type Read = Result<(Option<MessageKey>, Option<String>), ()>;
+        let whole = |text: &str| -> Read {
+            let value: serde_json::Value = serde_json::from_str(text).map_err(|_| ())?;
+            Ok((
+                value.pointer("/content/messageId").and_then(message_key_of),
+                value.pointer("/content/error/code").and_then(|v| v.as_str()).map(str::to_owned),
+            ))
+        };
+        let head = |text: &str| -> Read {
+            let ObjectOr(head) = serde_json::from_str::<ObjectOr<AnswerHead>>(text).map_err(|_| ())?;
+            Ok((head.content.message_id.as_ref().and_then(message_key_of), head.content.error_code))
+        };
+        let deep = format!(r#"{{"content":{{"messageId":"deep","data":{}{}}}}}"#, "[".repeat(100), "]".repeat(100));
+        let cases: Vec<String> = [
+            r#"{"channel":"rpc","content":{"kind":"response","messageId":"rpc_1_x","success":true,"data":{"results":[{"headers":["a","a"],"rows":[[1,"x",null,{"__type":"Uint8Array","base64":"AQ=="},-1.5e-7,"~~x"]],"truncated":false}],"mutated":false},"nativeSession":{"open":true}}}"#,
+            r#"{"content":{"messageId":42}}"#,
+            r#"{"content":{"messageId":-7}}"#,
+            r#"{"content":{"messageId":1.5}}"#,
+            r#"{"content":{"messageId":9007199254740991}}"#,
+            r#"{"content":{"messageId":9007199254740992}}"#,
+            r#"{"content":{"messageId":-9007199254740992}}"#,
+            r#"{"content":{"messageId":1e3}}"#,
+            r#"{"content":{"messageId":"rpc_\u0031"}}"#,
+            r#"{"content":{"messageId":"é漢"}}"#,
+            r#"{"content":{"messageId":{"id":"a"}}}"#,
+            r#"{"content":{"messageId":["a"]}}"#,
+            r#"{"content":{"messageId":null}}"#,
+            r#"{"content":{"messageId":"a","messageId":"b"}}"#,
+            r#"{"content":{"messageId":"a"},"content":{"kind":"x"}}"#,
+            r#"{"content":{"kind":"x"},"content":{"messageId":"b"}}"#,
+            r#"{"content":{"messageId":"a"},"content":"x"}"#,
+            r#"{"content":"x"}"#,
+            r#"{"content":[1,{"messageId":"a"}]}"#,
+            r#"{"content":null}"#,
+            r#"{"\u0063ontent":{"messageId":"z"}}"#,
+            r#"{"content":{"message\u0049d":"z"}}"#,
+            r#"{"content":{"messageId":null,"error":{"code":"ERR_NATIVE_FRAME_TOO_LARGE","message":"m"}}}"#,
+            r#"{"content":{"error":{"code":5}}}"#,
+            r#"{"content":{"error":"x"}}"#,
+            r#"{"content":{"error":{"code":"A"},"error":{"message":"m"}}}"#,
+            r#"{"content":{"error":{"code":"A","code":"B"}}}"#,
+            r#"[1,{"content":{"messageId":"a"}}]"#,
+            r#""content""#,
+            "null",
+            "5",
+            r#"{"content":{"messageId":"a"}"#,
+            r#"{"content":{"messageId":"a"}} x"#,
+            r#"{"content":{"messageId":"a",}}"#,
+            "",
+            r#"{"a":01}"#,
+            r#"{"a":"\x"}"#,
+            r#"{"a":tru}"#,
+            r#"{"content":{"messageId":"a"},"data":"unterminated}"#,
+        ]
+        .iter()
+        .map(|case| case.to_string())
+        .chain([deep])
+        .collect();
+        for case in &cases {
+            assert_eq!(head(case), whole(case), "{}", excerpt(case));
+        }
+        // Where the two differ, by design: skipping a value neither limits its
+        // nesting nor converts its numbers, so these reach their waiter.
+        let deeper = format!(r#"{{"content":{{"messageId":"deeper","data":{}{}}}}}"#, "[".repeat(200), "]".repeat(200));
+        assert!(whole(&deeper).is_err());
+        assert_eq!(head(&deeper), Ok((Some(MessageKey::Str("deeper".into())), None)));
+        let huge = r#"{"content":{"messageId":"huge","data":1e400}}"#;
+        assert!(whole(huge).is_err());
+        assert_eq!(head(huge), Ok((Some(MessageKey::Str("huge".into())), None)));
+    }
+
+    /// native_rpc hands the page the sidecar's answer as its bytes, and
+    /// bridge.js makes them the text nativeRpc has always returned; the
+    /// in-app bench drives the real pair.
+    #[test]
+    fn native_rpc_answers_with_the_bytes_the_bridge_decodes() {
+        let source = include_str!("native.rs");
+        let rpc = source.split("pub(crate) async fn native_rpc(").nth(1).expect("native_rpc");
+        let rpc = &rpc[..rpc.find("\n}\n").expect("native_rpc ends")];
+        assert!(rpc.contains("-> Result<tauri::ipc::Response, String>"), "{rpc}");
+        assert!(rpc.contains("tauri::ipc::Response::new(answer.into_bytes())"), "{rpc}");
+        let bridge = include_str!("../bridge.js");
+        let call = bridge.split("async nativeRpc(dbId, envelopeJson) {").nth(1).expect("nativeRpc");
+        let call = &call[..call.find("},").expect("nativeRpc ends")];
+        assert!(call.contains("invoke('native_rpc', { dbId, envelope: envelopeJson })"), "{call}");
+        assert!(call.contains("decodeUtf8("), "{call}");
+        assert_eq!(bridge.matches("'native_rpc'").count(), 1, "one call site");
     }
 }

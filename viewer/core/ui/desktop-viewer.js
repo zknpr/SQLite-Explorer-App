@@ -41,6 +41,7 @@ import {
     closeAllModals,
     closeDatabaseTargetModals,
     confirmDestructiveAction,
+    dismissDestructiveConfirmation,
     initModals
 } from './modules/modals.js';
 import {
@@ -299,7 +300,15 @@ async function openConsole() {
         loadHistory: loadConsoleHistory,
         saveHistory: saveConsoleHistory,
         getSchema: getConsoleSchema,
-        onClose: closeConsole
+        onClose: closeConsole,
+        // The Stop control's engine side (desktop-host.js stopConsoleRun),
+        // and the in-page question: window.confirm does not present here.
+        stop: {
+            availability: () => backendApi.consoleStopAvailability(),
+            request: (force) => backendApi.stopConsoleRun(force),
+            confirm: (dialog) => confirmDestructiveAction(dialog),
+            dismiss: (answer) => dismissDestructiveConfirmation(answer)
+        }
     });
     // Every open captures current state. The refreshContent hook alone is not
     // enough: picking a table in the sidebar goes straight to selectTableItem,
@@ -725,7 +734,13 @@ if (!bridge) {
         createWorker: () => new Worker('./worker.js'),
         // Refresh over unsaved edits and the save an export needs first ask
         // in-page: window.confirm never presents in the shell.
-        confirmAction: confirmDestructiveAction
+        confirmAction: confirmDestructiveAction,
+        // A WebAssembly worker kept ready for the next open while a
+        // WebAssembly database is open (desktop-host.js spareWorker).
+        prepareSpareWorker: true,
+        // What the shell's read handed a WebAssembly open, kept for a reopen
+        // of the unchanged file (desktop-host.js keptImages).
+        keepFileImages: true
     });
     initDesktopApi(host);
     host.setWebviewMethods(webviewMethods);

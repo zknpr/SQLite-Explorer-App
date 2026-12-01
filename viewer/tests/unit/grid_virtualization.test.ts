@@ -2,6 +2,7 @@ import './vscode_mock_setup';
 
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert';
+import { createDeferred } from './helpers/deferred';
 
 // Variable specifiers keep tsc from demanding declarations for the plain-JS
 // webview modules (the established pattern in grid_data_match_nav.test.ts).
@@ -701,6 +702,189 @@ describe('grid row virtualization', () => {
 
             assert.strictEqual(getVirtualWindowBounds(), null);
             assert.strictEqual(container.children.length, 0, 'nothing was painted over the wipe');
+        });
+    });
+
+    describe('a database switch', () => {
+        // desktop-host.js activateEntry snapshots the outgoing database's
+        // per-database state and restores the incoming one's into `state`;
+        // the page's refreshContent then reloads the incoming selection with
+        // loadTableData(false) while the OUTGOING grid is still mounted (no
+        // spinner on that path). The grid on screen belongs to the other
+        // database, so nothing it reports may land in the incoming state.
+        const apiModulePath = '../../core/ui/modules/api.js';
+        const gridDataModulePath = '../../core/ui/modules/grid-data.js';
+        const gridEventsModulePath = '../../core/ui/modules/grid-events.js';
+        const dbUiStateModulePath = '../../core/ui/modules/db-ui-state.js';
+        const countCacheModulePath = '../../core/ui/modules/count-cache.js';
+        const COLUMNS = [{ name: 'value', type: 'TEXT', isPrimaryKey: false, notnull: 0 }];
+        const ROWS = 2500;
+
+        async function switchHarness(options: { fetchGate?: () => Promise<void> } = {}) {
+            const { container } = installGridDom(520);
+            const doc = (globalThis as any).document;
+            doc.addEventListener = () => {};
+            // The real scroll handler, as initGridInteraction installs it.
+            const listeners: Record<string, (event: unknown) => void> = {};
+            (container as any).addEventListener = (type: string, listener: (event: unknown) => void) => {
+                listeners[type] = listener;
+            };
+            const { state } = await import(stateModulePath);
+            const { backendApi } = await import(apiModulePath);
+            const { loadTableData } = await import(gridDataModulePath);
+            const { initGridInteraction } = await import(gridEventsModulePath);
+            const dbUi = await import(dbUiStateModulePath);
+            const { invalidateAllCounts } = await import(countCacheModulePath);
+            initGridInteraction();
+
+            const originals = {
+                fetchTableCount: backendApi.fetchTableCount,
+                fetchTableData: backendApi.fetchTableData,
+                rowsPerPage: state.rowsPerPage
+            };
+            state.rowsPerPage = ROWS;
+            backendApi.fetchTableCount = async () => ROWS;
+            backendApi.fetchTableData = async (table: string) => {
+                const db = state.dbId;
+                await options.fetchGate?.();
+                return { rows: Array.from({ length: ROWS }, (_, i) => [i + 1, `${db}:${table}:${i}`]) };
+            };
+
+            /** A database whose table the user selected (sidebar selectTable's load). */
+            const openWithTable = async (dbId: string, table: string | null) => {
+                const snapshot = dbUi.createPerDbStateSnapshot();
+                Object.assign(snapshot, {
+                    dbId, isDbConnected: true, selectedTable: table, selectedTableType: 'table',
+                    tableColumns: table ? COLUMNS : []
+                });
+                dbUi.restorePerDbState(snapshot);
+                if (table) await loadTableData(true, false);
+                return snapshot;
+            };
+            /** activateEntry's swap; the reload is the caller's, as refreshContent's is. */
+            const switchTo = (incoming: Record<string, unknown>) => {
+                const outgoing = dbUi.snapshotPerDbState();
+                invalidateAllCounts();
+                dbUi.restorePerDbState(incoming);
+                return outgoing;
+            };
+            /** The user scrolls the grid on screen. */
+            const scroll = (top: number, left: number) => {
+                container.scrollTop = top;
+                container.scrollLeft = left;
+                listeners.scroll({ currentTarget: container });
+            };
+            const restore = () => {
+                backendApi.fetchTableCount = originals.fetchTableCount;
+                backendApi.fetchTableData = originals.fetchTableData;
+                state.rowsPerPage = originals.rowsPerPage;
+                const fresh = dbUi.createPerDbStateSnapshot();
+                dbUi.restorePerDbState(fresh);
+                invalidateAllCounts();
+            };
+            return { container, state, loadTableData, openWithTable, switchTo, scroll, restore };
+        }
+
+        for (const otherTable of ['items', 'orders']) {
+            it(`brings back each database's own scroll, not the grid it replaces (other table: ${otherTable})`, async () => {
+                const h = await switchHarness();
+                try {
+                    const a = await h.openWithTable('db#A', 'items');
+                    h.scroll(1078 * ROW, 40);
+                    assert.deepStrictEqual(h.state.scrollPosition, { top: 1078 * ROW, left: 40 });
+
+                    const aParked = h.switchTo({});
+                    const b = await h.openWithTable('db#B', otherTable);
+                    h.scroll(141 * ROW, 0);
+
+                    // Back to A: B's grid is the one on screen until A's rows commit.
+                    const bParked = h.switchTo(aParked);
+                    assert.strictEqual(await h.loadTableData(false), true);
+                    assert.strictEqual(h.state.dbId, 'db#A');
+                    assert.deepStrictEqual(h.state.scrollPosition, { top: 1078 * ROW, left: 40 },
+                        "A's scroll was overwritten by the grid it replaced");
+                    assert.strictEqual(h.container.scrollTop, 1078 * ROW);
+                    assert.strictEqual(h.container.scrollLeft, 40);
+                    assert.deepStrictEqual(bParked.scrollPosition, { top: 141 * ROW, left: 0 },
+                        "B's parked scroll changed while A was active");
+
+                    // And back to B: the same holds the other way.
+                    const aParkedAgain = h.switchTo(bParked);
+                    assert.strictEqual(await h.loadTableData(false), true);
+                    assert.strictEqual(h.state.dbId, 'db#B');
+                    assert.deepStrictEqual(h.state.scrollPosition, { top: 141 * ROW, left: 0 });
+                    assert.strictEqual(h.container.scrollTop, 141 * ROW);
+                    assert.strictEqual(h.container.scrollLeft, 0);
+                    assert.deepStrictEqual(aParkedAgain.scrollPosition, { top: 1078 * ROW, left: 40 });
+                    void a; void b;
+                } finally {
+                    h.restore();
+                }
+            });
+        }
+
+        it('ignores scroll events of the grid it replaces before its own rows commit', async () => {
+            const h = await switchHarness();
+            try {
+                await h.openWithTable('db#A', 'items');
+                h.scroll(1078 * ROW, 40);
+                const aParked = h.switchTo({});
+                await h.openWithTable('db#B', 'items');
+                h.scroll(141 * ROW, 0);
+
+                const bParked = h.switchTo(aParked);
+                // B's grid is still mounted and the user scrolls it before A's
+                // reload starts (the switch awaits the schema and columns first).
+                h.scroll(200 * ROW, 7);
+                assert.deepStrictEqual(h.state.scrollPosition, { top: 1078 * ROW, left: 40 },
+                    "a scroll of B's grid was recorded as A's");
+                assert.deepStrictEqual(bParked.scrollPosition, { top: 141 * ROW, left: 0 });
+                assert.strictEqual(await h.loadTableData(false), true);
+                assert.strictEqual(h.container.scrollTop, 1078 * ROW);
+                assert.strictEqual(h.container.scrollLeft, 40);
+            } finally {
+                h.restore();
+            }
+        });
+
+        it('control: a database whose switch finds no grid on screen restores its scroll', async () => {
+            const h = await switchHarness();
+            try {
+                await h.openWithTable('db#A', 'items');
+                h.scroll(1078 * ROW, 40);
+                const aParked = h.switchTo({});
+                // B has no table selected: databaseSwitched draws the empty state.
+                await h.openWithTable('db#B', null);
+                h.container.replaceChildren();
+                h.switchTo(aParked);
+                assert.strictEqual(await h.loadTableData(false), true);
+                assert.deepStrictEqual(h.state.scrollPosition, { top: 1078 * ROW, left: 40 });
+                assert.strictEqual(h.container.scrollTop, 1078 * ROW);
+                assert.strictEqual(h.container.scrollLeft, 40);
+            } finally {
+                h.restore();
+            }
+        });
+
+        it('control: a refetch of the table on screen keeps where the user scrolled during it', async () => {
+            let gate: ReturnType<typeof createDeferred<void>> | null = null;
+            const h = await switchHarness({ fetchGate: () => gate?.promise ?? Promise.resolve() });
+            try {
+                await h.openWithTable('db#A', 'items');
+                h.scroll(300 * ROW, 12);
+                gate = createDeferred<void>();
+                const load = h.loadTableData(false);
+                // Scrolled while the fetch is in flight: the handler ignores it
+                // (isGridReloading), the commit reads it from the live grid.
+                h.scroll(900 * ROW, 25);
+                gate.resolve();
+                assert.strictEqual(await load, true);
+                assert.deepStrictEqual(h.state.scrollPosition, { top: 900 * ROW, left: 25 });
+                assert.strictEqual(h.container.scrollTop, 900 * ROW);
+                assert.strictEqual(h.container.scrollLeft, 25);
+            } finally {
+                h.restore();
+            }
         });
     });
 

@@ -33,6 +33,11 @@ import {
 import { createPerDbStateSnapshot, restorePerDbState, snapshotPerDbState } from './db-ui-state.js';
 import { historyContentChange } from './desktop-history-change.js';
 import { ModificationTracker, estimateUndoMemoryBytes } from '../../../src/core/undo-history.ts';
+// Batch edits cross to the engine as one JSON text and their history stays
+// there (viewer/worker/engine-history.js): the page keeps a handle.
+import { encodeCellEdits, encodeRowIds } from '../../../src/core/history-codec.ts';
+import { validateRowId } from '../../../src/core/sql-utils.ts';
+import { isPrimaryKeyRecordId } from '../../../src/core/row-identity.ts';
 // The worker reports its typed cell-edit refusals as structured `error` data
 // beside the message; rebuilding the typed error is what lets desktop-api.js
 // re-enter the oversized-replacement confirmation instead of failing the edit.
@@ -41,7 +46,26 @@ import { fromCellEditRpcErrorData } from '../../../src/core/cell-edit-policy.ts'
 // names the file the user opened; the desktop raises the same one so the shared
 // UI's Reload Database flow (state.reloadRequiredReason) reads identically.
 import { DatabaseFileChangedError } from '../../../src/core/database-file-changed.ts';
+import {
+    ANSWER_CONFIRM,
+    ANSWER_NONE,
+    ANSWER_STOPPED,
+    CONSOLE_STOP_WORDS,
+    PROBE_WORDS,
+    SHARED_WORDS_PROBE,
+    STOP_FORCE,
+    STOP_IF_SAFE,
+    WORD_ANSWER,
+    WORD_REQUEST,
+    allocateSharedWords
+} from '../../../src/core/console-stop.ts';
+import { FILE_IMAGE_CHANNEL } from '../../../src/core/file-image.ts';
 import { findTablesWithMissingModules, WASM_ONLY_VIRTUAL_TABLE_MODULES } from '../../../src/core/virtual-table-modules.ts';
+import { MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES } from '../../../src/core/webview-transport.ts';
+// A plain grid page reaches the page as columns, which become its rows here.
+import { withGridPageRows } from '../../../src/core/grid-page-columns.ts';
+// The native engine's grid page as packed bytes (bridge.nativeReadPage).
+import { NATIVE_PAGE_DECLINED, exchangeNativePage } from '../../native/native-page.js';
 
 /**
  * The reason a database is retired when its sidecar is gone (the shell
@@ -88,7 +112,10 @@ class ConsoleOutcomeUnknownError extends Error {
  */
 class MutationOutcomeUnknownError extends Error {
     constructor(cause, method) {
-        const what = method === 'undoModification' ? 'undo' : method === 'redoModification' ? 'redo' : 'change';
+        // A cell edit's undo and redo send its engine-history handle
+        // (undoHistoryEntry / redoHistoryEntry); every other entry's, the entry.
+        const what = method === 'undoModification' || method === 'undoHistoryEntry' ? 'undo'
+            : method === 'redoModification' || method === 'redoHistoryEntry' ? 'redo' : 'change';
         super(
             `The ${what} got no usable answer (${cause?.message ?? cause}), so it may have been applied. `
             + 'Whatever happened is kept as unsaved: Save keeps it, File > Refresh discards it.',
@@ -145,17 +172,37 @@ const DEFAULT_SETTINGS = Object.freeze({
 });
 
 // Worker methods whose successful result must be recorded for undo. The
-// worker replays cell and row history as exact-state compare-and-swaps, so
-// every entry here has to carry the stored states the worker captured:
-// `updateCell` and `insertRow` are therefore never sent as themselves —
-// `invoke` routes them through `updateCellBatch` / `insertRowWithHistory`,
-// the two methods that return those states (the route hostBridge.ts takes in
-// VS Code). DDL and pragma changes cannot be replayed at all, so they insert
-// barriers instead (undo stops there until the next save).
+// worker keeps cell and row history itself (viewer/worker/engine-history.js)
+// and answers a handle, which every entry here carries: `updateCell` and
+// `insertRow` are therefore never sent as themselves — `invoke` routes them
+// through `updateCellBatch` / `insertRowWithHistory`, the two methods that
+// keep that history (the route hostBridge.ts takes in VS Code). DDL and
+// pragma changes cannot be replayed at all, so they insert barriers instead
+// (undo stops there until the next save).
+
 const UNDOABLE_METHODS = new Set([
     'updateCellBatch', 'insertRowWithHistory', 'importRows', 'deleteRows',
     'createView', 'editView', 'dropView'
 ]);
+// A call that carries an undo limit (updateCellBatch, insertRowWithHistory,
+// importRows, deleteRows, as invoke builds them) is not held on the
+// WebAssembly engine to the 32 MiB a single webview message may hold. The page
+// and its worker are one trust domain and the shell never sees these messages;
+// the worker refuses such a call, before it writes, when its entry would not fit
+// maxUndoMemory, so what the request carries is bounded by that budget. Held to
+// the message bound, an import or a paste the budget admitted was refused. The
+// aggregate of these messages is then not checked at all; every binary value
+// keeps its own bound, and the native engine's requests keep theirs
+// (callWorker). Their undo and redo carry an id (undoHistoryEntry).
+const UNDO_BUDGETED_CALL = Object.freeze({ undoBudgeted: true });
+/**
+ * When the host sends the engine the history entries its tracker let go of
+ * (dropEngineHistory): once this many ids wait, or once the entries waiting
+ * hold this many bytes of engine history (history.bytes, what the tracker
+ * charged them).
+ */
+const HISTORY_DROP_BATCH = 64;
+const HISTORY_DROP_BYTES = 1024 * 1024;
 const BARRIER_METHODS = new Set([
     'addColumn', 'deleteColumns', 'createTable', 'setPragma', 'replaceOversizedCell',
     // No live webview call site invokes insertRowBatch today; barrier-by-default
@@ -274,7 +321,20 @@ async function askNobody() {
     return false;
 }
 
-export function createDesktopHost({ bridge, createWorker, confirmAction = askNobody }) {
+/**
+ * The file images a window keeps for reopens (keepFileImages): the bytes the shell's
+ * read handed a WebAssembly open, kept by its worker while the database is open and by
+ * the page for KEPT_IMAGE_TTL_MS after a clean close. One image at most
+ * KEPT_IMAGE_MAX_BYTES; all a window keeps, open and closed together, at most
+ * KEPT_IMAGES_MAX_BYTES (the oldest closed one goes first; past that an open keeps
+ * none). At a close the worker has KEPT_IMAGE_TAKE_MS to hand its image back.
+ */
+const KEPT_IMAGE_MAX_BYTES = 64 * 1024 * 1024;
+const KEPT_IMAGES_MAX_BYTES = 128 * 1024 * 1024;
+const KEPT_IMAGE_TTL_MS = 5 * 60 * 1000;
+const KEPT_IMAGE_TAKE_MS = 250;
+
+export function createDesktopHost({ bridge, createWorker, confirmAction = askNobody, prepareSpareWorker = false, keepFileImages = false }) {
     // ---- app-global state ---------------------------------------------------
     // Everything here is app-wide by design: one settings store, one webview,
     // one pending-call map. Anything that belongs to a single open database
@@ -283,6 +343,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     let webviewMethods = {};
 
     let messageCounter = 0;
+    /**
+     * The console run in flight, or null: the console runs one at a time (its
+     * Run is disabled meanwhile), whichever database it was started on.
+     * stopConsoleRun reaches it there, not through the database's call chain,
+     * which holds every later call behind the run.
+     */
+    let consoleRun = null;
     // ONE map for every open database and both transports. Ids are globally
     // unique; each entry is tagged with the `dbId` that issued it (and the
     // transport that will answer it) so a response, a worker crash, or a
@@ -322,15 +389,88 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * @param {object} init
      * @returns {object} a DbEntry — the complete per-database state.
      */
+    /**
+     * Forget the engine-side history of entries the tracker let go of
+     * (viewer/worker/engine-history.js keeps it in the connection's TEMP
+     * tables; the tracker holds only handles). Not a mutation: it opens no
+     * transaction and dirties nothing. A database whose engine is gone has
+     * nothing to forget. Evicted and cut entries wait until HISTORY_DROP_BATCH
+     * ids or HISTORY_DROP_BYTES of their history do (any other discard sends
+     * them at once): past its 100 entries the tracker evicts one with every
+     * edit, and a drop each was a second round trip for every edit (1,000
+     * inserts: 1,999 native calls). A dropped entry is unreachable already, so
+     * small ones may wait; one evicted for undo memory is large and goes with
+     * the edit that evicted it, so the engine never keeps more than about a
+     * MiB of history the limit already let go.
+     */
+    function dropEngineHistory(entry, entries, { now = false } = {}) {
+        entry.pendingHistoryDrops ??= [];
+        for (const modification of entries) {
+            const id = modification?.history?.id;
+            if (!Number.isSafeInteger(id)) continue;
+            const bytes = modification.history.bytes;
+            entry.pendingHistoryDrops.push(id);
+            entry.pendingHistoryDropBytes = (entry.pendingHistoryDropBytes ?? 0) + (Number.isFinite(bytes) && bytes > 0 ? bytes : 0);
+        }
+        if (entry.pendingHistoryDrops.length === 0) return;
+        if (!now && entry.pendingHistoryDrops.length < HISTORY_DROP_BATCH
+            && (entry.pendingHistoryDropBytes ?? 0) < HISTORY_DROP_BYTES) return;
+        const pending = entry.pendingHistoryDrops;
+        entry.pendingHistoryDrops = [];
+        entry.pendingHistoryDropBytes = 0;
+        if (entry.invalidatedError) return;
+        if (entry.engine === 'native' ? entry.nativeDbId === null : entry.worker === null) return;
+        for (let start = 0; start < pending.length; start += 4096) {
+            try {
+                callWorker(entry, 'dropHistoryEntries', [pending.slice(start, start + 4096)]).catch(error => {
+                    console.warn('Dropping engine history failed:', error);
+                });
+            } catch (error) {
+                console.warn('Dropping engine history failed:', error);
+            }
+        }
+    }
+
+    /** A fresh undo history for entry, whose discarded entries' engine history is dropped. */
+    function newTracker(entry) {
+        return new ModificationTracker(100, maxUndoMemoryBytes(), {
+            // Evictions come one an edit once the history is full, and a new
+            // edit after an undo cuts the redo entries: both batched. A
+            // checkpoint, a reset or a revert is rare and sent at once.
+            onDiscard: (entries, reason) => dropEngineHistory(entry, entries, { now: reason !== 'evicted' && reason !== 'cut' })
+        });
+    }
+
+    /**
+     * Replace entry's undo history. dropOld: the connection lives on, so the
+     * old entries' engine history is dropped too; a reopen or a retirement
+     * already took it.
+     */
+    function replaceTracker(entry, { dropOld }) {
+        const old = entry.tracker;
+        entry.tracker = newTracker(entry);
+        // A reopen or a retirement took the connection's history with it,
+        // drops not yet sent included.
+        if (!dropOld) {
+            entry.pendingHistoryDrops = [];
+            entry.pendingHistoryDropBytes = 0;
+        }
+        else if (old) dropEngineHistory(entry, old.allEntries(), { now: true });
+    }
+
     function createEntry({ engine, nativeDbId, nativeBoundPath, currentPath, currentName, isScratch }) {
         const dbId = nextDbId();
-        return {
+        const created = {
             dbId,
             engine,
             // WASM: this database's own Worker (its own sql.js instance and its
             // own in-memory image). Native: null — the engine lives in a
             // sidecar process the shell owns.
             worker: null,
+            // WASM: what the check for shared memory found for that worker
+            // (probeSharedWords); its console runs carry stop words only when
+            // it found them shared.
+            sharedWords: null,
             // The shell's opaque sidecar token. Passed back VERBATIM to
             // nativeRpc/nativeClose/nativeExport*; never constructed or parsed
             // here, never reused after close.
@@ -342,7 +482,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // boundPath — layer 3 and the sidecar compare exact strings, so
             // reopen/refresh must reuse this spelling, never the user's).
             nativeBoundPath: nativeBoundPath ?? null,
-            tracker: new ModificationTracker(100, maxUndoMemoryBytes()),
+            tracker: null,
             connectionInfo: { isReadOnly: false },
             // Advances on every (re)initialisation of this database's engine
             // session — open, refresh, fallback — and rides every connection
@@ -388,6 +528,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // the state it is about to commit into was fetched for.
             uiState: { ...createPerDbStateSnapshot(), dbId }
         };
+        created.tracker = newTracker(created);
+        return created;
     }
 
     const hasNativeBridge = () =>
@@ -505,11 +647,36 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
     }
 
-    function bootWorkerFor(entry) {
-        entry.worker = createWorker();
-        entry.worker.onmessage = (event) => settleFromEnvelope(event.data, entry.dbId);
+    /**
+     * `entry`'s engine: a new worker, asked whether shared memory reaches it
+     * (probeSharedWords), or `taken` (adoptPlaceholderWorker), a placeholder's
+     * worker with the answer that worker gave, which is the worker's own; its
+     * answers and errors are this entry's.
+     */
+    function bootWorkerFor(entry, taken = null) {
+        entry.workerFailure = null;
+        const worker = taken?.worker ?? createWorker();
+        entry.worker = worker;
+        // Whether this worker gets the console's stop words (probeSharedWords),
+        // asked before its first RPC; the answer is this worker's alone.
+        const sharing = taken?.sharing ?? probeSharedWords(worker);
+        entry.sharedWords = sharing;
+        entry.worker.onmessage = (event) => {
+            if (sharing.state === 'pending' || event.data?.channel === SHARED_WORDS_PROBE) {
+                if (settleSharedWordsCheck(sharing, event.data)) return;
+            }
+            if (event.data?.channel === FILE_IMAGE_CHANNEL) {
+                entry.fileImageAnswer?.(event.data);
+                return;
+            }
+            settleFromEnvelope(event.data, entry.dbId);
+        };
         entry.worker.onerror = (error) => {
             const failure = new Error(`Worker crashed: ${error?.message ?? error}`);
+            // Kept for a WebAssembly open's first call: its worker starts
+            // while the shell reads the file (openEngineFor), when a failure
+            // has no call to fail yet.
+            entry.workerFailure ??= failure;
             // Only THIS database's WASM calls die with THIS worker. The pending
             // map is shared across every open database and both transports:
             // another database's worker call, and any in-flight native RPC
@@ -526,6 +693,268 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     const closedEntryError = (entry, method) => new Error(
         `Cannot run ${method}: the database "${entry.currentName}" is closed`
     );
+
+    /**
+     * The boot placeholder whose worker a WebAssembly open can take, or null:
+     * clean (the open replaces it, commitEntry), on the WebAssembly engine
+     * with a live worker, and idle, with no call in flight and no console run.
+     * That worker has loaded sql.js and opened a connection, which a new
+     * worker spends 11-21 ms on, much of it after the shell's read of a large
+     * file (the module comes through the scheme handler that delivers the
+     * file).
+     */
+    function idlePlaceholder() {
+        for (const candidate of databases.values()) {
+            // The active one only: an open's commit replaces the placeholder
+            // it moves away from (commitEntry), and a placeholder kept as a
+            // tab beside another database (edited, then undone) is the user's.
+            if (candidate.dbId !== activeId) continue;
+            if (!candidate.isScratch || candidate.engine !== 'wasm' || candidate.worker === null) continue;
+            if (candidate.invalidatedError || candidate.workerFailure || candidate.tracker.hasUncommittedChanges()) continue;
+            if (consoleRun?.entry === candidate) continue;
+            let busy = false;
+            for (const pending of pendingCalls.values()) if (pending.dbId === candidate.dbId) busy = true;
+            if (!busy) return candidate;
+        }
+        return null;
+    }
+
+    /**
+     * `entry` takes `placeholder`'s worker, which the placeholder reaches no
+     * more: until the open commits (and commitEntry removes it) a call on it
+     * is refused as on a closed database. initializeDatabase closes the
+     * placeholder's connection and opens the new database in the same worker,
+     * as a Refresh From Disk reopens in place; what stays in the worker is its
+     * module (sql.js, the progress handler's pointer), not the connection's.
+     */
+    function adoptPlaceholderWorker(entry, placeholder) {
+        // The check for shared memory went to this worker at its boot and
+        // stays true of it: it travels with the worker, so a console run on
+        // the new database carries stop words exactly when the placeholder's
+        // would have.
+        const taken = { worker: placeholder.worker, sharing: placeholder.sharedWords };
+        placeholder.worker = null;
+        placeholder.sharedWords = null;
+        bootWorkerFor(entry, taken);
+    }
+
+    /**
+     * A WebAssembly worker started ahead, holding no database: it loads sql.js
+     * as it starts and opens and closes an empty connection (worker.js
+     * startSqlJsLoad), and is asked about shared memory at its boot
+     * (probeSharedWords). A WebAssembly open that finds no clean placeholder
+     * takes it once the shell's read has answered (takeSpareWorker), so its
+     * sql.js is ready when its bytes arrive: started with the open, the
+     * module waits out a large file's delivery and the first connection pays
+     * the module's start (an open of 60 MB beside another database: 36 ms
+     * against 29 in the placeholder's worker, in the app). Kept, one at most,
+     * while the window holds a WebAssembly database that the next open does
+     * not replace: one that is not a clean placeholder (reconcileSpareWorker).
+     * A window with native databases only, or only the boot placeholder,
+     * keeps none.
+     */
+    let spareWorker = null;
+    /** Set once a spare reported an error: none is started again (a worker that cannot load would fail each time), and opens start their own. */
+    let spareWorkerFailed = false;
+
+    /**
+     * Closed WebAssembly databases' file images, by the path as the page opened it:
+     * `{ image, timer }`, the bytes the shell's read of that path handed its open,
+     * exactly (the worker kept them; sql.js opened a copy). A reopen of the path
+     * takes its image and opens it anew, in a new connection, when the shell says
+     * the file is still exactly what that read took (bridge.databaseUnchanged: the
+     * read's checks, then this window's record of a read under this spelling at the
+     * generation the file has now); any other answer reads the file as before. Kept
+     * only for a database closed with nothing unsaved and no transaction open
+     * (keepImageOnClose); dropped when the path is read, opened or saved again, after
+     * KEPT_IMAGE_TTL_MS, and first when the window's budget needs the room.
+     */
+    const keptImages = new Map();
+    /**
+     * The entries whose worker keeps an image (`entry.imageBytes`), from the
+     * moment an open is admitted, before its initializeDatabase is sent: opens in
+     * flight together (a Finder multi-selection) count against the budget too,
+     * not only the databases already registered.
+     */
+    const imageHolders = new Set();
+
+    /** The bytes of every image this window keeps: its workers', open or opening, and the closed databases'. */
+    function heldImageBytes() {
+        let held = 0;
+        for (const entry of imageHolders) held += entry.imageBytes ?? 0;
+        for (const { image } of keptImages.values()) held += image.byteLength;
+        return held;
+    }
+
+    /** `entry`'s worker keeps no image any more (or never will): it leaves the budget. */
+    function releaseImage(entry) {
+        entry.imageBytes = 0;
+        imageHolders.delete(entry);
+    }
+
+    /** Whether an open's image of `size` bytes may be kept, letting the oldest closed ones go to make room. */
+    function admitImage(size) {
+        if (!keepFileImages || size > KEPT_IMAGE_MAX_BYTES) return false;
+        for (const path of keptImages.keys()) {
+            if (heldImageBytes() + size <= KEPT_IMAGES_MAX_BYTES) break;
+            dropKeptImage(path);
+        }
+        return heldImageBytes() + size <= KEPT_IMAGES_MAX_BYTES;
+    }
+
+    function dropKeptImage(path) {
+        const kept = keptImages.get(path);
+        if (!kept) return;
+        clearTimeout(kept.timer);
+        keptImages.delete(path);
+    }
+
+    /** The closed database's image kept for `path`, which is let go here: it serves one open at most. */
+    function takeKeptImage(path) {
+        const kept = keptImages.get(path);
+        dropKeptImage(path);
+        return kept?.image ?? null;
+    }
+
+    /**
+     * At a close: `entry`'s worker hands back the image it kept (src/core/file-image.ts)
+     * when the database has nothing unsaved and no transaction open; the page keeps it
+     * for the path. Nothing is asked while a call or a console run is in flight
+     * on it (the take would wait behind it), and a worker that does not answer
+     * within KEPT_IMAGE_TAKE_MS keeps it from being kept, never the close from
+     * going on.
+     */
+    async function keepImageOnClose(entry) {
+        const size = entry.imageBytes ?? 0;
+        // Counted until the page keeps it or nobody does.
+        try {
+            await takeImageOnClose(entry, size);
+        } finally {
+            releaseImage(entry);
+        }
+    }
+
+    async function takeImageOnClose(entry, size) {
+        if (size === 0 || entry.engine !== 'wasm' || !entry.currentPath || entry.worker === null
+            || entry.workerFailure || entry.invalidatedError || entry.tracker.hasUncommittedChanges()
+            || consoleRun?.entry === entry) return;
+        // A worker still answering a call would answer the take only after it:
+        // the close does not wait behind work (a grid page on 60 MB took 80 ms).
+        for (const pending of pendingCalls.values()) if (pending.dbId === entry.dbId) return;
+        const answer = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(null), KEPT_IMAGE_TAKE_MS);
+            entry.fileImageAnswer = (data) => { clearTimeout(timer); resolve(data); };
+            try {
+                entry.worker.postMessage({ channel: FILE_IMAGE_CHANNEL, op: 'take' });
+            } catch {
+                clearTimeout(timer);
+                resolve(null);
+            }
+        });
+        entry.fileImageAnswer = null;
+        const image = answer?.image;
+        if (!(image instanceof Uint8Array) || image.byteLength !== size || answer.inTransaction !== false) return;
+        dropKeptImage(entry.currentPath);
+        const timer = setTimeout(() => dropKeptImage(entry.currentPath), KEPT_IMAGE_TTL_MS);
+        // A timer must not hold a test process open (Node); a page's is a number.
+        timer?.unref?.();
+        keptImages.set(entry.currentPath, { image, timer });
+    }
+
+    /** `entry`'s worker lets its image go: the file is about to change (a Save, a Save As). */
+    function dropWorkerImage(entry) {
+        if (!entry.imageBytes) return;
+        releaseImage(entry);
+        try {
+            entry.worker?.postMessage({ channel: FILE_IMAGE_CHANNEL, op: 'drop' });
+        } catch (error) {
+            console.warn('Dropping the kept file image failed:', error);
+        }
+    }
+
+    /**
+     * Whether the image kept for `path` is still exactly the file (bridge.databaseUnchanged).
+     * Anything but a yes, a refusal included, is no: the read that follows then
+     * refuses, or reads, as it always did.
+     */
+    async function keptImageStillCurrent(path, maxBytes) {
+        if (typeof bridge.databaseUnchanged !== 'function') return false;
+        try {
+            return await bridge.databaseUnchanged(path, maxBytes) === true;
+        } catch {
+            return false;
+        }
+    }
+
+    /** Every WebAssembly read of a database file: what was kept for the path is not the file any more once it is read again. */
+    function readFile(path, maxBytes) {
+        dropKeptImage(path);
+        return bridge.readDatabaseBytes(path, maxBytes);
+    }
+
+    function reconcileSpareWorker() {
+        // The app's page asks for it (desktop-viewer.js); a host made
+        // without it never starts one.
+        if (!prepareSpareWorker) return;
+        if (spareWorker?.failed) {
+            const { worker } = spareWorker;
+            spareWorker = null;
+            try { worker.terminate(); } catch { /* already gone */ }
+        }
+        let wanted = false;
+        for (const candidate of databases.values()) {
+            if (candidate.engine === 'wasm' && !(candidate.isScratch && !candidate.tracker.hasUncommittedChanges())) wanted = true;
+        }
+        if (spareWorkerFailed) wanted = false;
+        if (wanted && spareWorker === null) {
+            const worker = createWorker();
+            const spare = { worker, sharing: probeSharedWords(worker), failed: false };
+            worker.onmessage = (event) => {
+                if (spare.sharing.state === 'pending' || event.data?.channel === SHARED_WORDS_PROBE) settleSharedWordsCheck(spare.sharing, event.data);
+            };
+            worker.onerror = () => {
+                spare.failed = true;
+                spareWorkerFailed = true;
+            };
+            spareWorker = spare;
+        } else if (!wanted && spareWorker !== null) {
+            const { worker } = spareWorker;
+            spareWorker = null;
+            try {
+                worker.terminate();
+            } catch (error) {
+                console.warn('Worker terminate failed:', error);
+            }
+        }
+    }
+
+    /** `entry` takes the spare worker (and its answer about shared memory), if a healthy one is there. */
+    function takeSpareWorker(entry) {
+        const spare = spareWorker;
+        if (spare === null) return false;
+        spareWorker = null;
+        if (spare.failed) {
+            try { spare.worker.terminate(); } catch { /* already gone */ }
+            return false;
+        }
+        bootWorkerFor(entry, { worker: spare.worker, sharing: spare.sharing });
+        return true;
+    }
+
+    /**
+     * After an open that took the placeholder's worker failed: the worker is
+     * gone with the open, and the placeholder, if it is still there, gets a
+     * new one and its empty database again, as at boot.
+     */
+    async function restorePlaceholder(placeholder) {
+        if (databases.get(placeholder.dbId) !== placeholder || placeholder.worker !== null) return;
+        bootWorkerFor(placeholder);
+        try {
+            await initializeWorkerDatabase(placeholder, placeholder.currentName, {});
+        } catch (error) {
+            console.warn('The boot placeholder could not reopen after a failed open:', error);
+        }
+    }
 
     /**
      * Sends one native call for `entry` only after the previous one settled.
@@ -558,7 +987,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return turn;
     }
 
-    function callWorker(entry, method, args, { maxBinaryBytes, transfer } = {}) {
+    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, beforeSend } = {}) {
         // A retired connection answers every call with the reason it was
         // retired (the VS Code host rethrows its invalidated error the same
         // way) — never "closed", which would read as a host bug.
@@ -572,15 +1001,28 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             throw closedEntryError(entry, method);
         }
         const messageId = `rpc_${++messageCounter}_${Date.now()}`;
+        // The console's stop names its run by this id (stopConsoleRun).
+        onMessageId?.(messageId);
         const message = {
             channel: 'rpc',
-            content: { kind: 'invoke', messageId, targetMethod: method, payload: args }
+            content: {
+                kind: 'invoke', messageId, targetMethod: method, payload: args,
+                // Run inside the session transaction, which the sidecar opens
+                // in this frame when none is open (callMutationGuarded).
+                ...(inSession === true && entry.engine === 'native' ? { inSession: true } : {})
+            }
         };
         assertWebviewTransportPayload(message, {
             surface: WEBVIEW_TRANSPORT_SURFACES.demoWorkerRequest,
             ...(entry.engine === 'native' && REQUEST_TRANSFER_METHODS.has(method)
                 ? { maxBinaryBytes: NATIVE_TRANSFER_MAX_BINARY_BYTES, maxAggregateBytes: NATIVE_TRANSFER_MAX_AGGREGATE_BYTES }
-                : maxBinaryBytes ? { maxBinaryBytes } : {})
+                : {
+                    ...(maxBinaryBytes ? { maxBinaryBytes } : {}),
+                    ...(maxAggregateBytes ? { maxAggregateBytes }
+                        : undoBudgeted && entry.engine === 'wasm'
+                            ? { maxAggregateBytes: Number.MAX_SAFE_INTEGER }
+                            : {})
+                })
         });
         // Encode before registering the pending entry so a codec failure (like
         // the assertion above) throws to the caller instead of stranding an
@@ -603,7 +1045,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             reject
         });
         if (nativeJson !== null) {
-            return runNativeTurn(entry, method, (nativeDbId) => new Promise((resolve, reject) => {
+            // `beforeSend` runs at the call's turn, before anything is sent,
+            // and may throw to send nothing (a console run stopped while queued).
+            return runNativeTurn(entry, method, (nativeDbId) => (beforeSend?.(), new Promise((resolve, reject) => {
                 register(resolve, reject);
                 // The sidecar is addressed by its shell-issued id, never by
                 // "whatever is current" — that is what keeps DB-A's path-less
@@ -611,15 +1055,32 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // A request or answer larger than one frame crosses in pieces,
                 // every frame of it within this turn; the exchange stops as
                 // soon as this call is failed (close, retire).
-                exchangeNativeCall({
-                    method,
-                    messageId,
-                    args,
-                    envelopeJson: nativeJson,
-                    send: (json) => bridge.nativeRpc(nativeDbId, json),
-                    alive: () => pendingCalls.has(messageId)
-                }).then(
+                // A page read may be answered as bytes (nativePage): the
+                // same envelope over native_read_page, one round trip.
+                (nativePage
+                    ? exchangeNativePage({
+                        method,
+                        messageId,
+                        envelopeJson: nativeJson,
+                        read: (json) => bridge.nativeReadPage(nativeDbId, json),
+                        alive: () => pendingCalls.has(messageId)
+                    })
+                    : exchangeNativeCall({
+                        method,
+                        messageId,
+                        args,
+                        inSession: inSession === true,
+                        envelopeJson: nativeJson,
+                        send: (json) => bridge.nativeRpc(nativeDbId, json),
+                        alive: () => pendingCalls.has(messageId)
+                    })).then(
                     (envelope) => {
+                        // What the response carries besides its data, for the
+                        // caller that asked (runConsole's nativeSession), before
+                        // the call settles.
+                        if (nativeContent && envelope?.channel === 'rpc' && envelope.content?.messageId === messageId) {
+                            nativeContent(envelope.content);
+                        }
                         settleFromEnvelope(envelope, entry.dbId);
                         // The Rust proxy routes by dbId + messageId, so the
                         // response is ours; if it somehow wasn't, fail this call
@@ -682,7 +1143,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         rejectPending(messageId, failure);
                     }
                 );
-            }));
+            })));
         }
         return new Promise((resolve, reject) => {
             register(resolve, reject);
@@ -695,19 +1156,52 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     async function initializeWorkerDatabase(entry, name, config) {
-        const fullConfig = { queryTimeout: settings.queryTimeout, ...config };
+        // A new connection replaces the image the old one kept.
+        releaseImage(entry);
+        const keepImage = config.content instanceof Uint8Array && typeof entry.currentPath === 'string'
+            && entry.currentPath.length > 0 && admitImage(config.content.byteLength);
+        if (keepImage) {
+            entry.imageBytes = config.content.byteLength;
+            imageHolders.add(entry);
+        }
+        const fullConfig = { queryTimeout: settings.queryTimeout, ...config, ...(keepImage ? { keepImage: true } : {}) };
         // Database bytes may legitimately exceed the standard 16 MiB inline cap;
         // bound them by the user's maxFileSize setting instead (0 = unlimited).
         // The shell already refused a larger read; this is the in-page belt.
         const capBytes = maxFileSizeBytes() || Number.MAX_SAFE_INTEGER;
         const transfer = fullConfig.content ? [fullConfig.content.buffer] : undefined;
-        const result = await callWorker(entry, 'initializeDatabase', [name, fullConfig], {
-            maxBinaryBytes: capBytes,
-            transfer
-        });
+        // The deadline this connection's engine applies (the console's live notice).
+        entry.queryTimeoutMs = fullConfig.queryTimeout;
+        let result;
+        try {
+            result = await callWorker(entry, 'initializeDatabase', [name, fullConfig], {
+                maxBinaryBytes: capBytes,
+                // The image crosses by transfer, not as text, so the aggregate bound
+                // has to admit what the binary bound admits: the image as the
+                // estimator counts it (base64) plus the ordinary allowance for the
+                // rest of the message. Left at the default, every database over
+                // 24 MiB failed to open on this engine.
+                maxAggregateBytes: Math.min(
+                    Number.MAX_SAFE_INTEGER,
+                    Math.ceil(capBytes / 3) * 4 + MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES
+                ),
+                transfer
+            });
+        } catch (error) {
+            // A worker that did not open the bytes keeps none.
+            releaseImage(entry);
+            throw error;
+        }
         entry.connectionInfo = { isReadOnly: result?.isReadOnly === true, readOnlyReason: result?.readOnlyReason };
+        // Natively, how many tables of the file might use a module only the
+        // WebAssembly engine has (worker.js countModuleCandidates); null when
+        // the engine did not say.
+        entry.moduleCandidates = Number.isSafeInteger(result?.moduleCandidates) && result.moduleCandidates >= 0 ? result.moduleCandidates : null;
         entry.connectionGeneration += 1;
-        entry.tracker = new ModificationTracker(100, maxUndoMemoryBytes());
+        // A new connection tries packed native pages again (fetchTableData).
+        entry.rowPageTables = undefined;
+        // A new connection holds none of the old one's history.
+        replaceTracker(entry, { dropOld: false });
         // initializeDatabase closes any open cell read session worker-side and
         // opens a fresh engine session with no transaction.
         entry.cellReadSessionOpen = false;
@@ -834,10 +1328,371 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * (persist-without-Save), while a later Save would "succeed" through the
      * COMMIT tolerance path writing nothing. After every console run the flag
      * is therefore re-derived from the engine's actual state.
+     *
+     * The history is reconciled here only when the run could not say whether
+     * it rolled anything back (rolledBack null: worker markConsoleRun could
+     * not write its mark); reconcileConsoleRun handles the rest.
      */
-    async function reconcileConsoleTxnState(entry) {
+    async function reconcileConsoleTxnState(entry, rolledBack) {
         if (entry.engine !== 'native') return;
+        const wasOpen = entry.nativeTxnOpen;
         entry.nativeTxnOpen = await probeTxnOpen(entry);
+        if (rolledBack === null && wasOpen && !entry.nativeTxnOpen) await reconcileHistoryAfterSessionEnded(entry);
+    }
+
+    /**
+     * What a console run did to the history, from what the worker read
+     * statement by statement (trackConsoleTransaction, with markConsoleRun's
+     * TEMP mark as the cross-check). A run that rolled back work done before it
+     * started took back changes the undo history lists, with their engine
+     * history; one that committed the native session wrote them to the file.
+     * The transaction probe alone could not see either: `ROLLBACK; BEGIN`
+     * leaves a transaction open, and the WebAssembly engine has no session
+     * transaction to probe. Left as it was, the history kept rolled-back
+     * entries (their undo refused as a conflict) and undone-since-Save ones as
+     * undone, the grid kept showing rolled-back values, and Save then wrote the
+     * engine's state and called it clean.
+     *
+     * Natively, a rollback of the whole session transaction (rolledBackTo
+     * 'transaction') leaves the database the file as of the last Save, so the
+     * history goes back there (revertToCheckpoint); a COMMIT of it makes the
+     * file the database as of that COMMIT, a new checkpoint (as a Save makes
+     * one). Otherwise (a rollback to a savepoint, or on the WebAssembly engine,
+     * whose rollback goes back to a console BEGIN no history entry marks) where
+     * the database stands against the history is not known, so the run is a
+     * barrier, as a mutating run is: no undo or redo across it.
+     *
+     * `settle`: after the barrier is recorded, the database is the file
+     * again (the session transaction ended, committed or rolled back, and the
+     * run left no change of its own uncommitted in a transaction open now),
+     * so the title is clean, never before then: a run that wrote after its
+     * COMMIT (`COMMIT; BEGIN; UPDATE ...`) stays unsaved.
+     */
+    async function reconcileConsoleRun(entry, result) {
+        const native = entry.engine === 'native';
+        const wholeRollback = result?.rolledBack === true && result.rolledBackTo === 'transaction';
+        if (native && wholeRollback) entry.tracker.revertToCheckpoint();
+        if (native && result?.committed === true) await entry.tracker.createCheckpoint();
+        const unmapped = result?.rolledBack === true && !(native && wholeRollback);
+        const ended = native && (result?.committed === true || wholeRollback);
+        return {
+            barrier: result?.mutated === true || unmapped,
+            settle: ended && !(entry.nativeTxnOpen && result?.pendingAtEnd !== false)
+        };
+    }
+
+    /**
+     * Whether a setPragma left anything for Save to write, from what the
+     * engine answered (worker.js setPragma: SQLite's report before and after).
+     *
+     * Natively a pragma runs outside the session transaction when none is
+     * open, in autocommit: journal_mode's header and auto_vacuum's flag are on
+     * the file when it answers, and the rest (foreign_keys, synchronous,
+     * cache_size, locking_mode, temp_store) are the connection's. Inside an
+     * open transaction what it writes joins the session, which Save commits.
+     *
+     * The WebAssembly engine is a copy of the file in memory, and Save writes
+     * what exportDatabase makes of it: the header says WAL exactly when the
+     * connection is in WAL mode, and the incremental-vacuum flag is the
+     * database's. So a journal_mode change is pending when it crosses WAL,
+     * an auto_vacuum one when SQLite took it (it keeps the old value on a
+     * database with tables unless the change is between FULL and
+     * INCREMENTAL), and the rest never. An answer without both reports is
+     * unknown, and pending.
+     */
+    function pragmaChangePending(entry, pragma, change) {
+        if (entry.engine === 'native') return entry.nativeTxnOpen;
+        const previous = change?.previous;
+        const value = change?.value;
+        if (previous === undefined || previous === null || value === undefined || value === null) return true;
+        if (pragma === 'journal_mode') {
+            const wal = (mode) => String(mode).toLowerCase() === 'wal';
+            return wal(previous) !== wal(value);
+        }
+        if (pragma === 'auto_vacuum') return previous !== value;
+        return false;
+    }
+
+    /**
+     * The console ended the session transaction behind the host (its COMMIT
+     * or ROLLBACK). A COMMIT kept every entry's engine history; a ROLLBACK
+     * took back the history of the entries made since the last Save, with
+     * their changes. Asked, never guessed: when one of those entries' history
+     * is gone, the database is at its last saved state, so the history goes
+     * back there too (ModificationTracker.revertToCheckpoint): the entries
+     * made since are dropped, and the ones undone since are applied again.
+     * An undo of a dropped entry could only have been refused as a conflict.
+     */
+    async function reconcileHistoryAfterSessionEnded(entry) {
+        // Every handle, undone ones included: the entries before the last
+        // Save are held whatever ended the transaction.
+        const ids = entry.tracker.allEntries()
+            .map(modification => modification?.history?.id)
+            .filter(id => Number.isSafeInteger(id))
+            .slice(0, 4096);
+        if (ids.length === 0) return;
+        let held;
+        try {
+            held = new Set((await callWorker(entry, 'historyEntriesHeld', [ids]))?.held ?? []);
+        } catch (error) {
+            console.warn('Reading which history entries survive failed:', error);
+            return;
+        }
+        if (ids.every(id => held.has(id))) return;
+        entry.tracker.revertToCheckpoint();
+        updateTitle();
+    }
+
+    /**
+     * Opens the stop channel of a console run on `entry` (stopConsoleRun).
+     * `unsaved` is what the engine classes each write by
+     * (src/core/console-stop.ts): whether unsaved edits wait in the
+     * transaction open when the run starts, as the history says when the run
+     * is issued. A change issued before it and not answered yet is not in the
+     * history then; the engine counts what it saw land in the transaction
+     * (worker.js transactionHoldsWork), and the run's answer updates this. The WebAssembly engine's channel is
+     * shared memory, sent only to a worker that showed it receives it shared
+     * (probeSharedWords); otherwise `words` is null and the run cannot be
+     * stopped there, but runs as usual.
+     */
+    function startConsoleRun(entry) {
+        const run = {
+            entry,
+            engine: entry.engine,
+            nativeDbId: entry.nativeDbId,
+            messageId: null,
+            unsaved: entry.tracker.hasUncommittedChanges(),
+            // One run at a time shares the host's words; a run started while
+            // another is in flight (the console never does) gets its own, of
+            // the same kind. Never to a worker the check did not find shared.
+            words: entry.engine !== 'wasm' || entry.sharedWords?.state !== 'shared' ? null
+                : consoleRun === null ? sharedStopWords() : allocateSharedWords(CONSOLE_STOP_WORDS),
+            ended: false,
+            // Natively: whether the run's frame was sent (its turn came), and
+            // a Stop that came first (stopConsoleRun), which keeps it from being sent.
+            sent: false,
+            stoppedBeforeSent: false,
+            takeOutOfQueue: null
+        };
+        // A run starts with no request and no answer. Nothing writes an
+        // earlier run's request after its answer arrived (stopConsoleRun
+        // writes only the run in flight, at once), so clearing here is all a
+        // late stop needs to never reach this run.
+        if (run.words !== null) for (let word = 0; word < CONSOLE_STOP_WORDS; word++) Atomics.store(run.words, word, 0);
+        consoleRun = run;
+        return run;
+    }
+
+    /**
+     * The shared memory the WebAssembly engine's console runs stop through,
+     * allocated once, for the first worker (the scratch database's, booted
+     * before any open): a run's CONSOLE_STOP_WORDS words, then PROBE_WORDS
+     * words for the checks of probeSharedWords. In WKWebView the
+     * SharedArrayBuffer global is absent, so they are a page of shared
+     * WebAssembly memory, which costs about 1 ms each time one is created
+     * (measured in the app: 1.32 ms against 0.26 ms a console COUNT(*)). null
+     * where the page cannot make shared memory.
+     */
+    let hostSharedWords;
+    let consoleStopWords = null;
+    function sharedWords() {
+        if (hostSharedWords === undefined) {
+            hostSharedWords = allocateSharedWords(CONSOLE_STOP_WORDS + PROBE_WORDS);
+            if (hostSharedWords !== null) consoleStopWords = hostSharedWords.subarray(0, CONSOLE_STOP_WORDS);
+        }
+        return hostSharedWords;
+    }
+    function sharedStopWords() {
+        sharedWords();
+        return consoleStopWords;
+    }
+
+    /** Checks begun: each check's nonce; its word is CONSOLE_STOP_WORDS + nonce % PROBE_WORDS. */
+    let sharedWordsChecks = 0;
+
+    /**
+     * Asks `worker` whether the page's shared memory reaches it shared
+     * (SHARED_WORDS_PROBE, src/core/console-stop.ts), before its first RPC.
+     * Nothing waits for the answer: the worker answers messages in order, so
+     * it is in before the worker's first RPC answer (an open's
+     * initializeDatabase), and settleSharedWordsCheck reads it as it arrives.
+     * Each check in flight has its own word, apart from a run's, so a
+     * database that opens during a run, or two that open together, each read
+     * their own worker's write. Only 'shared' lets a console run on that
+     * worker carry stop words (startConsoleRun): the worker refuses a third
+     * argument that is not shared memory, and a refused clone would fail the
+     * run itself.
+     */
+    function probeSharedWords(worker) {
+        const area = sharedWords();
+        if (area === null) return { state: 'unavailable' };
+        sharedWordsChecks = (sharedWordsChecks % 0x7fffffff) + 1;
+        const nonce = sharedWordsChecks;
+        const slot = CONSOLE_STOP_WORDS + (nonce % PROBE_WORDS);
+        Atomics.store(area, slot, 0);
+        const check = { state: 'pending', nonce, slot, detail: '' };
+        try {
+            worker.postMessage({ channel: SHARED_WORDS_PROBE, nonce, words: area.subarray(slot, slot + 1) });
+        } catch (error) {
+            // WebKitGTK without JavaScriptCore's useSharedArrayBuffer: "The
+            // object can not be cloned." The console runs without a Stop.
+            check.state = 'refused';
+            check.detail = messageOf(error);
+        }
+        return check;
+    }
+
+    /**
+     * True when `data`, from the check's worker, is the check's answer. The
+     * nonce in the page's own word is the worker's write seen here: shared.
+     * Any other message while the check waits answers a later one, so the
+     * worker never saw the check.
+     */
+    function settleSharedWordsCheck(check, data) {
+        if (data?.channel === SHARED_WORDS_PROBE) {
+            if (check.state === 'pending' && data.nonce === check.nonce) {
+                check.state = Atomics.load(hostSharedWords, check.slot) === check.nonce ? 'shared' : 'copied';
+            }
+            return true;
+        }
+        if (check.state === 'pending') check.state = 'unanswered';
+        return false;
+    }
+
+    /** Why a run on a worker whose check did not find shared memory cannot be stopped: true on every OS. */
+    function sharedWordsReason(check) {
+        const needs = 'Stopping a statement on the WebAssembly engine needs memory shared with its worker';
+        switch (check?.state) {
+            case 'unavailable': return `${needs}, and this window cannot create any.`;
+            case 'refused': return `${needs}, and this window cannot send it any (${check.detail}).`;
+            case 'copied': return `${needs}, and what this window sent it arrived as a copy.`;
+            case 'unanswered': return `${needs}, and the worker did not answer the check for it.`;
+            default: return `${needs}, and the worker has not answered the check for it yet.`;
+        }
+    }
+
+    function endConsoleRun(run) {
+        run.ended = true;
+        if (consoleRun === run) consoleRun = null;
+    }
+
+    /** runConsole's arguments with the run's stop channel: `unsavedEdits` in its options, the shared words third. */
+    function withConsoleStop(args, run) {
+        const options = args[1] ?? {};
+        if (!isPlainRunOptions(options)) return args;
+        return [args[0], { ...options, unsavedEdits: run.unsaved }, ...(run.words === null ? args.slice(2) : [run.words])];
+    }
+
+    /**
+     * The console's line for a run the user stopped: whether the stop took
+     * work back with it, from what the run reported (worker.js runConsole's
+     * rolledBack) after the history followed it.
+     */
+    function consoleStopNotice(entry, result, run) {
+        const name = entry.currentName;
+        if (result.rolledBack === true && result.rolledBackTo === 'transaction') {
+            if (entry.engine !== 'native') {
+                return `Stopped. SQLite rolled back the open transaction: every change to ${name} since its BEGIN was discarded.`;
+            }
+            return run.unsaved
+                ? `Stopped. SQLite rolled back the open transaction: the unsaved changes to ${name} were discarded, back to the last Save.`
+                : `Stopped. SQLite rolled back the open transaction, with this run's changes; ${name} had no unsaved changes.`;
+        }
+        return 'Stopped. Nothing before the stopped statement was rolled back; the statements after it did not run.';
+    }
+
+    /** What a native console run's call resolves to when a Stop took it out of the queue before it was sent. */
+    const QUEUED_RUN_STOPPED = Symbol('console run stopped before it was sent');
+
+    /** How often a stop asks again for a run whose frame has not reached the sidecar yet, and for how long. */
+    const STOP_RETRY_MS = 50;
+    const STOP_RETRIES = 20;
+    /** How often the page reads the WebAssembly engine's answer to a stop. */
+    const STOP_POLL_MS = 10;
+
+    /**
+     * Ask the engine to stop the console run in flight (src/core/console-stop.ts).
+     * `force` false stops it unless the running statement is a write that
+     * would discard unsaved work, which answers 'confirm' and keeps running;
+     * `force` true is the user's confirmation. Never queued behind the run:
+     * natively it is the shell's out-of-band native_stop_console, on
+     * WebAssembly the run's shared words. Resolves
+     * `{ outcome: 'stopped' | 'confirm' | 'idle' | 'unavailable', engine,
+     * databaseName, edits }`: 'idle' when no run is in flight (it ended),
+     * 'unavailable' when this run has no stop channel.
+     */
+    async function stopConsoleRun(force) {
+        const run = consoleRun;
+        if (run === null) return { outcome: 'idle' };
+        const info = { engine: run.engine, databaseName: run.entry.currentName, edits: run.entry.tracker.uncommittedCount() };
+        if (run.engine === 'native') {
+            if (typeof bridge.nativeStopConsole !== 'function') return { outcome: 'unavailable', ...info };
+            if (run.ended) return { outcome: 'idle', ...info };
+            // The run's frame still waits its turn behind the database's earlier
+            // calls (runNativeTurn), and the shell knows nothing of it: it would
+            // answer 'idle' for as long as the call ahead takes. Nothing of the
+            // run has executed, so it is taken out of the queue, never sent.
+            if (!run.sent) {
+                run.stoppedBeforeSent = true;
+                run.takeOutOfQueue?.();
+                return { outcome: 'stopped', ...info };
+            }
+            // Sent, and the shell may not have it pending yet: it answers
+            // 'idle' until it does.
+            for (let attempt = 0; ; attempt++) {
+                if (run.ended) return { outcome: 'idle', ...info };
+                const outcome = run.messageId === null
+                    ? 'idle'
+                    : await bridge.nativeStopConsole(run.nativeDbId, run.messageId, force === true);
+                if (outcome !== 'idle' || run.ended || attempt >= STOP_RETRIES) return { outcome, ...info };
+                await new Promise(resolve => setTimeout(resolve, STOP_RETRY_MS));
+            }
+        }
+        if (run.words === null) return { outcome: 'unavailable', ...info };
+        Atomics.store(run.words, WORD_ANSWER, ANSWER_NONE);
+        Atomics.store(run.words, WORD_REQUEST, force === true ? STOP_FORCE : STOP_IF_SAFE);
+        // The worker answers from its progress handler, or before its next
+        // statement; a run that ends first answered nothing.
+        for (;;) {
+            const answer = Atomics.load(run.words, WORD_ANSWER);
+            if (answer === ANSWER_STOPPED) return { outcome: 'stopped', ...info };
+            if (answer === ANSWER_CONFIRM) return { outcome: 'confirm', ...info };
+            if (run.ended) return { outcome: 'idle', ...info };
+            await new Promise(resolve => setTimeout(resolve, STOP_POLL_MS));
+        }
+    }
+
+    /** runConsole options the native frame can carry its session in (an object literal). */
+    const isPlainRunOptions = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+        && Object.getPrototypeOf(value) === Object.prototype;
+
+    /** The `nativeSession` a console run's frame answers with (native-host.js runConsoleInFrame). */
+    const isNativeSessionState = (value) => value !== null && typeof value === 'object' && typeof value.open === 'boolean';
+
+    /**
+     * The COMMIT that closes a read-only console run's transaction failed in
+     * its frame: endSessionTxn's two outcomes, judged from the state the
+     * sidecar read right after the COMMIT instead of a probe of its own. Kept
+     * open (`session.open`, the flag already says so) is the retryable
+     * failure; closed is SQLite's auto-rollback, which discarded whatever the
+     * session held. Returns the error to throw.
+     */
+    async function consoleCommitFailure(entry, session) {
+        const failure = new Error(typeof session.commitError?.message === 'string' ? session.commitError.message : 'COMMIT failed');
+        if (typeof session.commitError?.code === 'string') failure.code = session.commitError.code;
+        if (Number.isSafeInteger(session.commitError?.errno)) failure.errno = session.commitError.errno;
+        if (session.open) return failure;
+        try {
+            await refreshUi(entry);
+        } catch (uiError) {
+            console.warn('Post-auto-rollback UI refresh failed:', uiError);
+        }
+        const rolledBack = new Error(
+            'COMMIT failed and SQLite rolled the transaction back — '
+            + `the pending changes were discarded, not saved (${failure.message})`
+        );
+        rolledBack.cause = failure;
+        return rolledBack;
     }
 
     /**
@@ -891,8 +1746,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             return new MutationOutcomeUnknownError(error, method);
         }
         // Auto-rollback: the engine discarded the whole session transaction.
+        // The connection lives on, holding the history of the entries made
+        // before the last Save: dropped with the tracker.
         entry.nativeTxnOpen = false;
-        entry.tracker = new ModificationTracker(100, maxUndoMemoryBytes());
+        replaceTracker(entry, { dropOld: true });
         updateTitle();
         try {
             await refreshUi(entry);
@@ -913,9 +1770,20 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * design (worker runConsole), so it reconciles on the resolve path via
      * reconcileConsoleTxnState instead.
      */
-    async function callMutationGuarded(entry, method, args) {
+    async function callMutationGuarded(entry, method, args, callOptions) {
+        // Natively every change but setPragma runs inside the session
+        // transaction. ensureSessionTxn decided whether to BEGIN when the change
+        // was issued, but a console run or a Save queued ahead of it can end
+        // that transaction before its turn (Stop and discard, a ROLLBACK, a
+        // read's frame COMMIT, a Save's COMMIT), and a change run with no
+        // transaction open is written to the file at once. So the change's own
+        // frame asks the sidecar to open one if none is open (native-host.js),
+        // and once it is answered the session is open.
+        const inSession = entry.engine === 'native' && method !== 'setPragma';
         try {
-            return await callWorker(entry, method, args);
+            const answer = await callWorker(entry, method, args, inSession ? { ...callOptions, inSession: true } : callOptions);
+            if (inSession) entry.nativeTxnOpen = true;
+            return answer;
         } catch (error) {
             // The failure may have taken the whole session transaction with
             // it — reconcile BEFORE the error surfaces so the grid the user
@@ -936,91 +1804,62 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     function buildModification(method, args, result) {
         switch (method) {
             case 'updateCellBatch': {
-                const [table, updates, label] = args;
-                const summaryLabel = label || `Edit ${updates.length} cells`;
-                // Build affectedCells from the worker's authoritative
-                // CellUpdateResult[] (result), not the caller's request array
-                // (updates/args[1]). The worker re-reads priorValue from the row
-                // at update time and computes newRowId only when a primary-key
-                // member actually changed — the caller's originalValue can be
-                // stale and args never carries a newRowId concept at all. The
-                // rowid-table path never reports newRowId (CellUpdateResult in
-                // src/core/types.ts: "Identity to use after the update when a PK
-                // member changed"); default to the unchanged rowId there,
-                // matching undoModification's own `cell.newRowId ?? cell.rowId`.
-                // `priorState`/`postState` are the exact stored states the
-                // worker read around the write; its replay refuses an entry
-                // without them (LegacyCellHistoryError), which is why
-                // single-cell edits ride this method too (see UNDOABLE_METHODS).
-                // The answer's `priorValue` is not kept: it is
-                // `priorState.value` again, no replay or page module reads it,
-                // and the tracker would charge the prior twice against the
-                // budget the worker checked it against once
-                // (cellBatchUndoBudget).
+                const [table, request, label] = args;
+                const summaryLabel = label || `Edit ${request.n} cells`;
+                // The history itself stays in the engine (engine-history.js):
+                // the entry is its handle, the bytes the engine charged for it,
+                // and the identities the edit moved, which the refresh after an
+                // undo or redo names (desktop-history-change.js).
                 return {
                     label: summaryLabel,
                     description: summaryLabel,
                     modificationType: 'cell_update',
                     targetTable: table,
-                    affectedCells: result.map(r => ({
-                        rowId: r.rowId,
-                        newRowId: r.newRowId ?? r.rowId,
-                        columnName: r.columnName,
-                        newValue: r.newValue,
-                        priorState: r.priorState,
-                        postState: r.postState,
-                        operation: r.operation
-                    }))
+                    history: result.history,
+                    movedRowIds: result.movedRowIds ?? []
                 };
             }
             case 'insertRowWithHistory': {
                 const [table] = args;
-                // `result` is the worker's post-image of the inserted row
-                // ({rowId, row, storageClasses}, captured inside the insert's
-                // own savepoint). Undo deletes it by exact state and redo
-                // re-inserts it by exact state, so the record carries that
-                // image rather than the caller's request data. The row is
-                // carried once: undo and redo send this entry back as their
-                // request, and a second copy (the old `rowData`, which no
-                // replay reads) doubled that request past what the worker
-                // checked its own answer against.
+                // The row's image stays in the engine (engine-history.js); the
+                // entry is its handle and the row's identity, which the refresh
+                // after an undo names as removed.
                 return {
                     label: 'Insert row',
                     description: 'Insert row',
                     modificationType: 'row_insert',
                     targetTable: table,
                     targetRowId: result.rowId,
-                    insertedRow: result
+                    history: result.history,
+                    insertedRowIds: [result.rowId]
                 };
             }
             case 'importRows': {
                 const [table] = args;
-                // `result.snapshots` is the worker's compact post-image set of
-                // every row the import inserted (the column list once, storage
-                // class patterns deduplicated, values per row), read inside the
-                // import's own savepoint. It rides a `row_insert` entry as
-                // `importedRows`: undo deletes those exact states in reverse
-                // order and redo re-inserts them — one entry, however many rows.
+                // One import, one entry: its rows' images stay in the engine.
+                // The rows' identities come back when the page can use them
+                // (worker.js answers them up to the refresh's own cap).
                 const count = result.rowCount;
                 return {
                     label: `Import ${count} rows`,
                     description: `Import ${count} rows into ${table}`,
                     modificationType: 'row_insert',
                     targetTable: table,
-                    importedRows: result.snapshots
+                    history: result.history,
+                    ...(Array.isArray(result.rowIds) ? { insertedRowIds: result.rowIds } : { insertedRowIdsUnknown: true })
                 };
             }
             case 'deleteRows': {
                 const [table] = args;
-                // Each entry is the worker's exact pre-delete image
-                // ({rowId, row, storageClasses}); undo re-inserts from it and
-                // redo re-deletes by matching it, so nothing else is needed.
+                // The history stays in the engine; the entry is its handle and
+                // the identities the delete removed.
                 return {
                     label: 'Delete rows',
                     description: 'Delete rows',
                     modificationType: 'row_delete',
                     targetTable: table,
-                    deletedRows: result
+                    history: result.history,
+                    deletedRowIds: result.deletedRowIds
                 };
             }
             case 'createView': {
@@ -1094,9 +1933,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         });
     }
 
-    async function invokeMutation(entry, method, args) {
+    async function invokeMutation(entry, method, args, callOptions, readAnswer) {
         await ensureSessionTxn(entry);
-        const result = await callMutationGuarded(entry, method, args);
+        const answer = await callMutationGuarded(entry, method, args, callOptions);
+        const result = readAnswer ? readAnswer(answer) : answer;
         if (result && typeof result === 'object' && result.cancelled === true) return result;
 
         let modification = buildModification(method, args, result);
@@ -1120,13 +1960,48 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 viewDefBefore: result
             };
         }
-        if (modification) entry.tracker.record(modification);
+        if (modification) {
+            entry.tracker.record(modification);
+        }
 
         if (settings.instantCommit === 'always' && entry.currentPath) {
             await saveToDisk(entry);
         }
         updateTitle();
         return result;
+    }
+
+    /**
+     * A batch edit (and a single cell, which rides it): the request encoded
+     * once on the page (history-codec.ts, which also makes the refusals the
+     * worker made before its first statement), the worker's answer a history
+     * handle and the rows the edit moved; the page's answer, one outcome a
+     * cell, is rebuilt here from the request.
+     */
+    async function invokeCellBatch(entry, table, updates, label, maxEditValueBytes) {
+        if (updates.length === 0) return [];
+        const request = encodeCellEdits(table, updates, maxEditValueBytes);
+        const rowKey = (rowId) => (isPrimaryKeyRecordId(rowId) ? rowId : String(validateRowId(rowId)));
+        const movedTo = new Map();
+        await invokeMutation(entry, 'updateCellBatch', [
+            table, request, label, maxEditValueBytes, undefined, undefined,
+            cellBatchUndoBudget(table, updates, label)
+        ], UNDO_BUDGETED_CALL, (result) => {
+            // The worker names a moved row by the index of its first cell.
+            const movedRowIds = [];
+            for (const [index, newRowId] of result?.moved ?? []) {
+                const before = updates[index]?.rowId;
+                if (before === undefined) throw new Error('The engine named a moved row the batch does not hold');
+                movedTo.set(rowKey(before), newRowId);
+                if (newRowId !== before) movedRowIds.push([before, newRowId]);
+            }
+            return { ...result, movedRowIds };
+        });
+        return updates.map(update => ({
+            rowId: update.rowId,
+            newRowId: movedTo.get(rowKey(update.rowId)) ?? update.rowId,
+            columnName: update.column
+        }));
     }
 
     // ---- host-answered methods ---------------------------------------------
@@ -1171,6 +2046,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             ?.catch(error => console.warn('setUnsavedState failed:', error));
         notifyWebview('databasesChanged', [list])
             .catch(error => console.warn('databasesChanged notification failed:', error));
+        reconcileSpareWorker();
     }
 
     /**
@@ -1263,7 +2139,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         entry.invalidatedError = error;
         entry.connectionGeneration += 1;
         entry.connectionInfo = { isReadOnly: true };
-        entry.tracker = new ModificationTracker(100, maxUndoMemoryBytes());
+        // The engine and its history are gone (dropEngineHistory sees the
+        // invalidated entry and sends nothing).
+        replaceTracker(entry, { dropOld: false });
         entry.nativeTxnOpen = false;
         entry.cellReadSessionOpen = false;
         failEntryPendingCalls(entry, error);
@@ -1411,6 +2289,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             updateTitle();
             return true;
         }
+        // The file is about to change: the image read from it is not it any more.
+        dropWorkerImage(entry);
         const bytes = await callWorker(entry, 'exportDatabase', [entry.currentName]);
         try {
             await bridge.saveDatabase(entry.currentPath, bytes);
@@ -1465,9 +2345,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 + 'Update SQLite Explorer, or use File > Export Database to write a copy.'
             );
         }
+        dropWorkerImage(entry);
         const bytes = await callWorker(entry, 'exportDatabase', [entry.currentName]);
         const target = await bridge.saveDatabaseAs(entry.currentName, bytes);
         if (target === null || target === undefined) return { success: false, reason: 'cancelled' };
+        // The picked file now holds this image, not whatever was kept for it.
+        dropKeptImage(target);
 
         const name = basename(target);
         // One file, one entry — the same invariant the open lanes' dedupe
@@ -1551,6 +2434,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
         const worker = entry.worker;
         entry.worker = null;
+        // The image goes with the worker (keepImageOnClose took it first, if it could).
+        releaseImage(entry);
         if (!worker) return;
         try {
             worker.terminate();
@@ -1627,9 +2512,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     async function closeDatabaseById(dbId) {
         const entry = databases.get(dbId);
         if (!entry) throw new Error(`closeDatabase: unknown database id ${String(dbId)}`);
-        const wasActive = entry.dbId === activeId;
+        await keepImageOnClose(entry);
         await removeEntry(entry);
-        if (!wasActive) {
+        // Asked once the close is done, not before: both steps above wait (the
+        // worker handing back its image, a sidecar closing), and a database the
+        // user made active meanwhile stays active. Only when the closed one is
+        // still the active one does another take its place.
+        if (activeId !== entry.dbId) {
             updateTitle();
             return true;
         }
@@ -1673,7 +2562,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     /** Adds a fully-initialized entry to the registry and makes it active. */
-    async function commitEntry(entry) {
+    async function commitEntry(entry, takenFrom = null) {
         const previous = activeEntry();
         databases.set(entry.dbId, entry);
         await activateEntry(entry, { snapshotOutgoing: true });
@@ -1683,6 +2572,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // and dropping it would silently destroy work.
         if (previous && previous.isScratch && !previous.tracker.hasUncommittedChanges()) {
             await removeEntry(previous);
+            notifyDatabasesChanged();
+        }
+        // The placeholder whose worker this open took (adoptPlaceholderWorker)
+        // has no engine left: removed even when another database became active
+        // while the open ran, never left as a tab whose every call is refused.
+        if (takenFrom && takenFrom !== previous && databases.get(takenFrom.dbId) === takenFrom && takenFrom.worker === null) {
+            await removeEntry(takenFrom);
             notifyDatabasesChanged();
         }
     }
@@ -1708,6 +2604,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * stays: the WebAssembly engine reads the main file only.
      */
     async function wasmOnlyTables(nativeEntry, name) {
+        // The engine read the check's first query with the open (worker.js
+        // countModuleCandidates): no table that might use one of these
+        // modules, nothing to check. Any other answer, or none, runs the check.
+        if (nativeEntry.moduleCandidates === 0) return null;
         // Reads through the read workspace, as the extension's check reads
         // through its read call: the worker's runQuery refuses every statement
         // on a read-only session, which kept a read-only FTS3/FTS4 file on the
@@ -1770,27 +2670,47 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * Native stays open until the WebAssembly engine has the file and its
      * schema loaded — the shell admits this window's read while its native
      * hold stands, so the file is never unheld — and every failure keeps it.
-     * Resolves the WebAssembly entry that replaces `nativeEntry` (whose
-     * transport is then closed), or null to keep native.
+     * Its worker is taken as the WebAssembly branch of an open takes one: the
+     * clean boot placeholder's or the spare, once the bytes are there, else one
+     * of its own started before the read. Resolves `{ entry, placeholder }`:
+     * the WebAssembly entry that replaces `nativeEntry` (whose transport is
+     * then closed) and the placeholder whose worker it took, which
+     * commitEntry removes; or, to keep native, null, or `{ entry: null,
+     * placeholder }` when the WebAssembly open failed in the placeholder's
+     * worker (the native commit then removes the placeholder).
      */
-    async function wasmEntryForMissingModules(nativeEntry, path, name) {
+    async function wasmEntryForMissingModules(nativeEntry, path, name, kept = null) {
         const tables = await wasmOnlyTables(nativeEntry, name);
         if (tables === null) return null;
         const stay = (why) => {
             console.warn(`"${name}" stays on the native engine (${why}); these tables cannot be read there: ${tables}`);
             return null;
         };
+        const entry = createEntry({ engine: 'wasm', currentPath: path, currentName: name });
+        if (idlePlaceholder() === null && (spareWorker === null || spareWorker.failed)) bootWorkerFor(entry);
         let bytes;
         try {
-            bytes = await bridge.readDatabaseBytes(path, wasmSwitchBound());
+            // What a clean close of this file kept, as an open that reaches the
+            // WebAssembly engine directly would take it (openEngineFor).
+            bytes = kept !== null && await keptImageStillCurrent(path, wasmSwitchBound()) ? kept : await readFile(path, wasmSwitchBound());
         } catch (error) {
+            await disposeEntryTransport(entry);
             return stay(isShellError(error, 'ERR_FILE_TOO_LARGE')
                 ? 'it is larger than the WebAssembly engine is given to hold'
                 : `it could not be read: ${messageOf(error)}`);
         }
-        const entry = createEntry({ engine: 'wasm', currentPath: path, currentName: name });
-        bootWorkerFor(entry);
+        // Its worker, as the WebAssembly branch of an open takes one
+        // (openEngineFor): the clean boot placeholder's or the spare, both with
+        // sql.js loaded and their answer about shared memory, taken once the
+        // bytes are there; else one of its own, started before the read.
+        let placeholder = null;
+        if (entry.worker === null) {
+            placeholder = idlePlaceholder();
+            if (placeholder) adoptPlaceholderWorker(entry, placeholder);
+            else if (!takeSpareWorker(entry)) bootWorkerFor(entry);
+        }
         try {
+            if (entry.workerFailure) throw entry.workerFailure;
             await initializeWorkerDatabase(entry, name, {
                 content: bytes,
                 ...(nativeEntry.connectionInfo?.isReadOnly ? { readOnlyMode: true } : {})
@@ -1798,11 +2718,17 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             await callWorker(entry, 'executeReadQuery', [SCHEMA_PROBE_SQL, '[]']);
         } catch (error) {
             await disposeEntryTransport(entry);
-            return stay(`the WebAssembly engine could not open it: ${messageOf(error)}`);
+            stay(`the WebAssembly engine could not open it: ${messageOf(error)}`);
+            // Native keeps the file and is committed, which replaces the
+            // placeholder as any open does (commitEntry removes the one whose
+            // worker was taken, active or not): a worker given back to it
+            // would end at that commit, so none is.
+            return placeholder ? { entry: null, placeholder } : null;
         }
+        // Only now: native keeps the file until the WebAssembly engine has it.
         await disposeEntryTransport(nativeEntry);
         console.info(`"${name}" opened with the WebAssembly engine, which can read these tables: ${tables}`);
-        return entry;
+        return { entry, placeholder };
     }
 
     // ---- engine selection ---------------------------------------------------
@@ -1843,15 +2769,23 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * make the file admissible (the VS
      * Code host refuses before choosing an engine for the same reason).
      */
+    let nativeAvailableSeen = false;
     async function bindNativeSidecar(path) {
-        let available = false;
-        try {
-            available = await bridge.nativeAvailable() === true;
-        } catch (error) {
-            console.warn('nativeAvailable failed; using the WASM engine:', error);
-            return null;
+        // The shell's artifacts do not come and go while it runs: once it has
+        // said the native engine is there, an open does not ask again (one
+        // round trip less). A "no" is asked again. Should the engine be gone
+        // after all, nativeOpen fails and the open falls back as it would.
+        if (!nativeAvailableSeen) {
+            let available = false;
+            try {
+                available = await bridge.nativeAvailable() === true;
+            } catch (error) {
+                console.warn('nativeAvailable failed; using the WASM engine:', error);
+                return null;
+            }
+            if (!available) return null;
+            nativeAvailableSeen = true;
         }
-        if (!available) return null;
 
         let opened;
         try {
@@ -1898,7 +2832,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      */
     async function readDatabaseBytes(path) {
         try {
-            return await bridge.readDatabaseBytes(path, maxFileSizeBytes());
+            return await readFile(path, maxFileSizeBytes());
         } catch (error) {
             if (isShellError(error, 'ERR_FILE_TOO_LARGE')) throw sizeRefusal(error);
             throw error;
@@ -1946,7 +2880,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const readOnly = entry.connectionInfo?.isReadOnly === true;
         await disposeEntryTransport(entry);
         try {
-            const bytes = await bridge.readDatabaseBytes(path, wasmSwitchBound());
+            const bytes = await readFile(path, wasmSwitchBound());
             entry.engine = 'wasm';
             bootWorkerFor(entry);
             await initializeWorkerDatabase(entry, name, { content: bytes, ...(readOnly ? { readOnlyMode: true } : {}) });
@@ -2116,6 +3050,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * release around every exit of it.
      */
     async function openEngineFor(path, name) {
+        // What was kept for this path serves this open or none: either engine.
+        const kept = takeKeptImage(path);
         if (hasNativeBridge()) {
             const nativeEntry = await tryOpenNative(path, name);
             if (nativeEntry) {
@@ -2127,22 +3063,50 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     await activateEntry(duplicate, { snapshotOutgoing: true });
                     return true;
                 }
-                const wasmEntry = await wasmEntryForMissingModules(nativeEntry, path, name);
-                await commitEntry(wasmEntry ?? nativeEntry);
+                const moved = await wasmEntryForMissingModules(nativeEntry, path, name, kept);
+                await commitEntry(moved?.entry ?? nativeEntry, moved?.placeholder ?? null);
                 return true;
             }
         }
 
-        // Read before the entry exists so a read failure has nothing to clean up.
-        // The maxFileSize refusal happens inside the shell for this lane as for
-        // the native one (see readDatabaseBytes), so no size check lives here.
-        const bytes = await readDatabaseBytes(path);
+        // The engine: a clean boot placeholder's worker, which has sql.js
+        // loaded and is taken once the bytes are there (a read the shell
+        // refuses leaves the placeholder as it was), else the spare worker
+        // (spareWorker), taken the same way; without either, a worker of
+        // the entry's own, started while the shell reads the file: its script
+        // and sql.js's module load as it starts (worker.js startSqlJsLoad),
+        // which after the read took 11-12 ms of a 60 MB open (in the app). The
+        // entry is registered only once the database opened (commitEntry), so
+        // a read that fails has only that worker to end. The maxFileSize
+        // refusal happens inside the shell for this lane as for the native one
+        // (see readDatabaseBytes), so no size check lives here.
         const entry = createEntry({ engine: 'wasm', currentPath: path, currentName: name });
-        bootWorkerFor(entry);
+        if (idlePlaceholder() === null && (spareWorker === null || spareWorker.failed)) bootWorkerFor(entry);
+        let bytes;
         try {
+            // The image a clean close kept, when the file is still exactly what
+            // its read took; else the file, read as always.
+            bytes = kept !== null && await keptImageStillCurrent(path, maxFileSizeBytes()) ? kept : await readDatabaseBytes(path);
+        } catch (error) {
+            await disposeEntryTransport(entry);
+            throw error;
+        }
+        // Checked again with nothing awaited before initializeDatabase is
+        // sent: the placeholder may have been closed, edited or called since.
+        let placeholder = null;
+        if (entry.worker === null) {
+            placeholder = idlePlaceholder();
+            if (placeholder) adoptPlaceholderWorker(entry, placeholder);
+            else if (!takeSpareWorker(entry)) bootWorkerFor(entry);
+        }
+        try {
+            // A worker that failed during the read: the open fails as when
+            // the failure reached its first call.
+            if (entry.workerFailure) throw entry.workerFailure;
             await initializeWorkerDatabase(entry, name, { content: bytes });
         } catch (error) {
             await disposeEntryTransport(entry);
+            if (placeholder) await restorePlaceholder(placeholder);
             // The read above made the shell hold this file for this window
             // (its cross-window guard cannot wait for a push that has not
             // happened yet). The open failed, so say so: the registry never
@@ -2151,7 +3115,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             notifyDatabasesChanged();
             throw error;
         }
-        await commitEntry(entry);
+        await commitEntry(entry, placeholder);
         return true;
     }
 
@@ -2342,7 +3306,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // Read BEFORE the engine is touched: a read failure must leave the
             // document exactly as it was, which is why this is not inside
             // reinitializeOrClose's fail-closed handling.
-            const bytes = await bridge.readDatabaseBytes(entry.currentPath);
+            const bytes = await readFile(entry.currentPath);
             await reinitializeOrClose(entry, { content: bytes });
             updateTitle();
             return connectionResult();
@@ -2386,7 +3350,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // entry is not put back on a side it may have left.
             const trackerBeforeReplay = entry.tracker;
             try {
-                await callMutationGuarded(entry, 'undoModification', [entryToUndo]);
+                if (entryToUndo.history) await callMutationGuarded(entry, 'undoHistoryEntry', [entryToUndo.history.id]);
+                else await callMutationGuarded(entry, 'undoModification', [entryToUndo]);
             } catch (error) {
                 if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
                     entry.tracker.stepForward();
@@ -2412,7 +3377,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // redo of unknown outcome stays applied behind its barrier.
             const trackerBeforeReplay = entry.tracker;
             try {
-                await callMutationGuarded(entry, 'redoModification', [entryToRedo]);
+                if (entryToRedo.history) await callMutationGuarded(entry, 'redoHistoryEntry', [entryToRedo.history.id]);
+                else await callMutationGuarded(entry, 'redoModification', [entryToRedo]);
             } catch (error) {
                 if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
                     entry.tracker.stepBack();
@@ -2428,6 +3394,28 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     // Methods with no database of their own: settings, save-as, UI no-ops.
     // Answered even before start() has booted the first database.
     const globalMethods = {
+        /** The console's Stop (stopConsoleRun): answered here, never behind the run. */
+        stopConsoleRun: (force) => stopConsoleRun(force === true),
+        /**
+         * Whether a console run started now on the active database could be
+         * stopped, why not when it could not, and the query timeout that
+         * database's engine was opened with (the console's live notice).
+         */
+        consoleStopAvailability() {
+            const entry = activeEntry();
+            const queryTimeoutMs = entry?.queryTimeoutMs ?? settings.queryTimeout;
+            if (!entry) return { stoppable: false, reason: 'No database is open.', queryTimeoutMs };
+            if (entry.engine === 'native') {
+                return typeof bridge.nativeStopConsole === 'function'
+                    ? { stoppable: true, queryTimeoutMs }
+                    : { stoppable: false, reason: 'This shell cannot stop a statement on the native engine.', queryTimeoutMs };
+            }
+            // What the check found for this database's worker (probeSharedWords):
+            // read, never awaited, so asking costs a run nothing.
+            return entry.sharedWords?.state === 'shared'
+                ? { stoppable: true, queryTimeoutMs }
+                : { stoppable: false, reason: sharedWordsReason(entry.sharedWords), queryTimeoutMs };
+        },
         async getExtensionSettings() {
             // Wire-shape parity with the VS Code host (hostBridge.ts
             // getExtensionSettings): the settings panel reads `autoCommit` and
@@ -2641,11 +3629,55 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // transaction opens up front. Whether it stays open depends on
                     // what the run reports below.
                     const beganForThisRun = bracketed && entry.engine === 'native' && !entry.nativeTxnOpen;
-                    if (bracketed) await ensureSessionTxn(entry);
+                    // On the native engine the bracket rides the run's own frame
+                    // (core/native/native-host.js runConsoleInFrame): the BEGIN
+                    // when none is open, the engine's transaction state after
+                    // the run in place of the probe, and the COMMIT of a run
+                    // that changed nothing, which were three more round trips
+                    // each. `begin` is beganForThisRun, the condition both of
+                    // them were sent on.
+                    const inFrame = bracketed && entry.engine === 'native' && isPlainRunOptions(args[1] ?? {});
+                    if (bracketed && !inFrame) await ensureSessionTxn(entry);
+                    let session;
                     let result;
+                    // The run's stop channel (stopConsoleRun), from here until
+                    // its answer arrives.
+                    const run = startConsoleRun(entry);
+                    const runArgs = withConsoleStop(args, run);
+                    // Natively a Stop while the run waits its turn takes it out
+                    // of the queue (stopConsoleRun): it answers at once, and
+                    // its turn sends nothing.
+                    const takenOut = entry.engine === 'native'
+                        ? new Promise((resolve) => { run.takeOutOfQueue = () => resolve(QUEUED_RUN_STOPPED); })
+                        : null;
                     try {
-                        result = await callWorker(entry, method, args);
+                        const call = callWorker(entry, method, inFrame
+                            ? [runArgs[0], { ...(runArgs[1] ?? {}), nativeSession: { begin: beganForThisRun } }, ...runArgs.slice(2)]
+                            : runArgs, {
+                            ...(inFrame ? { nativeContent: (content) => { session = content.nativeSession; } } : {}),
+                            onMessageId: (id) => { run.messageId = id; },
+                            ...(takenOut === null ? {} : {
+                                beforeSend: () => {
+                                    if (run.stoppedBeforeSent) throw new Error('The console run was stopped before it was sent');
+                                    run.sent = true;
+                                }
+                            })
+                        });
+                        result = takenOut === null ? await call : await Promise.race([call, takenOut]);
+                        if (result === QUEUED_RUN_STOPPED) {
+                            // Its turn throws, unawaited by anyone now.
+                            call.catch(() => {});
+                            return {
+                                results: [], error: 'Stopped before statement 1', stopped: true, rolledBack: false,
+                                committed: false, mutated: false, changes: 0,
+                                notice: 'Stopped. The run was waiting for an earlier call on this database, and none of it ran.'
+                            };
+                        }
                     } catch (error) {
+                        // A refusal from the frame still says what it left open
+                        // (a BEGIN before a pre-execution refusal is kept, as
+                        // ensureSessionTxn kept it).
+                        if (inFrame && isNativeSessionState(session)) entry.nativeTxnOpen = session.open;
                         // Lost with the sidecar still there (the shell gave up
                         // waiting, or the answer was too large to send): the
                         // statements may have written, so the run is recorded
@@ -2654,33 +3686,71 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                             await recordUnknownConsoleRun(entry, error, issuedTo);
                         }
                         throw error;
+                    } finally {
+                        endConsoleRun(run);
                     }
-                    // Runs only when runConsole RESOLVED: execution-phase script
-                    // errors resolve (with {error, mutated}), so a rejection here
-                    // means the script never ran (pre-execution refusal — txn
-                    // state unchanged) or the transport failed (a sidecar found
-                    // gone retires the database below).
-                    if (bracketed) await reconcileConsoleTxnState(entry);
+                    // A change issued before the run was answered before it: the
+                    // history holds it now, and the stop's notice says what the
+                    // rollback took (consoleStopNotice).
+                    if (entry.tracker.hasUncommittedChanges()) run.unsaved = true;
+                    const rolledBack = bracketed ? (result?.rolledBack ?? null) : false;
+                    const answeredInFrame = inFrame && isNativeSessionState(session);
+                    if (answeredInFrame) {
+                        entry.nativeTxnOpen = session.open;
+                        if (session.commitError) throw await consoleCommitFailure(entry, session);
+                        // A run that could not say whether it rolled anything
+                        // back: the session's end, as the probe would have
+                        // seen it (reconcileConsoleTxnState).
+                        if (rolledBack === null && !session.open) await reconcileHistoryAfterSessionEnded(entry);
+                    } else {
+                        // A sidecar that did not answer for the session ran the
+                        // script as it came, with no BEGIN of its own (none ships
+                        // so: the page and the sidecar are built together).
+                        if (inFrame) console.warn('runConsole: the native engine did not report its session transaction; probing it');
+                        // Runs only when runConsole RESOLVED: execution-phase script
+                        // errors resolve (with {error, mutated}), so a rejection here
+                        // means the script never ran (pre-execution refusal — txn
+                        // state unchanged) or the transport failed (a sidecar found
+                        // gone retires the database below).
+                        if (bracketed) await reconcileConsoleTxnState(entry, rolledBack);
+                    }
+                    const outcome = bracketed ? await reconcileConsoleRun(entry, result) : { barrier: false, settle: false };
                     // Arbitrary SQL cannot be replayed by the undo engine; a mutating run
                     // barriers the history exactly like DDL does. A pure SELECT must not
                     // dirty the file or wall off the user's undo stack.
-                    if (result?.mutated) {
+                    if (result?.mutated || outcome.barrier) {
                         entry.tracker.record({
                             label: method,
                             description: method,
                             modificationType: method,
                             undoPolicy: 'barrier'
                         });
+                        // The barrier first: a run that committed what it wrote
+                        // leaves the file the database, barrier included.
+                        if (outcome.settle) await entry.tracker.createCheckpoint();
                         if (settings.instantCommit === 'always' && entry.currentPath) await saveToDisk(entry);
                         updateTitle();
                         await refreshUi(entry);
-                    } else if (beganForThisRun) {
+                    } else {
+                        if (outcome.settle) await entry.tracker.createCheckpoint();
+                        if (rolledBack === true) {
+                            // The history went back to the last Save
+                            // (reconcileConsoleRun): title and grid follow it.
+                            updateTitle();
+                            await refreshUi(entry);
+                        } else if (bracketed && result?.committed === true) {
+                            updateTitle();
+                        }
                         // Nothing mutated: close the transaction this run opened so
                         // a pure read never leaves a SHARED lock (or a phantom
                         // "unsaved" session) dangling on the real file. Commits
-                        // nothing — the run made no changes.
-                        await endSessionTxn(entry, 'COMMIT');
+                        // nothing — the run made no changes. (In the frame, the
+                        // sidecar has closed it already.)
+                        if (beganForThisRun && !answeredInFrame) await endSessionTxn(entry, 'COMMIT');
                     }
+                    // What the stop did, said once the history and the grid
+                    // follow it (the reconciliation above).
+                    if (result?.stopped === true) return { ...result, notice: consoleStopNotice(entry, result, run) };
                     return result;
                 } catch (error) {
                     throw await retireIfSessionEnded(entry, error, issuedTo);
@@ -2694,10 +3764,35 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // unsafe one, so a hand-edited settings.json can only ever
                 // LOWER the amount of cell data a page carries.
                 const [table, options] = args;
+                if (entry.engine !== 'wasm') {
+                    const pageOptions = { ...(options ?? {}), maxInlineCellBytes: settings.maxInlineCellBytes };
+                    // The native engine sends a page the plain-page reader can
+                    // take as packed rows (core/native/native-page.js), which
+                    // cross as bytes; the caller gets the rows that page would
+                    // have carried. A page the reader declines is asked for
+                    // again, as rows, and so is every page of a shell whose
+                    // bridge has no page route.
+                    // A table one of whose pages was declined is read as rows
+                    // for the rest of this connection: its pages hold what the
+                    // reader declines (BLOBs, INTEGERs past 2^53, TEXT that is
+                    // not plain) more often than not, and asking for packed
+                    // rows first cost such a page about 20 ms more.
+                    if (typeof bridge.nativeReadPage === 'function' && !entry.rowPageTables?.has(table)) {
+                        const page = await callWorker(entry, method, [table, { ...pageOptions, pageTransport: 'packed' }], { nativePage: true });
+                        if (page !== NATIVE_PAGE_DECLINED) return withGridPageRows(page);
+                        (entry.rowPageTables ??= new Set()).add(table);
+                    }
+                    return callWorker(entry, method, [table, pageOptions]);
+                }
+                // The WebAssembly worker sends a page whose cells are all
+                // plain as columns (src/core/grid-page-columns.ts), which
+                // structured clone moves at a fraction of the rows' cost; the
+                // caller gets the rows that page would have carried.
                 return callWorker(entry, method, [table, {
                     ...(options ?? {}),
-                    maxInlineCellBytes: settings.maxInlineCellBytes
-                }]);
+                    maxInlineCellBytes: settings.maxInlineCellBytes,
+                    pageTransport: 'columns'
+                }]).then(withGridPageRows);
             }
             if (BARRIER_METHODS.has(method)) {
                 // setPragma stays outside the session transaction: journal_mode
@@ -2739,6 +3834,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // with no txn open the reconcile is a no-op, and a
                 // journal_mode-inside-txn refusal probes back "still open".
                 const result = await callMutationGuarded(entry, method, args);
+                // Read once the call has answered, not before it: an edit
+                // recorded while the pragma was in flight is unsaved work the
+                // checkpoint below must not call saved.
+                const wasClean = !entry.tracker.hasUncommittedChanges();
                 // No ModificationType union member fits a generic DDL/pragma
                 // barrier (there's no "barrier"/"pragma" entry); the literal RPC
                 // method name is used for modificationType/description instead.
@@ -2751,7 +3850,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     modificationType: method,
                     undoPolicy: 'barrier'
                 });
-                if (settings.instantCommit === 'always' && entry.currentPath) await saveToDisk(entry);
+                // A pragma change that left nothing for Save to write keeps a
+                // clean database clean: the barrier first, then the checkpoint
+                // at it, as a console run that committed settles. The barrier
+                // stays either way (undo stops at a pragma change).
+                if (method === 'setPragma' && wasClean && !pragmaChangePending(entry, args[0], result)) {
+                    await entry.tracker.createCheckpoint();
+                }
+                if (settings.instantCommit === 'always' && entry.currentPath
+                    && entry.tracker.hasUncommittedChanges()) await saveToDisk(entry);
                 updateTitle();
                 return result;
             }
@@ -2767,10 +3874,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // null, which the worker reads as absent.
                 const [table, rowId, column, value, originalValue, maxEditValueBytes] = args;
                 const updates = [{ rowId, column, value, originalValue }];
-                const outcomes = await invokeMutation(entry, 'updateCellBatch', [
-                    table, updates, undefined, maxEditValueBytes, undefined, undefined,
-                    cellBatchUndoBudget(table, updates)
-                ]);
+                const outcomes = await invokeCellBatch(entry, table, updates, undefined, maxEditValueBytes);
                 return outcomes?.[0]?.newRowId ?? rowId;
             }
             if (method === 'updateCellBatch') {
@@ -2778,24 +3882,28 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // undo budget for the batch's prior values (cellBatchUndoBudget).
                 // Only the page's own four slots are forwarded.
                 const [table, updates, label, maxEditValueBytes] = args;
-                return invokeMutation(entry, method, [
-                    table, updates, label, maxEditValueBytes, undefined, undefined,
-                    Array.isArray(updates) ? cellBatchUndoBudget(table, updates, label) : undefined
-                ]);
+                if (!Array.isArray(updates)) throw new Error('updateCellBatch takes an array of cell updates');
+                return invokeCellBatch(entry, table, updates, label, maxEditValueBytes);
             }
             if (method === 'deleteRows') {
                 // Same: the deleted rows' images must fit what maxUndoMemory
                 // leaves after the entry's own metadata.
+                // The rows' images stay in the engine (engine-history.js); the
+                // entry keeps the identities, which the refresh after a redo
+                // names as removed (desktop-history-change.js).
                 const [table, rowIds] = args;
-                return invokeMutation(entry, method, [table, rowIds, undoLimit({
+                if (!Array.isArray(rowIds)) throw new Error('deleteRows takes an array of row identities');
+                if (rowIds.length === 0) return { history: null };
+                return invokeMutation(entry, method, [table, encodeRowIds(rowIds), undoLimit({
                     label: 'Delete rows',
                     description: 'Delete rows',
                     modificationType: 'row_delete',
                     targetTable: table,
-                    // The rows themselves are the worker's to count; their
-                    // array and its key are reserved here.
-                    deletedRows: []
-                })]);
+                    // The rows themselves are the worker's to count (as the
+                    // longer DeletedRow[], an upper bound of this shape);
+                    // their container and its key are reserved here.
+                    deletedRowSnapshots: { columns: [], storageClassPatterns: [], rows: [] }
+                })], UNDO_BUDGETED_CALL, (answer) => ({ ...answer, deletedRowIds: rowIds }));
             }
             if (method === 'insertRow') {
                 // Same reason: insertRowWithHistory captures the inserted row's
@@ -2816,7 +3924,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         targetRowId: null,
                         insertedRow: null
                     })
-                ]);
+                ], UNDO_BUDGETED_CALL);
                 return inserted?.rowId;
             }
             if (method === 'importRows') {
@@ -2837,15 +3945,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         importedRows: null   // its key; the worker counts the snapshots
                     })
                 };
-                if (entry.engine === 'native') {
-                    // The native answer may cross in pieces: its cap is the
-                    // transfer ceiling, measured while the import's savepoint
-                    // is still open so a refusal takes every row back.
-                    importOptions.maxSnapshotTransportBytes = MAX_NATIVE_TRANSFER_UNITS;
-                } else {
-                    delete importOptions.maxSnapshotTransportBytes;
-                }
-                return invokeMutation(entry, 'importRows', [table, rows, importOptions]);
+                // The answer carries no row images any more (they stay in the
+                // engine), so no transport budget is asked for.
+                delete importOptions.maxSnapshotTransportBytes;
+                return invokeMutation(entry, 'importRows', [table, rows, importOptions], UNDO_BUDGETED_CALL);
             }
             if (UNDOABLE_METHODS.has(method)) return invokeMutation(entry, method, args);
             return callWorker(entry, method, args);
@@ -2969,6 +4072,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
          */
         hasUnsavedChanges: () => [...databases.values()]
             .some(entry => entry.tracker.hasUncommittedChanges()),
+        /** Stop the console run in flight; see stopConsoleRun. */
+        stopConsoleRun,
+        /** Whether a console run is in flight, and whether it can be stopped. */
+        consoleRunState: () => (consoleRun === null
+            ? { running: false }
+            : { running: true, stoppable: consoleRun.engine === 'native' ? typeof bridge.nativeStopConsole === 'function' : consoleRun.words !== null }),
         currentFilename: () => activeEntry()?.currentName ?? null
     };
     return host;

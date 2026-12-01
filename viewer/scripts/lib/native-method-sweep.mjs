@@ -32,7 +32,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { startSidecar, BUNDLE_PATH } from './native-sidecar-lane.mjs';
+import { startSidecar, BUNDLE_PATH, cellEditArgs, rowDeleteArgs } from './native-sidecar-lane.mjs';
 
 /** The blob planted in people.payload row 1; every byte class in five bytes. */
 const FIXTURE_BLOB = [0x00, 0x01, 0x7f, 0x80, 0xff];
@@ -295,16 +295,35 @@ const SWEEP = [
             'sweep/runConsole/params-bind-positionally', detail(bound));
 
         // A value with no placeholder is a refusal, never a silently dropped
-        // value. The fork words it its own way (the shim binds at step), so
-        // only the class of the outcome is pinned: an error, no rows, nothing
-        // mutated.
+        // value, and names the count as the WebAssembly engine does. The shim
+        // binds when the statement runs, so SQLite's refusal arrives from the
+        // run, not from bind(): a read (the JSON-line read), a write, and a
+        // write's plan.
         const overBound = await s.invoke('runConsole', ['SELECT 1 AS one', { params: [1, 2] }]);
         check(body(overBound).success === true
-            && typeof body(overBound).data?.error === 'string'
+            && /^statement 1: cannot bind 2 positional parameters: /.test(body(overBound).data?.error ?? '')
             && (body(overBound).data?.results?.length ?? 0) === 0
             && body(overBound).data?.mutated === false,
             'sweep/runConsole/error-params-without-placeholders-are-refused-not-dropped',
             detail(overBound));
+        const overBoundWrite = await s.invoke('runConsole', [
+            "INSERT INTO people VALUES (8, 'overbound', 'n8', NULL, 0, 0)", { params: [1] }
+        ]);
+        const overBoundRows = await s.invoke('runQuery', ['SELECT count(*) AS c FROM people WHERE id = 8']);
+        check(body(overBoundWrite).success === true
+            && /^statement 1: cannot bind 1 positional parameter: /.test(body(overBoundWrite).data?.error ?? '')
+            && body(overBoundWrite).data?.mutated === false
+            && body(overBoundRows).data?.[0]?.rows?.[0]?.[0] === 0,
+            'sweep/runConsole/error-params-a-write-without-placeholders-is-refused-before-it-runs',
+            detail(overBoundWrite));
+        const overBoundPlan = await s.invoke('runConsole', [
+            "UPDATE people SET name = 'renamed' WHERE id = 1", { explain: true, params: [1] }
+        ]);
+        check(body(overBoundPlan).success === true
+            && /cannot bind 1 positional parameter: /.test(body(overBoundPlan).data?.error ?? '')
+            && body(overBoundPlan).data?.mutated === false,
+            'sweep/runConsole/explain-error-params-without-placeholders-are-named',
+            detail(overBoundPlan));
 
         // ---- EXPLAIN (the plan of ONE statement, nothing executed) -------
         // The pinned reader runs on this same native connection and sees bound
@@ -703,20 +722,29 @@ const SWEEP = [
 
     ['insertRowWithHistory', async ({ s, check }) => {
         // The route the desktop host actually takes for Add Row: the insert
-        // AND its exact post-image ({rowId, row, storageClasses}) in one
-        // savepoint, which is what undo deletes by and redo re-inserts by.
+        // AND its row's image kept in the engine, in one savepoint; the answer
+        // is the row's identity and the entry's handle, which undo (a guarded
+        // delete) and redo (a guarded re-insert) replay by. (The row-at-a-time
+        // worker answered the post-image, {rowId, row, storageClasses}.)
         const inserted = await s.invoke('insertRowWithHistory', [
             'people', { id: 11, name: 'epsilon', r: 0.5 }, undefined, 1024 * 1024
         ]);
-        const image = body(inserted).data;
-        const readBack = await s.invoke('runQuery', ['SELECT name FROM people WHERE id = 11']);
+        const answer = body(inserted).data;
+        // An empty SELECT answers no result set at all, as sql.js does.
+        const nameOf11 = async () => body(await s.invoke('runQuery', ['SELECT name, r FROM people WHERE id = 11'])).data?.[0]?.rows ?? [];
+        const afterInsert = JSON.stringify(await nameOf11());
+        const undone = await s.invoke('undoHistoryEntry', [answer?.history?.id]);
+        const afterUndo = JSON.stringify(await nameOf11());
+        const redone = await s.invoke('redoHistoryEntry', [answer?.history?.id]);
         check(body(inserted).success === true
-            && Number(image?.rowId) === 11
-            && image?.row?.name === 'epsilon'
-            && Array.isArray(image?.storageClasses)
-            && image.storageClasses.some((c) => c.column === 'name' && c.storageClass === 'text')
-            && body(readBack).data?.[0]?.rows?.[0]?.[0] === 'epsilon',
-            'sweep/insertRowWithHistory/happy-returns-the-exact-post-image', detail(inserted));
+            && Number(answer?.rowId) === 11
+            && JSON.stringify(Object.keys(answer ?? {}).sort()) === '["history","rowId"]'
+            && answer?.history?.rows === 1 && answer?.history?.bytes > 0
+            && afterInsert === JSON.stringify([['epsilon', 0.5]])
+            && body(undone).success === true && afterUndo === '[]'
+            && body(redone).success === true && JSON.stringify(await nameOf11()) === afterInsert,
+            'sweep/insertRowWithHistory/happy-answers-a-handle-and-replays-the-exact-row',
+            `${detail(inserted)} ${detail(undone)} ${detail(redone)}`);
 
         // The snapshot budget is enforced BEFORE the insert is released: a
         // row whose image would not fit the undo memory is refused, and the
@@ -744,11 +772,13 @@ const SWEEP = [
     }],
 
     ['importRows', async ({ s, check }) => {
-        // The desktop's CSV/JSON import: every row inside ONE savepoint, ONE
-        // compact post-image set back ({rowCount, snapshots}) that the host
-        // records as a single row_insert entry. Undo deletes those exact states,
-        // redo re-inserts them — proven here through the real replay methods,
-        // and the table is left exactly as this entry found it.
+        // The desktop's CSV/JSON import: every row inside ONE savepoint, their
+        // images kept in the engine, ONE handle back ({rowCount, history,
+        // rowIds}) that the host records as a single row_insert entry. Undo
+        // deletes those exact rows, redo re-inserts them — proven here through
+        // the real replay methods, and the table is left exactly as this entry
+        // found it. (The row-at-a-time worker answered the rows' compact
+        // post-images, {rowCount, snapshots}.)
         const count = async () => body(await s.invoke('runQuery', ['SELECT count(*) AS c FROM people']))
             .data?.[0]?.rows?.[0]?.[0];
         const before = await count();
@@ -771,14 +801,13 @@ const SWEEP = [
         ]);
         check(body(imported).success === true
             && answer?.rowCount === 3
-            && Array.isArray(answer?.snapshots?.columns)
-            && answer.snapshots.columns.includes('name')
-            && answer.snapshots.rows.length === 3
-            && Array.isArray(answer.snapshots.storageClassPatterns)
+            && JSON.stringify(Object.keys(answer ?? {}).sort()) === '["history","rowCount","rowIds"]'
+            && answer?.history?.rows === 3 && answer?.history?.bytes > 0
+            && JSON.stringify(answer?.rowIds) === '[20,21,22]'
             && JSON.stringify(body(readBack).data?.[0]?.rows)
                 === JSON.stringify([['import-a', null, 'null'], ['import-b', null, 'null'], ['import-c', '9007199254740993', 'integer']])
             && await count() === before + 3,
-            'sweep/importRows/happy-one-call-inserts-every-row-and-returns-compact-post-images',
+            'sweep/importRows/happy-one-call-inserts-every-row-and-answers-a-handle',
             detail(imported));
 
         for (const [scope, create] of [
@@ -797,12 +826,11 @@ const SWEEP = [
             await s.invoke('runQuery', [`DROP TABLE ${scope}.import_schema_change`]);
         }
 
-        // Undo/redo of the SAME entry the host would record: importedRows on a
-        // row_insert entry, through the real replay methods.
-        const entry = { modificationType: 'row_insert', targetTable: 'people', importedRows: answer?.snapshots };
-        const undone = await s.invoke('undoModification', [entry]);
+        // Undo/redo of the entry the host would record, by its handle.
+        const id = answer?.history?.id;
+        const undone = await s.invoke('undoHistoryEntry', [id]);
         const afterUndo = await count();
-        const redone = await s.invoke('redoModification', [entry]);
+        const redone = await s.invoke('redoHistoryEntry', [id]);
         const afterRedo = await count();
         check(body(undone).success === true && afterUndo === before
             && body(redone).success === true && afterRedo === before + 3,
@@ -837,7 +865,7 @@ const SWEEP = [
             `${detail(notArray)} ${detail(badRow)}`);
 
         // Leave the fixture as found: the later entries count on 3 people.
-        const cleanup = await s.invoke('undoModification', [entry]);
+        const cleanup = await s.invoke('undoHistoryEntry', [id]);
         check(body(cleanup).success === true && await count() === before,
             'sweep/importRows/cleanup-undo-restores-the-fixture', detail(cleanup));
     }],
@@ -855,36 +883,127 @@ const SWEEP = [
     }],
 
     ['updateCellBatch', async ({ s, check, state }) => {
-        const batch = await s.invoke('updateCellBatch', ['people', [
+        // The request history-codec.ts encodes; the answer is the engine's
+        // history handle. The prior and post states stay in the engine (the
+        // replays below hold them); the handle charges the priors once:
+        // 'alpha' and 'beta' at two bytes a TEXT byte, and a key a cell, and
+        // the new values as stored, which this call reserves nothing for.
+        const batch = await s.invoke('updateCellBatch', cellEditArgs('people', [
             { rowId: 1, column: 'name', value: 'alpha-2' },
             { rowId: 2, column: 'name', value: 'beta-2' }
-        ]]);
+        ]));
         const readBack = await s.invoke('runQuery', ['SELECT name FROM people WHERE id IN (1,2) ORDER BY id']);
-        const outcomes = body(batch).data ?? [];
-        // Kept for the history-replay entries below: the states are what make
-        // an entry replayable.
-        state.history = outcomes;
+        const answer = body(batch).data;
+        // Kept for the history-replay entries below.
+        state.historyId = answer?.history?.id;
         check(body(batch).success === true
-            && outcomes.length === 2
-            && outcomes[0]?.priorValue === 'alpha'
-            && outcomes[0]?.priorState?.storageClass === 'text'
-            && outcomes[0]?.postState?.value === 'alpha-2'
+            && Number.isSafeInteger(answer?.history?.id) && answer.history.id > 0
+            && answer?.history?.cells === 2 && answer?.history?.rows === 2
+            && answer?.history?.bytes === 2 * 'alpha'.length + 2 * 'beta'.length + 2 * 24 + 'alpha-2'.length + 'beta-2'.length
+            && JSON.stringify(answer?.moved) === '[]'
+            && JSON.stringify(Object.keys(answer ?? {}).sort()) === JSON.stringify(['history', 'moved'])
             && JSON.stringify(body(readBack).data?.[0]?.rows?.map((r) => r[0]))
                 === JSON.stringify(['alpha-2', 'beta-2']),
-            'sweep/updateCellBatch/happy-reports-prior-and-post-states', detail(batch));
+            'sweep/updateCellBatch/happy-answers-a-history-handle', detail(batch));
+
+        // The row-at-a-time path answers prior and post states: it is the
+        // worker's own, and an RPC array of updates cannot reach it.
+        const legacy = await s.invoke('updateCellBatch', ['people', [{ rowId: 3, column: 'name', value: 'gamma-2' }]]);
+        const gamma = await s.invoke('runQuery', ['SELECT name FROM people WHERE id = 3']);
+        check(failed(legacy, /updateCellBatch takes the request history-codec\.ts encodeCellEdits makes/)
+            && body(gamma).data?.[0]?.rows?.[0]?.[0] === 'gamma',
+            'sweep/updateCellBatch/error-an-update-array-is-refused', detail(legacy));
 
         // The batch is one savepoint: a single bad member must take the whole
         // batch down, or a partial write silently diverges from the history
         // entry the host recorded for it.
-        const partial = await s.invoke('updateCellBatch', ['people', [
+        const partial = await s.invoke('updateCellBatch', cellEditArgs('people', [
             { rowId: 1, column: 'name', value: 'alpha-3' },
             { rowId: 987654, column: 'name', value: 'ghost' }
-        ]]);
+        ]));
         const afterFail = await s.invoke('runQuery', ['SELECT name FROM people WHERE id = 1']);
         check(body(partial).success === false
             && body(afterFail).data?.[0]?.rows?.[0]?.[0] === 'alpha-2',
             'sweep/updateCellBatch/error-one-absent-row-rolls-the-whole-batch-back',
             detail(partial));
+    }],
+
+    // ---- engine-side cell history ----------------------------------------
+    // A cell edit's undo and redo send only its handle's id; the engine
+    // replays from its TEMP history, guarded: a cell that is not exactly what
+    // the history recorded refuses the whole replay. `state.historyId` is
+    // the batch above (alpha -> alpha-2 on row 1, beta -> beta-2 on row 2).
+    ['undoHistoryEntry', async ({ s, check, state }) => {
+        const names = async () => JSON.stringify(body(await s.invoke('runQuery', ['SELECT name FROM people WHERE id IN (1,2) ORDER BY id'])).data?.[0]?.rows?.map((r) => r[0]));
+        const undo = await s.invoke('undoHistoryEntry', [state.historyId]);
+        check(Number.isSafeInteger(state.historyId)
+            && body(undo).success === true && body(undo).data?.performed === true
+            && await names() === JSON.stringify(['alpha', 'beta']),
+            'sweep/undoHistoryEntry/happy-restores-the-prior-values', detail(undo));
+
+        // An id is a positive safe integer; one the engine never minted is a
+        // conflict, never applied.
+        const invalid = await s.invoke('undoHistoryEntry', [0]);
+        const unknown = await s.invoke('undoHistoryEntry', [987654]);
+        check(failed(invalid, /history entry id must be a positive safe integer/)
+            && failed(unknown, /Cell changed outside SQLite Explorer history; undo\/redo was not applied/)
+            && await names() === JSON.stringify(['alpha', 'beta']),
+            'sweep/undoHistoryEntry/error-an-id-it-does-not-hold-is-refused', `${detail(invalid)} ${detail(unknown)}`);
+    }],
+
+    ['redoHistoryEntry', async ({ s, check, state }) => {
+        const names = async () => JSON.stringify(body(await s.invoke('runQuery', ['SELECT name FROM people WHERE id IN (1,2) ORDER BY id'])).data?.[0]?.rows?.map((r) => r[0]));
+        // A cell changed outside history refuses the redo, whole: row 1 is
+        // where the history left it, row 2 is not.
+        await s.invoke('runQuery', ["UPDATE people SET name = 'outside' WHERE id = 2"]);
+        const refused = await s.invoke('redoHistoryEntry', [state.historyId]);
+        check(failed(refused, /people\.name: Cell changed outside SQLite Explorer history; undo\/redo was not applied/)
+            && await names() === JSON.stringify(['alpha', 'outside']),
+            'sweep/redoHistoryEntry/error-a-cell-changed-outside-history-refuses-the-whole-redo', detail(refused));
+
+        await s.invoke('runQuery', ["UPDATE people SET name = 'beta' WHERE id = 2"]);
+        const redo = await s.invoke('redoHistoryEntry', [state.historyId]);
+        check(body(redo).success === true && body(redo).data?.performed === true
+            && await names() === JSON.stringify(['alpha-2', 'beta-2']),
+            'sweep/redoHistoryEntry/happy-re-applies-the-new-values', detail(redo));
+    }],
+
+    ['historyEntriesHeld', async ({ s, check, state }) => {
+        // The entry the batch above recorded is held; an id it never minted
+        // is not. desktop-host.js asks after a console run ended the session
+        // transaction, and reverts its history when one is missing.
+        const held = await s.invoke('historyEntriesHeld', [[state.historyId, 987654]]);
+        const none = await s.invoke('historyEntriesHeld', [[]]);
+        check(body(held).success === true
+            && JSON.stringify(body(held).data?.held) === JSON.stringify([state.historyId])
+            && body(none).success === true && JSON.stringify(body(none).data?.held) === '[]',
+            'sweep/historyEntriesHeld/happy-names-the-entries-the-connection-holds', `${detail(held)} ${detail(none)}`);
+
+        const invalid = await s.invoke('historyEntriesHeld', [[0]]);
+        const notAList = await s.invoke('historyEntriesHeld', ['1']);
+        const tooMany = await s.invoke('historyEntriesHeld', [Array.from({ length: 4097 }, (_, i) => i + 1)]);
+        check(failed(invalid, /history entry id must be a positive safe integer/)
+            && failed(notAList, /historyEntriesHeld takes an array of at most 4096 ids/)
+            && failed(tooMany, /historyEntriesHeld takes an array of at most 4096 ids/),
+            'sweep/historyEntriesHeld/error-ids-it-cannot-have-minted-are-refused',
+            `${detail(invalid)} ${detail(notAList)} ${detail(tooMany)}`);
+    }],
+
+    ['dropHistoryEntries', async ({ s, check, state }) => {
+        const dropped = await s.invoke('dropHistoryEntries', [[state.historyId]]);
+        // A dropped entry is gone: its undo is a conflict, the cells untouched.
+        const undo = await s.invoke('undoHistoryEntry', [state.historyId]);
+        const readBack = await s.invoke('runQuery', ['SELECT name FROM people WHERE id = 1']);
+        check(body(dropped).success === true && body(dropped).data?.dropped === 1
+            && failed(undo, /Cell changed outside SQLite Explorer history/)
+            && body(readBack).data?.[0]?.rows?.[0]?.[0] === 'alpha-2',
+            'sweep/dropHistoryEntries/happy-a-dropped-entry-is-not-replayed', `${detail(dropped)} ${detail(undo)}`);
+
+        const invalid = await s.invoke('dropHistoryEntries', [['1']]);
+        const notAList = await s.invoke('dropHistoryEntries', [7]);
+        check(failed(invalid, /history entry id must be a positive safe integer/)
+            && failed(notAList, /dropHistoryEntries takes an array of at most 4096 ids/),
+            'sweep/dropHistoryEntries/error-ids-it-cannot-have-minted-are-refused', `${detail(invalid)} ${detail(notAList)}`);
     }],
 
     ['replaceOversizedCell', async ({ s, check }) => {
@@ -910,53 +1029,98 @@ const SWEEP = [
     }],
 
     ['deleteRows', async ({ s, check }) => {
-        const deleted = await s.invoke('deleteRows', ['people', [10]]);
-        const count = await s.invoke('runQuery', ['SELECT count(*) AS c FROM people WHERE id = 10']);
-        const snapshot = body(deleted).data?.[0];
+        // The identities history-codec.ts encodes; the rows' images stay in
+        // the engine and the answer is the entry's handle. (The row-at-a-time
+        // worker answered the restorable images, long or, as the host asked,
+        // compact, and took them back with the undo and the redo.)
+        // Every column as SQL quotes it: exact, and JSON-safe for any int64.
+        // Every column (as earlier entries left the table) as SQL quotes it:
+        // exact, and JSON-safe for any int64.
+        const quoted = body(await s.invoke('runQuery', [
+            "SELECT group_concat('quote(\"' || replace(name, '\"', '\"\"') || '\")', ', ') FROM (SELECT name FROM pragma_table_info('people') ORDER BY cid)"
+        ])).data?.[0]?.rows?.[0]?.[0];
+        const row10 = async () => JSON.stringify(body(await s.invoke('runQuery', [
+            `SELECT ${quoted} FROM people WHERE id = 10`
+        ])).data?.[0]?.rows ?? null);
+        const before = await row10();
+        const deleted = await s.invoke('deleteRows', rowDeleteArgs('people', [10]));
+        const answer = body(deleted).data;
+        const countOf10 = async () => body(await s.invoke('runQuery', ['SELECT count(*) AS c FROM people WHERE id = 10'])).data?.[0]?.rows?.[0]?.[0];
         check(body(deleted).success === true
-            && Number(snapshot?.rowId) === 10
-            && snapshot?.row?.name === 'delta-edited'
-            && body(count).data?.[0]?.rows?.[0]?.[0] === 0,
-            'sweep/deleteRows/happy-returns-the-restorable-snapshot', detail(deleted));
+            && JSON.stringify(Object.keys(answer ?? {})) === '["history"]'
+            && Number.isSafeInteger(answer?.history?.id) && answer?.history?.rows === 1 && answer?.history?.bytes > 0
+            && before.includes('delta-edited')
+            && await countOf10() === 0,
+            'sweep/deleteRows/happy-answers-a-history-handle', `${detail(deleted)} ${before}`);
 
-        // A partially-matching id list must delete NOTHING — the snapshot the
-        // undo stack gets has to describe exactly what left the table.
-        const ghost = await s.invoke('deleteRows', ['people', [1, 987654]]);
+        // Undone and redone by the handle: the row comes back exactly and goes.
+        const id = answer?.history?.id;
+        const undone = await s.invoke('undoHistoryEntry', [id]);
+        const afterUndo = await row10();
+        // A row changed outside history after the undo refuses the redo, and
+        // stays; put back, the redo deletes it.
+        await s.invoke('runQuery', ["UPDATE people SET name = 'outside' WHERE id = 10"]);
+        const refused = await s.invoke('redoHistoryEntry', [id]);
+        const kept = await countOf10();
+        await s.invoke('runQuery', ["UPDATE people SET name = 'delta-edited' WHERE id = 10"]);
+        const redone = await s.invoke('redoHistoryEntry', [id]);
+        check(body(undone).success === true && afterUndo === before
+            && failed(refused, /people: Row changed outside SQLite Explorer history; undo\/redo was not applied\./) && kept === 1
+            && body(redone).success === true && await countOf10() === 0,
+            'sweep/deleteRows/happy-entry-undoes-exactly-and-redoes-only-an-unchanged-row',
+            `${detail(undone)} ${detail(refused)} ${detail(redone)}`);
+
+        // An array of identities is the row-at-a-time request: refused, as
+        // the page never sends it.
+        const legacy = await s.invoke('deleteRows', ['people', [1]]);
+        // A partially-matching id list must delete NOTHING — the history the
+        // engine keeps has to describe exactly what left the table.
+        const ghost = await s.invoke('deleteRows', rowDeleteArgs('people', [1, 987654]));
         const survivors = await s.invoke('runQuery', ['SELECT count(*) AS c FROM people WHERE id = 1']);
-        check(failed(ghost, /one or more row identities no longer exist/)
+        check(failed(legacy, /deleteRows takes the request history-codec\.ts encodeRowIds makes/)
+            && failed(ghost, /one or more row identities no longer exist/)
             && body(survivors).data?.[0]?.rows?.[0]?.[0] === 1,
-            'sweep/deleteRows/error-absent-id-aborts-the-whole-delete', detail(ghost));
+            'sweep/deleteRows/error-absent-id-aborts-the-whole-delete', `${detail(legacy)} ${detail(ghost)}`);
     }],
 
-    // ---- history replay --------------------------------------------------
-    // The replay is an exact-state compare-and-swap: the entry has to carry
-    // the prior/post states the worker captured, which is what the desktop
-    // host records from updateCellBatch's own answer. `state.history` is the
-    // record of the batch above (alpha → alpha-2 on row 1), and both replays
-    // are refused without those states — LegacyCellHistoryError, pinned below.
+    // ---- history replay of entries the page holds --------------------------
+    // The page holds a view's history itself (its definitions before and
+    // after); cell and row history is the engine's, replayed by id (above).
+    // A cell or row entry in the shape the row-at-a-time worker answered
+    // (row 1, alpha -> alpha-2, built here as it answered it) is the old wire
+    // form, refused as one (LegacyCellHistoryError) with nothing changed.
     ['undoModification', async ({ s, check, state }) => {
-        const outcome = state.history?.[0];
-        const entry = outcome && {
+        const created = await s.invoke('createView', ['sweep_history_view', 'SELECT 1 AS one']);
+        const entry = { modificationType: 'view_create', targetTable: 'sweep_history_view', viewDefAfter: body(created).data };
+        state.viewEntry = entry;
+        const viewCount = async () => body(await s.invoke('runQuery', [
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'view' AND name = 'sweep_history_view'"
+        ])).data?.[0]?.rows?.[0]?.[0];
+        state.viewCount = viewCount;
+        const undo = await s.invoke('undoModification', [entry]);
+        check(body(created).success === true && body(undo).success === true && await viewCount() === 0,
+            'sweep/undoModification/happy-undoes-a-view-entry', `${detail(created)} ${detail(undo)}`);
+
+        const cellEntry = {
             modificationType: 'cell_update',
             targetTable: 'people',
             affectedCells: [{
-                rowId: outcome.rowId,
-                newRowId: outcome.newRowId ?? outcome.rowId,
-                columnName: outcome.columnName,
-                priorValue: outcome.priorValue,
-                newValue: outcome.newValue,
-                priorState: outcome.priorState,
-                postState: outcome.postState,
-                operation: outcome.operation
+                rowId: 1,
+                newRowId: 1,
+                columnName: 'name',
+                newValue: 'alpha-2',
+                priorState: { storageClass: 'text', value: 'alpha' },
+                postState: { storageClass: 'text', value: 'alpha-2' },
+                operation: 'set'
             }]
         };
-        state.cellEntry = entry;
-        const undo = await s.invoke('undoModification', [entry ?? {}]);
-        const readBack = await s.invoke('runQuery', ['SELECT name FROM people WHERE id = 1']);
-        check(!!entry
-            && body(undo).success === true
-            && body(readBack).data?.[0]?.rows?.[0]?.[0] === 'alpha',
-            'sweep/undoModification/happy-restores-the-prior-value', detail(undo));
+        state.cellEntry = cellEntry;
+        const before = await s.invoke('runQuery', ['SELECT name FROM people WHERE id = 1']);
+        const oldForm = await s.invoke('undoModification', [cellEntry]);
+        const after = await s.invoke('runQuery', ['SELECT name FROM people WHERE id = 1']);
+        check(failed(oldForm, /predates guarded cell history/)
+            && JSON.stringify(body(after).data?.[0]?.rows) === JSON.stringify(body(before).data?.[0]?.rows),
+            'sweep/undoModification/error-a-cell-entry-carrying-its-states-is-the-old-wire-form', detail(oldForm));
 
         // An entry without the captured states cannot be replayed safely, and
         // must say so rather than guess at what the cell held.
@@ -982,12 +1146,16 @@ const SWEEP = [
     }],
 
     ['redoModification', async ({ s, check, state }) => {
-        const redo = await s.invoke('redoModification', [state.cellEntry ?? {}]);
-        const readBack = await s.invoke('runQuery', ['SELECT name FROM people WHERE id = 1']);
-        check(!!state.cellEntry
-            && body(redo).success === true
-            && body(readBack).data?.[0]?.rows?.[0]?.[0] === 'alpha-2',
-            'sweep/redoModification/happy-re-applies-the-new-value', detail(redo));
+        const redo = await s.invoke('redoModification', [state.viewEntry ?? {}]);
+        const redone = state.viewCount ? await state.viewCount() : null;
+        // Leave the fixture as found.
+        const cleanup = await s.invoke('undoModification', [state.viewEntry ?? {}]);
+        check(!!state.viewEntry && body(redo).success === true && redone === 1
+            && body(cleanup).success === true && await state.viewCount() === 0,
+            'sweep/redoModification/happy-redoes-a-view-entry', `${detail(redo)} ${detail(cleanup)}`);
+        const oldForm = await s.invoke('redoModification', [state.cellEntry ?? {}]);
+        check(failed(oldForm, /predates guarded cell history/),
+            'sweep/redoModification/error-a-cell-entry-carrying-its-states-is-the-old-wire-form', detail(oldForm));
 
         const barrier = await s.invoke('redoModification', [{
             modificationType: 'column_drop', targetTable: 'people'

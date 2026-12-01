@@ -2162,6 +2162,15 @@ input[type="checkbox"]:focus-visible {
     white-space: pre-wrap;
 }
 
+/* console.js's line while a run is in flight (console-run.js): the run is past
+   the query timeout, or what a stop request answered. */
+.sql-console-live {
+    padding: 4px 8px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    white-space: pre-wrap;
+}
+
 /* Container-level notice (read-only database); a sibling of the editor pane.
    `order` puts it above the (empty) results area instead of at the bottom of
    the panel, without reordering the template's children. */

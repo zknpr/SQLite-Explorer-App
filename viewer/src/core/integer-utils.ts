@@ -180,6 +180,68 @@ export function parsePackedRealTexts(
   return texts;
 }
 
+/**
+ * parsePackedRealTexts over the packed columns at `start` of `row`, the same
+ * rule and the same errors, into `pairs` as column, text, column, text...;
+ * returns the number of entries written there (twice the texts). Read in
+ * place: no slice, Map, split or regular expression per entry, which in the
+ * native engine's interpreter were a fifth of a grid page's normalization.
+ */
+function readPackedRealTextPairs(
+  row: readonly unknown[],
+  start: number,
+  count: number,
+  valueColumnCount: number,
+  rowIndex: number,
+  pairs: (number | string)[]
+): number {
+  let written = 0;
+  let previous = -1;
+  for (let column = start; column < start + count; column++) {
+    const packed = row[column];
+    if (packed === null || packed === undefined) continue;
+    if (typeof packed !== 'string' || packed === '') {
+      throw new Error(`Packed REAL text at row ${rowIndex} is not text`);
+    }
+    let position = 0;
+    for (;;) {
+      const bar = packed.indexOf('|', position);
+      const end = bar < 0 ? packed.length : bar;
+      // "index:text": a canonical decimal index (0 or [1-9][0-9]*), then the
+      // first ':' and a text that is not empty.
+      let index = position;
+      let columnIndex = 0;
+      const first = index < end ? packed.charCodeAt(index) : -1;
+      if (first === 0x30) {
+        index++;
+      } else {
+        while (index < end) {
+          const code = packed.charCodeAt(index);
+          if (code < 0x30 || code > 0x39) break;
+          columnIndex = columnIndex * 10 + (code - 0x30);
+          index++;
+        }
+      }
+      // A long index rounds, but stays at least the column count.
+      if (
+        index === position
+        || index >= end - 1
+        || packed.charCodeAt(index) !== 0x3a
+        || columnIndex >= valueColumnCount
+        || columnIndex <= previous
+      ) {
+        throw new Error(`Packed REAL text at row ${rowIndex} has an invalid entry`);
+      }
+      previous = columnIndex;
+      pairs[written++] = columnIndex;
+      pairs[written++] = packed.slice(index + 1, end);
+      if (bar < 0) break;
+      position = bar + 1;
+    }
+  }
+  return written;
+}
+
 export interface RowIdExactRealTextQuery {
   sql: string;
   params: CellValue[];
@@ -432,6 +494,8 @@ export function normalizeIntegerRowsForTransport(
     exactIntegerTexts[rowIndex][columnIndex] = text;
   };
 
+  // Column, text pairs of the row being normalized (readPackedRealTextPairs).
+  const pairs: (number | string)[] = [];
   const rows = sourceRows.map((sourceRow, rowIndex) => {
     const logicalColumnCount = valueColumnCount ?? sourceRow.length;
     if (valueColumnCount !== undefined && sourceRow.length < valueColumnCount + sidecarColumnCount) {
@@ -440,60 +504,59 @@ export function normalizeIntegerRowsForTransport(
         `expected at least ${valueColumnCount + sidecarColumnCount}`
       );
     }
-    const packedTexts = packedRealTextColumnCount !== undefined
-      ? parsePackedRealTexts(
-          sourceRow.slice(valueColumnCount, valueColumnCount! + packedRealTextColumnCount),
-          valueColumnCount!,
-          rowIndex
-        )
-      : undefined;
+    const pairCount = packedRealTextColumnCount !== undefined
+      ? readPackedRealTextPairs(sourceRow, valueColumnCount!, packedRealTextColumnCount, valueColumnCount!, rowIndex, pairs)
+      : 0;
 
-    // A loop, not slice().map(): this runs for every cell of every page.
-    // Rows are built by push so they stay packed arrays, which structured
-    // clone (worker to host) copies densely; map() also returned packed rows.
-    const normalizedRow: CellValue[] = [];
+    // This runs for every cell of every page. slice() copies the row as the
+    // grid gets it, a hole where the source row has one, and leaves a packed
+    // source row packed, which structured clone (worker to host) copies
+    // densely; only BigInts are then replaced, in place.
+    const normalizedRow = sourceRow.slice(0, logicalColumnCount) as CellValue[];
     for (let columnIndex = 0; columnIndex < logicalColumnCount; columnIndex++) {
-      // map() left a hole where the source row has one.
-      if (!(columnIndex in sourceRow)) {
-        normalizedRow.length = columnIndex + 1;
-        continue;
-      }
-      const value = sourceRow[columnIndex];
-      let normalizedValue = value as CellValue | bigint;
-      if (typeof value === 'bigint') {
-        const numericValue = Number(value);
-        if (!Number.isSafeInteger(numericValue)) {
-          const exactText = value.toString();
-          if (columnIndex === exactIntegerIdentityColumn) {
-            // RecordId already accepts strings. Keeping an unsafe rowid exact in
-            // the value slot makes every downstream selection/mutation/history
-            // path use the same lossless identity without a parallel lookup.
-            normalizedValue = exactText;
-          } else {
-            setExactText(rowIndex, columnIndex, exactText);
-            normalizedValue = numericValue;
-          }
+      const value = normalizedRow[columnIndex] as CellValue | bigint;
+      if (typeof value !== 'bigint') continue;
+      const numericValue = Number(value);
+      if (!Number.isSafeInteger(numericValue)) {
+        const exactText = value.toString();
+        if (columnIndex === exactIntegerIdentityColumn) {
+          // RecordId already accepts strings. Keeping an unsafe rowid exact in
+          // the value slot makes every downstream selection/mutation/history
+          // path use the same lossless identity without a parallel lookup.
+          normalizedRow[columnIndex] = exactText;
         } else {
-          normalizedValue = numericValue;
+          setExactText(rowIndex, columnIndex, exactText);
+          normalizedRow[columnIndex] = numericValue;
         }
+      } else {
+        normalizedRow[columnIndex] = numericValue;
       }
+    }
 
-      if (valueColumnCount !== undefined && (packedTexts || columnIndex < realTextColumnCount!)) {
-        const exactRealText = packedTexts
-          ? packedTexts.get(columnIndex)
-          : sourceRow[valueColumnCount + columnIndex];
-        if (exactRealText !== null && exactRealText !== undefined) {
-          if (typeof exactRealText !== 'string') {
-            throw new Error(
-              `Exact numeric text at row ${rowIndex}, column ${columnIndex} is not text`
-            );
-          }
-          if (exactRealText !== String(normalizedValue)) {
-            setExactText(rowIndex, columnIndex, exactRealText);
-          }
+    // Each REAL's SQLite text, kept where it is not the value's own text. A
+    // hole has none, as it has no value.
+    for (let pair = 0; pair < pairCount; pair += 2) {
+      const columnIndex = pairs[pair] as number;
+      if (!(columnIndex in sourceRow)) continue;
+      const exactRealText = pairs[pair + 1] as string;
+      if (exactRealText !== String(normalizedRow[columnIndex])) {
+        setExactText(rowIndex, columnIndex, exactRealText);
+      }
+    }
+    if (valueColumnCount !== undefined && packedRealTextColumnCount === undefined) {
+      for (let columnIndex = 0; columnIndex < realTextColumnCount!; columnIndex++) {
+        if (!(columnIndex in sourceRow)) continue;
+        const exactRealText = sourceRow[valueColumnCount + columnIndex];
+        if (exactRealText === null || exactRealText === undefined) continue;
+        if (typeof exactRealText !== 'string') {
+          throw new Error(
+            `Exact numeric text at row ${rowIndex}, column ${columnIndex} is not text`
+          );
+        }
+        if (exactRealText !== String(normalizedRow[columnIndex])) {
+          setExactText(rowIndex, columnIndex, exactRealText);
         }
       }
-      normalizedRow.push(normalizedValue as CellValue);
     }
     return normalizedRow;
   });

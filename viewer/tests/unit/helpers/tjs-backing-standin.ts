@@ -153,8 +153,13 @@ class StandInDatabase {
             // `create` is the fork's opt-in for create-on-open (any options
             // object disables it there); node creates by default, so the flag
             // needs no translation beyond being accepted.
+            // defensive: false, as the fork opens: node:sqlite turns SQLite's
+            // defensive mode on by default from Node 24.20 (SQLITE_DBCONFIG_DEFENSIVE),
+            // which ignores PRAGMA schema_version = N, while the fork's
+            // tjs:sqlite stores it (probed on the pinned runtime, SQLite 3.54.1).
             this.#database = new DatabaseSync(path ?? ':memory:', {
-                readOnly: options?.readOnly === true
+                readOnly: options?.readOnly === true,
+                defensive: false
             });
         } catch (error) {
             rethrowAsFork(error);

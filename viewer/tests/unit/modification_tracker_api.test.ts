@@ -113,3 +113,185 @@ describe('Undo/Redo Logic Coverage', () => {
         assert.strictEqual(uncommitted[1].label, '3');
     });
 });
+
+
+// Engine-side history (viewer/worker/engine-history.js) keeps an entry's
+// history in the connection; the tracker holds only a handle, and tells its
+// owner (desktop-host.js newTracker) of every entry that leaves it for good,
+// so the engine can drop that history.
+describe('ModificationTracker onDiscard and the engine-history handle', () => {
+    const entry = (id: number, bytes = 10): MockMod => ({
+        label: String(id), description: String(id), modificationType: 'cell_update', targetTable: 't1',
+        history: { id, bytes, cells: 1, rows: 1 }
+    });
+    const ids = (entries: MockMod[]) => entries.map(modification => modification.history.id);
+    function tracked(maxEntries = 100, maxMemory = 50 * 1024 * 1024) {
+        const discarded: number[][] = [];
+        const tracker = new ModificationTracker<MockMod>(maxEntries, maxMemory, {
+            onDiscard: entries => { discarded.push(ids(entries)); }
+        });
+        return { tracker, discarded };
+    }
+
+    it('is told nothing by undo, redo or rollbackToCheckpoint: those entries stay held', async () => {
+        const { tracker, discarded } = tracked();
+        tracker.record(entry(1));
+        await tracker.createCheckpoint();
+        tracker.record(entry(2));
+        tracker.record(entry(3));
+        tracker.stepBack();
+        tracker.stepForward();
+        tracker.stepBack();
+        tracker.rollbackToCheckpoint();
+        assert.deepStrictEqual(discarded, []);
+        // rollbackToCheckpoint keeps the uncommitted entries for redo.
+        assert.deepStrictEqual(ids(tracker.allEntries()).sort(), [1, 2, 3]);
+        assert.strictEqual(tracker.canStepForward, true);
+    });
+
+    it('is told of the entries evicted past maxEntries, oldest first', () => {
+        const { tracker, discarded } = tracked(3);
+        for (let id = 1; id <= 5; id++) tracker.record(entry(id));
+        assert.deepStrictEqual(discarded, [[1], [2]]);
+        assert.deepStrictEqual(ids(tracker.allEntries()), [3, 4, 5]);
+    });
+
+    it('evicts by history.bytes, the size the engine measured, not by the handle', () => {
+        // Charged 60 each against a 100-byte limit: the second evicts the first.
+        const charged = tracked(100, 100);
+        charged.tracker.record(entry(1, 60));
+        charged.tracker.record(entry(2, 60));
+        assert.deepStrictEqual(charged.discarded, [[1]]);
+        // A handle whose own estimate is far past the limit (a long label)
+        // is charged its history.bytes: nothing is evicted.
+        const large = tracked(100, 100);
+        for (let id = 1; id <= 3; id++) large.tracker.record({ ...entry(id, 1), label: 'x'.repeat(1000) });
+        assert.deepStrictEqual(large.discarded, []);
+        assert.strictEqual(large.tracker.entryCount, 3);
+        // Without history.bytes the entry is still charged its estimate.
+        const plain = tracked(100, 100);
+        plain.tracker.record({ label: 'x'.repeat(100), description: 'a', modificationType: 'view_edit', targetTable: 'v', history: { id: 7 } } as unknown as MockMod);
+        plain.tracker.record({ label: 'x'.repeat(100), description: 'b', modificationType: 'view_edit', targetTable: 'v', history: { id: 8 } } as unknown as MockMod);
+        assert.deepStrictEqual(plain.discarded, [[7]]);
+    });
+
+    it('is told of the redo entries a new edit cuts', () => {
+        const { tracker, discarded } = tracked();
+        tracker.record(entry(1));
+        tracker.record(entry(2));
+        tracker.record(entry(3));
+        tracker.stepBack();
+        tracker.stepBack();
+        tracker.record(entry(4));
+        assert.deepStrictEqual(discarded, [[3, 2]]);
+        assert.deepStrictEqual(ids(tracker.allEntries()), [1, 4]);
+    });
+
+    it('keeps a saved-then-undone entry a new edit branches past until a checkpoint clears it', async () => {
+        const { tracker, discarded } = tracked();
+        tracker.record(entry(1));
+        tracker.record(entry(2));
+        await tracker.createCheckpoint();
+        tracker.stepBack();          // 2 is saved, then undone
+        tracker.record(entry(3));    // kept for a revert, not discarded
+        assert.deepStrictEqual(discarded, []);
+        assert.deepStrictEqual(ids(tracker.allEntries()), [1, 3, 2]);
+        await tracker.createCheckpoint();
+        assert.deepStrictEqual(discarded, [[2]]);
+
+        // The same through createCheckpointAt.
+        const at = tracked();
+        at.tracker.record(entry(1));
+        at.tracker.record(entry(2));
+        await at.tracker.createCheckpoint();
+        at.tracker.stepBack();
+        at.tracker.record(entry(3));
+        at.tracker.createCheckpointAt(at.tracker.getCurrentPosition());
+        assert.deepStrictEqual(at.discarded, [[2]]);
+    });
+
+    it('is told of every entry on resetToCleanState', async () => {
+        const { tracker, discarded } = tracked();
+        tracker.record(entry(1));
+        tracker.record(entry(2));
+        await tracker.createCheckpoint();
+        tracker.stepBack();
+        tracker.record(entry(3));    // 2 kept for a revert
+        tracker.record(entry(4));
+        tracker.stepBack();          // 4 on the redo stack
+        tracker.resetToCleanState();
+        assert.deepStrictEqual(discarded.map(list => [...list].sort()), [[1, 2, 3, 4]]);
+        assert.deepStrictEqual(tracker.allEntries(), []);
+        // Nothing to tell for an empty tracker.
+        tracker.resetToCleanState();
+        assert.strictEqual(discarded.length, 1);
+    });
+
+    it('allEntries lists the timeline, the redo stack and the entries kept for a revert', async () => {
+        const { tracker } = tracked();
+        tracker.record(entry(1));
+        tracker.record(entry(2));
+        await tracker.createCheckpoint();
+        tracker.stepBack();
+        tracker.record(entry(3));
+        tracker.record(entry(4));
+        tracker.stepBack();
+        assert.deepStrictEqual(ids(tracker.allEntries()), [1, 3, 4, 2]);
+    });
+
+    it('revertToCheckpoint drops the entries made since the checkpoint and puts the saved-then-undone ones back', async () => {
+        const { tracker, discarded } = tracked();
+        tracker.record(entry(1));
+        tracker.record(entry(2));
+        await tracker.createCheckpoint();
+        tracker.record(entry(3));
+        tracker.record(entry(4));
+        tracker.stepBack();          // 4 on the redo stack
+        tracker.revertToCheckpoint();
+        // Made since the checkpoint: gone, and the engine told.
+        assert.deepStrictEqual(discarded.map(list => [...list].sort()), [[3, 4]]);
+        assert.deepStrictEqual(ids(tracker.allEntries()), [1, 2]);
+        assert.strictEqual(tracker.canStepForward, false);
+        assert.strictEqual(tracker.hasUncommittedChanges(), false);
+        assert.strictEqual(tracker.stepBack()?.history.id, 2);
+
+        // Saved entries undone since the checkpoint are applied again (the
+        // database is back at the saved state), and only the newer ones go.
+        const undone = tracked();
+        undone.tracker.record(entry(1));
+        undone.tracker.record(entry(2));
+        await undone.tracker.createCheckpoint();
+        undone.tracker.stepBack();   // 2 undone after the save
+        undone.tracker.stepBack();   // 1 too
+        undone.tracker.revertToCheckpoint();
+        assert.deepStrictEqual(undone.discarded, []);
+        assert.deepStrictEqual(ids(undone.tracker.allEntries()), [1, 2]);
+        assert.strictEqual(undone.tracker.canStepForward, false);
+        assert.strictEqual(undone.tracker.hasUncommittedChanges(), false);
+        assert.strictEqual(undone.tracker.stepBack()?.history.id, 2);
+
+        // A branch past a saved-then-undone entry: the branch goes, the
+        // saved entry comes back.
+        const branched = tracked();
+        branched.tracker.record(entry(1));
+        branched.tracker.record(entry(2));
+        await branched.tracker.createCheckpoint();
+        branched.tracker.stepBack();
+        branched.tracker.record(entry(3));
+        branched.tracker.revertToCheckpoint();
+        assert.deepStrictEqual(branched.discarded, [[3]]);
+        assert.deepStrictEqual(ids(branched.tracker.allEntries()), [1, 2]);
+        assert.strictEqual(branched.tracker.canStepForward, false);
+    });
+
+    it('revertToCheckpoint at the checkpoint changes nothing and tells nothing', async () => {
+        const { tracker, discarded } = tracked();
+        tracker.record(entry(1));
+        await tracker.createCheckpoint();
+        const revision = tracker.getCheckpointInvalidationRevision();
+        tracker.revertToCheckpoint();
+        assert.deepStrictEqual(discarded, []);
+        assert.deepStrictEqual(ids(tracker.allEntries()), [1]);
+        assert.strictEqual(tracker.getCheckpointInvalidationRevision(), revision);
+    });
+});
