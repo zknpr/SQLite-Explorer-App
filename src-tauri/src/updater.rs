@@ -425,10 +425,15 @@ fn run(app: &AppHandle, trigger: Trigger) {
     // installer and ends the process, with nothing asked in between, so an edit
     // made meanwhile would be lost. The windows go out of reach first.
     let hidden = if cfg!(windows) {
-        let Some(hidden) = out_of_reach_for_install(app, agreed) else {
-            return;
-        };
-        Some(hidden)
+        match out_of_reach_for_install(app, agreed) {
+            Ok(Some(hidden)) => Some(hidden),
+            Ok(None) => return,
+            // A window left in reach: nothing was closed, the windows are back.
+            Err(why) => {
+                say(app, &format!("SQLite Explorer {} was not installed: {why}", update.version), MessageDialogKind::Warning);
+                return;
+            }
+        }
     } else {
         None
     };
@@ -609,20 +614,47 @@ const UNSAVED_REPORT_SETTLE: Duration = Duration::from_millis(300);
 struct HiddenWindows(Vec<tauri::WebviewWindow>);
 
 impl HiddenWindows {
-    fn hide(app: &AppHandle) -> Self {
+    /// Hides every visible window, or shows them all again and says why when
+    /// one is not out of reach (`out_of_reach`).
+    fn hide(app: &AppHandle) -> Result<Self, String> {
         let windows: Vec<_> = app.webview_windows().into_values().filter(|window| window.is_visible().unwrap_or(true)).collect();
-        for window in &windows {
-            if let Err(e) = window.hide() {
-                eprintln!("updater: could not hide {}: {e}", window.label());
-            }
-        }
+        let hides: Vec<_> = windows.iter().map(|window| window.hide().map_err(|e| e.to_string())).collect();
         // From this thread hide() only queues the change; a query queued behind
         // it returns once the event loop has applied it.
-        for window in &windows {
-            let _ = window.is_visible();
-        }
-        Self(windows)
+        let outcomes: Vec<_> = windows
+            .iter()
+            .zip(hides)
+            .map(|(window, hide)| (window.label().to_string(), hide, window.is_visible().map_err(|e| e.to_string())))
+            .collect();
+        let hidden = Self(windows);
+        // On a failure `hidden` is dropped here, which shows every window again.
+        out_of_reach(&outcomes).map(|()| hidden)
     }
+}
+
+/// Each window the handoff hid: its label, what hide() answered, and whether
+/// it reported itself visible once the event loop had applied the hide.
+type HideOutcome = (String, Result<(), String>, Result<bool, String>);
+
+/// Whether every window the handoff hid is out of reach: hide() succeeded and
+/// the window then reports itself not visible. A window left in reach could
+/// take an edit after the unsaved-work check, which the plugin's engine
+/// shutdown would lose with nothing asked; one whose visibility cannot be read
+/// is not known to be out of reach. The reason names the window.
+fn out_of_reach(outcomes: &[HideOutcome]) -> Result<(), String> {
+    for (label, hide, visible) in outcomes {
+        let why = match (hide, visible) {
+            (Err(e), _) => format!("could not be hidden ({e})"),
+            (Ok(()), Ok(true)) => "stayed visible after it was hidden".to_string(),
+            (Ok(()), Err(e)) => format!("could not be checked after it was hidden ({e})"),
+            (Ok(()), Ok(false)) => continue,
+        };
+        return Err(format!(
+            "the window {label} {why}, so changes made in it while the installer closes the databases would be lost. \
+             Nothing was closed; try again."
+        ));
+    }
+    Ok(())
 }
 
 impl Drop for HiddenWindows {
@@ -651,16 +683,20 @@ fn still_agreed(agreed: &[UnsavedReport], now: &[UnsavedReport]) -> bool {
 
 /// Windows, before the installer handoff: hides the windows, then makes sure
 /// nothing became unsaved since the answer `agreed`, asking again if it did.
-/// `None` when the user, asked again, keeps their work.
-fn out_of_reach_for_install(app: &AppHandle, mut agreed: Vec<UnsavedReport>) -> Option<HiddenWindows> {
+/// `Ok(None)` when the user, asked again, keeps their work; an error, with the
+/// windows shown again, when one could not be put out of reach.
+fn out_of_reach_for_install(app: &AppHandle, mut agreed: Vec<UnsavedReport>) -> Result<Option<HiddenWindows>, String> {
     loop {
-        let hidden = HiddenWindows::hide(app);
+        let hidden = HiddenWindows::hide(app)?;
         std::thread::sleep(UNSAVED_REPORT_SETTLE);
         if still_agreed(&agreed, &unsaved_reports_for(&app.state::<Windows>())) {
-            return Some(hidden);
+            return Ok(Some(hidden));
         }
         drop(hidden);
-        agreed = agreed_to_close(app, INSTALL_QUESTION, INSTALL_ANYWAY)?;
+        let Some(again) = agreed_to_close(app, INSTALL_QUESTION, INSTALL_ANYWAY) else {
+            return Ok(None);
+        };
+        agreed = again;
     }
 }
 
@@ -1116,6 +1152,26 @@ mod tests {
         let shown = run.find("drop(hidden);").expect("the windows are not shown again");
         let failure = run.find("ENGINES_CLOSED.load").expect("the failed handoff");
         assert!(agreed < hidden && hidden < install && install < shown && shown < failure);
+        // A window left in reach stops the handoff before the install, and says why.
+        let left = run.find("was not installed: {why}").expect("a window left in reach is not reported");
+        assert!(hidden < left && left < install);
+    }
+
+    /// A window that could not be hidden, or stayed visible, could take an edit
+    /// after the unsaved-work check that the installer's engine shutdown loses:
+    /// the handoff fails instead, naming the window. One whose visibility cannot
+    /// be read is not known to be out of reach either.
+    #[test]
+    fn a_window_left_in_reach_fails_the_installer_handoff() {
+        let hidden = |label: &str| (label.to_string(), Ok(()), Ok(false));
+        assert_eq!(out_of_reach(&[hidden("main"), hidden("db-1")]), Ok(()));
+        assert_eq!(out_of_reach(&[]), Ok(()));
+        let failed = out_of_reach(&[hidden("main"), ("db-1".into(), Err("access denied".into()), Ok(true))]);
+        assert!(failed.as_ref().is_err_and(|e| e.contains("db-1") && e.contains("access denied")), "{failed:?}");
+        let visible = out_of_reach(&[("main".into(), Ok(()), Ok(true))]);
+        assert!(visible.as_ref().is_err_and(|e| e.contains("main")), "{visible:?}");
+        let unknown = out_of_reach(&[("main".into(), Ok(()), Err("the window is gone".into()))]);
+        assert!(unknown.as_ref().is_err_and(|e| e.contains("main")), "{unknown:?}");
     }
 
     fn report(window: &str, databases: u32, reports: u64) -> UnsavedReport {
