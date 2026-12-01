@@ -2329,8 +2329,12 @@ fn set_unsaved_state(
     count: u32,
     open_paths: Option<Vec<String>>,
 ) {
-    *window_state(&windows, window.label()).unsaved.lock().unwrap() =
-        normalise_unsaved(has_unsaved, count);
+    {
+        let state = window_state(&windows, window.label());
+        let mut unsaved = state.unsaved.lock().unwrap();
+        *unsaved = normalise_unsaved(has_unsaved, count);
+        state.unsaved_reports.fetch_add(1, Ordering::Relaxed);
+    }
     #[cfg(windows)]
     windows_session::refresh(&app);
     // ABSENT, not empty: a viewer bundle that predates the open-path push
@@ -2674,6 +2678,11 @@ pub(crate) struct WindowState {
     /// What this window's page last reported about its unsaved work — see
     /// `UnsavedState`.
     unsaved: Mutex<UnsavedState>,
+    /// How many unsaved-state reports this window's page has made, bumped
+    /// under `unsaved`'s lock: a report carries a count, not which databases,
+    /// so this is what shows a change that leaves the count as it was
+    /// (`unsaved_reports_for`).
+    unsaved_reports: AtomicU64,
     /// The on-disk generation of every database file this window has read into the
     /// WASM engine (or adopted through Save As), by canonical path — what
     /// `save_database` compares against before writing an image back. Shell-owned:
@@ -2766,6 +2775,35 @@ fn quit_decision_for(windows: &Windows) -> CloseDecision {
     quit_decision(&unsaved)
 }
 
+/// One window's last unsaved-state report, and how many reports it had made by
+/// then (`WindowState::unsaved_reports`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnsavedReport {
+    pub(crate) window: String,
+    pub(crate) databases: u32,
+    pub(crate) reports: u64,
+}
+
+/// Every live window's report, each count read with the report it came in.
+pub(crate) fn unsaved_reports_for(windows: &Windows) -> Vec<UnsavedReport> {
+    // The map's lock is released before any state's is taken.
+    let states: Vec<(String, Arc<WindowState>)> =
+        windows.states.lock().unwrap().iter().map(|(label, state)| (label.clone(), Arc::clone(state))).collect();
+    states
+        .into_iter()
+        .map(|(window, state)| {
+            let unsaved = state.unsaved.lock().unwrap();
+            UnsavedReport { window, databases: unsaved.databases, reports: state.unsaved_reports.load(Ordering::Relaxed) }
+        })
+        .collect()
+}
+
+/// `quit_decision` over a set of reports.
+pub(crate) fn reports_decision(reports: &[UnsavedReport]) -> CloseDecision {
+    let unsaved: Vec<UnsavedState> = reports.iter().map(|report| UnsavedState { databases: report.databases }).collect();
+    quit_decision(&unsaved)
+}
+
 /// The confirm's text. One database is not "1 databases", and the count is the
 /// only thing that makes the prompt worth reading.
 fn unsaved_prompt(databases: u32) -> String {
@@ -2783,6 +2821,7 @@ impl Default for WindowState {
             zoom: Mutex::new(ZOOM_DEFAULT),
             pending_open: Mutex::new(PendingOpenState::default()),
             unsaved: Mutex::new(UnsavedState::default()),
+            unsaved_reports: AtomicU64::new(0),
             generations: Mutex::new(HashMap::new()),
             unguarded_told: Mutex::new(HashSet::new()),
         }

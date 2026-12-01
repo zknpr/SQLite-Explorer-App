@@ -35,8 +35,8 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::{
-    answer_on, inform, quit_decision_for, target_window, unsaved_prompt, write_atomically, CloseDecision,
-    QuitPrompt, Windows, QUIT_PROMPT,
+    answer_on, inform, reports_decision, target_window, unsaved_prompt, unsaved_reports_for, write_atomically,
+    CloseDecision, QuitPrompt, UnsavedReport, Windows, QUIT_PROMPT,
 };
 
 pub(crate) const MENU_CHECK_NOW: &str = "check-for-updates";
@@ -635,23 +635,28 @@ impl Drop for HiddenWindows {
     }
 }
 
-/// Whether what is unsaved now is still covered by what the user agreed to close.
-fn still_agreed(agreed: &CloseDecision, now: &CloseDecision) -> bool {
-    let databases = |decision: &CloseDecision| match decision {
-        CloseDecision::Proceed => 0,
-        CloseDecision::Confirm { databases } => *databases,
-    };
-    databases(now) <= databases(agreed)
+/// Whether what is unsaved now is still covered by what the user agreed to
+/// close: every window with unsaved work now has made no report since the
+/// answer. A report carries a count, not which databases, so a count alone
+/// cannot tell database A saved while B became unsaved (one each time) from
+/// nothing changing; a window that reported since and still has unsaved work
+/// is asked about again, even when the count went down. A window that saved
+/// everything, or closed, is not.
+fn still_agreed(agreed: &[UnsavedReport], now: &[UnsavedReport]) -> bool {
+    now.iter().all(|window| {
+        window.databases == 0
+            || agreed.iter().any(|then| then.window == window.window && then.reports == window.reports)
+    })
 }
 
 /// Windows, before the installer handoff: hides the windows, then makes sure
 /// nothing became unsaved since the answer `agreed`, asking again if it did.
 /// `None` when the user, asked again, keeps their work.
-fn out_of_reach_for_install(app: &AppHandle, mut agreed: CloseDecision) -> Option<HiddenWindows> {
+fn out_of_reach_for_install(app: &AppHandle, mut agreed: Vec<UnsavedReport>) -> Option<HiddenWindows> {
     loop {
         let hidden = HiddenWindows::hide(app);
         std::thread::sleep(UNSAVED_REPORT_SETTLE);
-        if still_agreed(&agreed, &quit_decision_for(&app.state::<Windows>())) {
+        if still_agreed(&agreed, &unsaved_reports_for(&app.state::<Windows>())) {
             return Some(hidden);
         }
         drop(hidden);
@@ -783,18 +788,20 @@ fn unsaved_work_may_close(app: &AppHandle, question: &str, confirm: &str) -> boo
     agreed_to_close(app, question, confirm).is_some()
 }
 
-/// `unsaved_work_may_close`, returning what the user agreed to close: `Proceed`
-/// when nothing was unsaved, `None` when they kept their work.
-fn agreed_to_close(app: &AppHandle, question: &str, confirm: &str) -> Option<CloseDecision> {
-    let CloseDecision::Confirm { databases } = quit_decision_for(&app.state::<Windows>()) else {
-        return Some(CloseDecision::Proceed);
+/// `unsaved_work_may_close`, returning what the user agreed to close: every
+/// window's report as the question was asked (nothing unsaved in any when
+/// nothing was asked), `None` when they kept their work.
+fn agreed_to_close(app: &AppHandle, question: &str, confirm: &str) -> Option<Vec<UnsavedReport>> {
+    let reports = unsaved_reports_for(&app.state::<Windows>());
+    let CloseDecision::Confirm { databases } = reports_decision(&reports) else {
+        return Some(reports);
     };
     let Some(_asking) = QuitPrompt::begin(&QUIT_PROMPT) else {
         say(app, "Answer the open question about unsaved changes first.", MessageDialogKind::Info);
         return None;
     };
     let text = unsaved_prompt(databases).replace("Close anyway?", question);
-    ask(app, "Unsaved Changes", &text, true, (confirm, "Cancel")).then_some(CloseDecision::Confirm { databases })
+    ask(app, "Unsaved Changes", &text, true, (confirm, "Cancel")).then_some(reports)
 }
 
 /// Asks on the focused window and waits; `true` only for the first button.
@@ -1111,16 +1118,36 @@ mod tests {
         assert!(agreed < hidden && hidden < install && install < shown && shown < failure);
     }
 
+    fn report(window: &str, databases: u32, reports: u64) -> UnsavedReport {
+        UnsavedReport { window: window.into(), databases, reports }
+    }
+
     /// A change reported after the answer, once the windows are hidden, is
-    /// asked about again; less to lose is not.
+    /// asked about again; a window that saved everything, or reported nothing
+    /// since, is not.
     #[test]
     fn a_change_reported_after_the_answer_is_asked_about_again() {
-        use CloseDecision::{Confirm, Proceed};
-        assert!(still_agreed(&Proceed, &Proceed));
-        assert!(!still_agreed(&Proceed, &Confirm { databases: 1 }));
-        assert!(still_agreed(&Confirm { databases: 2 }, &Confirm { databases: 2 }));
-        assert!(still_agreed(&Confirm { databases: 2 }, &Confirm { databases: 1 }));
-        assert!(!still_agreed(&Confirm { databases: 1 }, &Confirm { databases: 2 }));
+        assert!(still_agreed(&[report("main", 0, 1)], &[report("main", 0, 1)]));
+        assert!(!still_agreed(&[report("main", 0, 1)], &[report("main", 1, 2)]));
+        assert!(still_agreed(&[report("main", 2, 3)], &[report("main", 2, 3)]));
+        assert!(!still_agreed(&[report("main", 1, 3)], &[report("main", 2, 4)]));
+        // Saved everything; another window untouched.
+        assert!(still_agreed(&[report("main", 2, 3), report("db-1", 1, 1)], &[report("main", 0, 4), report("db-1", 1, 1)]));
+        // A window that closed takes nothing with it; a new one with unsaved work is asked about.
+        assert!(still_agreed(&[report("main", 1, 1), report("db-1", 1, 2)], &[report("main", 1, 1)]));
+        assert!(!still_agreed(&[report("main", 1, 1)], &[report("main", 1, 1), report("db-2", 1, 1)]));
+    }
+
+    /// A report carries a count, not which databases: database A unsaved at
+    /// the answer, then A saved while B became unsaved, is one database each
+    /// time. The window reported since the answer and still has unsaved work,
+    /// so it may be work the user was not asked about: asked again. So is a
+    /// window that reported fewer, still unsaved: the one left need not be one
+    /// the user was asked about.
+    #[test]
+    fn a_window_that_reported_since_the_answer_with_unsaved_work_is_asked_about_again() {
+        assert!(!still_agreed(&[report("main", 1, 4)], &[report("main", 1, 6)]));
+        assert!(!still_agreed(&[report("main", 2, 4)], &[report("main", 1, 5)]));
     }
 
     /// The plugin holds the whole package in memory before it checks the
