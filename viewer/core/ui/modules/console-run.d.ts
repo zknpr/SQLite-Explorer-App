@@ -37,7 +37,8 @@ export function consoleRunReducer(state: ConsoleRunState, event: ConsoleRunEvent
 export function consoleRunView(state: ConsoleRunState, options: { queryTimeoutMs: number }): ConsoleRunView;
 export function stopConfirmation(answer: { engine: string; databaseName: string; edits: number }): {
     title: string;
-    message: string;
+    /** One paragraph; the database's name is its `{ name }` part (modals.js confirmDestructiveAction). */
+    message: Array<Array<string | { name: string }>>;
     confirmLabel: string;
     cancelLabel: string;
 };

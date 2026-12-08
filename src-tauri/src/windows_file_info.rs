@@ -39,6 +39,18 @@ pub(crate) fn identity(file: &File) -> Result<(u64, u128), String> {
     })
 }
 
+/// How many names the open file has (GetFileInformationByHandle's nNumberOfLinks).
+#[cfg(windows)]
+pub(crate) fn links(file: &File) -> Result<u64, String> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // The live File owns the handle; the buffer is the struct the call fills.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(format!("cannot read the file's link count: {}", io::Error::last_os_error()));
+    }
+    Ok(u64::from(info.nNumberOfLinks))
+}
+
 /// ERROR_INVALID_PARAMETER: FileIdInfo's answer on a volume with no file ids of its
 /// own, FAT32 and exFAT (measured on Windows 11).
 const ERROR_INVALID_PARAMETER_CODE: i32 = 87;
@@ -87,6 +99,31 @@ fn identity_from(
 #[cfg(windows)]
 pub(crate) fn long_name(path: &std::path::Path) -> io::Result<Option<std::ffi::OsString>> {
     wide_path_call(path, |from, to, len| unsafe { windows_sys::Win32::Storage::FileSystem::GetLongPathNameW(from, to, len) })
+}
+
+/// The path the volume gives for an open handle (GetFinalPathNameByHandleW, with drive
+/// letters: the call `fs::canonicalize` makes, so the two spell one file alike), every
+/// junction and link on the way resolved (`crate::reached_at`).
+#[cfg(windows)]
+pub(crate) fn final_path(file: &File) -> io::Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, VOLUME_NAME_DOS};
+    let mut to = vec![0u16; 260];
+    loop {
+        // The live File owns the handle; the buffer and its length go together. Too
+        // small a buffer is answered with the length it needs, its NUL included.
+        let written = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), to.as_mut_ptr(), to.len() as u32, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)
+        } as usize;
+        if written == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if written < to.len() {
+            to.truncate(written);
+            return Ok(std::path::PathBuf::from(std::ffi::OsString::from_wide(&to)));
+        }
+        to.resize(written, 0);
+    }
 }
 
 /// The final component of `path`'s 8.3 short name (GetShortPathNameW): the same as its

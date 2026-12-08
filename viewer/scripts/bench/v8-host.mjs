@@ -16,7 +16,7 @@
 // worker.js's own JavaScript.
 //
 //   tsx viewer/scripts/bench/v8-host.mjs <native|wasm> <scenario> <database copy>
-import { readFileSync, statSync, openSync, writeSync, fsyncSync, closeSync, renameSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, statSync, lstatSync, openSync, writeSync, fsyncSync, closeSync, renameSync, mkdtempSync, rmSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -153,7 +153,10 @@ function createVmWorker() {
 /** The shell's half without its gates: frames to and from the shipped sidecar bundle. */
 function spawnSidecar(boundPath) {
   const dir = path.join(dist, 'native');
-  const child = spawn(path.join(dir, 'tjs'), ['run', 'native-worker-desktop.js', '--path-utf8=' + encodeURIComponent(boundPath), 'rw'], { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'] });
+  // The pin the shell would hand it (native.rs FileIdentity::sidecar_argument).
+  const { dev, ino } = statSync(boundPath, { bigint: true });
+  const identity = `--identity=${BigInt.asIntN(64, dev)}:${ino}`;
+  const child = spawn(path.join(dir, 'tjs'), ['run', 'native-worker-desktop.js', '--path-utf8=' + encodeURIComponent(boundPath), 'rw', identity], { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'] });
   const pending = new Map();
   // Chunks are kept as they come and joined once a frame is whole: joining
   // on every chunk copied a 4 MB answer about 70 times over, which the rpc
@@ -254,7 +257,10 @@ async function nativeExport(dbId, method, args, defaultName) {
   try {
     const tempPath = path.join(tempDir, 'export');
     const messageId = '__shell_export_' + (++exportSeq);
-    const envelope = JSON.stringify({ channel: 'shell', content: { kind: 'export', messageId, method, tempPath, ...(args ? { args } : {}) } });
+    // The folder's identity, as native.rs ExportStage sends it (null on Windows).
+    const folder = process.platform === 'win32' ? null : lstatSync(tempDir, { bigint: true });
+    const stage = folder && { dev: String(folder.dev), ino: String(folder.ino) };
+    const envelope = JSON.stringify({ channel: 'shell', content: { kind: 'export', messageId, method, tempPath, stage, ...(args ? { args } : {}) } });
     const reply = JSON.parse(await sidecars.get(dbId).rpc(envelope));
     const content = reply?.content;
     if (content?.success !== true) throw new Error('export failed: ' + JSON.stringify(content)?.slice(0, 300));

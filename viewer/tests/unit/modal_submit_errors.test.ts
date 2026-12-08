@@ -437,3 +437,55 @@ describe('submit modals keep a refused submission visible inside the dialog', ()
         });
     });
 });
+
+describe('the delete confirmation names the columns as every destructive confirmation does', () => {
+    afterEach(async () => {
+        const { closeModal } = await import(modalsModulePath);
+        closeModal('deleteModal', null, { restoreFocus: false });
+        delete (globalThis as any).document;
+        const { state } = await import(stateModulePath);
+        state.selectedTable = null;
+        state.selectedRowIds = new Set();
+        state.selectedColumns = new Set();
+    });
+
+    async function deleteText(columns: string[]) {
+        const { elements } = installModalDocument(['deleteModal'], { deleteConfirmText: node('p') });
+        const state = await prepareState();
+        state.selectedRowIds = new Set();
+        state.selectedColumns = new Set(columns);
+        const { openDeleteModal } = await import(crudModulePath);
+        openDeleteModal();
+        return elements.deleteConfirmText;
+    }
+
+    it('reads exactly as before for ordinary names: one text node, the names inline', async () => {
+        const one = await deleteText(['value']);
+        assert.strictEqual(one.textContent,
+            'Are you sure you want to delete 1 column (value)? This will permanently remove the column and its data.');
+        assert.deepStrictEqual(one.children, []);
+        const two = await deleteText(['first name', '名前']);
+        assert.strictEqual(two.textContent,
+            'Are you sure you want to delete 2 columns (first name, 名前)? This will permanently remove the columns and all their data.');
+        assert.deepStrictEqual(two.children, []);
+    });
+
+    it('shows a newline or a bidi override in a column name as an escape, never as structure', async () => {
+        const shown = await deleteText(['a\u202Eb', 'c\nNothing is removed.']);
+        assert.strictEqual(shown.textContent,
+            'Are you sure you want to delete 2 columns (a\\u{202E}b, c\\nNothing is removed.)? '
+            + 'This will permanently remove the columns and all their data.');
+        assert.deepStrictEqual(shown.children, []);
+    });
+
+    it('isolates a right-to-left column name so it cannot reorder the question', async () => {
+        const shown = await deleteText(['עמודה', 'value']);
+        assert.deepStrictEqual(shown.children.map((child: any) => [child.tagName, child.dir ?? '', child.textContent]), [
+            ['#TEXT', '', 'Are you sure you want to delete 2 columns ('],
+            ['BDI', 'ltr', 'עמודה'],
+            ['#TEXT', '', ', '],
+            ['#TEXT', '', 'value'],
+            ['#TEXT', '', ')? This will permanently remove the columns and all their data.']
+        ]);
+    });
+});

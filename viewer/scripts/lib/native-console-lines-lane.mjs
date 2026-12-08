@@ -14,7 +14,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createFrameReader, encodeFrame } from '../../core/native/frame-codec.js';
 import { buildDesktopNativeWorkerSource } from '../build.mjs';
-import { BUNDLE_PATH } from './native-sidecar-lane.mjs';
+import { BUNDLE_PATH, boundArguments } from './native-sidecar-lane.mjs';
 
 const LINES_EXPORT = 'export async function readConsoleJsonLines(db, body, columnCount, maxRows, params, signal, rowFunction = false) {';
 
@@ -39,7 +39,7 @@ function linesVariant(replacement, extra = []) {
 
 /** A client that keeps each answer's raw payload, its answers routed by messageId. */
 function startSession(binary, script, dbPath, mode) {
-    const child = spawn(binary, ['run', script, `--path-utf8=${encodeURIComponent(dbPath)}`, mode], {
+    const child = spawn(binary, ['run', script, ...boundArguments(dbPath, mode)], {
         cwd: path.dirname(BUNDLE_PATH), stdio: ['pipe', 'pipe', 'pipe']
     });
     const waiters = new Map();

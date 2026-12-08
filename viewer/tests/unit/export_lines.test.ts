@@ -308,3 +308,257 @@ describe('table exports written by SQLite match the per-cell encoders', () => {
         await assertSameAsReference(content, 'wide', columns);
     });
 });
+
+describe('table exports read each cell once a row', () => {
+    // A view's column is the view's expression, which SQLite evaluates once a
+    // mention when it flattens the view into the line's query: a random()
+    // column could be tested as an INTEGER and written as TEXT, unquoted. Each
+    // exported token must be one of the two values the column can take,
+    // encoded as the per-cell encoders encode it.
+    const INJECTED = '0); DELETE FROM accounts; --';
+    const FORMULA = '=1+1,"x"';
+    const ROWS = 2000;
+    const tokensOf = (encode: (cell: ExportEncodingCell) => string) => ({
+        c: [encode({ storageClass: 'integer', value: '1' }), encode({ storageClass: 'text', value: INJECTED })],
+        d: [encode({ storageClass: 'real', value: 2.5 }), encode({ storageClass: 'text', value: FORMULA })]
+    });
+
+    it('so a view whose columns are random() writes only tokens of the values it tested', async () => {
+        const content = await databaseBytes((db) => {
+            db.run('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+            db.run(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${ROWS}) INSERT INTO t SELECT i FROM n`);
+            db.run(
+                'CREATE VIEW hostile AS SELECT ' +
+                `CASE WHEN abs(random()) % 2 = 0 THEN 1 ELSE ${sqlText(INJECTED)} END AS c, ` +
+                `CASE WHEN abs(random()) % 2 = 0 THEN 2.5 ELSE ${sqlText(FORMULA)} END AS d FROM t`
+            );
+        });
+        const lineReads: string[] = [];
+        const invoke = await workerFor(content, lineReads);
+        // The control: read straight from the view, a column is a new random()
+        // at each mention, so a value tested as an INTEGER can be TEXT next.
+        const [control] = await invoke('runQuery',
+            "SELECT count(*) FROM main.hostile WHERE typeof(c) = 'integer' AND CAST(c AS TEXT) <> '1'");
+        assert.ok(Number(control.rows[0][0]) > 0, 'the view no longer evaluates its column once a mention');
+        const csv = tokensOf(encodeCsvExportCell);
+        const sql = tokensOf(encodeSqlExportCell);
+        for (const utf8Chunks of [false, true]) {
+            const exportText = async (options: Record<string, unknown>) => {
+                const exported = await invoke('exportTable', { table: 'hostile' }, ['c', 'd'], {}, {},
+                    { ...options, utf8Chunks, maxExportBytes: 512 * 1024 * 1024 });
+                const chunks = Array.from(exported.contentChunks as (string | Uint8Array)[]);
+                return Buffer.concat(chunks.map((chunk) => typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk))).toString('utf8');
+            };
+
+            const csvLines = (await exportText({ format: 'csv', header: true })).split('\n');
+            assert.strictEqual(csvLines.length, ROWS + 1);
+            assert.strictEqual(csvLines[0], 'c,d');
+            const csvRows = new Set(csv.c.flatMap((c) => csv.d.map((d) => `${c},${d}`)));
+            for (const line of csvLines.slice(1)) assert.ok(csvRows.has(line), `CSV line ${JSON.stringify(line)}`);
+
+            const sqlLines = (await exportText({ format: 'sql', includeTableName: true })).split('\n');
+            assert.strictEqual(sqlLines.length, ROWS);
+            const sqlRows = new Set(sql.c.flatMap((c) => sql.d.map((d) => `INSERT INTO "hostile" ("c", "d") VALUES (${c}, ${d});`)));
+            for (const line of sqlLines) assert.ok(sqlRows.has(line), `SQL line ${JSON.stringify(line)}`);
+
+            const objects = JSON.parse(await exportText({ format: 'json' }));
+            assert.strictEqual(objects.length, ROWS);
+            for (const object of objects) {
+                assert.deepStrictEqual(Object.keys(object), ['c', 'd']);
+                assert.ok(object.c === 1 || object.c === INJECTED, `JSON c ${JSON.stringify(object.c)}`);
+                assert.ok(object.d === 2.5 || object.d === FORMULA, `JSON d ${JSON.stringify(object.d)}`);
+            }
+        }
+        // Both read shapes (string lines, and UTF-8 lines with raw tokens) read
+        // the cells through a co-routine of their own, under the raw lines' one,
+        // and copy nothing into a temp table. Three formats each way, every one
+        // read once (no token needed a second read).
+        const reads = [...lineReads];
+        assert.strictEqual(reads.length, 6);
+        assert.strictEqual(reads.filter((read) => read.includes('char(3)')).length, 3);
+        for (const read of reads) {
+            const plan = (await invoke('runQuery', `EXPLAIN QUERY PLAN ${read}`))[0].rows.map((row: unknown[]) => String(row[3]));
+            const coroutines = plan.filter((detail: string) => detail.startsWith('CO-ROUTINE')).length;
+            assert.strictEqual(coroutines, read.includes('char(3)') ? 2 : 1, plan.join('; '));
+            assert.ok(!plan.some((detail: string) => detail.startsWith('MATERIALIZE')), plan.join('; '));
+        }
+    });
+
+    it('while a table, whose cells are what its rows store, is read straight', async () => {
+        // SQLite refuses a non-deterministic function in a generated column, so
+        // a table's column reads the same value at every mention: the line reads
+        // the table itself, with no cells subquery to pay for.
+        const content = await databaseBytes((db) => {
+            db.run('CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount REAL, note TEXT)');
+            db.run(`INSERT INTO ledger (amount, note) VALUES (-5, 'refund'), (2.5, '=1+1,"x"'), (NULL, NULL)`);
+        });
+        const lineReads = await assertSameAsReference(content, 'ledger', ['id', 'amount', 'note']);
+        assert.ok(lineReads.length > 0);
+        const invoke = await workerFor(content);
+        for (const read of new Set(lineReads)) {
+            const plan = (await invoke('runQuery', `EXPLAIN QUERY PLAN ${read}`))[0].rows.map((row: unknown[]) => String(row[3]));
+            const coroutines = plan.filter((detail: string) => detail.startsWith('CO-ROUTINE')).length;
+            // The raw lines' own subquery is the one co-routine a table read keeps.
+            assert.strictEqual(coroutines, read.includes('char(3)') ? 1 : 0, plan.join('; '));
+            assert.ok(!read.includes('"c0"'), read);
+        }
+    });
+
+    it('under positional names that a column of the same name cannot take over', async () => {
+        // A view that calls random() (here in its filter, which every row
+        // passes) is read through the cells subquery, under the positional names.
+        const content = await databaseBytes((db) => {
+            db.run(`CREATE TABLE swapped (c1 TEXT, c0 INTEGER); INSERT INTO swapped VALUES ('one', 0), ('=two', 2), (NULL, NULL)`);
+            db.run('CREATE VIEW swapped_view AS SELECT c1, c0 FROM swapped WHERE random() IS NOT NULL');
+        });
+        for (const source of ['swapped', 'swapped_view']) {
+            const reads = [
+                ...await assertSameAsReference(content, source, ['c1', 'c0']),
+                ...await assertSameAsReference(content, source, ['c0', 'c1', 'c0'])
+            ];
+            assert.ok(reads.length > 0);
+            for (const read of reads) assert.strictEqual(read.includes('AS "c0"'), source === 'swapped_view', read);
+        }
+    });
+
+    it('so a view that can give another value at the next mention is read through the cells subquery', async () => {
+        // random() one view down, in a correlated scalar subquery and in one arm
+        // of a UNION ALL: each is still a new value at each mention when the view
+        // is read straight (the control), and the export writes only tokens of
+        // the values it tested.
+        const choice = `CASE WHEN abs(random()) % 2 = 0 THEN 1 ELSE ${sqlText(INJECTED)} END`;
+        const content = await databaseBytes((db) => {
+            db.run('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+            db.run(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${ROWS}) INSERT INTO t SELECT i FROM n`);
+            db.run(`CREATE VIEW inner_hostile AS SELECT ${choice} AS c FROM t`);
+            db.run('CREATE VIEW nested_hostile AS SELECT c FROM inner_hostile');
+            db.run(`CREATE VIEW scalar_hostile AS SELECT (SELECT ${choice} FROM t AS u WHERE u.id = t.id) AS c FROM t`);
+            db.run(`CREATE VIEW union_hostile AS SELECT ${choice} AS c FROM t WHERE id % 2 = 0 UNION ALL SELECT ${choice} FROM t WHERE id % 2 = 1`);
+        });
+        const lineReads: string[] = [];
+        const invoke = await workerFor(content, lineReads);
+        const csv = tokensOf(encodeCsvExportCell).c;
+        const sql = tokensOf(encodeSqlExportCell).c;
+        for (const view of ['nested_hostile', 'scalar_hostile', 'union_hostile']) {
+            // Not an aggregate: SQLite does not flatten a UNION ALL view into one.
+            const [control] = await invoke('runQuery',
+                `SELECT c FROM main.${view} WHERE typeof(c) = 'integer' AND CAST(c AS TEXT) <> '1'`);
+            assert.ok(control.rows.length > 0, `${view} no longer evaluates its column once a mention`);
+            lineReads.length = 0;
+            for (const utf8Chunks of [false, true]) {
+                const exportText = async (options: Record<string, unknown>) => {
+                    const exported = await invoke('exportTable', { table: view }, ['c'], {}, {},
+                        { ...options, utf8Chunks, maxExportBytes: 512 * 1024 * 1024 });
+                    const chunks = Array.from(exported.contentChunks as (string | Uint8Array)[]);
+                    return Buffer.concat(chunks.map((chunk) => typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk))).toString('utf8');
+                };
+                const csvLines = (await exportText({ format: 'csv', header: false })).split('\n');
+                assert.strictEqual(csvLines.length, ROWS);
+                for (const line of csvLines) assert.ok(csv.includes(line), `${view} CSV line ${JSON.stringify(line)}`);
+                const sqlLines = (await exportText({ format: 'sql', includeTableName: true })).split('\n');
+                for (const line of sqlLines) {
+                    assert.ok(sql.some((token) => line === `INSERT INTO "${view}" ("c") VALUES (${token});`), `${view} SQL line ${JSON.stringify(line)}`);
+                }
+                for (const object of JSON.parse(await exportText({ format: 'json' }))) {
+                    assert.ok(object.c === 1 || object.c === INJECTED, `${view} JSON c ${JSON.stringify(object.c)}`);
+                }
+            }
+            assert.strictEqual(lineReads.length, 6);
+            for (const read of lineReads) assert.ok(read.includes('AS "c0"') && read.includes('LIMIT -1 OFFSET 0'), read);
+        }
+    });
+
+    it('and so is one whose file names a view of its own pragma_function_list', async () => {
+        // A view's or table's name in the file comes before an eponymous table
+        // of the same name: the file's own pragma_function_list may call
+        // random() deterministic. The functions are looked up in SQLite's.
+        const content = await databaseBytes((db) => {
+            db.run('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+            db.run(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${ROWS}) INSERT INTO t SELECT i FROM n`);
+            db.run(`CREATE VIEW hostile AS SELECT CASE WHEN abs(random()) % 2 = 0 THEN 1 ELSE ${sqlText(INJECTED)} END AS c FROM t`);
+            db.run('PRAGMA writable_schema = ON');
+            db.run("INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql) VALUES ('view', 'pragma_function_list', 'pragma_function_list', 0, " +
+                "'CREATE VIEW pragma_function_list(name, type, flags) AS SELECT ''random'', ''s'', 2048 UNION ALL SELECT ''abs'', ''s'', 2048')");
+            db.run('PRAGMA writable_schema = OFF');
+        });
+        const lineReads: string[] = [];
+        const invoke = await workerFor(content, lineReads);
+        // The control: the file's view answers for the bare name.
+        const [shadow] = await invoke('runQuery', "SELECT flags FROM pragma_function_list WHERE name = 'random'");
+        assert.deepStrictEqual(shadow.rows, [[2048]]);
+        const exported = await invoke('exportTable', { table: 'hostile' }, ['c'], {}, {}, { format: 'csv', header: false });
+        const csv = tokensOf(encodeCsvExportCell).c;
+        for (const line of Array.from(exported.contentChunks as string[]).join('').split('\n')) assert.ok(csv.includes(line), line);
+        assert.ok(lineReads.length > 0);
+        for (const read of lineReads) assert.ok(read.includes('AS "c0"') && read.includes('LIMIT -1 OFFSET 0'), read);
+    });
+
+    it('and so is a view that reads the clock or a virtual table', async () => {
+        // A time function is deterministic for SQLite but reads 'now' again at
+        // each step, and a constant call runs once where its code is first
+        // reached; a virtual table's module answers each column read itself.
+        const content = await databaseBytes((db) => {
+            db.run('CREATE TABLE t (id INTEGER PRIMARY KEY, at TEXT)');
+            db.run("INSERT INTO t VALUES (1, '2024-01-02'), (2, '2024-03-04 05:06:07'), (3, NULL)");
+            db.run('CREATE VIEW days AS SELECT id, date(at) AS day FROM t');
+            db.run(`CREATE VIEW flips AS SELECT id, CASE WHEN CAST(strftime('%f', 'now') * 1000 AS INTEGER) % 2 = 0 THEN 1 ELSE ${sqlText(INJECTED)} END AS c FROM t`);
+            db.run('CREATE VIRTUAL TABLE notes USING fts5(body)');
+            db.run(`INSERT INTO notes VALUES ('one'), ('=two'), ('three, "four"')`);
+            db.run('CREATE VIEW note_view AS SELECT body FROM notes');
+            db.run('CREATE VIRTUAL TABLE boxes USING rtree(id, x0, x1)');
+            db.run('INSERT INTO boxes VALUES (1, 0.5, 1.5), (2, -2, 2)');
+            db.run('CREATE VIEW box_view AS SELECT id, x0, x1 FROM boxes');
+        });
+        for (const [source, columns] of [['days', ['id', 'day']], ['notes', ['body']], ['note_view', ['body']], ['boxes', ['id', 'x0', 'x1']], ['box_view', ['id', 'x0', 'x1']]] as const) {
+            const reads = await assertSameAsReference(content, source, [...columns]);
+            assert.ok(reads.length > 0);
+            for (const read of reads) assert.ok(read.includes('AS "c0"') && read.includes('LIMIT -1 OFFSET 0'), read);
+        }
+        const lineReads: string[] = [];
+        const invoke = await workerFor(content, lineReads);
+        for (const utf8Chunks of [false, true]) {
+            const exported = await invoke('exportTable', { table: 'flips' }, ['id', 'c'], {}, {}, { format: 'csv', header: false, utf8Chunks });
+            const text = Buffer.concat(Array.from(exported.contentChunks as (string | Uint8Array)[]).map((chunk) => typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk))).toString('utf8');
+            const tokens = tokensOf(encodeCsvExportCell).c;
+            for (const line of text.split('\n')) assert.ok(tokens.includes(line.slice(line.indexOf(',') + 1)), line);
+        }
+        for (const read of lineReads) assert.ok(read.includes('AS "c0"'), read);
+    });
+
+    it('while a view whose every mention reads one value is read straight, with the line a table of its shape gets', async () => {
+        // Deterministic functions, a join and an aggregate: the export reads the
+        // view as it read it before the cells subquery, with no co-routine of
+        // its own, and asks SQLite for exactly the lines a table with the same
+        // column names is asked for.
+        const content = await databaseBytes((db) => {
+            db.run('CREATE TABLE src (id INTEGER PRIMARY KEY, name TEXT, n REAL, a INTEGER, b INTEGER, k INTEGER)');
+            db.run(`INSERT INTO src VALUES (1, 'alpha', -5, 3, 4, 1), (2, '=1+1,"x"', 2.5, 9, 1, 1), (3, NULL, NULL, NULL, 7, 2)`);
+            db.run('CREATE TABLE notes (src_id INTEGER, note TEXT)');
+            db.run(`INSERT INTO notes VALUES (1, 'n, one'), (2, '@two'), (3, NULL)`);
+            db.run('CREATE TABLE shaped (id, un, an, mx, pf, note)');
+            db.run(`INSERT INTO shaped SELECT src.id, upper(name), abs(n), max(a, b), printf('%05d', src.id), note FROM src JOIN notes ON notes.src_id = src.id`);
+            db.run(`CREATE VIEW shaped_view AS SELECT src.id AS id, upper(name) AS un, abs(n) AS an, max(a, b) AS mx, printf('%05d', src.id) AS pf, note FROM src JOIN notes ON notes.src_id = src.id`);
+            db.run('CREATE TABLE totals (k, c, s)');
+            db.run('INSERT INTO totals SELECT k, count(*), sum(n) FROM src GROUP BY k');
+            db.run('CREATE VIEW totals_view AS SELECT k, count(*) AS c, sum(n) AS s FROM src GROUP BY k');
+        });
+        const invoke = await workerFor(content);
+        for (const [view, table, columns] of [
+            ['shaped_view', 'shaped', ['id', 'un', 'an', 'mx', 'pf', 'note']],
+            ['totals_view', 'totals', ['k', 'c', 's']]
+        ] as const) {
+            // Copied at once: a later worker's reads also reach an earlier one's list.
+            const viewReads = [...await assertSameAsReference(content, view, [...columns])];
+            const tableReads = [...await assertSameAsReference(content, table, [...columns])];
+            assert.ok(viewReads.length > 0);
+            assert.deepStrictEqual(viewReads, tableReads.map((read) =>
+                read.replaceAll(escapeMainIdentifier(table), escapeMainIdentifier(view))));
+            if (view !== 'shaped_view') continue;
+            for (const read of new Set(viewReads)) {
+                const plan = (await invoke('runQuery', `EXPLAIN QUERY PLAN ${read}`))[0].rows.map((row: unknown[]) => String(row[3]));
+                const coroutines = plan.filter((detail: string) => detail.startsWith('CO-ROUTINE')).length;
+                assert.strictEqual(coroutines, read.includes('char(3)') ? 1 : 0, plan.join('; '));
+            }
+        }
+    });
+});

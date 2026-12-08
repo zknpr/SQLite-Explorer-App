@@ -85,6 +85,12 @@ export interface ShimDeps {
 export interface ShimConfig {
     path?: string;
     readOnly?: boolean;
+    /**
+     * `false`: open the writable file at `path` without creating it (the native
+     * host's open of the file the shell admitted). Otherwise a writable open
+     * creates a missing file, as sql.js does.
+     */
+    create?: boolean;
     content?: Uint8Array;
     /**
      * Busy timeout in milliseconds: the longest a statement waits on another
@@ -196,6 +202,12 @@ export interface ShimDatabase {
      * this is called, which the sidecar does as each request arrives.
      */
     restoreLockWait(): void;
+    /**
+     * No lock wait for the next statements, until `restoreLockWait`: a lock
+     * another connection holds refuses them at once. Not part of the sql.js
+     * surface: the sidecar drops it for a change's BEGIN IMMEDIATE alone.
+     */
+    dropLockWait(): void;
     /**
      * The one result column of `sql`'s first statement, row by row, with no
      * column probe. Not part of the sql.js surface: for a statement whose

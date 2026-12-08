@@ -24,6 +24,14 @@
  *      (`scripts/lib/native-history-oracle.mjs`) and the history's lifetime
  *      through Save, ROLLBACK, reopen, temp_store and dropHistoryEntries
  *      (`scripts/lib/native-history-lifetime.mjs`).
+ *   6. JSON SHADOW — engine history in a file with its own json_each and
+ *      jsonb_each (`scripts/lib/native-history-json-shadow.mjs`).
+ *   7. KEY ORDER — writes, replays and cell reads by key on WITHOUT ROWID
+ *      tables whose key b-tree a crafted file left out of order
+ *      (`scripts/lib/native-key-twins.mjs`).
+ *   8. EXPORT STAGE — the shell's export into a staging folder someone
+ *      swapped is refused and writes nothing
+ *      (`scripts/lib/native-export-stage-lane.mjs`).
  *
  * Exits non-zero on any fixture mismatch, errno mismatch, fork-only check, or
  * transport/sidecar check failure.
@@ -43,6 +51,9 @@ import { runStorageLockstepCase } from './lib/native-storage-lockstep.mjs';
 import { runHistoryOracleCase } from './lib/native-history-oracle.mjs';
 import { runHistoryLifetimeCase } from './lib/native-history-lifetime.mjs';
 import { runHistoryZeroSignCase } from './lib/native-history-zero-sign.mjs';
+import { runKeyTwinCases } from './lib/native-key-twins.mjs';
+import { runHistoryJsonShadowCases } from './lib/native-history-json-shadow.mjs';
+import { runExportStageCase } from './lib/native-export-stage-lane.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -139,6 +150,9 @@ let lockstepChecks = 0;
 let oracleChecks = 0;
 let lifetimeChecks = 0;
 let zeroSignChecks = 0;
+let keyTwinChecks = 0;
+let jsonShadowChecks = 0;
+let exportStageChecks = 0;
 const note = (ok, label, detail) => {
     if (!ok) failures += 1;
     console.log(`${ok ? '  ok  ' : ' FAIL '} ${label}${detail ? ` -- ${detail}` : ''}`);
@@ -212,13 +226,28 @@ try {
         console.log('\n-- engine-side history: row undo over a REAL zero whose sign changed --');
         zeroSignChecks = await runHistoryZeroSignCase({ binary, scratch, note });
 
+        console.log('\n-- engine-side history beside a file\'s own json_each and jsonb_each --');
+        jsonShadowChecks = await runHistoryJsonShadowCases({ binary, scratch, note });
+
+        console.log('\n-- writes by key on a WITHOUT ROWID key b-tree out of order --');
+        keyTwinChecks = await runKeyTwinCases({ binary, scratch, note });
+
+        console.log('\n-- shell export into a staging folder someone swapped (refused, nothing written) --');
+        await runExportStageCase({
+            binary,
+            scratch,
+            check: (ok, label, detail) => { exportStageChecks += 1; note(ok, label, detail); }
+        });
+
         console.log(
             `\n${failures === 0 ? 'native lane PASSED' : `native lane FAILED (${failures} check(s))`}` +
             ` -- ${native.fixtures.length} shared fixtures, ${native.errnoChecks.length} errno checks, ` +
             `${native.forkOnly.length} fork-only checks, ${frameChecks} transport checks, ` +
             `${sidecarChecks} sidecar checks, ${sweepChecks} method-sweep checks, ` +
             `${lockstepChecks} engine lockstep checks, ${oracleChecks} history oracle checks, ` +
-            `${lifetimeChecks} history lifetime checks, ${zeroSignChecks} history zero-sign checks`
+            `${lifetimeChecks} history lifetime checks, ${zeroSignChecks} history zero-sign checks, ` +
+            `${jsonShadowChecks} history json-shadow checks, ${keyTwinChecks} key-order checks, ` +
+            `${exportStageChecks} export staging-folder checks`
         );
         if (failures > 0) process.exitCode = 1;
     }

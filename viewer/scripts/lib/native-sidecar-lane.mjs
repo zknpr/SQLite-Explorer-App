@@ -36,16 +36,53 @@ import { isPackedPagePayload, parsePackedPagePayload } from '../../core/native/p
 import { buildDesktopNativeWorkerSource } from '../build.mjs';
 import { runLargeValueCase } from './native-large-value-lane.mjs';
 import { runConsoleRollbackCase } from './native-console-rollback-lane.mjs';
+import { runSessionLockCase } from './native-session-lock-lane.mjs';
 import { runConsoleStopCase } from './native-console-stop-lane.mjs';
 import { encodeCellEdits, encodeRowIds } from '../../src/core/history-codec.ts';
 import { runPackedPageCase } from './native-page-lane.mjs';
 import { runConsoleInFrameCase } from './native-console-frame-lane.mjs';
 import { runConsoleLinesCase } from './native-console-lines-lane.mjs';
 import { runProbeAnswerCase } from './native-probe-answer-lane.mjs';
+import { runPragmaShadowCase } from './native-pragma-shadow-lane.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 // The bundle this app ships: the viewer build's output, committed in viewer-dist/.
 export const BUNDLE_PATH = path.join(REPO_ROOT, '..', 'viewer-dist', 'native', 'native-worker-desktop.js');
+
+/**
+ * The pin the shell hands a sidecar with its path (native.rs
+ * FileIdentity::sidecar_argument): `<dev>:<ino>` of the file at `dbPath` now,
+ * the device signed as the runtime reads it. `0:0` when nothing is there: no
+ * open can reach such a file, as the shell admits no path without one.
+ */
+export function pinnedIdentityOf(dbPath) {
+    try {
+        const stat = fs.statSync(dbPath, { bigint: true });
+        return `${BigInt.asIntN(64, stat.dev)}:${stat.ino}`;
+    } catch (error) {
+        if (error?.code === 'ENOENT') return '0:0';
+        throw error;
+    }
+}
+
+/** A bound sidecar's argv after the script, as native.rs spawn_sidecar builds it. */
+export function boundArguments(dbPath, mode) {
+    return [`--path-utf8=${encodeURIComponent(dbPath)}`, mode, `--identity=${pinnedIdentityOf(dbPath)}`];
+}
+
+/**
+ * A staging folder's identity as the shell sends it in an export frame
+ * (native.rs `ExportStage`): device and inode as decimal strings, owner and
+ * mode as numbers, as its descriptor reports them. `null` on Windows, where
+ * the shell pins no staging folder.
+ */
+export const NO_STAGE = Symbol('no stage');
+
+export function stageFactsOf(dir) {
+    if (process.platform === 'win32') return null;
+    const st = fs.lstatSync(dir, { bigint: true });
+    return { dev: String(st.dev), ino: String(st.ino) };
+}
 
 /**
  * updateCellBatch's arguments as the page sends them (desktop-host.js
@@ -106,9 +143,9 @@ function createFixture(dbPath) {
  */
 export function startSidecar(binary, dbPath, mode, { runtimeOptions = [], script = path.basename(BUNDLE_PATH), scriptArgs = null } = {}) {
     // runtimeOptions go before the subcommand, where tjs reads its own flags (--memory-limit N).
-    // scriptArgs in place of the bound path and mode: ['--unbound'] for a
+    // scriptArgs in place of the bound path, mode and pin: ['--unbound'] for a
     // sidecar the shell starts before it knows its database.
-    const child = spawn(binary, [...runtimeOptions, 'run', script, ...(scriptArgs ?? [`--path-utf8=${encodeURIComponent(dbPath)}`, mode])], {
+    const child = spawn(binary, [...runtimeOptions, 'run', script, ...(scriptArgs ?? boundArguments(dbPath, mode))], {
         cwd: path.dirname(BUNDLE_PATH),
         stdio: ['pipe', 'pipe', 'pipe']
     });
@@ -218,11 +255,14 @@ export function startSidecar(binary, dbPath, mode, { runtimeOptions = [], script
          * the Rust shell will construct (native-host.js pins the contract) —
          * and resolve with the full `{channel:'shell'}` export-result envelope.
          * `args` is omitted from the content when undefined (exportDatabase
-         * takes none; the field is required only for exportTable).
+         * takes none; the field is required only for exportTable). `stage` is the
+         * temp file's folder as the shell describes it (`stageFactsOf`), taken
+         * from that folder now unless given; `NO_STAGE` leaves it out.
          */
-        shellExport(method, tempPath, args = undefined, timeoutMs = 30000) {
+        shellExport(method, tempPath, args = undefined, timeoutMs = 30000, stage = stageFactsOf(path.dirname(tempPath))) {
             const id = `shell_${++messageId}`;
             const content = { kind: 'export', messageId: id, method, tempPath };
+            if (stage !== NO_STAGE) content.stage = stage;
             if (args !== undefined) content.args = args;
             return awaitReply(id, { channel: 'shell', content }, `shell-export ${method}`, timeoutMs);
         },
@@ -998,6 +1038,7 @@ export async function runSidecarLane({ binary, scratch, note }) {
     checks += await runReplyReserveCase(binary, scratch, note);
     checks += await runLargeValueCase(binary, scratch, note);
     checks += await runConsoleRollbackCase(binary, scratch, note);
+    checks += await runSessionLockCase(binary, scratch, note);
     checks += await runConsoleStopCase(binary, scratch, note);
     checks += await runConsoleDuplicateNamesCase(binary, scratch, note);
     checks += await runConsoleParameterHeadersCase(binary, scratch, note);
@@ -1005,6 +1046,8 @@ export async function runSidecarLane({ binary, scratch, note }) {
     checks += await runParameterMarkerCase(binary, scratch, note);
     checks += await runReadOnlyModuleCheckCase(binary, scratch, note);
     checks += await runUnboundSidecarCase(binary, scratch, note);
+    checks += await runOpenedFileCase(binary, scratch, note);
+    checks += await runSuperJournalCase(binary, scratch, note);
     checks += await runReadOnlyConsoleCase(binary, scratch, note);
     checks += await runFramePageCase(binary, scratch, note);
     checks += await runFrameRawTextRoomCase(binary, scratch, note);
@@ -1015,6 +1058,7 @@ export async function runSidecarLane({ binary, scratch, note }) {
     checks += await runConsoleInFrameCase(binary, scratch, note);
     checks += await runConsoleLinesCase(binary, scratch, note);
     checks += await runProbeAnswerCase(binary, scratch, note);
+    checks += await runPragmaShadowCase(binary, scratch, note);
 
     // ---- ppid watchdog ----------------------------------------------------
     checks += await runWatchdogCase(binary, dbPath, note);
@@ -1119,7 +1163,8 @@ export async function runUnboundSidecarCase(binary, scratch, note) {
     fs.rmSync(dbPath, { force: true });
     createFixture(dbPath);
     const before = fs.readFileSync(dbPath);
-    const bind = (target, mode = 'rw') => Buffer.from(encodeFrame({ channel: 'shell', content: { kind: 'bind', path: target, mode } }));
+    const bind = (target, mode = 'rw', identity = pinnedIdentityOf(target)) =>
+        Buffer.from(encodeFrame({ channel: 'shell', content: { kind: 'bind', path: target, mode, identity } }));
     const show = (reply) => String(JSON.stringify(reply?.content ?? reply)).slice(0, 300);
 
     const bound = startSidecar(binary, dbPath, 'rw', { scriptArgs: ['--unbound'] });
@@ -1174,7 +1219,13 @@ export async function runUnboundSidecarCase(binary, scratch, note) {
         ['a-second-bind', ['--unbound'], () => [bind(dbPath), bind(dbPath)]],
         ['an-empty-path', ['--unbound'], () => [bind('')]],
         ['an-unknown-mode', ['--unbound'], () => [bind(dbPath, 'rwx')]],
-        ['a-bind-to-a-sidecar-its-argv-bound', null, () => [bind(dbPath)]]
+        ['a-bind-without-the-pin', ['--unbound'], () => [bind(dbPath, 'rw', null)]],
+        ['a-bind-with-a-malformed-pin', ['--unbound'], () => [bind(dbPath, 'rw', '1:2:3')]],
+        ['a-bind-to-a-sidecar-its-argv-bound', null, () => [bind(dbPath)]],
+        // The argv's pin is as required as the bind's: a path and mode alone,
+        // or a malformed pin, end the process before it opens anything.
+        ['an-argv-without-the-pin', [`--path-utf8=${encodeURIComponent(dbPath)}`, 'rw'], () => []],
+        ['an-argv-with-a-malformed-pin', [`--path-utf8=${encodeURIComponent(dbPath)}`, 'rw', '--identity=x'], () => []]
     ];
     for (const [label, scriptArgs, frames] of arms) {
         const session = startSidecar(binary, dbPath, 'rw', scriptArgs ? { scriptArgs } : {});
@@ -1188,6 +1239,230 @@ export async function runUnboundSidecarCase(binary, scratch, note) {
     check(Buffer.compare(fs.readFileSync(dbPath), before) === 0, 'sidecar/unbound/no-refused-sidecar-wrote-the-file');
     return checks;
 }
+
+/**
+ * The sidecar's own open must reach the file the shell checked and pinned
+ * (native-host.js assertOpenedPinnedFile, opened-file.js; F13). The shell's
+ * check (native.rs admit_file) follows no link; between it and the sidecar's
+ * open by name, a link swapped in for the file or for a folder on its path, or
+ * the pinned file hard-linked as another database's -wal behind such a link,
+ * must not bind the session to another file, and a link to nothing must not
+ * have the open create a file at its target. The pin is taken before the swap,
+ * as the shell takes it; each swap is put back after the open, as a racing
+ * attacker would. Unix only: on Windows the shell holds the pinned file open
+ * instead (native.rs admit_file), and links there need a privilege.
+ */
+export async function runOpenedFileCase(binary, scratch, note) {
+    if (process.platform === 'win32') return 0;
+    let checks = 0;
+    const check = (ok, label, detail) => { note(ok, label, detail); checks++; };
+    const show = (reply) => String(JSON.stringify(reply?.content ?? reply)).slice(0, 300);
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(scratch, 'opened-file-')));
+    const makeDb = (target, value, wal = false) => {
+        const db = new DatabaseSync(target);
+        db.exec(`${wal ? 'PRAGMA journal_mode = WAL;' : ''}CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('${value}');`);
+        db.close();
+    };
+    const arms = [
+        ['a-file-link', ({ picked, other }) => {
+            makeDb(other, 'OTHER');
+            return {
+                swapIn: () => { fs.renameSync(picked, `${picked}.away`); fs.symlinkSync(other, picked); },
+                swapBack: () => { fs.unlinkSync(picked); fs.renameSync(`${picked}.away`, picked); }
+            };
+        }],
+        ['a-folder-link', ({ folder, otherFolder }) => {
+            makeDb(path.join(otherFolder, 'x.db'), 'OTHER');
+            return {
+                swapIn: () => { fs.renameSync(folder, `${folder}.away`); fs.symlinkSync(otherFolder, folder); },
+                swapBack: () => { fs.unlinkSync(folder); fs.renameSync(`${folder}.away`, folder); }
+            };
+        }],
+        ['another-file-renamed-in', ({ picked, other }) => {
+            makeDb(other, 'OTHER');
+            return {
+                swapIn: () => { fs.renameSync(picked, `${picked}.away`); fs.renameSync(other, picked); },
+                swapBack: () => { fs.renameSync(picked, other); fs.renameSync(`${picked}.away`, picked); }
+            };
+        }],
+        ['the-pinned-file-as-another-databases-wal', ({ picked, other }) => {
+            makeDb(other, 'OTHER', true);
+            fs.rmSync(`${other}-wal`, { force: true });
+            return {
+                swapIn: () => { fs.linkSync(picked, `${other}-wal`); fs.renameSync(picked, `${picked}.away`); fs.symlinkSync(other, picked); },
+                swapBack: () => { fs.unlinkSync(picked); fs.renameSync(`${picked}.away`, picked); }
+            };
+        }],
+        ['a-link-to-nothing', ({ picked, other }) => ({
+            swapIn: () => { fs.renameSync(picked, `${picked}.away`); fs.symlinkSync(other, picked); },
+            swapBack: () => { fs.unlinkSync(picked); fs.renameSync(`${picked}.away`, picked); },
+            created: () => fs.existsSync(other)
+        })],
+        ['no-swap', () => ({ swapIn: () => {}, swapBack: () => {} })],
+        ['no-swap-wal', ({ picked }) => {
+            const db = new DatabaseSync(picked);
+            db.exec('PRAGMA journal_mode = WAL;');
+            db.close();
+            return { swapIn: () => {}, swapBack: () => {} };
+        }]
+    ];
+    for (const [label, arrange] of arms) {
+        for (const mode of ['rw', 'ro']) {
+            const dir = path.join(root, `${label}-${mode}`);
+            const folder = path.join(dir, 'picked');
+            const otherFolder = path.join(dir, 'private');
+            fs.mkdirSync(folder, { recursive: true });
+            fs.mkdirSync(otherFolder);
+            const picked = path.join(folder, 'x.db');
+            const other = path.join(otherFolder, 'other.db');
+            makeDb(picked, 'PICKED');
+            const { swapIn, swapBack, created } = arrange({ picked, other, folder, otherFolder });
+            const before = fs.readFileSync(picked);
+            // The shell's pin, taken before the swap.
+            const session = startSidecar(binary, picked, mode);
+            const control = label.startsWith('no-swap');
+            try {
+                swapIn();
+                const init = await session.invoke('initializeDatabase', ['x.db', { path: picked, readOnlyMode: mode === 'ro', queryTimeout: 30000 }]);
+                swapBack();
+                const rows = await session.invoke('executeReadQuery', ['SELECT v FROM t']);
+                if (control) {
+                    check(init.content?.success === true && rows.content?.data?.rows?.[0]?.[0] === 'PICKED',
+                        `sidecar/opened-file/${label}-${mode}-opens-the-picked-file`, show({ init: init.content, rows: rows.content }));
+                } else {
+                    check(init.content?.success === false
+                        && (label === 'a-link-to-nothing' || /^ERR_NATIVE_FILE_CHANGED: /.test(init.content?.errorMessage ?? ''))
+                        && rows.content?.success === false,
+                        `sidecar/opened-file/${label}-${mode}-is-refused`, show({ init: init.content, rows: rows.content }));
+                }
+                if (created) check(!created(), `sidecar/opened-file/${label}-${mode}-creates-nothing`);
+                session.endStdin();
+                check(await session.untilExit() === 0, `sidecar/opened-file/${label}-${mode}-clean-shutdown`, session.stderr.slice(0, 300));
+            } finally {
+                if (session.exitCode === null) session.child.kill('SIGKILL');
+            }
+            check(Buffer.compare(fs.readFileSync(picked), before) === 0 || control,
+                `sidecar/opened-file/${label}-${mode}-left-the-picked-file-as-it-was`);
+        }
+    }
+
+    // Many sidecars opening at once, none of them swapped: every one opens. Under
+    // this load macOS answers a `stat` of /dev/fd/N with EBADF for a descriptor
+    // that is open, which the check once counted as absent: it refused 7 of 10,000
+    // ordinary opens, measured (opened-file.js now asks the descriptor itself).
+    const seed = path.join(root, 'concurrent-seed.db');
+    makeDb(seed, 'SEED');
+    const refused = [];
+    let opens = 0;
+    for (let round = 0; round < CONCURRENT_OPEN_ROUNDS; round++) {
+        await Promise.all(Array.from({ length: CONCURRENT_OPENS }, async (_, k) => {
+            const target = path.join(root, `concurrent-${round}-${k}.db`);
+            fs.copyFileSync(seed, target);
+            const session = startSidecar(binary, target, 'rw');
+            try {
+                const init = await session.invoke('initializeDatabase', [path.basename(target), { path: target, readOnlyMode: false, queryTimeout: 30000 }]);
+                opens++;
+                if (init.content?.success !== true) refused.push(show(init));
+                session.endStdin();
+                await session.untilExit();
+            } finally {
+                if (session.exitCode === null) session.child.kill('SIGKILL');
+                fs.rmSync(target, { force: true });
+            }
+        }));
+    }
+    check(refused.length === 0 && opens === CONCURRENT_OPEN_ROUNDS * CONCURRENT_OPENS,
+        'sidecar/opened-file/concurrent-opens-all-open', `${refused.length} of ${opens} refused: ${refused.slice(0, 3).join(' | ')}`);
+    return checks;
+}
+
+/**
+ * F3, pinned: a journal beside the database whose super-journal record names a file
+ * outside the database's folder must not get that file deleted when the sidecar opens
+ * and reads the database. SQLite 3.54.1 deletes a super-journal only when its name has
+ * the shape SQLite gives one and it lists this journal (pager.c, pagerIsSuperJrnlName
+ * and the journal's own name among its contents); the control is such a super-journal,
+ * which it does delete, so the record is read. Hot: a journal the open plays back (the
+ * row reads as it was before the write the journal undoes). Cold: a journal that is
+ * not hot (first byte 0, as PERSIST leaves one) ending in the record, which the open's
+ * own write probe rolls back over.
+ */
+export async function runSuperJournalCase(binary, scratch, note) {
+    let checks = 0;
+    const check = (ok, label, detail) => { note(ok, label, detail); checks++; };
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(scratch, 'super-journal-')));
+    const MAGIC = Buffer.from([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+    const PAGE = 4096;
+    const SECTOR = 512;
+    const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n >>> 0); return b; };
+    const makeDb = (dir) => {
+        fs.mkdirSync(dir, { recursive: true });
+        const dbPath = path.join(dir, 'report.db');
+        let db = new DatabaseSync(dbPath);
+        db.exec("PRAGMA page_size = 4096; PRAGMA journal_mode = DELETE; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('ORIGINAL');");
+        db.close();
+        const original = Buffer.from(fs.readFileSync(dbPath).subarray(PAGE, 2 * PAGE)); // page 2: t's root
+        db = new DatabaseSync(dbPath);
+        db.exec("UPDATE t SET v = 'CURRENT_'"); // the same length, on the same page
+        db.close();
+        return { dbPath, original, pages: fs.statSync(dbPath).size / PAGE };
+    };
+    // pager.c writeSuperJournal: the lock page's number, the name, its length, its checksum, the magic.
+    const superRecord = (name) => {
+        const bytes = Buffer.from(name, 'utf8');
+        let sum = 0;
+        for (const c of bytes) sum = (sum + c) >>> 0;
+        return Buffer.concat([u32(0x40000000 / PAGE + 1), bytes, u32(bytes.length), u32(sum), MAGIC]);
+    };
+    const hotJournal = ({ original, pages }, superName) => {
+        const nonce = 0x1234567;
+        const header = Buffer.alloc(SECTOR);
+        Buffer.concat([MAGIC, u32(1), u32(nonce), u32(pages), u32(SECTOR), u32(PAGE)]).copy(header);
+        let sum = nonce;
+        for (let i = PAGE - 200; i > 0; i -= 200) sum = (sum + original[i]) >>> 0;
+        return Buffer.concat([header, u32(2), original, u32(sum), superRecord(superName)]);
+    };
+    const coldJournal = (superName) => Buffer.concat([Buffer.alloc(64 * 1024), superRecord(superName)]);
+    const SUPER_NAME = 'ledger-mjABCDEF901'; // the shape SQLite gives a super-journal's name
+    const arms = [
+        ['an-outside-file', (dir) => ({ target: path.join(dir, 'outside', 'known_hosts'), contents: 'secret\n' }), true],
+        ['a-super-journal-name-not-listing-this-journal', (dir) => ({ target: path.join(dir, 'outside', SUPER_NAME), contents: 'user data\n' }), true],
+        ['control-a-super-journal-listing-this-journal', (dir, journal) => ({ target: path.join(dir, 'outside', SUPER_NAME), contents: `${journal}\0` }), false]
+    ];
+    for (const kind of ['hot', 'cold']) {
+        for (const [label, arrange, kept] of arms) {
+            const dir = path.join(root, `${kind}-${label}`);
+            const fixture = makeDb(path.join(dir, 'db'));
+            const journal = `${fixture.dbPath}-journal`;
+            const { target, contents } = arrange(dir, journal);
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, contents);
+            fs.writeFileSync(journal, kind === 'hot' ? hotJournal(fixture, target) : coldJournal(target));
+            const session = startSidecar(binary, fixture.dbPath, 'rw');
+            let init;
+            let rows;
+            try {
+                init = await session.invoke('initializeDatabase', ['report.db', { path: fixture.dbPath, readOnlyMode: false, queryTimeout: 30000 }]);
+                rows = await session.invoke('executeReadQuery', ['SELECT v FROM t']);
+                session.endStdin();
+                await session.untilExit();
+            } finally {
+                if (session.exitCode === null) session.child.kill('SIGKILL');
+            }
+            const value = rows?.content?.data?.rows?.[0]?.[0];
+            const detail = JSON.stringify({ init: init?.content?.success, value, exists: fs.existsSync(target) });
+            check(init?.content?.success === true && value === (kind === 'hot' ? 'ORIGINAL' : 'CURRENT_'),
+                `sidecar/super-journal/${kind}-${label}-opens`, detail);
+            check(fs.existsSync(target) === kept,
+                `sidecar/super-journal/${kind}-${label}-${kept ? 'is-kept' : 'is-deleted'}`, detail);
+        }
+    }
+    return checks;
+}
+
+/** The concurrent-open stress of `runOpenedFileCase`: this many sidecars at once, this many times. */
+const CONCURRENT_OPENS = 20;
+const CONCURRENT_OPEN_ROUNDS = 50;
 
 /**
  * The FTS3/FTS4 engine switch reads through the read workspace because
@@ -2512,7 +2787,7 @@ export async function runSameChunkOrderCase(binary, scratch, note) {
         const [inserted, exported] = await session.sendTogether([
             { channel: 'rpc', content: { kind: 'invoke', messageId: 'lane_mixed_insert', targetMethod: 'runQuery', payload: ["INSERT INTO t VALUES (4, 'four')"] } },
             { channel: 'shell', content: { kind: 'export', messageId: 'shell_mixed_export', method: 'exportTable', tempPath: csvTemp,
-                args: [{ table: 't' }, [], null, null, { format: 'csv', header: false, maxExportBytes: 1024 * 1024 }] } }
+                stage: stageFactsOf(path.dirname(csvTemp)), args: [{ table: 't' }, [], null, null, { format: 'csv', header: false, maxExportBytes: 1024 * 1024 }] } }
         ]);
         const csv = fs.existsSync(csvTemp) ? fs.readFileSync(csvTemp, 'utf8') : '';
         check(inserted.content?.success === true && exported.content?.success === true && csv.includes('4,four'),
@@ -3527,7 +3802,7 @@ async function runWalWatchdogCase(binary, scratch, note) {
     const intermediarySource = `
         const { spawn } = require('node:child_process');
         const child = spawn(${JSON.stringify(binary)},
-            ['run', ${JSON.stringify(BUNDLE_PATH)}, ${JSON.stringify(`--path-utf8=${encodeURIComponent(dbPath)}`)}, 'rw'],
+            ['run', ${JSON.stringify(BUNDLE_PATH)}, ...${JSON.stringify(boundArguments(dbPath, 'rw'))}],
             { stdio: [3, 4, 'inherit'], detached: ${SIDECAR_OUTSIDE_NODE_JOB} });
         console.log(String(child.pid));
         setInterval(() => {}, 1000);
@@ -4201,7 +4476,7 @@ async function runWatchdogCase(binary, dbPath, note) {
     const intermediarySource = `
         const { spawn } = require('node:child_process');
         const child = spawn(${JSON.stringify(binary)},
-            ['run', ${JSON.stringify(BUNDLE_PATH)}, ${JSON.stringify(dbPath)}, 'rw'],
+            ['run', ${JSON.stringify(BUNDLE_PATH)}, ${JSON.stringify(dbPath)}, 'rw', ${JSON.stringify(`--identity=${pinnedIdentityOf(dbPath)}`)}],
             { stdio: [3, 'ignore', 'inherit'], detached: ${SIDECAR_OUTSIDE_NODE_JOB} });
         console.log(String(child.pid));
         setInterval(() => {}, 1000); // stay alive until killed

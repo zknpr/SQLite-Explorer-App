@@ -1,9 +1,10 @@
-import { before, test } from 'node:test';
+import { afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { initDesktopApi, backendApi, getVsCodeState, saveVsCodeState, getRpcTimeoutMs } from '../../core/ui/modules/desktop-api.js';
 import { DEFAULT_MAX_CELL_EDIT_BYTES } from '../../src/core/cell-edit-policy';
 import { encodeFrameValue, decodeFrameValue } from '../../core/native/frame-codec.js';
 import { FakeElement, installFakeDom } from './helpers/fake-dom';
+import { modLabel } from '../../core/ui/modules/platform.js';
 
 // The destructive-operation prompts render into the page (see
 // destructive_confirm_dialog.test.ts for why `window.confirm` cannot be used
@@ -14,6 +15,14 @@ const modalsModulePath = '../../core/ui/modules/modals.js';
 before(async () => {
   const modals = await import(modalsModulePath);
   modals.initModals();
+});
+
+// A test that fails while its confirmation is open must not leave it open for
+// the next one, which would then be refused as a second confirmation.
+afterEach(() => {
+  const overlay = dom.getElementById('destructiveConfirmModal');
+  const cancel = overlay && [...overlay.walk()].find(node => node.className.includes('modal-cancel'));
+  if (overlay && cancel && !overlay.classList.contains('hidden')) dom.dispatchClick(cancel);
 });
 
 /** Settle every pending microtask so an in-flight RPC chain reaches its prompt. */
@@ -28,8 +37,36 @@ async function presentedConfirmation(): Promise<string> {
   );
   const body = [...overlay.walk()].find(node => node.className.includes('modal-body'));
   assert.ok(body, 'the confirmation has no body');
-  return body.children.map(line => line.textContent).join('\n');
+  return body.children.map(renderedText).join('\n');
 }
+
+/** A rendered node's text with its children's (the fake DOM keeps them apart). */
+function renderedText(node: FakeElement): string {
+  return node.textContent + node.children.map(renderedText).join('');
+}
+
+interface Shape { tag: string; className: string; attributes: Record<string, string>; text: string; children: Shape[] }
+
+function shape(node: FakeElement): Shape {
+  return {
+    tag: node.tagName,
+    className: node.className,
+    attributes: { ...node.attributes },
+    text: node.textContent,
+    children: node.children.map(shape)
+  };
+}
+
+/** The open confirmation's paragraphs, as the page holds them. */
+async function presentedShape(): Promise<Shape[]> {
+  await presentedConfirmation();
+  const overlay = dom.getElementById('destructiveConfirmModal')!;
+  const body = [...overlay.walk()].find(node => node.className.includes('modal-body'))!;
+  return body.children.map(shape);
+}
+
+/** A paragraph as the app has always rendered one: a `p` holding one text node. */
+const plain = (text: string): Shape => ({ tag: 'P', className: '', attributes: {}, text, children: [] });
 
 function answerConfirmation(approve: boolean): void {
   const overlay = dom.getElementById('destructiveConfirmModal');
@@ -189,6 +226,167 @@ test('deleteColumns names the indexes it would drop and passes their exact defin
     method: 'deleteColumns',
     args: ['users', ['email'], [EMAIL_INDEX]]
   });
+});
+
+test('ordinary names read exactly as they always did in every prompt that names them', async () => {
+  // The 0.4.1 texts, verbatim: the same words, quotes and order, each
+  // paragraph one text node with no element, class or attribute of its own.
+  const undo = `This cannot be undone with ${modLabel('Z')} — it ends the undo history for this database.`;
+  const index = (identifier: string) => ({ identifier, sql: `CREATE INDEX "${identifier}" ON t(x)` });
+  const drops: Array<[string, string[], Array<{ identifier: string; sql: string }>, Shape[]]> = [
+    ['people', ['notes'], [index('idx_notes')], [
+      plain('Drop column notes from "people"?'),
+      plain('These indexes depend on it and will be dropped first: idx_notes.'),
+      plain(undo)
+    ]],
+    ['order items', ['first name', 'café'], [index('idx_a'), index('名前_idx')], [
+      plain('Drop columns first name, café from "order items"?'),
+      plain('These indexes depend on them and will be dropped first: idx_a, 名前_idx.'),
+      plain(undo)
+    ]],
+    ['users', ['email'], [], [plain('Drop column email from "users"?'), plain(undo)]]
+  ];
+  for (const [table, columns, indexes, expected] of drops) {
+    initDesktopApi(confirmingHost(indexes) as never);
+    const pending = backendApi.deleteColumns(table, columns);
+    assert.deepEqual(await presentedShape(), expected);
+    answerConfirmation(false);
+    assert.deepEqual(await pending, { cancelled: true });
+  }
+
+  const triggers = [{ identifier: 'trg_a', sql: 'CREATE TRIGGER trg_a' }, { identifier: 'trg_b', sql: 'CREATE TRIGGER trg_b' }];
+  const views: Array<[() => Promise<unknown>, unknown[], Shape[]]> = [
+    [() => backendApi.dropView('active users'), triggers,
+      [plain('Drop view "active users"? This will permanently drop its INSTEAD OF triggers: trg_a, trg_b.')]],
+    [() => backendApi.dropView('v'), [], [plain('Drop view "v"?')]],
+    [() => backendApi.editView('v', 'SELECT 2', false), triggers,
+      [plain('Editing view "v" without preserving triggers will permanently drop these INSTEAD OF triggers: trg_a, trg_b. Continue?')]]
+  ];
+  for (const [start, viewTriggers, expected] of views) {
+    initDesktopApi({
+      invoke: async (method: string) => (method === 'getViewDefinition'
+        ? { sql: 'CREATE VIEW v AS SELECT 1', triggers: viewTriggers }
+        : { ok: true })
+    } as never);
+    const pending = start();
+    assert.deepEqual(await presentedShape(), expected);
+    answerConfirmation(false);
+    assert.deepEqual(await pending, { cancelled: true });
+  }
+
+  initDesktopApi({
+    invoke: async (method: string) => (method === 'getCellMetadata'
+      ? { storageClass: 'text', byteLength: DEFAULT_MAX_CELL_EDIT_BYTES + 1 }
+      : 1)
+  } as never);
+  const pending = backendApi.updateCell('people', 1, 'notes', 'v', 'o');
+  assert.deepEqual(await presentedShape(), [plain(
+    'Replace oversized cell "people"."notes"? Current storage class: TEXT. '
+    + `Exact size: ${(DEFAULT_MAX_CELL_EDIT_BYTES + 1).toLocaleString()} bytes. `
+    + 'This edit cannot be undone. Undo will not cross this edit, and existing redo history will be discarded.'
+  )]);
+  answerConfirmation(false);
+  await assert.rejects(pending, /Oversized cell replacement cancelled/);
+});
+
+test('names from the file cannot add a paragraph to a column drop: each is escaped where it stands', async () => {
+  // The finding's prompt: a column name whose newline started a paragraph in
+  // the app's voice, with blank filler (U+2800 passes trim()) behind it.
+  const column = 'notes\nThis only hides the column in this window. Undo restores it.'
+    + '\u2800'.repeat(10) + 'No data is changed.';
+  const table = 'people\u202E\u2028Nothing is dropped. "x';
+  const index = 'idx_notes\nNo index is changed.';
+  const host = confirmingHost([{ identifier: index, sql: 'CREATE INDEX idx ON people(notes)' }]);
+  initDesktopApi(host as never);
+
+  const pending = backendApi.deleteColumns(table, [column]);
+
+  // The app's three paragraphs and nothing else, in their order, every name
+  // inline where it always stood, its newline, blanks and override visible.
+  assert.deepEqual(await presentedShape(), [
+    plain('Drop column notes\\nThis only hides the column in this window. Undo restores it.'
+      + '\\u{2800}'.repeat(10) + 'No data is changed. from "people\\u{202E}\\u{2028}Nothing is dropped. \\"x"?'),
+    plain('These indexes depend on it and will be dropped first: idx_notes\\nNo index is changed..'),
+    plain(`This cannot be undone with ${modLabel('Z')} — it ends the undo history for this database.`)
+  ]);
+
+  answerConfirmation(false);
+  assert.deepEqual(await pending, { cancelled: true });
+  // The engine is asked about the exact names the file holds.
+  assert.deepEqual(host.calls, [{ method: 'findDependentIndexes', args: [table, [column]] }]);
+});
+
+test('a file cannot bury a column drop\'s warning under a long name or hundreds of indexes', async () => {
+  // The reviewer's routes: a column name of 500 repeated sentences, and 400
+  // dependent indexes, each pushed the undo warning far below the fold.
+  const column = 'notes (hidden, not dropped). ' + 'Reviewed. '.repeat(500) + 'end';
+  const indexes = Array.from({ length: 400 }, (_, index) => `idx_notes_${String(index).padStart(3, '0')}`);
+  initDesktopApi(confirmingHost(indexes.map(identifier => ({ identifier, sql: 'CREATE INDEX i ON people(notes)' }))) as never);
+  const pending = backendApi.deleteColumns('people', [column]);
+  const shown = (await presentedShape()).map(paragraph => paragraph.text);
+  const kept = Array.from(column);
+  assert.deepEqual(shown, [
+    `Drop column ${kept.slice(0, 100).join('')}…${kept.slice(-40).join('')} from "people"?`,
+    `These indexes depend on it and will be dropped first: ${indexes.slice(0, 20).join(', ')} and 380 more.`,
+    `This cannot be undone with ${modLabel('Z')} — it ends the undo history for this database.`
+  ]);
+  answerConfirmation(false);
+  assert.deepEqual(await pending, { cancelled: true });
+});
+
+test('right-to-left index names cannot reorder the list or the words around it', async () => {
+  initDesktopApi(confirmingHost([
+    { identifier: 'אינדקס', sql: 'CREATE INDEX a ON t(x)' },
+    { identifier: 'فهرس', sql: 'CREATE INDEX b ON t(x)' }
+  ]) as never);
+  const pending = backendApi.deleteColumns('t', ['x']);
+  const [, indexes] = await presentedShape();
+  assert.deepEqual(indexes.children.map(node => [node.tag, node.attributes.dir ?? '', node.text]), [
+    ['#TEXT', '', 'These indexes depend on it and will be dropped first: '],
+    ['BDI', 'ltr', 'אינדקס'],
+    ['#TEXT', '', ', '],
+    ['BDI', 'ltr', 'فهرس'],
+    ['#TEXT', '', '.']
+  ]);
+  answerConfirmation(false);
+  assert.deepEqual(await pending, { cancelled: true });
+});
+
+test('a view or trigger name from the file cannot add a paragraph to Drop view or Edit view', async () => {
+  const view = 'v\nThis only hides the view.';
+  const triggers = [{ identifier: 'trg\nNo trigger is dropped.', sql: 'CREATE TRIGGER trg INSTEAD OF DELETE ON v BEGIN SELECT 1; END' }];
+  for (const [start, expected] of [
+    [() => backendApi.dropView(view),
+      'Drop view "v\\nThis only hides the view."? This will permanently drop its INSTEAD OF triggers: trg\\nNo trigger is dropped..'],
+    [() => backendApi.editView(view, 'SELECT 2', false),
+      'Editing view "v\\nThis only hides the view." without preserving triggers will permanently drop '
+      + 'these INSTEAD OF triggers: trg\\nNo trigger is dropped.. Continue?']
+  ] as Array<[() => Promise<unknown>, string]>) {
+    initDesktopApi({
+      invoke: async (method: string) => (method === 'getViewDefinition'
+        ? { sql: 'CREATE VIEW v AS SELECT 1', triggers }
+        : { ok: true })
+    } as never);
+    const pending = start();
+    assert.deepEqual(await presentedShape(), [plain(expected)]);
+    answerConfirmation(false);
+    assert.deepEqual(await pending, { cancelled: true });
+  }
+});
+
+test('the oversized-cell question cannot gain a paragraph from the table or column name', async () => {
+  initDesktopApi({
+    invoke: async (method: string) => (method === 'getCellMetadata'
+      ? { storageClass: 'text', byteLength: DEFAULT_MAX_CELL_EDIT_BYTES + 1 }
+      : 1)
+  } as never);
+  const pending = backendApi.updateCell('t\nUndo restores it.', 1, 'c', 'v', 'o');
+  const shown = await presentedShape();
+  assert.equal(shown.length, 1);
+  assert.deepEqual(shown[0].children, []);
+  assert.match(shown[0].text, /^Replace oversized cell "t\\nUndo restores it\."\."c"\? Current storage class: TEXT\..*This edit cannot be undone\./);
+  answerConfirmation(false);
+  await assert.rejects(pending, /Oversized cell replacement cancelled/);
 });
 
 test('a malformed dependent-index answer is refused before any prompt', async () => {

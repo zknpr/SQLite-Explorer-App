@@ -43,7 +43,49 @@ since; nothing syncs from the extension). `npm run build:viewer` builds them int
   edits pending until Save; natively in one session transaction, which a change's own frame
   asks the sidecar to open when none is open (`inSession`, `native-host.js` `dispatchFrame`), so a
   console ROLLBACK, Stop and discard or a Save's COMMIT queued ahead of it cannot put it on the file
-  before Save, and a console frame commits only a transaction it began. A sidecar ends on stdin EOF, else on its orphan watchdog
+  before Save, and a console frame commits only a transaction it began. A change's session begins
+  `BEGIN IMMEDIATE` (`src/core/session-transaction.ts`): the page's own BEGIN for a grid change,
+  an undo or redo and the barrier lane (`desktop-host.js` `beginSessionForChange`, a `runQuery`
+  sent before the change, where 0.4.1 sent `BEGIN`), and the change frame's own when none is open
+  (`native-host.js` `beginChangeSession`). What the change reads before its first write (the
+  key-order scan, 0.35 s at a million rows) and the write are then one write transaction another
+  program's commit cannot leave behind. It does not wait for a lock (the sidecar runs it with
+  `busy_timeout` 0, sqljs-shim.js `dropLockWait`; every other statement keeps the 600 ms wait): 0.4.1's
+  deferred BEGIN never waited, and a BEGIN that waits holds the calls queued behind it (a grid read,
+  a Save) through the wait. Refused for its lock (one another program holds, `query_only`), the
+  sidecar begins `DEFERRED` in the same frame and the change meets the refusal in its own words:
+  the page sends its BEGIN once, as 0.4.1 did, and the sidecar answers it in that one frame
+  (`native-host.js` `answerChangeSessionBegin`; in an open transaction it runs 0.4.1's `BEGIN`,
+  whose nesting refusal the page adopts), so no call issued meanwhile (a second edit, a Save, a
+  console run) runs between the two BEGINs; the page's BEGIN refused for anything else fails the
+  change as 0.4.1's `BEGIN` did. The
+  console's bracket and the host's probe (`probeTxnOpen`: a `BEGIN` and a `COMMIT`) keep the
+  deferred `BEGIN`. Everything else the page sends, and when, is
+  0.4.1's. A failed change keeps the session it ran in, as on 0.4.1, so a change refused before it
+  writes (the worker's own refusal, an UPDATE under an applicable trigger, say; an undo, redo or DDL
+  change alike) in a session it opened now holds the write lock until that session ends (Save, a
+  console ROLLBACK, Refresh, close; not a read query, not waiting), with nothing shown unsaved. In
+  WAL, 0.4.1's deferred session held only a read snapshot there: other programs could write, and the
+  next edit failed with SQLITE_BUSY. In a rollback journal 0.4.1's read lock already blocked their
+  commits, and a refusal SQLite raises in the write itself (NOT NULL) held the write lock on both, so
+  those behave as on 0.4.1. A write by key in a
+  transaction that holds no write lock yet (one the console began, which the change adopts) takes
+  it before its key-order read (`worker.js` `lockBeforeKeyOrderScan`: a `DELETE` whose `WHERE` is
+  false, which deletes no row and fires nothing), so another program's commit cannot land between
+  that read and the write; refused for the lock, the change fails as its write would have. A read
+  by key never takes it. The key order a write read is kept per connection, across a change's
+  BEGIN and Save's COMMIT (`keepsKeyOrder`), a read query and a cell read session, and dropped on any
+  failure but two (`worker.js` `keyOrderAfterFailure`): the host's deferred `BEGIN` refused inside
+  a transaction (the probe's, `ensureSessionTxn`'s for a console run outside its frame, or the one
+  the sidecar runs for a change's BEGIN in an open transaction), and a
+  write refused at statement level (a SQLite code in `STATEMENT_LEVEL_CODES`:
+  NOT NULL, an unknown column, `query_only`) whose reply savepoint the sidecar then rolls back
+  (`native-host.js` `runWithReplyTransfer`), which keeps what was read before that write and
+  nothing read inside it (on the WebAssembly engine, which has no reply savepoint, the same refusal of
+  the same four writes, `KEY_ORDER_REFUSAL_KEEPS`, keeps it at once when SQLite kept the transaction through it: the code and the transaction state
+  are read where sql.js reports the failure, `recordSqlJsFailures`, since its errors carry neither). Every
+  rollback drops it, but a cell read session's, which takes back only its own reads (its close
+  ends the transaction its `SAVEPOINT` began: `cellReadSessionEndedItsTransaction`). A sidecar ends on stdin EOF, else on its orphan watchdog
   (`parent-watch.js`). On Windows every sidecar is also in one app-wide kill-on-close
   job object (`native::SidecarJob`); only sidecars go in, never the shell.
   After each native open the shell starts the window's next sidecar with no database
@@ -174,7 +216,8 @@ I/O via the bridge.
   cargo test --lib` — shell unit tests.
   The live lock tests drive `sqlite3` and skip without it; `SQLX_REQUIRE_SQLITE3=1` (set by
   CI on every runner, macOS, Linux and Windows) turns that skip into a failure.
-  `cargo test --lib -- --ignored` also runs five live-sidecar tests and one runtime-pool measurement.
+  `cargo test --lib -- --ignored` also runs seven live-sidecar tests (eight on macOS: saves and
+  exports onto FAT32 and exFAT images, through hdiutil) and one runtime-pool measurement.
 - `npm run test:gui` — headless Chrome checks against `viewer-dist/` and the real WASM
   worker, with isolated fixtures, saved-byte checks via sqlite3, screenshots and an
   artifact hash report in `/tmp/sqlite-explorer-port-*` (or under
@@ -195,9 +238,76 @@ I/O via the bridge.
 - **No arbitrary-path FS.** The webview renders untrusted DB content; a webview compromise
   must not become an arbitrary file read/write. Reads and in-place writes are restricted to
   session-allowlisted (dialog-picked) paths; `save_file_as` writes only where the user picks.
-- **Atomic, symlink-safe writes.** `write_atomically` creates the temp file with
-  `File::create_new` (O_EXCL, so a planted symlink at the temp path fails closed), preserves
-  the target's mode, and `fsync`s before rename.
+  Each allowlisted path keeps the route it reached its file by (`PickedRoute`: the deepest
+  component that was a link, and the real names below it), recorded at the pick, or at the
+  first read or native open of an OS-delivered path (`picked_location`). A read or native
+  open follows the links the path had then, wherever they point now, and no link swapped in
+  since: the path must still resolve where its route says (`ERR_FILE_LINKED`), the WASM read
+  opens that canonical location with no link followed on the way (`open_unlinked`:
+  `O_NOFOLLOW_ANY` on macOS, `openat2` with `RESOLVE_NO_SYMLINKS` on Linux,
+  GetFinalPathNameByHandleW compared but for case on Windows), and the native open is
+  `admit_file`'s (below). Compared by the file reached, never by spelling: a folder
+  renamed in case only is the same route (`a_folder_renamed_in_case_only_is_still_the_picked_route`).
+  A path delivered again (Open Recent, Finder) keeps the route it has. The route also records
+  the file the path reached; a file put in its place since that has more than one name is
+  refused by both engines (`native::assert_not_relinked`, `ERR_FILE_LINKED`): macOS lets a
+  user give a file they do not own a second name in a folder they can write and rename it
+  over the picked name, which no link check sees. An ordinary save, download or restore
+  puts a file with one name in place, and the picked file itself may have any number.
+  `a_link_swapped_into_a_picked_path_after_the_pick_is_not_read`,
+  `a_folder_link_swapped_in_after_the_pick_does_not_bind_the_native_engine`,
+  `a_path_delivered_again_keeps_the_route_it_was_picked_by` and
+  `a_picked_file_replaced_by_another_files_second_name_is_not_opened` hold this.
+- **Atomic, symlink-safe writes.** `write_atomically` creates the temp file exclusively
+  (O_EXCL, so a planted symlink at the temp path fails closed), preserves the target's mode,
+  and `fsync`s before rename. On Unix it opens the target's folder ONCE (`folder.rs`) and
+  creates (`openat`, O_NOFOLLOW; over an existing file at `0600` plus no more group/other
+  bits than that file has, `Prior::creation_mode`, so no one the finished file keeps out can
+  open it while the bytes go in), modes (`fchmod` on the temp file's descriptor) and renames
+  (`renameat`, refusing a temp name swapped since) relative to that descriptor, with the
+  temp file identified through its own descriptor after the write (FAT32 and exFAT give an
+  empty file a stand-in inode number and its own once it holds data:
+  `live_saves_and_exports_reach_fat32_and_exfat`), so a rename
+  or link swapped in along the path after the open redirects nothing. The mode comes from the
+  replaced file as identified (device + inode) when the write began (`folder::Prior`; on
+  Linux held by an `O_PATH` descriptor so ext4 cannot hand its inode number to a file put
+  there meanwhile; on macOS only `stat`ed, since APFS never reuses one and an open could
+  download an evicted iCloud file), read when the bytes are in, never from another file put
+  at the name; set-user/group-ID only from a file this user owns. A native export
+  (`native::ExportStage`) holds dest's folder and its 0700 staging folder the same way: it
+  takes as the staging folder only an empty one it owns (a folder put at the name between
+  its mkdir and open is refused and left as it is), publishes, modes and empties only
+  through them (never `remove_dir_all` by name), marks the inherited macOS ACL entries of
+  the staging folder only-inherit (put back, logged, only when the marked list keeps this
+  user from making, listing or removing a file there where the list as it was does not; a
+  list that refuses them either way, which dest's folder's owner can arrange with a deny
+  entry, stays marked, and the folder may then hold only that check's own leftovers, by
+  identity; a volume that refuses the change keeps them, as before, logged),
+  and a timed-out export's staging folder (or one whose sidecar is failing) stays parked on
+  the sidecar (`SidecarCore::park`) until the late answer (also one that took the request
+  just before the timeout, `settle_timed_out_export`) or until the process is reaped
+  (`release_parked`, after `wait_or_kill`), since the sidecar may still write to it. The
+  export frame carries the staging folder's identity (`stage`: dev, ino). On macOS the
+  sidecar names the folder by it, `/.vol/<dev>/<ino>` (export-stage.js `folderByIdentity`:
+  APFS and HFS+ answer, exFAT and FAT32 answer ENOENT and keep the path route; a lookup
+  refused with EACCES, which dest's folder's owner can cause with mode 000 or a deny entry
+  for search, or answered by another object refuses the export rather than fall back;
+  every other failure, EPERM from TCC or the sandbox included, takes the path route, and
+  no flag, access entry or quarantine attribute a folder's owner can set gave EPERM:
+  `native_export_stage.test.ts`), and SQLite's VACUUM INTO, journal and folder flush stay under
+  it (measured under an interposer). A swap of the folder's name for a link redirected
+  none of 9,000,000 lookups through `/.vol`, against 29-30% through the path; the kernel
+  still checks search permission along the folder's current path, so this rests on that
+  measurement, not on a documented guarantee. Elsewhere it
+  moves into the folder, checks the folder it is IN against it, works relative to it, and
+  checks the folder at the path again after the write (export-stage.js `inStagingFolder`). Either way it
+  makes the file exclusively and answers with that file's identity, read after the write
+  (`fileDev`, `fileIno`);
+  `publish` takes only that file, and only with one name (`nlink` 1), before it gives it
+  dest's old mode; native lane `sidecar/export-stage/*`. Folders
+  are flushed with `File::sync_all` (`F_FULLFSYNC` on Apple), as before. Failures an ordinary user can meet keep the path-based
+  code's messages. Windows keeps the path-based write, with the attribute copy through the
+  handle.
 - **CSP:** `script-src 'self'` (+ Tauri-injected hashes), no `unsafe-eval`; `base-uri`,
   `form-action` and `frame-ancestors` are `'none'` because `default-src` covers none of them
   (`the_csp_sets_what_default_src_does_not_cover`). Tauri delivers it as a response header,
@@ -261,8 +371,8 @@ I/O via the bridge.
   `bindFromShell`). The unbound sidecar has no DbId and is in no registry until its bind and
   handshake pass, so no page envelope can reach it; `gate_envelope` forwards channel `rpc`
   only, so a page cannot send a bind to any sidecar. The bind carries exactly what the argv
-  did (the canonical path `open_inner` checked and pinned, and `ro`/`rw`); layer 2 compares
-  it by exact string as it compared the argv. The sidecar takes it as its first frame and
+  did (the canonical path `open_inner` checked and pinned, `ro`/`rw`, and the pin as
+  `<dev>:<ino>`); layer 2 compares the path by exact string as it compared the argv. The sidecar takes it as its first frame and
   once: any other first frame, a second bind, a malformed one, or a bind to a sidecar its
   argv bound ends it with the usage code before it opens anything (native lane
   `sidecar/unbound/*`, `live_started_sidecar_is_bound_by_the_shell_once`). It gets the
@@ -405,7 +515,69 @@ I/O via the bridge.
   delivered.
 - **External replacement is detected by the shell, keyed on the DbId — never by a
   webview path.** `native_open` pins the bound file's identity (device + inode, from the
-  same `stat` that enforces the size bound) into the sidecar's `SidecarCore`; every
+  same lookup that enforces the size bound, which follows no link anywhere on the canonical
+  bound path: `admit_file`, `fstatat` with `AT_SYMLINK_NOFOLLOW_ANY` on macOS, an
+  `O_PATH` descriptor opened with `RESOLVE_NO_SYMLINKS` on Linux, a handle whose final path
+  must be the bound path but for case on Windows) into the sidecar's `SidecarCore`, and hands
+  the pin to the sidecar (`--identity=<dev>:<ino>`, or the bind's `identity`). The sidecar
+  opens the bound path by name without creating it (`create: false`) and, before any
+  statement reads the file, refuses with `ERR_NATIVE_FILE_CHANGED` unless exactly one regular
+  file is newly open and it is the pinned one (`opened-file.js`, through `/dev/fd`): a file
+  or folder link swapped in for the open and back after it, or the pinned file hard-linked as
+  another database's `-wal`, cannot bind the session elsewhere (native lane
+  `sidecar/opened-file/*`). Most opens are confirmed from one descriptor: `/dev/null` opened
+  and closed just before the open names the lowest free number, which the open takes when
+  nothing else makes or closes a descriptor meanwhile (nothing in the sidecar does: the open
+  is one synchronous call, `opened-file.js` lists what else runs), so when that descriptor
+  holds the pinned file the open reached it (`openPinnedFile`; it was free just before, so an
+  earlier connection's descriptor is never read for it). Otherwise that connection is closed
+  unread and the database opened again under the full check: new descriptors told by name,
+  the listing kept open across the open, exactly one regular file among them, the pinned one
+  (0 of 8,000 opens took that route, 20 sidecars at a time; the check costs about 0.1 ms an
+  open where it cost 0.4). Each descriptor is read by opening `/dev/fd/N` and asking the
+  handle: a `stat` of
+  `/dev/fd/N` answered EBADF for an open descriptor under concurrent opens on macOS, which
+  refused 7 of 10,000 ordinary opens (measured, 20 at a time; 0 of 10,000 since:
+  `sidecar/opened-file/concurrent-opens-all-open`);
+  a descriptor that cannot be read is `ERR_NATIVE_FILE_UNCHECKED`, never counted as absent.
+  SQLite opens the database's `-wal`, `-shm` and `-journal` BY NAME later (a rollback
+  database looks for a `-wal` at the start of every read and keeps the one it finds; a write
+  transaction creates its `-journal`), so after every answer, before the page sees it, the
+  shell audits the files the sidecar holds (`assert_holds_only_its_files`, in `rpc_awaited`,
+  `page_awaited` and the export, before the identity re-`stat`): each regular file open in
+  it must be the pinned database, the database's own `-wal`, `-shm` or `-journal` with one
+  name, as a lookup that follows no link finds it beside the bound path, one of SQLite's
+  own temporary files (no name left, the user's, mode 0600: os_unix.c's delete-on-close
+  files, as with `temp_store = FILE`), a file the sidecar held when the shell started it
+  (inherited: a library in the shell can open one without close-on-exec; read before the
+  sidecar is registered, so before it opens any database), or, while an export runs, the
+  file it writes in that export's own staging folder and the journal VACUUM INTO keeps
+  beside it (`export`, `export-journal`), each with one name, as a lookup through the
+  staging folder's descriptor finds them (`SidecarCore::exporting`: from before the export
+  frame is sent until its answer, which the sidecar sends after closing them; a timed-out
+  export's until its late answer or the reap). Without that, an answer audited while an
+  export queued behind it ran killed the sidecar (5 of 20 database exports, measured),
+  and so did a tab closed during an export; a close now shuts it down as before
+  (`live_an_export_in_flight_keeps_its_files_through_the_audit`,
+  `the_audit_admits_an_exports_own_files_only_while_it_runs`). macOS reads them with
+  `proc_pidfdinfo`, Linux through `/proc/<pid>/fd` (run on Ubuntu 24.04, kernel 6.8: the cargo
+  and live-sidecar tests and the native lane pass; there a list that cannot be read refuses
+  EVERY answer as `ERR_NATIVE_FILE_UNCHECKED`, a write applied in the sidecar then reported
+  as failed). A sidecar holding
+  anything else is KILLED, not shut down (on stdin EOF it closes its connection, and SQLite's
+  close of a WAL connection checkpoints the `-wal` it holds into the database file and
+  deletes the log by name: from SQLite's source, not observed in two runs with the audit
+  off), and the answer is refused with `ERR_NATIVE_FILE_CHANGED`; a close audits the same
+  first (`shutdown_handle`), for an answer the shell stopped waiting for (`RPC_TIMEOUT`) or
+  a call in flight: a folder swapped for a link during a request and back before
+  its answer no longer ties the session to another database's `-wal` and `-shm` (its rows
+  read, the session's writes in its log) or puts its journal in another folder unnoticed.
+  Measured: 6.5-7.5 us an answer for a WAL database's sidecar (debug build, macOS).
+  `live_a_session_caught_holding_another_databases_logs_is_stopped` holds this; what happens
+  inside the one request before the audit is under deferred hardening. Windows cannot ask that of a process, so there the shell keeps
+  the handle the pin was read from (`SidecarHandle::_pin_hold`), shared read and write but not
+  delete as SQLite's own is, for the sidecar's life: the file cannot be renamed or deleted, nor
+  a folder above it renamed, before the sidecar's open has it. Every
   `native_rpc`/`native_read_page`/export re-`stat`s the bound path BEFORE forwarding and AFTER the answer
   and refuses with `ERR_NATIVE_FILE_CHANGED` on a mismatch, so a sidecar whose
   descriptor points at an orphaned inode (atomic rename over the path, move, delete)
@@ -526,23 +698,87 @@ I/O via the bridge.
   installs only from inside an `.app` (the plugin swaps the directory three levels above
   the executable, which for a bare binary is the checkout); Linux runs `pkexec dpkg -i`
   itself, only for a copy dpkg installed (never the plugin's .deb path, which on a failed
-  pkexec asks for the password itself and pipes it to sudo). Development builds never
-  check.
+  pkexec asks for the password itself and pipes it to sudo), with pkexec by its full
+  path (`PKEXEC`: on PATH, a program of the user's would run instead). Every platform
+  reads the installed copy's version after the install question (Info.plist, dpkg's
+  status, the NSIS uninstall entry under HKCU) and refuses an older release
+  (`not_older_than_installed`); the same version installs again, as before the floor.
+  On macOS and Linux nothing is asked between that read and the install; on Windows the
+  unsaved-work question can come again after it (`out_of_reach_for_install`).
+  Development builds never check.
 - Viewer artifacts are sha256-manifested — run `node scripts/build-viewer.mjs --verify` and
   `npm run check:viewer` before building a release.
 
 ### Deferred security hardening
 
-Not yet closed; all inside the "local attacker already owns the DB's directory" threat model
-(F1, the arbitrary-overwrite exploit, IS closed):
+Not yet closed; all inside the "local attacker already owns the DB's directory" threat model:
 
-- **Symlink-race cluster (F3):** the allowlisted-path read and the save `rename` (final
-  component) are exact-match, not `O_NOFOLLOW` / device+inode pinned;
-  `write_atomically`'s permission copy is path-based after `drop` (fchmod-before-drop
-  would close it). Close these together. (The read's *hang* half IS closed — it opens
-  `O_NONBLOCK` and `fstat`s the descriptor, so a FIFO or device swapped in cannot park a
-  thread forever; the symlink half is deliberately still open, because a user who picks a
-  symlinked database must keep being able to read it.)
+- **Symlink-race cluster:** the READ half is closed for links swapped in after the
+  pick (`PickedRoute`, `open_unlinked`, `admit_file` and the sidecar's `opened-file.js`
+  check, above) while a link the path went through at the pick is still followed. Still
+  open: on Windows, the save `rename` (final component) and the permission copy are
+  path-based (on Unix both go through the folder's descriptor now; see the invariant above); a component ABOVE the deepest
+  pick-time link (whoever controls that link's target folder controls the route); an
+  OS-delivered path whose route is recorded at its first use, so a swap before that use is
+  taken as the route; a path whose route cannot be worked out (not absolute, or a lookup on
+  it failed), read as before; macOS before 11 ignores `O_NOFOLLOW_ANY` for the WASM read (the read opens as before);
+  Linux with no `openat2` (before 5.6, or a seccomp filter refusing it) follows a folder
+  link as before (the file itself still not).
+  Windows relies on NTFS refusing to rename a folder that holds an open file (not measured). (The read's *hang* half IS closed — it opens `O_NONBLOCK`
+  and `fstat`s the descriptor, so a FIFO or device swapped in cannot park a thread forever.)
+- **The journals inside one request (Unix).** SQLite opens the `-wal`, `-shm` and `-journal`
+  by name, and the shell's audit (above) sees what the sidecar holds only after the answer.
+  Within the one request during which a folder on the bound path is a link to another
+  folder, before the audit kills the sidecar: a read returns pages through that folder's
+  `-wal` (the answer is refused, never shown); an autocommit write (a console statement with
+  no transaction open, which commits inside the request) commits into that `-wal`, so the
+  database whose log it is takes the picked database's pages (corrupted), and a commit that
+  reaches the auto-checkpoint (1,000 frames) copies that log's frames into the picked file
+  (from SQLite's source, not measured); a
+  write transaction begun in the request (an edit opening the session, a console write)
+  creates its `-journal` in that folder with the pre-images of the pages it changes. That
+  journal is opened `O_CREAT`, not `O_EXCL`: a file of that name already there (another
+  account's) receives the pre-images and its owner reads them; a new one takes the database's
+  mode. It stays there after the kill (a commit deletes a DELETE-mode journal by name, through
+  the path as it is then), so a database of the same name in that folder finds it hot at its
+  next open and has the picked database's pre-images played into it. Undetected altogether:
+  a hot journal of another folder found by name at the start of a read (no transaction open)
+  is played into the picked file and deleted, and nothing stays open for the audit to see;
+  and a log SQLite creates through the link for a database of mode 0600, deleted before the
+  answer by whoever owns that folder, passes as one of SQLite's temporary files, so the
+  session goes on with a log no other program sees (another program writing the database
+  meanwhile can corrupt it; no other database's content is involved). The edits' session
+  transaction confines the rest: once it holds its lock no new log is looked for, and a
+  Save's COMMIT is never the request that finds one. Closing it needs the runtime's VFS to
+  open the logs relative to a directory descriptor held from the open (`openat`), which the
+  pinned engine fork does not do. Windows: none of this, if NTFS refuses the folder rename
+  (above). Other Unix: no audit.
+- **VACUUM INTO still opens its file by path where `/.vol` does not answer (F5/F49).** On
+  macOS volumes volfs serves (APFS, HFS+) the database export names the staging folder by
+  its identity, and a polling attacker who swaps the staging folder's name for a link
+  redirected 0 of 150 exports through the real shell (29 of 150 before), and none of
+  9,000,000 lookups through `/.vol` (29-30% through the path). The kernel's `/.vol`
+  resolution is undocumented and still checks search permission along the folder's
+  current path, so this rests on measurement. Elsewhere (Linux;
+  macOS exFAT and FAT32, which have no links either; SMB and NFS not measured) VACUUM INTO
+  is handed a name relative to the checked folder, but SQLite turns it into a full path
+  (`getcwd`, which names the checked folder wherever it now is, then a walk of its
+  components) and opens that: someone who can rename entries in dest's folder, moves the
+  staging folder, and puts a link at its new name between those two steps inside SQLite
+  still has the image written through their link; the export then fails, but the bytes are
+  written. Linux has no counterpart to `/.vol`: SQLite's `unixFullPathname` reads
+  `/proc/self/fd/N` and `/proc/self/cwd` back to the text path through `readlink`
+  (reasoned from the 3.54.1 source, not run). And on every route, whoever can write INSIDE
+  the staging folder (its ACL put back, or kept by a volume that refused the change) can
+  swap `export` for a link during SQLite's open: 126 of 150 at the sidecar, macOS. Closing
+  these needs the runtime: a VFS whose open is relative to a folder descriptor (`openat`,
+  O_NOFOLLOW) for VACUUM INTO and its journal. tjs:sqlite has no serialize, backup or
+  descriptor API, and an in-memory image would hold the whole export in RAM (up to
+  maxFileSize, 4000 MiB). Windows: the sidecar still writes by path (`stage: null`).
+- **Windows access lists (F14, F1/F9's Windows half).** The staging folder inherits dest's
+  folder's ACL, and a save or export over a file keeps only its read-only attribute, not its
+  DACL (and on Unix only its mode: not its group or ACL). Carrying them would change the
+  saved file's access from what it is today, so it waits on a decision.
 - **Ready-latch reload gap:** `viewer_ready` sets a one-way latch; a webview reload
   re-registers listeners but a Finder open landing in that sub-second window emits to a
   torn-down listener and is lost (non-security, user just reopens). Fix needs an

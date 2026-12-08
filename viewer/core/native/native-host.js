@@ -37,10 +37,13 @@ import {
   toFrameErrorData
 } from './frame-codec.js';
 import { decodeBoundPathArgument } from './bound-path-argument.js';
+import { freeDescriptor, openPinnedFile, parseIdentityArgument, parsePinnedIdentity } from './opened-file.js';
+import { inStagingFolder, stagingFolderOf } from './export-stage.js';
 import { CONSOLE_LINES_NOT_UTF8, encodeConsoleAnswerParts, readConsoleJsonLines } from './console-json-rows.js';
 import { encodePackedPageFrame } from './packed-page-frame.js';
 import { createParentWatch } from './parent-watch.js';
 import { STATEMENT_NONE, STOP_FORCE, STOP_IF_SAFE, decideConsoleStop } from '../../src/core/console-stop.ts';
+import { CHANGE_SESSION_BEGIN, CHANGE_SESSION_BEGIN_DEFERRED } from '../../src/core/session-transaction.ts';
 import {
   MAX_NATIVE_TRANSFER_STRUCTURE_BYTES,
   MAX_NATIVE_TRANSFER_UNITS,
@@ -80,7 +83,8 @@ const PPID_WATCHDOG_INTERVAL_MS = 1000;
  * read during another writer's commit. 600 ms rides out the short locks such
  * programs normally take. The shim spends it once per request
  * (restoreLockWait, called below as each message arrives), because a
- * sleeping busy handler is not interrupted by the query deadline.
+ * sleeping busy handler is not interrupted by the query deadline. A change's
+ * BEGIN IMMEDIATE alone runs without it (beginChangeSession).
  */
 const LOCK_WAIT_MS = 600;
 
@@ -97,10 +101,11 @@ const args = runAt === -1 ? [] : tjs.args.slice(runAt + 2);
 // spawn_unbound), bound by the first frame it reads, the shell's bind
 // (bindFromShell). Until then no database can open.
 const startedUnbound = args.length === 1 && args[0] === UNBOUND_ARGUMENT;
-if (!startedUnbound && (args.length !== 2 || args[0] === '' || (args[1] !== 'ro' && args[1] !== 'rw'))) {
+if (!startedUnbound && (args.length !== 3 || args[0] === '' || (args[1] !== 'ro' && args[1] !== 'rw')
+  || parseIdentityArgument(args[2]) === null)) {
   console.error(
     `[native-worker] bad argv ${JSON.stringify(args)}; ` +
-    `usage: tjs run native-worker-desktop.js <dbPath> ro|rw, or ${UNBOUND_ARGUMENT}`
+    `usage: tjs run native-worker-desktop.js <dbPath> ro|rw --identity=<dev>:<ino>, or ${UNBOUND_ARGUMENT}`
   );
   tjs.exit(EXIT_USAGE);
 }
@@ -108,6 +113,11 @@ if (!startedUnbound && (args.length !== 2 || args[0] === '' || (args[1] !== 'ro'
 let boundPath = null;
 /** Read-only until bound: an unbound sidecar opens nothing either way. */
 let boundReadOnly = true;
+/**
+ * The file the shell checked at `boundPath` (native.rs admit_file), as
+ * `<dev>:<ino>`: the one file this process's open may reach (opened-file.js).
+ */
+let pinnedIdentity = null;
 if (!startedUnbound) {
   try {
     boundPath = decodeBoundPathArgument(args[0]);
@@ -117,23 +127,28 @@ if (!startedUnbound) {
     tjs.exit(EXIT_USAGE);
   }
   boundReadOnly = args[1] === 'ro';
+  pinnedIdentity = parseIdentityArgument(args[2]);
 }
 
 /**
  * The shell's bind, for a sidecar started `--unbound`: `{ channel: 'shell',
- * content: { kind: 'bind', path, mode } }`, the first frame it reads and the
+ * content: { kind: 'bind', path, mode, identity } }`, the first frame it reads and the
  * only one. `path` is the canonical path the shell resolved, allowlisted and
  * pinned (native.rs open_inner, as for the argv it would have spawned with),
  * taken as the argv path is: compared by exact string equality, never
- * normalised here; `mode` is `ro` or `rw`. Only the shell writes this
+ * normalised here; `mode` is `ro` or `rw`; `identity` the pin, as the argv's
+ * `--identity=`. Only the shell writes this
  * process's stdin, and it never forwards a page's envelope that is not
  * channel 'rpc' (gate_envelope). True when the frame bound the process.
  */
 function bindFromShell(content) {
-  const { path, mode } = content ?? {};
+  const { path, mode, identity } = content ?? {};
   if (typeof path !== 'string' || path === '' || path.includes('\0') || (mode !== 'ro' && mode !== 'rw')) return false;
+  const pinned = parsePinnedIdentity(identity);
+  if (pinned === null) return false;
   boundPath = path;
   boundReadOnly = mode === 'ro';
+  pinnedIdentity = pinned;
   return true;
 }
 
@@ -145,6 +160,18 @@ function bindFromShell(content) {
 // The /tmp fallback is for Unix environments without TMPDIR. makeTempDir guarantees the fresh,
 // uniquely named, owner-only directory the shim's export contract requires.
 const tempRoot = (tjs.env.TMPDIR ?? tjs.env.TEMP ?? tjs.env.TMP ?? '/tmp').replace(/[\\/]+$/, '');
+
+/**
+ * Whether this process can ask which file its open reached (opened-file.js):
+ * Unix, through /dev/fd. On Windows the shell keeps the pinned file from being
+ * renamed until the open has it instead (native.rs admit_file).
+ */
+const checksOpenedFile = path.sep !== '\\';
+/** The runtime's filesystem, as opened-file.js reads it. */
+const openedFileSystem = {
+  readDir: (target) => tjs.readDir(target),
+  open: (target, mode) => tjs.open(target, mode)
+};
 
 const shimDeps = {
   sqlite: { Database },
@@ -236,9 +263,22 @@ export async function createNativeEngine(config) {
     );
   }
 
-  // Looked at before the open, which creates a -wal beside a WAL database.
-  const foundNoWal = await walIsAbsent();
-  const db = createShimDatabase({ path: boundPath, readOnly, lockWaitMs: LOCK_WAIT_MS }, shimDeps);
+  // Looked at before the open, which creates a -wal beside a WAL database. The
+  // open must reach the file the shell checked, and only that file: the
+  // descriptor it will take, to read what it reached (opened-file.js). Both at
+  // once: a stat makes no descriptor.
+  const [foundNoWal, freeNumber] = await Promise.all([
+    walIsAbsent(),
+    checksOpenedFile ? freeDescriptor(openedFileSystem) : null
+  ]);
+  // `create: false`: the shell admitted an existing file; a link swapped in for
+  // it must not have SQLite create one where the link points.
+  const open = () => createShimDatabase({ path: boundPath, readOnly, lockWaitMs: LOCK_WAIT_MS, create: false }, shimDeps);
+  // Before any statement reads the file: no -wal, -shm or journal of whatever
+  // the open reached is opened, and no journal played back.
+  const db = freeNumber === null
+    ? open()
+    : await openPinnedFile(openedFileSystem, freeNumber, open, (connection) => connection.close(), pinnedIdentity, boundPath);
   try { await loadQueryPlanReader(db); }
   catch (error) {
     db.close();
@@ -711,6 +751,9 @@ async function handleExportDatabase(messageId) {
  *       "messageId": <string|number>,
  *       "method": "exportDatabase" | "exportTable",
  *       "tempPath": <string>,             // shell-owned fresh path; must not exist
+ *       "stage": {dev, ino} | null,       // tempPath's folder as the shell's own
+ *                                         //   descriptor reports it, as decimal
+ *                                         //   strings; null on Windows only
  *       "args": <array>                   // exportTable's positional worker args;
  *     } }                                 //   omitted/ignored for exportDatabase
  *
@@ -721,18 +764,48 @@ async function handleExportDatabase(messageId) {
  *     "content": {
  *       "kind": "export-result",
  *       "messageId": <echoed>,
- *       "success": true,  "bytesWritten": <number> } }        on success
+ *       "success": true,  "bytesWritten": <number>,
+ *       "fileDev": <string>, "fileIno": <string> } }             on success
+ *                                         // the file this process made, as the
+ *                                         //   runtime reports it (a number, as a
+ *                                         //   decimal string); only when "stage"
+ *                                         //   was sent, which on Unix it always is
  *   { ... "success": false, "error": {name, message, code?, errno?} }  on failure
  *
  * SECURITY: `channel:'shell'` is the trust boundary marker. The Rust shell
  * refuses to forward a webview-built shell envelope (its L3 gate), and this
  * dispatch never routes a `{channel:'rpc'}` envelope here — so `tempPath` is
  * always a path the SHELL constructed inside its own 0700 temp directory,
- * never a webview-named one. The sidecar writes to exactly that path and
- * nothing else; on failure the partial temp is the shell's to clean up
- * (it removes the whole temp directory). `args`, by contrast, carries the
- * same webview-authored export options the rpc route already accepts —
- * exportTable treats them as untrusted exactly as it always has.
+ * never a webview-named one. `args`, by contrast, carries the same
+ * webview-authored export options the rpc route already accepts — exportTable
+ * treats them as untrusted exactly as it always has.
+ *
+ * That folder sits in the destination's folder, so whoever can rename entries
+ * there can rename it away and put their own folder, or a link, at its name
+ * before this runs; written by path, the export would then land in their folder
+ * or through their link. So on Unix the file is made only inside the folder
+ * `stage` names (export-stage.js `inStagingFolder`). On macOS that folder is named by its
+ * identity, `/.vol/<dev>/<ino>` (`folderByIdentity`), which a swap of its name
+ * in dest's folder did not redirect in measurement, for this process or for
+ * SQLite, which resolves every component of the path VACUUM INTO opens and finds
+ * no link along it.
+ * Where that does not answer (another system; exFAT, FAT32), this process
+ * changes into the folder by its path and then checks the folder it is IN ('.',
+ * not the path again) against `stage`; every name after that is relative to
+ * that folder, which a rename cannot change. Either way the export file is
+ * created there exclusively (O_EXCL: nothing at the name, a link included).
+ * exportTable then writes through that descriptor: no window is left.
+ * exportDatabase's VACUUM INTO on the path route names the file relative to the
+ * folder too, but SQLite turns it into a full path (getcwd, which names this
+ * same folder wherever it now is) and opens that: someone who moves the folder
+ * and puts a link at its new name between those two steps inside SQLite still
+ * redirects the write. That window is SQLite's alone, and a file written
+ * elsewhere is noticed (the one made here stays empty, or the name no longer
+ * holds it) and the export fails; the bytes may still have been written where
+ * the link led. Afterwards the folder at the path must still be the one `stage`
+ * names, or the export fails. The reply names the file made here, and the shell
+ * publishes only that file. On failure the partial file is the shell's to clean
+ * up.
  */
 async function handleShellExport(content) {
   const messageId = typeof content?.messageId === 'string' || typeof content?.messageId === 'number'
@@ -753,14 +826,20 @@ async function handleShellExport(content) {
     if (typeof tempPath !== 'string' || tempPath.length === 0) {
       throw new Error('shell export request carries no tempPath');
     }
+    const stage = stagingFolderOf(content);
 
-    let bytesWritten;
+    // `written`: { bytesWritten, made }, `made` the stat of the file this process
+    // created (null on Windows, where it is written by path).
+    let written;
     if (method === 'exportDatabase') {
       if (!activeDb) throw new Error('No database initialized');
-      // VACUUM INTO the shell's temp path: the image streams to disk inside
-      // SQLite; no read-back, nothing held in memory, nothing framed.
-      await activeDb.exportToPath(tempPath);
-      bytesWritten = (await tjs.stat(tempPath)).size;
+      if (stage === null) {
+        // Windows: by path, as before (see the contract above).
+        await activeDb.exportToPath(tempPath);
+        written = { bytesWritten: (await tjs.stat(tempPath)).size, made: null };
+      } else {
+        written = await inStagingFolder(tempPath, stage, (name) => vacuumIntoHere(name), stageFileSystem, path);
+      }
     } else {
       if (!Array.isArray(content.args)) {
         throw new Error('shell exportTable request carries no args array');
@@ -777,12 +856,19 @@ async function handleShellExport(content) {
       if (!Array.isArray(chunks)) {
         throw new Error('exportTable returned no contentChunks array');
       }
-      bytesWritten = await writeChunksToPath(tempPath, chunks);
+      written = stage === null
+        ? await writeChunksToPath(tempPath, chunks)
+        : await inStagingFolder(tempPath, stage, (name) => writeChunksToPath(name, chunks), stageFileSystem, path);
     }
-    sendGuarded({
-      channel: 'shell',
-      content: { kind: 'export-result', messageId, success: true, bytesWritten }
-    });
+    const reply = { kind: 'export-result', messageId, success: true, bytesWritten: written.bytesWritten };
+    if (stage !== null) {
+      // The file this process made, so the shell publishes that file and no other
+      // (native.rs ExportStage::publish). As the runtime reports them: numbers,
+      // exact below 2^53.
+      reply.fileDev = String(written.made.dev);
+      reply.fileIno = String(written.made.ino);
+    }
+    sendGuarded({ channel: 'shell', content: reply });
   } catch (error) {
     sendGuarded({
       channel: 'shell',
@@ -793,15 +879,52 @@ async function handleShellExport(content) {
   }
 }
 
+// tjs's file system and path module, for export-stage.js.
+const stageFileSystem = {
+  lstat: (target) => tjs.lstat(target),
+  stat: (target) => tjs.stat(target),
+  chdir: (target) => tjs.chdir(target),
+  cwd: () => tjs.cwd
+};
+
+/**
+ * VACUUM INTO `name` inside the staging folder (`inStagingFolder`): the file is
+ * made there first, exclusively (a link or anything else at the name refuses), and
+ * SQLite writes into that empty file. Returns its size and stat, read through the
+ * file made here after the write; refuses when that file is not what SQLite wrote.
+ */
+async function vacuumIntoHere(name) {
+  // 0644 before the umask: the mode SQLite gives a database file it creates
+  // (SQLITE_DEFAULT_FILE_PERMISSIONS), so the export has the mode a VACUUM INTO
+  // of a new path gave it.
+  const handle = await tjs.open(name, 'wx+', 0o644);
+  try {
+    await activeDb.exportToPath(name);
+    // Identified through the file made here once SQLite has written it, never while
+    // it is empty: FAT32 and exFAT give an empty file a stand-in inode number and its
+    // own only once it holds data (measured).
+    const written = await handle.stat();
+    const there = await tjs.lstat(name);
+    if (there.dev !== written.dev || there.ino !== written.ino || written.size === 0) {
+      throw new Error('the export file was replaced while it was written');
+    }
+    return { bytesWritten: written.size, made: written };
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * Create `tempPath` and append each export chunk (strings, or UTF-8 bytes
- * for CSV and JSON). Returns total bytes written.
+ * for CSV and JSON). Returns the total bytes written and the stat of the file
+ * it created, taken after the write.
  * `'wx'` = O_EXCL create: a pre-existing file at the shell's fresh temp path
  * is a protocol violation and fails closed rather than being truncated.
- * No sync here: the shell's move_atomically (lib.rs) syncs this file before
- * it renames it into place and the folder after, and nothing is published
- * before that (the_shell_syncs_what_it_renames_into_place pins it). A sync
- * here was a second full flush of the same file, 4-7 ms an export.
+ * No sync here: the shell (native.rs ExportStage::publish, move_atomically on
+ * Windows) syncs this file before it renames it into place and the folder
+ * after, and nothing is published before that
+ * (the_shell_syncs_what_it_renames_into_place pins it). A sync here was a
+ * second full flush of the same file, 4-7 ms an export.
  */
 async function writeChunksToPath(tempPath, chunks) {
   const handle = await tjs.open(tempPath, 'wx');
@@ -825,7 +948,8 @@ async function writeChunksToPath(tempPath, chunks) {
         view = view.subarray(wrote);
       }
     }
-    return bytesWritten;
+    // Identified once it holds the bytes (see vacuumIntoHere).
+    return { bytesWritten, made: await handle.stat() };
   } catch (error) {
     failure = error;
     throw error;
@@ -898,17 +1022,22 @@ let replySequence = 0;
 /** The worker's own correlation-id rule (worker.js onmessage); it drops anything else. */
 const isWorkerMessageId = (id) => typeof id === 'string' && id.length > 0 && id.length <= 256;
 
-/** Take back everything since the reply savepoint. Throws when SQLite refuses. */
+/**
+ * Take back everything since the reply savepoint. Throws when SQLite refuses.
+ * True when it went back to the savepoint itself, in the transaction the
+ * write ran in: the connection is then where the write found it.
+ */
 function rollbackReplySavepoint(startedTxn) {
   // An abort-class failure (SQLITE_FULL, IOERR, the query deadline's
   // INTERRUPT) already rolled the whole transaction back, savepoint included.
-  if (!activeDb?.inTransaction) return;
+  if (!activeDb?.inTransaction) return false;
   if (startedTxn) {
     activeDb.run('ROLLBACK');
-    return;
+    return false;
   }
   activeDb.run(`ROLLBACK TO ${REPLY_SAVEPOINT}`);
   activeDb.run(`RELEASE ${REPLY_SAVEPOINT}`);
+  return true;
 }
 
 /**
@@ -916,18 +1045,18 @@ function rollbackReplySavepoint(startedTxn) {
  * SQLite refuses that, the whole session (the page's reconcile probe then
  * finds autocommit and resets its history). If even that fails, nothing in
  * this process can take the write back, so the process ends: an uncommitted
- * transaction never outlives it, and the shell fans the death out.
+ * transaction never outlives it, and the shell fans the death out. True only
+ * when the write went back to its reply savepoint (rollbackReplySavepoint).
  */
 function discardParkedWrite(startedTxn, why) {
   try {
-    rollbackReplySavepoint(startedTxn);
-    return;
+    return rollbackReplySavepoint(startedTxn);
   } catch (error) {
     console.error(`[native-worker] rolling back ${why} failed: ${error?.message ?? error}`);
   }
   try {
     if (activeDb?.inTransaction) activeDb.run('ROLLBACK');
-    return;
+    return false;
   } catch (error) {
     console.error(
       `[native-worker] rolling the session back failed too: ${error?.message ?? error}; ` +
@@ -1113,7 +1242,14 @@ async function runWithReplyTransfer(content) {
     replyTransfer = null;
   }
   if (captured.success !== true) {
-    discardParkedWrite(startedTxn, `a failed ${targetMethod}`);
+    // Back at the reply savepoint, the connection is where the failed write
+    // found it, so the key order the worker had read before the write holds
+    // again when the write failed at statement level (worker.js
+    // keyOrderAfterSavepointRollback). Every other take-back drops it: the
+    // abandon, commit and send failures below, and a whole-session ROLLBACK.
+    if (discardParkedWrite(startedTxn, `a failed ${targetMethod}`)) {
+      globalThis.__sqliteExplorerKeyOrderAfterSavepointRollback?.();
+    }
     sendGuarded({ channel: 'rpc', content: { ...captured, messageId } });
     return;
   }
@@ -1321,6 +1457,81 @@ async function runConsoleInFrame(content) {
 const isPlainOptions = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && Object.getPrototypeOf(value) === Object.prototype;
 
+/**
+ * A change frame's own session BEGIN (dispatchFrame), as the page's for a
+ * change (desktop-host.js beginSessionForChange, src/core/session-transaction.ts):
+ * IMMEDIATE, so what the change reads before its first write and the write are
+ * one write transaction, and with no lock wait, as the page's
+ * (answerChangeSessionBegin):
+ * 0.4.1's deferred BEGIN took no lock and never waited, and a BEGIN that waits
+ * holds every call queued behind it (a grid read, a Save) through the wait. A
+ * lock another program holds refuses it at once; DEFERRED when SQLite refuses
+ * it for anything but an open transaction (that lock, query_only), so the
+ * change meets the refusal as it always did, with the request's one wait given
+ * back to it (watchLockRefusals dropped it on the refusal), as 0.4.1's change
+ * had it after its BEGIN.
+ */
+function beginChangeSession() {
+  activeDb.dropLockWait();
+  let refusal = null;
+  try {
+    activeDb.run(CHANGE_SESSION_BEGIN);
+  } catch (error) {
+    refusal = error;
+  } finally {
+    activeDb.restoreLockWait();
+  }
+  if (refusal === null) return;
+  if (activeDb.inTransaction) throw refusal;
+  activeDb.run(CHANGE_SESSION_BEGIN_DEFERRED);
+}
+
+/**
+ * SQLite's two refusals of a change's BEGIN IMMEDIATE that the deferred BEGIN
+ * does not share, as the worker words them (core/native/sqlite-errors.js): the
+ * write lock another program holds (SQLITE_BUSY) and a connection that may not
+ * write (SQLITE_READONLY, query_only). Tested only against that fixed
+ * literal's own answer.
+ */
+const IMMEDIATE_REFUSED_FOR_ITS_LOCK = /database is locked|attempt to write a readonly database/i;
+
+/**
+ * The page's session BEGIN for a change (desktop-host.js beginSessionForChange,
+ * a runQuery of CHANGE_SESSION_BEGIN), answered in its one frame with the
+ * fallback inside, as the frame's own (beginChangeSession). The page sends one
+ * BEGIN, as 0.4.1 did, so nothing it issues meanwhile (a second change, a Save,
+ * a console run) can run between an IMMEDIATE refused for its lock and the
+ * DEFERRED behind it, nor open the session ahead of the change that asked.
+ *
+ * - A transaction already open: the worker runs 0.4.1's BEGIN, whose nesting
+ *   refusal the page adopts. A nested BEGIN IMMEDIATE asks for the write lock
+ *   before SQLite looks for the open transaction (OP_Transaction), so under
+ *   another program's lock it answered "database is locked" instead.
+ * - Otherwise IMMEDIATE with no lock wait. Refused for its lock with none
+ *   open, the request's wait is given back and DEFERRED answers in its place,
+ *   so the change meets the lock itself, as on 0.4.1. Any other refusal (the
+ *   worker's own) is the answer, as 0.4.1's BEGIN met it.
+ */
+async function answerChangeSessionBegin(content) {
+  const [, ...rest] = content.payload;
+  let answer;
+  if (activeDb.inTransaction) {
+    answer = await captureWorkerResponse('runQuery', ['BEGIN', ...rest]);
+  } else {
+    activeDb.dropLockWait();
+    try {
+      answer = await captureWorkerResponse('runQuery', content.payload);
+    } finally {
+      activeDb.restoreLockWait();
+    }
+    if (answer.success !== true && !activeDb.inTransaction
+      && IMMEDIATE_REFUSED_FOR_ITS_LOCK.test(String(answer.errorMessage ?? ''))) {
+      answer = await captureWorkerResponse('runQuery', [CHANGE_SESSION_BEGIN_DEFERRED, ...rest]);
+    }
+  }
+  sendGuarded({ channel: 'rpc', content: { ...answer, messageId: content.messageId } });
+}
+
 // Dispatch: shell-originated messages are routed to the shell-export handler
 // (and ONLY messages already marked `channel:'shell'` — an rpc envelope can
 // never become a shell export, whatever its content claims); exportDatabase
@@ -1389,10 +1600,11 @@ async function dispatchFrame(event) {
     // callMutationGuarded) opens one when none is open, here in its own frame:
     // a console run or a Save the page queued before it may have ended the
     // transaction its BEGIN opened, and a change run with none open is written
-    // to the file at once, before any Save.
+    // to the file at once, before any Save. It begins as the page's does
+    // (beginChangeSession).
     if (content?.kind === 'invoke' && content.inSession === true && activeDb !== null
       && !activeDb.isReadOnly && !activeDb.inTransaction) {
-      activeDb.run('BEGIN');
+      beginChangeSession();
     }
     if (content?.kind === 'invoke' && content.targetMethod === 'exportDatabase') {
       await handleExportDatabase(content.messageId);
@@ -1406,6 +1618,12 @@ async function dispatchFrame(event) {
     if (content?.kind === 'invoke' && content.targetMethod === 'runConsole' && activeDb !== null
       && isWorkerMessageId(content.messageId) && Array.isArray(content.payload)) {
       await runConsoleInFrame(content);
+      return;
+    }
+    if (content?.kind === 'invoke' && content.targetMethod === 'runQuery' && activeDb !== null
+      && isWorkerMessageId(content.messageId) && Array.isArray(content.payload)
+      && content.payload[0] === CHANGE_SESSION_BEGIN) {
+      await answerChangeSessionBegin(content);
       return;
     }
     await globalThis.onmessage?.(event);

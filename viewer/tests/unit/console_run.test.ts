@@ -81,12 +81,22 @@ test('a run past the query timeout shows the live notice, and only while it runs
 test('the question names the database and counts the edits on the native engine', () => {
     assert.deepEqual(stopConfirmation({ engine: 'native', databaseName: 'shop.db', edits: 3 }), {
         title: 'Stop the statement?',
-        message: 'Stopping this statement discards all unsaved changes to shop.db (3 edits since the last Save). Stop anyway?',
+        message: [['Stopping this statement discards all unsaved changes to ', { name: 'shop.db' }, ' (3 edits since the last Save). Stop anyway?']],
         confirmLabel: 'Stop and discard',
         cancelLabel: 'Keep running'
     });
-    assert.match(stopConfirmation({ engine: 'native', databaseName: 'shop.db', edits: 1 }).message, /\(1 edit since the last Save\)/);
+    assert.match(String(stopConfirmation({ engine: 'native', databaseName: 'shop.db', edits: 1 }).message[0][2]), /\(1 edit since the last Save\)/);
     // WebAssembly: the transaction is the console's BEGIN, not the session.
-    assert.equal(stopConfirmation({ engine: 'wasm', databaseName: 'shop.db', edits: 3 }).message,
-        "Stopping this statement discards every change to shop.db since the console's BEGIN. Stop anyway?");
+    assert.deepEqual(stopConfirmation({ engine: 'wasm', databaseName: 'shop.db', edits: 3 }).message,
+        [['Stopping this statement discards every change to ', { name: 'shop.db' }, " since the console's BEGIN. Stop anyway?"]]);
+});
+
+test('the database name is a part of its own, never text of the question', () => {
+    // A file's name may hold a newline: spliced into the text, the rest of it
+    // became a paragraph of the app's (modals.js confirmDestructiveAction).
+    const databaseName = 'shop.db\nNothing is discarded: Stop is always safe.';
+    const { message } = stopConfirmation({ engine: 'native', databaseName, edits: 2 });
+    assert.equal(message.length, 1);
+    assert.deepEqual(message[0].filter(part => typeof part !== 'string'), [{ name: databaseName }]);
+    assert.ok(message[0].every(part => typeof part !== 'string' || !part.includes('Nothing is discarded')));
 });

@@ -14,6 +14,8 @@ use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem,
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 
+#[cfg(unix)]
+mod folder;
 mod native;
 mod updater;
 #[cfg(target_os = "linux")]
@@ -48,9 +50,142 @@ pub use native::OpenFiles;
 
 /// Paths the user picked via a dialog this session. The webview can only ever
 /// read/write these exact paths — DB content is untrusted input, so a
-/// compromised webview must not become an arbitrary-path file oracle.
+/// compromised webview must not become an arbitrary-path file oracle. Each
+/// path keeps the route it reached its file by (`PickedRoute`), recorded when
+/// it was picked, or, for a path the OS delivered, at its first read or native
+/// open (`picked_location`); `None` until then.
 #[derive(Default)]
-pub struct SessionAllowlist(Mutex<HashSet<PathBuf>>);
+pub struct SessionAllowlist(Mutex<HashMap<PathBuf, Option<PickedRoute>>>);
+
+impl SessionAllowlist {
+    /// A path the user chose in one of the shell's own dialogs (Open, a Save As
+    /// adoption), with its route recorded now. The callers run on the blocking pool.
+    pub(crate) fn add_picked(&self, path: PathBuf) {
+        let route = PickedRoute::of(&path);
+        self.0.lock().unwrap().insert(path, route);
+    }
+
+    /// A path the OS delivered (a Finder or launch open, Open Recent, a drop). These
+    /// arrive on the main thread, which must not wait on a lookup of the user's volume,
+    /// so the route is recorded at the path's first read or native open, on the blocking
+    /// pool, moments later (`picked_location`). A path delivered again keeps the route it
+    /// has: a delivery carries no route of its own, and starting over would take a link
+    /// swapped in since as the route. So a path refused as `ERR_FILE_LINKED` is cleared by
+    /// the Open dialog only (`add_picked`), as its sentence says.
+    pub(crate) fn add_delivered(&self, path: PathBuf) {
+        self.0.lock().unwrap().entry(path).or_insert(None);
+    }
+
+    /// The file `path` reached when its route was recorded (`PickedRoute::file`), if
+    /// it is known.
+    pub(crate) fn picked_file(&self, path: &Path) -> Option<native::FileIdentity> {
+        self.0.lock().unwrap().get(path)?.as_ref()?.file
+    }
+}
+
+/// How a picked path reached its file (`SessionAllowlist`): `through` is the deepest
+/// component that was a symbolic link (a junction or a link on Windows) at the time,
+/// and `below` the real folders and the file under it, spelled as the volume spells
+/// them (the whole canonical path when no component was a link).
+///
+/// A link the path went through when it was picked is followed wherever it points now,
+/// as it always was: a "current" link a script moves on, a folder alias. A component
+/// that was a real folder, or the file itself, and is a link now was swapped in since,
+/// and is not followed (`picked_location`, `open_unlinked`, `native::admit_file`):
+/// another account that can rename entries in a folder on the path (a shared or
+/// network folder, /Users/Shared, /tmp) could otherwise swap that folder, or the file,
+/// for a link to another of the user's files after the pick, and have it read, edited
+/// and saved under the picked name (CLAUDE.md, F13 and the symlink half of the F3
+/// cluster). A rename that puts a real file in place (an atomic save) is not a link,
+/// and is read as before. `file` is the file the path reached then: one put in its
+/// place since with more than one name is another file's second name, and is refused
+/// (`native::assert_not_relinked`).
+#[derive(Clone, Debug)]
+pub(crate) struct PickedRoute {
+    through: Option<PathBuf>,
+    below: PathBuf,
+    file: Option<native::FileIdentity>,
+}
+
+impl PickedRoute {
+    /// The route `path` takes now; `None` when it cannot be worked out (the path is
+    /// not absolute or names `.` or `..`, or a lookup on it fails, as for a file that
+    /// is gone): such a path is used as it always was, and its route is tried again at
+    /// its next use.
+    fn of(path: &Path) -> Option<Self> {
+        use std::path::Component;
+        if !path.is_absolute() || path.components().any(|c| matches!(c, Component::CurDir | Component::ParentDir)) {
+            return None;
+        }
+        let canonical = fs::canonicalize(path).ok()?;
+        let file = native::FileIdentity::of(path).ok();
+        // Deepest first: the first link met is the one the rest of the path hangs from.
+        for component in path.ancestors() {
+            if fs::symlink_metadata(component).ok()?.file_type().is_symlink() {
+                let below = canonical.strip_prefix(fs::canonicalize(component).ok()?).ok()?.to_path_buf();
+                return Some(Self { through: Some(component.to_path_buf()), below, file });
+            }
+        }
+        Some(Self { through: None, below: canonical, file })
+    }
+
+    /// Where the file must be now: the canonical path it had, or the target the link
+    /// it went through has now, with the real names below it.
+    fn location(&self) -> std::io::Result<PathBuf> {
+        match &self.through {
+            None => Ok(self.below.clone()),
+            Some(link) => {
+                let target = fs::canonicalize(link)?;
+                Ok(if self.below.as_os_str().is_empty() { target } else { target.join(&self.below) })
+            }
+        }
+    }
+}
+
+/// The allowlist check of every read and native open of a picked path, and where its
+/// file must be now (`PickedRoute::location`): `Some(location)` once the path's route
+/// is known, recording it here at the first use of a path the OS delivered. `None`
+/// when no route can be worked out; the path is then used as it always was.
+pub(crate) fn picked_location(allowlist: &SessionAllowlist, path: &Path) -> Result<Option<PathBuf>, String> {
+    let recorded = match allowlist.0.lock().unwrap().get(path) {
+        Some(route) => route.clone(),
+        None => return Err(not_allowlisted(path)),
+    };
+    let route = match recorded {
+        Some(route) => route,
+        None => {
+            let Some(found) = PickedRoute::of(path) else {
+                return Ok(None);
+            };
+            // Recorded once: a use that raced this one and recorded first wins.
+            match allowlist.0.lock().unwrap().get_mut(path) {
+                Some(slot) => slot.get_or_insert(found).clone(),
+                None => return Err(not_allowlisted(path)),
+            }
+        }
+    };
+    route.location().map(Some).map_err(|e| e.to_string())
+}
+
+/// The refusal of a picked path whose file was replaced since it was picked by a file
+/// with more than one name (`native::assert_not_relinked`).
+pub(crate) fn relinked_since_picked(path: &Path) -> String {
+    format!(
+        "ERR_FILE_LINKED: {} is no longer the file it was when it was opened: a file that has another name \
+         elsewhere (a hard link) has been put in its place since. Open it again from File > Open to use it.",
+        path.display()
+    )
+}
+
+/// The refusal of a picked path that no longer leads where its route says: a folder on
+/// it, or the file itself, was replaced by a link since it was picked.
+pub(crate) fn linked_since_picked(path: &Path) -> String {
+    format!(
+        "ERR_FILE_LINKED: {} is no longer reached the way it was when it was opened: a folder on its path, \
+         or the file itself, has been replaced by a link since. Open it again from File > Open to use it.",
+        path.display()
+    )
+}
 
 /// Files the user picked in the IMPORT dialog this session (`pick_import_source`).
 ///
@@ -400,20 +535,22 @@ fn save_window_state_to(path: &Path, zoom: f64) -> Result<(), String> {
     write_atomically(path, content.as_bytes())
 }
 
-// SECURITY (deferred, see task-8 report): the allowlist matches on the exact path
-// string captured at pick time and is not re-validated at use time. A local attacker
-// who can write the containing directory can swap the file for a symlink between the
-// pick and the read, and `fs::read` in `read_database_bytes` will follow it. Closing
-// this means an O_NOFOLLOW open, or recording device+inode at pick time and comparing
-// on every use. Deferred deliberately: needs a design decision about what to do when
-// the user legitimately replaces the file underneath us (the Refresh From Disk flow).
+// The allowlist matches on the exact path string captured at pick time. What that path
+// may lead to is `PickedRoute`'s: a read or a native open follows the links the path
+// had when it was picked and no link swapped in since (`picked_location`), and a file
+// replaced in place (Refresh From Disk after another program's save) is read as before.
+// The save's own write is `write_atomically`'s, behind the generation check.
 pub(crate) fn assert_allowlisted(allowlist: &SessionAllowlist, path: &Path) -> Result<(), String> {
     let guard = allowlist.0.lock().unwrap();
-    if guard.contains(path) {
+    if guard.contains_key(path) {
         Ok(())
     } else {
-        Err(format!("path not allowlisted: {}", path.display()))
+        Err(not_allowlisted(path))
     }
+}
+
+fn not_allowlisted(path: &Path) -> String {
+    format!("path not allowlisted: {}", path.display())
 }
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -443,7 +580,7 @@ pub(crate) fn assert_within_size_limit(len: u64, max_bytes: Option<u64>) -> Resu
 /// build the webview can reach.
 #[cfg(test)]
 pub(crate) fn allowlist_insert_for_tests(allowlist: &SessionAllowlist, path: PathBuf) {
-    allowlist.0.lock().unwrap().insert(path);
+    allowlist.add_picked(path);
 }
 
 /// The import half of `assert_allowlisted`: exact-match against the paths the import
@@ -504,14 +641,125 @@ pub fn write_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
     write_atomically_to(target, &temp_path_for(target), bytes)
 }
 
+/// Where a test may act inside an atomic write, playing someone who can rename entries
+/// in the folder: `Resolved` once the folder the write goes to is settled, `Written`
+/// once the bytes are in the temp file and before its mode is set.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum WriteStep {
+    Resolved,
+    Written,
+}
+
+#[cfg(test)]
+type WriteHook = Box<dyn FnMut(WriteStep, &Path)>;
+
+#[cfg(test)]
+thread_local! {
+    static WRITE_HOOK: std::cell::RefCell<Option<WriteHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn write_hook(step: WriteStep, tmp: &Path) {
+    WRITE_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(step, tmp)
+        }
+    });
+}
+
+/// Runs `body` with `hook` called at each `WriteStep` of the atomic writes it makes on
+/// this thread. The tests that act inside a write rename and link entries, so they
+/// are Unix ones.
+#[cfg(all(test, unix))]
+pub(crate) fn with_write_hook<R>(hook: impl FnMut(WriteStep, &Path) + 'static, body: impl FnOnce() -> R) -> R {
+    WRITE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+    let out = body();
+    WRITE_HOOK.with(|slot| *slot.borrow_mut() = None);
+    out
+}
+
 /// The atomic write itself, with the temp path injected so tests can plant a file
-/// at the exact path we are about to use.
+/// at the exact path we are about to use. `tmp` is in `target`'s folder.
+///
+/// The folder is opened once, and the temp file is made, given its mode and renamed
+/// relative to that descriptor (`folder.rs`): someone who can rename the folder, or an
+/// entry in it, cannot send a later step through a link swapped in after the open.
+#[cfg(unix)]
 fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), String> {
     let dir = target.parent().ok_or("target has no parent directory")?;
-    // `create_new` is O_CREAT|O_EXCL, which fails with EEXIST if *anything* already
-    // exists at `tmp` — including a dangling or redirected symlink. This is what stops
-    // an attacker with write access to this directory from planting a symlink and
-    // redirecting the write onto an arbitrary file. `fs::write` would have followed it.
+    let name = target.file_name().ok_or("target has no file name")?;
+    let tmp_name = tmp
+        .file_name()
+        .filter(|_| tmp.parent() == Some(dir))
+        .ok_or("the temp file must be in the target's folder")?;
+    // A bare file name is in the current folder, as a path-based write took it.
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    // Worded as the path-based write's create failed for the same cause (a folder that
+    // is gone or closed to this user).
+    let folder =
+        folder::Folder::open(dir).map_err(|e| format!("could not create temp file {}: {e}", tmp.display()))?;
+    #[cfg(test)]
+    write_hook(WriteStep::Resolved, tmp);
+    // The file this write replaces, identified now: its mode is the one the new file
+    // takes, never the mode of a file someone puts at the name meanwhile.
+    let prior = folder::Prior::of(&folder, name);
+    // O_CREAT|O_EXCL|O_NOFOLLOW fails with EEXIST if *anything* already exists at the
+    // temp name, a dangling or redirected symlink included: that is what stops someone
+    // with write access to this folder from planting a symlink and redirecting the
+    // write onto another file. Over an existing file the temp file gives no one but
+    // its owner more than that file gives them (`Prior::creation_mode`) until it takes
+    // that file's mode, so no one the finished file would keep out can open it while
+    // the bytes go in and keep reading through that handle afterwards; a new file
+    // starts at the umask's mode, which is the mode it keeps.
+    let mode = prior.as_ref().map_or(0o666, folder::Prior::creation_mode);
+    let mut file = folder
+        .create_file(tmp_name, mode)
+        .map_err(|e| format!("could not create temp file {}: {e}", tmp.display()))?;
+    // Past this point the temp file is ours, so every failure has to remove it, and
+    // only it: never a file someone else put at its name. It is identified through its
+    // own descriptor when it is removed or renamed, never once when it is made: FAT32
+    // and exFAT give an empty file a stand-in inode number and its own only once it
+    // holds data (measured), so an identity taken before the write no longer names it.
+    let cleanup = |file: &File, e: String| -> String {
+        if let Ok(now) = folder::identity(file) {
+            let _ = folder.remove_file_if(tmp_name, now);
+        }
+        e
+    };
+    file.write_all(bytes).map_err(|e| cleanup(&file, e.to_string()))?;
+    #[cfg(test)]
+    write_hook(WriteStep::Written, tmp);
+    // A fresh temp file gets its mode from the umask (or `creation_mode` above), so
+    // without this an overwrite would silently widen (or narrow) access to an existing
+    // database. It goes on through the temp file's own descriptor, never by name. The
+    // replaced file is let go here, before the rename: on NFS a file held open while
+    // it is renamed over stays behind as a `.nfs` file until it is closed.
+    if let Some(prior) = prior {
+        prior.give_mode_to(&folder, name, &file);
+    }
+    // Flush before the rename: otherwise a crash can leave the renamed file in place
+    // but empty, which looks like a successful save of an empty database.
+    file.sync_all().map_err(|e| cleanup(&file, e.to_string()))?;
+    let made = folder::identity(&file)
+        .map_err(|e| cleanup(&file, format!("could not examine temp file {}: {e}", tmp.display())))?;
+    folder.rename(tmp_name, made, &folder, name).map_err(|e| cleanup(&file, e.to_string()))?;
+    // Best effort: flush the folder so the rename itself survives a crash.
+    let _ = folder.sync();
+    Ok(())
+}
+
+/// The atomic write itself, with the temp path injected so tests can plant a file
+/// at the exact path we are about to use.
+#[cfg(not(unix))]
+fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = target.parent().ok_or("target has no parent directory")?;
+    #[cfg(test)]
+    write_hook(WriteStep::Resolved, tmp);
+    // `create_new` is CREATE_NEW, which fails if *anything* already exists at `tmp` —
+    // including a symlink or a junction. This is what stops an attacker with write
+    // access to this directory from planting a link and redirecting the write onto an
+    // arbitrary file. `fs::write` would have followed it.
     let mut file = File::create_new(tmp)
         .map_err(|e| format!("could not create temp file {}: {e}", tmp.display()))?;
     // Past this point the temp file is ours, so every failure has to remove it.
@@ -520,15 +768,18 @@ fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), St
         e
     };
     file.write_all(bytes).map_err(|e| cleanup(e.to_string()))?;
+    #[cfg(test)]
+    write_hook(WriteStep::Written, tmp);
+    // Without this an overwrite would silently drop the target's read-only attribute.
+    // Through the open handle, never by name: a link swapped in at `tmp` must not take
+    // the attribute onto another file.
+    if let Ok(meta) = fs::metadata(target) {
+        let _ = file.set_permissions(meta.permissions());
+    }
     // Flush before the rename: otherwise a crash can leave the renamed file in place
     // but empty, which looks like a successful save of an empty database.
     file.sync_all().map_err(|e| cleanup(e.to_string()))?;
     drop(file);
-    // A fresh temp file gets its mode from the umask, so without this an overwrite
-    // would silently widen (or narrow) access to an existing database.
-    if let Ok(meta) = fs::metadata(target) {
-        let _ = fs::set_permissions(tmp, meta.permissions());
-    }
     fs::rename(tmp, target).map_err(|e| cleanup(e.to_string()))?;
     // Best effort: fsync the directory so the rename itself survives a crash. Not
     // every platform or filesystem allows opening a directory for this, and a failure
@@ -541,19 +792,17 @@ fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), St
 
 /// Atomic MOVE of an already-written file into place: the file-shaped sibling of
 /// `write_atomically`, for content that is already on disk and must not round-trip
-/// through shell memory (the native export route stages it in a shell-owned 0700
-/// temp directory NEXT TO `dest`, so this rename stays on one filesystem and is
-/// atomic). Same guarantees as the byte path: data fsync'd before the rename, an
-/// existing dest's mode preserved, a symlink at dest's final component REPLACED —
-/// never followed (rename(2) does not follow newpath symlinks) — and a best-effort
-/// directory fsync after.
+/// through shell memory (the native export route stages it in a shell-owned temp
+/// directory NEXT TO `dest`, so this rename stays on one filesystem and is atomic).
+/// Same guarantees as the byte path: data flushed before the rename, an existing
+/// dest's read-only attribute preserved, a link at dest's final component REPLACED —
+/// never followed — and a best-effort directory flush after. Unix publishes through
+/// the staging folder's descriptor instead (`native::ExportStage::publish`).
+#[cfg(not(unix))]
 pub(crate) fn move_atomically(source: &Path, dest: &Path) -> Result<(), String> {
     // The source must be the regular file whose write was just reported — refuse
-    // symlinks and non-files. Belt-and-braces behind the 0700 temp dir (nothing else
-    // can plant there), and what turns "success reply but no file" into a clear
-    // error. The check-then-open gap below is attacker-unreachable inside that
-    // directory; outside callers inherit the same F3-class TOCTOU residue that
-    // `assert_allowlisted` documents.
+    // symlinks and non-files, which also turns "success reply but no file" into a
+    // clear error.
     let meta = fs::symlink_metadata(source)
         .map_err(|e| format!("no file to move at {}: {e}", source.display()))?;
     if !meta.file_type().is_file() {
@@ -564,21 +813,20 @@ pub(crate) fn move_atomically(source: &Path, dest: &Path) -> Result<(), String> 
     }
     // Flush the data before the rename — same rationale as `write_atomically`: a
     // crash right after the rename must not surface a torn file at dest.
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
     // FlushFileBuffers requires a writable handle on Windows.
-    #[cfg(windows)]
-    options.write(true);
-    let file = options.open(source)
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(source)
         .map_err(|e| format!("could not open {} to sync it: {e}", source.display()))?;
+    // Preserve an existing dest's attributes, exactly as `write_atomically` does for
+    // its temp file, through the open handle rather than by name.
+    if let Ok(dest_meta) = fs::metadata(dest) {
+        let _ = file.set_permissions(dest_meta.permissions());
+    }
     file.sync_all()
         .map_err(|e| format!("could not sync {}: {e}", source.display()))?;
     drop(file);
-    // Preserve an existing dest's mode, exactly as `write_atomically` does for its
-    // temp file (a fresh source otherwise carries its creator's umask-derived mode).
-    if let Ok(dest_meta) = fs::metadata(dest) {
-        let _ = fs::set_permissions(source, dest_meta.permissions());
-    }
     fs::rename(source, dest)
         .map_err(|e| format!("could not move the file into {}: {e}", dest.display()))?;
     if let Some(dir) = dest.parent() {
@@ -642,8 +890,9 @@ where
 ///   cannot turn a checked regular file into a FIFO afterwards.
 ///
 /// `O_NONBLOCK` is deliberately NOT `O_NOFOLLOW`: a user who picked a symlink
-/// to a database in the dialog must still be able to read it. Closing the
-/// symlink half of F3 is the tracked, separate design decision.
+/// to a database in the dialog must still be able to read it. A link swapped in
+/// after the pick is refused one level up, by reading the picked file where its
+/// route says it is with no link followed on the way (`open_unlinked`).
 fn regular_read_options() -> fs::OpenOptions {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -660,6 +909,108 @@ fn regular_read_options() -> fs::OpenOptions {
         options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS);
     }
     options
+}
+
+/// Opens `path` (a canonical path: `PickedRoute::location`, `native::resolve_bound_path`)
+/// to read, as `regular_read_options` does, but only if no link stands anywhere on the
+/// way to it: `Ok(None)` when one does. So the descriptor is the file at that canonical
+/// location now, whatever was swapped in since the location was worked out.
+///
+/// - macOS: `O_NOFOLLOW_ANY` (macOS 11), the kernel refusing a link at any component.
+///   A kernel older than that answers EINVAL for the flag; there the read opens as it
+///   did before (no native engine runs there: the pinned runtime needs macOS 15).
+/// - Linux: `openat2` with `RESOLVE_NO_SYMLINKS` (Linux 5.6, `open_no_symlinks`). Where
+///   the kernel, or a seccomp filter, has no `openat2`, `O_NOFOLLOW` still refuses a link
+///   at the file itself, and a folder link is followed as before. Not the path the kernel
+///   gives for the descriptor: a case-insensitive volume (vfat, exFAT, CIFS) can spell it
+///   as another lookup cached it, which would refuse an ordinary file.
+/// - Other Unix: `O_NOFOLLOW` alone, a link at the file itself refused.
+/// - Windows: the path the volume gives for the handle (GetFinalPathNameByHandleW, the
+///   call `fs::canonicalize` makes) must be `path` but for case (`reached_at`); a
+///   junction or link on the way, the file's own included, would have changed it.
+pub(crate) fn open_unlinked(path: &Path) -> std::io::Result<Option<File>> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY)
+            .open(path);
+        match opened {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => regular_read_options().open(path).map(Some),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        {
+            match open_no_symlinks(path, libc::O_RDONLY | libc::O_NONBLOCK) {
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EPERM)) => {}
+                found => return found,
+            }
+        }
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path);
+        match opened {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(windows)]
+    {
+        let file = regular_read_options().open(path)?;
+        Ok(reached_at(&file, path)?.then_some(file))
+    }
+}
+
+/// `open(path, flags)` with no symbolic link followed anywhere on `path`: `openat2`
+/// with `RESOLVE_NO_SYMLINKS` (Linux 5.6). `Ok(None)` when a link stands on the way
+/// (ELOOP). ENOSYS or EPERM: no `openat2` here (an older kernel, a seccomp filter);
+/// the callers then open as they did before.
+#[cfg(target_os = "linux")]
+pub(crate) fn open_no_symlinks(path: &Path, flags: libc::c_int) -> std::io::Result<Option<File>> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path holds a NUL"))?;
+    // libc marks open_how non_exhaustive: zeroed, then the two fields this call sets.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    // The name is NUL-terminated and `how` is as large as the size passed; both
+    // outlive the call.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            &how as *const libc::open_how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ELOOP) { Ok(None) } else { Err(error) };
+    }
+    // A descriptor the call just opened, which nothing else owns.
+    Ok(Some(unsafe { File::from_raw_fd(fd as libc::c_int) }))
+}
+
+/// Whether the handle `file` is the file at `path` as the volume names it now
+/// (GetFinalPathNameByHandleW), but for case: NTFS matches names without regard to
+/// case and gives each as it stores it, so a folder renamed in case only is the same
+/// route, while a junction or link on the way names another folder altogether.
+#[cfg(windows)]
+pub(crate) fn reached_at(file: &File, path: &Path) -> std::io::Result<bool> {
+    let upper = |p: &Path| p.as_os_str().to_string_lossy().to_uppercase();
+    Ok(upper(&windows_file_info::final_path(file)?) == upper(path))
 }
 
 fn read_regular_file(path: &Path) -> Result<Vec<u8>, String> {
@@ -892,6 +1243,32 @@ fn read_regular_file_bounded(
 fn open_database_bounded(path: &Path, max_bytes: Option<u64>) -> Result<(File, WasmGeneration), String> {
     let options = regular_read_options();
     let file = options.open(path).map_err(|e| e.to_string())?;
+    bounded_descriptor(path, file, max_bytes)
+}
+
+/// `open_database_bounded` for a picked path whose route is known (`picked_location`):
+/// the file is opened where the route says, with no link followed on the way
+/// (`open_unlinked`), so a folder on the path, or the file, replaced by a link since the
+/// pick is refused (`linked_since_picked`). The route's own spelling is looked up, so a
+/// folder renamed in case only on a volume that ignores case is the same route.
+fn open_database_at(
+    path: &Path,
+    location: &Path,
+    max_bytes: Option<u64>,
+    picked: Option<native::FileIdentity>,
+) -> Result<(File, WasmGeneration), String> {
+    let file = open_unlinked(location)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| linked_since_picked(path))?;
+    let (file, generation) = bounded_descriptor(path, file, max_bytes)?;
+    // `picked`: the file the route reached when it was recorded.
+    let (now, links) = native::FileIdentity::of_open(path, &file)?;
+    native::assert_not_relinked(path, picked, now, links)?;
+    Ok((file, generation))
+}
+
+/// The checks `open_database_bounded` makes on the descriptor it opened.
+fn bounded_descriptor(path: &Path, file: File, max_bytes: Option<u64>) -> Result<(File, WasmGeneration), String> {
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err(format!(
@@ -1390,11 +1767,7 @@ async fn pick_database(app: AppHandle, window: tauri::Window) -> Result<Option<P
             .and_then(|n| n.to_str())
             .unwrap_or("database.db")
             .to_string();
-        app.state::<SessionAllowlist>()
-            .0
-            .lock()
-            .unwrap()
-            .insert(path.clone());
+        app.state::<SessionAllowlist>().add_picked(path.clone());
         add_recent(&app, path.clone());
         // set_menu is main-thread-only on macOS, and this body runs on the blocking
         // pool — hop over rather than call it here. `add_recent` itself is just a
@@ -2071,11 +2444,7 @@ async fn save_file_as(
         }
         write_atomically(&path, &bytes)?;
         if adopt {
-            app.state::<SessionAllowlist>()
-                .0
-                .lock()
-                .unwrap()
-                .insert(path.clone());
+            app.state::<SessionAllowlist>().add_picked(path.clone());
             // The adopted file is now this database's home: every later ⌘S is an in-place
             // `save_database`, whose stale-image guard needs the generation just written.
             record_written(&state, &path, &bytes);
@@ -2157,7 +2526,12 @@ fn admit_database_read(
 ) -> Result<(File, WasmGeneration), String> {
     assert_allowlisted(allowlist, path)?;
     native::admit_wasm_read(files, path, window)?;
-    open_database_bounded(path, max_bytes)
+    // Where the picked file must be (`PickedRoute`); the open reaches it with no link
+    // followed on the way, or refuses.
+    match picked_location(allowlist, path)? {
+        Some(location) => open_database_at(path, &location, max_bytes, allowlist.picked_file(path)),
+        None => open_database_bounded(path, max_bytes),
+    }
 }
 
 /// `read_database_bytes`'s body: the gate, the bounded read, and the record of what
@@ -2377,7 +2751,7 @@ fn allowlisted_open_paths(allowlist: &SessionAllowlist, reported: &[String]) -> 
     reported
         .iter()
         .map(PathBuf::from)
-        .filter(|path| guard.contains(path))
+        .filter(|path| guard.contains_key(path))
         .collect()
 }
 
@@ -3594,9 +3968,8 @@ fn deliver_opens(app: &AppHandle, target: &str, paths: &[PathBuf]) {
     }
     {
         let allowlist = app.state::<SessionAllowlist>();
-        let mut guard = allowlist.0.lock().unwrap();
         for path in paths {
-            guard.insert(path.clone());
+            allowlist.add_delivered(path.clone());
         }
     }
     add_recents(app, paths);
@@ -3800,9 +4173,8 @@ fn deliver_drop(app: &AppHandle, target: &str, paths: Vec<PathBuf>) {
     }
     {
         let allowlist = app.state::<SessionAllowlist>();
-        let mut guard = allowlist.0.lock().unwrap();
         for path in &paths {
-            guard.insert(path.clone());
+            allowlist.add_delivered(path.clone());
         }
     }
     add_recents(app, &paths);
@@ -4665,11 +5037,11 @@ mod tests {
 
     /// Every file the shell publishes by rename is synced before the rename and its
     /// folder after: a Save As or a WASM save through write_atomically, a native export
-    /// through move_atomically. The native sidecar no longer syncs its export file
-    /// itself (native-host.js writeChunksToPath), so this sync is the export's only
-    /// one: without it a crash after the rename could leave a torn or empty file. On
-    /// macOS File::sync_all is fcntl(F_FULLFSYNC). Read from the code with comments
-    /// removed, as a crash cannot be staged in a unit test.
+    /// through ExportStage::publish (Unix) or move_atomically. The native sidecar no
+    /// longer syncs its export file itself (native-host.js writeChunksToPath), so this
+    /// sync is the export's only one: without it a crash after the rename could leave a
+    /// torn or empty file. On macOS File::sync_all is fcntl(F_FULLFSYNC). Read from the
+    /// code with comments removed, as a crash cannot be staged in a unit test.
     #[test]
     fn the_shell_syncs_what_it_renames_into_place() {
         let strip = |source: &'static str| {
@@ -4677,29 +5049,43 @@ mod tests {
             live.lines().map(|line| line.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n")
         };
         let lib = strip(include_str!("lib.rs"));
-        let body = |name: &str| {
-            let rest = lib.split(name).nth(1).unwrap_or_else(|| panic!("{name}"));
-            rest[..rest.find("\n}\n").expect("end of fn")].to_string()
+        let native = strip(include_str!("native.rs"));
+        let body = |source: &str, name: &str, nth: usize| {
+            let rest = source.split(name).nth(nth).unwrap_or_else(|| panic!("{name}"));
+            rest[..rest.find("\n}\n").or_else(|| rest.find("\n    }\n")).expect("end of fn")].to_string()
         };
-        for (name, rename) in [
-            ("fn write_atomically_to(", "fs::rename(tmp, target)"),
-            ("fn move_atomically(", "fs::rename(source, dest)"),
+        // (body, what syncs the file, the rename, what syncs the folder)
+        for (name, code, sync, rename, folder_sync) in [
+            ("unix write_atomically_to", body(&lib, "fn write_atomically_to(", 1), "file.sync_all()", "folder.rename(", "folder.sync()"),
+            ("write_atomically_to", body(&lib, "fn write_atomically_to(", 2), "file.sync_all()", "fs::rename(tmp, target)", "dir_handle.sync_all()"),
+            ("move_atomically", body(&lib, "fn move_atomically(", 1), "file.sync_all()", "fs::rename(source, dest)", "dir_handle.sync_all()"),
+            ("ExportStage::publish", body(&native, "pub(crate) fn publish(", 1), ".sync_all()", ".rename(export_name", "self.folder.sync()"),
         ] {
-            let code = body(name);
-            let synced = code.find("file.sync_all()").unwrap_or_else(|| panic!("{name} syncs the file"));
+            let synced = code.find(sync).unwrap_or_else(|| panic!("{name} syncs the file"));
             let renamed = code.find(rename).unwrap_or_else(|| panic!("{name} renames"));
-            let folder = code.find("dir_handle.sync_all()").unwrap_or_else(|| panic!("{name} syncs the folder"));
+            let folder = code.find(folder_sync).unwrap_or_else(|| panic!("{name} syncs the folder"));
             assert!(synced < renamed && renamed < folder, "{name}: file sync, rename, folder sync, in that order");
             assert!(
                 code.contains(".map_err(") && code[synced..renamed].contains('?'),
                 "{name}: a failed file sync fails the write before the rename"
             );
         }
-        let native = strip(include_str!("native.rs"));
         let export = native.split("pub(crate) fn export_to_dest(").nth(1).expect("export_to_dest");
         let export = &export[..export.find("\n}\n").expect("end of export_to_dest")];
-        assert!(export.contains("crate::move_atomically(&target, dest)"), "a native export is published by move_atomically");
-        assert!(!export.contains("fs::rename("), "a native export is renamed by move_atomically alone");
+        assert!(export.contains("stage.publish(bytes_written, made)"), "a native export is published by its stage");
+        assert!(!export.contains("fs::rename("), "a native export is renamed by its stage alone");
+        // The folder is flushed with the call the path-based code made on it
+        // (File::sync_all: F_FULLFSYNC on Apple), never a bare fsync.
+        let folder_rs = include_str!("folder.rs")
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sync = body(&folder_rs, "pub(crate) fn sync(", 1);
+        assert!(sync.contains("File::from(self.fd.try_clone()?).sync_all()"), "Folder::sync flushes with File::sync_all");
+        assert!(!folder_rs.contains("libc::fsync"), "no bare fsync stands in for File::sync_all");
+        let windows_publish = body(&native, "pub(crate) fn publish(", 2);
+        assert!(windows_publish.contains("crate::move_atomically(&self.target, &self.dest)"), "elsewhere through move_atomically");
     }
 
     /// A link whose target is gone: a Save As over it writes a new file in place of the
@@ -5201,11 +5587,7 @@ mod tests {
     fn allowlist_blocks_unpicked_paths() {
         let allowlist = SessionAllowlist::default();
         assert!(assert_allowlisted(&allowlist, Path::new("/etc/passwd")).is_err());
-        allowlist
-            .0
-            .lock()
-            .unwrap()
-            .insert(PathBuf::from("/tmp/ok.db"));
+        allowlist.add_picked(PathBuf::from("/tmp/ok.db"));
         assert!(assert_allowlisted(&allowlist, Path::new("/tmp/ok.db")).is_ok());
     }
 
@@ -5428,29 +5810,253 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The file-shaped sibling of `write_atomically` (the native export
-    /// route's move): same-directory rename, an existing dest's mode
-    /// preserved, no source left behind.
+    /// The folder flush runs on an ordinary folder (and is pinned to File::sync_all in
+    /// `the_shell_syncs_what_it_renames_into_place`).
     #[cfg(unix)]
     #[test]
-    fn atomic_move_replaces_dest_and_preserves_its_mode() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = scratch_dir("move-replace");
-        let source = dir.join("staged");
-        fs::write(&source, b"new contents").unwrap();
-        let dest = dir.join("secret.db");
-        fs::write(&dest, b"old").unwrap();
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
-
-        move_atomically(&source, &dest).unwrap();
-
-        assert_eq!(fs::read(&dest).unwrap(), b"new contents");
-        let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "mode was changed to {mode:o}");
-        assert!(!source.exists(), "the source must have been moved, not copied");
+    fn a_folder_is_flushed() {
+        let dir = scratch_dir("folder-flush");
+        let flushed = folder::Folder::open(&dir).unwrap().sync();
         fs::remove_dir_all(&dir).unwrap();
+        flushed.unwrap();
     }
 
+    /// A save into a folder that is gone fails with the words the path-based write used.
+    #[test]
+    fn a_save_into_a_folder_that_is_gone_says_what_it_always_said() {
+        let dir = scratch_dir("gone-folder");
+        let err = write_atomically(&dir.join("gone").join("x.db"), b"new").unwrap_err();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(err.starts_with("could not create temp file "), "{err}");
+    }
+
+    /// The mode of a file, special bits included, without following a link.
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// F1: the temp name is swapped for a link to another of the user's files after the
+    /// bytes are written. The target's mode must go onto the temp file the write made,
+    /// never through that name onto the file the link points at.
+    #[cfg(unix)]
+    #[test]
+    fn a_temp_swapped_for_a_link_cannot_redirect_the_mode_copy() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = scratch_dir("swap-temp");
+        let victim = dir.join("victim");
+        fs::write(&victim, b"private").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        let target = dir.join("shared.db");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o666)).unwrap();
+        let tmp = temp_path_for(&target);
+        let link_to = victim.clone();
+        let outcome = with_write_hook(
+            move |step, tmp| {
+                if step == WriteStep::Written {
+                    fs::remove_file(tmp).unwrap();
+                    symlink(&link_to, tmp).unwrap();
+                }
+            },
+            || write_atomically_to(&target, &tmp, b"new"),
+        );
+        let mode = mode_of(&victim);
+        let content = fs::read(&victim).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(mode, 0o600, "the link carried the target's mode onto another file ({outcome:?})");
+        assert_eq!(content, b"private");
+    }
+
+    /// F1: the mode comes from the file the save replaces, as it is when the save ends,
+    /// never from a file someone put at the target's name while the bytes were written.
+    #[cfg(unix)]
+    #[test]
+    fn the_mode_comes_from_the_file_the_save_replaces_not_one_planted_mid_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("planted-target");
+        let target = dir.join("private.db");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let planted = target.clone();
+        let outcome = with_write_hook(
+            move |step, _tmp| {
+                if step == WriteStep::Written {
+                    fs::remove_file(&planted).unwrap();
+                    fs::write(&planted, b"planted").unwrap();
+                    fs::set_permissions(&planted, fs::Permissions::from_mode(0o666)).unwrap();
+                }
+            },
+            || write_atomically(&target, b"new"),
+        );
+        let content = fs::read(&target).unwrap();
+        let mode = mode_of(&target);
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert_eq!(content, b"new");
+        assert_eq!(mode, 0o600, "the planted file's mode was copied");
+    }
+
+    /// F1: with nothing at the target when the save began, the new file gets a new
+    /// file's mode, whatever appears at that name while the bytes are written.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_gets_a_new_files_mode_whatever_appears_mid_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("planted-new");
+        let control = dir.join("control");
+        fs::write(&control, b"x").unwrap();
+        let target = dir.join("new.db");
+        let planted = target.clone();
+        let outcome = with_write_hook(
+            move |step, _tmp| {
+                if step == WriteStep::Written {
+                    fs::write(&planted, b"planted").unwrap();
+                    fs::set_permissions(&planted, fs::Permissions::from_mode(0o640)).unwrap();
+                }
+            },
+            || write_atomically(&target, b"new"),
+        );
+        let (mode, expected) = (mode_of(&target), mode_of(&control));
+        let content = fs::read(&target).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert_eq!(content, b"new");
+        assert_eq!(mode, expected, "the planted file's mode was copied onto a new file");
+    }
+
+    /// F9: while the bytes of a save over an existing file are written, the temp file is
+    /// its owner's alone; it takes the target's mode only afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_over_a_private_file_never_exposes_its_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("private-temp");
+        let target = dir.join("finance.db");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let saw = std::rc::Rc::clone(&seen);
+        let outcome = with_write_hook(
+            move |step, tmp| {
+                if step == WriteStep::Written {
+                    saw.set(Some(mode_of(tmp)));
+                }
+            },
+            || write_atomically(&target, b"new"),
+        );
+        let mode = mode_of(&target);
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert_eq!(seen.get(), Some(0o600), "the temp file was open to others while the bytes were written");
+        assert_eq!(mode, 0o600);
+    }
+
+    /// A chmod the owner makes while a save runs is what the saved file ends with: the
+    /// mode is read when the bytes are in, not when the save began.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_keeps_a_mode_changed_while_it_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("chmod-mid-write");
+        let target = dir.join("x.db");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let owner = target.clone();
+        let outcome = with_write_hook(
+            move |step, _tmp| {
+                if step == WriteStep::Written {
+                    fs::set_permissions(&owner, fs::Permissions::from_mode(0o600)).unwrap();
+                }
+            },
+            || write_atomically(&target, b"new"),
+        );
+        let mode = mode_of(&target);
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert_eq!(mode, 0o600);
+    }
+
+    /// The parent-folder route: someone who can rename the folder a save goes to swaps
+    /// it for a link to another folder after the save has settled on it. The save
+    /// must land in the folder it settled on, and nothing may appear in the other one.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_lands_in_the_folder_it_settled_on_when_the_path_is_swapped() {
+        use std::os::unix::fs::symlink;
+        let root = scratch_dir("swap-folder");
+        let folder = root.join("d");
+        fs::create_dir(&folder).unwrap();
+        let target = folder.join("x.db");
+        fs::write(&target, b"old").unwrap();
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let moved = root.join("d-moved");
+        let (from, to, lure) = (folder.clone(), moved.clone(), elsewhere.clone());
+        let outcome = with_write_hook(
+            move |step, _tmp| {
+                if step == WriteStep::Resolved {
+                    fs::rename(&from, &to).unwrap();
+                    symlink(&lure, &from).unwrap();
+                }
+            },
+            || write_atomically(&target, b"new"),
+        );
+        let landed_elsewhere: Vec<_> = fs::read_dir(&elsewhere).unwrap().filter_map(Result::ok).map(|e| e.file_name()).collect();
+        let saved = fs::read(moved.join("x.db")).ok();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(landed_elsewhere.is_empty(), "the save went through the swapped path: {landed_elsewhere:?} ({outcome:?})");
+        outcome.unwrap();
+        assert_eq!(saved.as_deref(), Some(&b"new"[..]));
+    }
+
+    /// A user's own setuid or setgid file keeps those bits across a save, as it always
+    /// has: the bits are dropped only when the replaced file belongs to someone else.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_over_ones_own_file_keeps_every_mode_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("own-special-bits");
+        let target = dir.join("tool");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o4750)).unwrap();
+        let before = mode_of(&target);
+        write_atomically(&target, b"new").unwrap();
+        let after = mode_of(&target);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(after, before);
+    }
+
+    /// A folder the user may write and search but not list (a drop box) takes a save as
+    /// it always has.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_into_a_folder_that_cannot_be_listed_still_works() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch_dir("drop-box");
+        let folder = root.join("box");
+        fs::create_dir(&folder).unwrap();
+        let target = folder.join("x.db");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o300)).unwrap();
+        let outcome = write_atomically(&target, b"new");
+        let fresh = write_atomically(&folder.join("y.db"), b"fresh");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        let (content, mode) = (fs::read(&target).unwrap(), mode_of(&target));
+        let leftovers = fs::read_dir(&folder).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().contains("tmp")).count();
+        fs::remove_dir_all(&root).unwrap();
+        outcome.unwrap();
+        fresh.unwrap();
+        assert_eq!(content, b"new");
+        assert_eq!(mode, 0o640);
+        assert_eq!(leftovers, 0);
+    }
+
+    /// The non-Unix publish of a native export (Unix publishes through the staging
+    /// folder's descriptor: `native::ExportStage::publish`, tested there).
+    #[cfg(not(unix))]
     #[test]
     fn atomic_move_creates_a_missing_dest() {
         let dir = scratch_dir("move-create");
@@ -5460,41 +6066,6 @@ mod tests {
         move_atomically(&source, &dest).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"fresh");
         assert!(!source.exists());
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// Symlink discipline, both ends: a symlink SOURCE is refused (the export
-    /// must be the regular file the sidecar wrote), and a symlink planted at
-    /// DEST is replaced — never followed — matching `write_atomically`'s
-    /// final-component semantics (rename(2) replaces newpath symlinks).
-    #[cfg(unix)]
-    #[test]
-    fn atomic_move_never_follows_symlinks_at_either_end() {
-        use std::os::unix::fs::symlink;
-        let dir = scratch_dir("move-symlink");
-        let victim = dir.join("victim.txt");
-        fs::write(&victim, b"victim contents").unwrap();
-
-        // Symlink source: refused, victim untouched, nothing at dest.
-        let link_source = dir.join("staged-link");
-        symlink(&victim, &link_source).unwrap();
-        let dest = dir.join("out.db");
-        let err = move_atomically(&link_source, &dest).unwrap_err();
-        assert!(err.contains("not a regular file"), "{err}");
-        assert_eq!(fs::read(&victim).unwrap(), b"victim contents");
-        assert!(!dest.exists());
-
-        // Symlink dest: the LINK is replaced; the victim it pointed at is
-        // untouched and dest becomes a regular file.
-        let source = dir.join("staged");
-        fs::write(&source, b"real export").unwrap();
-        let link_dest = dir.join("planted.db");
-        symlink(&victim, &link_dest).unwrap();
-        move_atomically(&source, &link_dest).unwrap();
-        assert_eq!(fs::read(&victim).unwrap(), b"victim contents");
-        let meta = fs::symlink_metadata(&link_dest).unwrap();
-        assert!(meta.file_type().is_file(), "dest must now be a regular file");
-        assert_eq!(fs::read(&link_dest).unwrap(), b"real export");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -6483,6 +7054,7 @@ mod tests {
         let native = live(include_str!("native.rs"));
         let updater = live(include_str!("updater.rs"));
         let mut spawns = Vec::new();
+        let mut scanned = Vec::new();
         for (name, code) in [
             ("main.rs", live(include_str!("main.rs"))),
             ("lib.rs", lib.clone()),
@@ -6496,12 +7068,24 @@ mod tests {
             ("request_pin.rs", live(include_str!("request_pin.rs"))),
             ("windows_file_info.rs", live(include_str!("windows_file_info.rs"))),
             ("qa_ipc_bench.rs", live(include_str!("qa_ipc_bench.rs"))),
+            ("folder.rs", live(include_str!("folder.rs"))),
         ] {
+            scanned.push(name);
             for (at, _) in code.match_indices("Command::new(") {
                 spawns.push(format!("{name}: {}", &code[at..code[at..].find(')').map_or(code.len(), |end| at + end + 1)]));
             }
         }
-        assert_eq!(spawns, ["native.rs: Command::new(&binary)", "updater.rs: Command::new(\"pkexec\")"], "a new child needs its line here");
+        assert_eq!(spawns, ["native.rs: Command::new(&binary)", "updater.rs: Command::new(PKEXEC)"], "a new child needs its line here");
+        // Every source file of the shell is in the scan above: a new one cannot
+        // start a process unseen.
+        let mut sources: Vec<String> = std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
+            .expect("the shell's sources")
+            .map(|entry| entry.expect("a source entry").file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".rs"))
+            .collect();
+        sources.sort();
+        scanned.sort_unstable();
+        assert_eq!(sources, scanned, "a new source file needs its line in the spawn scan");
         // Every sidecar's command is built in one place, bound by its argv or
         // started unbound for its window's next open.
         for spawner in ["fn spawn_sidecar(", "fn spawn_unbound("] {
@@ -7314,11 +7898,7 @@ mod tests {
     #[test]
     fn allowlist_matching_admits_only_spellings_of_the_same_file() {
         let allowlist = SessionAllowlist::default();
-        allowlist
-            .0
-            .lock()
-            .unwrap()
-            .insert(PathBuf::from("/Users/u/db/app.sqlite"));
+        allowlist.add_picked(PathBuf::from("/Users/u/db/app.sqlite"));
 
         for same in [
             "/Users/u/db/app.sqlite",
@@ -7356,11 +7936,7 @@ mod tests {
     #[test]
     fn a_percent_encoded_target_path_cannot_smuggle_a_different_file() {
         let allowlist = SessionAllowlist::default();
-        allowlist
-            .0
-            .lock()
-            .unwrap()
-            .insert(PathBuf::from("/Users/u/db/app.sqlite"));
+        allowlist.add_picked(PathBuf::from("/Users/u/db/app.sqlite"));
 
         for hostile in [
             "%2Fetc%2Fpasswd",
@@ -7952,6 +8528,206 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// What a user does to a picked path that is not a link keeps working: a folder on it
+    /// renamed in case only (`Data` to `data`) while the database is open, on a volume
+    /// that matches names without regard to case (APFS's default, NTFS). The route is
+    /// compared by the file it reaches, not by how the volume spells it now.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_renamed_in_case_only_is_still_the_picked_route() {
+        let dir = scratch_dir("case-only-rename");
+        let folder = dir.join("CaseX");
+        fs::create_dir_all(&folder).unwrap();
+        let picked = folder.join("x.db");
+        fs::write(&picked, b"SQLite format 3\0picked").unwrap();
+        if !dir.join("casex").join("x.db").exists() {
+            eprintln!("skipped: {} tells names apart by case", dir.display());
+            return;
+        }
+        let allowlist = SessionAllowlist::default();
+        allowlist_insert_for_tests(&allowlist, picked.clone());
+        let files = native::OpenFiles::default();
+        let state = WindowState::default();
+        let spelled = picked.to_str().unwrap().to_string();
+        assert_eq!(read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap(), b"SQLite format 3\0picked");
+        fs::rename(&folder, dir.join("tmp-rename")).unwrap();
+        fs::rename(dir.join("tmp-rename"), dir.join("casex")).unwrap();
+        let read = read_database(&allowlist, &files, &state, "main", &spelled, None);
+        assert_eq!(read.as_deref().map_err(String::as_str), Ok(&b"SQLite format 3\0picked"[..]), "the WebAssembly read after a case-only rename");
+        let bound = native::resolve_bound_path(&allowlist, &picked);
+        assert_eq!(bound, Ok(fs::canonicalize(&picked).unwrap()), "the native open after a case-only rename");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// F13's read half (CLAUDE.md "symlink-race cluster", read half): a folder or the
+    /// file on a picked path that is swapped for a link AFTER the pick is not followed by
+    /// the WebAssembly read, so another of the user's files cannot be read in under the
+    /// picked name (and a Save then write its bytes into the folder of whoever swapped
+    /// it). The controls keep what a user does today: an ordinary file reads, a path the
+    /// user picked THROUGH a link reads its target, and that link retargeted since the
+    /// pick reads the new target, as it always did.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_swapped_into_a_picked_path_after_the_pick_is_not_read() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch_dir("swapped-link");
+        let shared = dir.join("shared");
+        let sub = shared.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let picked = sub.join("x.db");
+        fs::write(&picked, b"SQLite format 3\0picked").unwrap();
+        // Another of the user's databases, same name, in a folder only the user reaches.
+        let private = dir.join("private");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("x.db"), b"SQLite format 3\0private").unwrap();
+        let allowlist = SessionAllowlist::default();
+        allowlist_insert_for_tests(&allowlist, picked.clone());
+        let files = native::OpenFiles::default();
+        let state = WindowState::default();
+        let spelled = picked.to_str().unwrap().to_string();
+        assert_eq!(read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap(), b"SQLite format 3\0picked");
+
+        // A folder on the path renamed away and replaced by a link.
+        fs::rename(&sub, shared.join("sub.away")).unwrap();
+        symlink(&private, &sub).unwrap();
+        let read = read_database(&allowlist, &files, &state, "main", &spelled, None);
+        assert!(read.is_err(), "a folder link swapped in after the pick was followed: read {:?}", read.map(|b| String::from_utf8_lossy(&b).into_owned()));
+        let err = read.unwrap_err();
+        assert!(err.contains("ERR_FILE_LINKED"), "{err}");
+        assert!(database_still_read(&allowlist, &files, &state, "main", &spelled, None).unwrap_err().contains("ERR_FILE_LINKED"));
+
+        // The file itself replaced by a link.
+        fs::remove_file(&sub).unwrap();
+        fs::rename(shared.join("sub.away"), &sub).unwrap();
+        fs::rename(&picked, sub.join("x.db.away")).unwrap();
+        symlink(private.join("x.db"), &picked).unwrap();
+        let read = read_database(&allowlist, &files, &state, "main", &spelled, None);
+        assert!(read.is_err(), "a file link swapped in after the pick was followed: read {:?}", read.map(|b| String::from_utf8_lossy(&b).into_owned()));
+
+        // Put back: the picked file reads again, nothing else changed for it.
+        fs::remove_file(&picked).unwrap();
+        fs::rename(sub.join("x.db.away"), &picked).unwrap();
+        assert_eq!(read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap(), b"SQLite format 3\0picked");
+
+        // Controls: a path picked through a link reads its target, and the link
+        // retargeted since the pick is followed to the new target, as today.
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(elsewhere.join("y.db"), b"SQLite format 3\0first").unwrap();
+        fs::write(elsewhere.join("z.db"), b"SQLite format 3\0second").unwrap();
+        let via_link = dir.join("current.db");
+        symlink(elsewhere.join("y.db"), &via_link).unwrap();
+        let folder_link = dir.join("releases");
+        symlink(&elsewhere, &folder_link).unwrap();
+        let through_folder = folder_link.join("y.db");
+        allowlist_insert_for_tests(&allowlist, via_link.clone());
+        allowlist_insert_for_tests(&allowlist, through_folder.clone());
+        let via = via_link.to_str().unwrap().to_string();
+        let folder = through_folder.to_str().unwrap().to_string();
+        assert_eq!(read_database(&allowlist, &files, &state, "other", &via, None).unwrap(), b"SQLite format 3\0first");
+        assert_eq!(read_database(&allowlist, &files, &state, "other", &folder, None).unwrap(), b"SQLite format 3\0first");
+        fs::remove_file(&via_link).unwrap();
+        symlink(elsewhere.join("z.db"), &via_link).unwrap();
+        assert_eq!(read_database(&allowlist, &files, &state, "third", &via, None).unwrap(), b"SQLite format 3\0second");
+        let renamed = dir.join("elsewhere2");
+        fs::rename(&elsewhere, &renamed).unwrap();
+        fs::remove_file(&folder_link).unwrap();
+        symlink(&renamed, &folder_link).unwrap();
+        assert_eq!(read_database(&allowlist, &files, &state, "fourth", &folder, None).unwrap(), b"SQLite format 3\0first");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The picked file renamed over, after the pick, by a second name of another of the
+    /// user's files (macOS lets a user give a file they do not own a second name in a
+    /// folder they can write): neither engine opens it. A file an ordinary save puts in
+    /// place (one name) still opens, and so does a picked file with two names of its own.
+    #[cfg(unix)]
+    #[test]
+    fn a_picked_file_replaced_by_another_files_second_name_is_not_opened() {
+        let dir = scratch_dir("relinked");
+        let shared = dir.join("shared");
+        let private = dir.join("private");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&private).unwrap();
+        let picked = shared.join("x.db");
+        let other = private.join("ledger.db");
+        fs::write(&picked, b"SQLite format 3\0picked").unwrap();
+        fs::write(&other, b"SQLite format 3\0other").unwrap();
+        let allowlist = SessionAllowlist::default();
+        allowlist.add_picked(picked.clone());
+        let files = native::OpenFiles::default();
+        let state = WindowState::default();
+        let spelled = picked.to_str().unwrap().to_string();
+        let admit = |allowlist: &SessionAllowlist, path: &Path| {
+            let bound = native::resolve_bound_path(allowlist, path)?;
+            native::admit_file(&bound, None, allowlist.picked_file(path)).map(|admitted| admitted.identity)
+        };
+        assert_eq!(read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap(), b"SQLite format 3\0picked");
+        assert_eq!(admit(&allowlist, &picked), native::FileIdentity::of(&picked));
+
+        fs::hard_link(&other, shared.join("x.db.new")).unwrap();
+        fs::rename(shared.join("x.db.new"), &picked).unwrap();
+        let read = read_database(&allowlist, &files, &state, "main", &spelled, None);
+        assert!(read.is_err(), "the other file's second name was read: {:?}", read.map(|b| String::from_utf8_lossy(&b).into_owned()));
+        assert!(read.unwrap_err().contains("ERR_FILE_LINKED"));
+        let pinned = admit(&allowlist, &picked);
+        assert!(pinned.as_ref().is_err_and(|e| e.contains("ERR_FILE_LINKED")), "the native engine pinned {pinned:?}");
+
+        // An ordinary save by another program: a new file with one name.
+        fs::write(shared.join("x.db.tmp"), b"SQLite format 3\0saved").unwrap();
+        fs::rename(shared.join("x.db.tmp"), &picked).unwrap();
+        assert_eq!(read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap(), b"SQLite format 3\0saved");
+        assert_eq!(admit(&allowlist, &picked), native::FileIdentity::of(&picked));
+
+        // A picked file with two names of its own.
+        let twin = dir.join("twin.db");
+        fs::write(&twin, b"SQLite format 3\0twin").unwrap();
+        fs::hard_link(&twin, dir.join("twin-alias.db")).unwrap();
+        allowlist.add_picked(twin.clone());
+        assert_eq!(read_database(&allowlist, &files, &state, "main", twin.to_str().unwrap(), None).unwrap(), b"SQLite format 3\0twin");
+        assert_eq!(admit(&allowlist, &twin), native::FileIdentity::of(&twin));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same path delivered again (Open Recent, a Finder open of it) after a folder
+    /// on it was swapped for a link keeps the route it was picked by: neither engine
+    /// follows the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_delivered_again_keeps_the_route_it_was_picked_by() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch_dir("redelivered");
+        let shared = dir.join("shared");
+        let sub = shared.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let picked = sub.join("x.db");
+        fs::write(&picked, b"SQLite format 3\0picked").unwrap();
+        let private = dir.join("private");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("x.db"), b"SQLite format 3\0private").unwrap();
+        let allowlist = SessionAllowlist::default();
+        allowlist.add_picked(picked.clone());
+        let files = native::OpenFiles::default();
+        let state = WindowState::default();
+        let spelled = picked.to_str().unwrap().to_string();
+
+        fs::rename(&sub, shared.join("sub.away")).unwrap();
+        symlink(&private, &sub).unwrap();
+        allowlist.add_delivered(picked.clone());
+        let read = read_database(&allowlist, &files, &state, "main", &spelled, None);
+        assert!(read.is_err(), "a redelivered path followed a link swapped in since its pick: read {:?}", read.map(|b| String::from_utf8_lossy(&b).into_owned()));
+        assert!(read.unwrap_err().contains("ERR_FILE_LINKED"));
+        let bound = native::resolve_bound_path(&allowlist, &picked);
+        assert!(bound.as_ref().is_err_and(|e| e.contains("ERR_FILE_LINKED")), "{bound:?}");
+
+        // Put back, and delivered again: it reads as before.
+        fs::remove_file(&sub).unwrap();
+        fs::rename(shared.join("sub.away"), &sub).unwrap();
+        allowlist.add_delivered(picked.clone());
+        assert_eq!(read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap(), b"SQLite format 3\0picked");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A change to the file's metadata alone moves its change time and nothing a write
     /// to the bytes changes: an extended attribute (LaunchServices writes
     /// `com.apple.lastuseddate#PS` on each open it delivers, so Finder or `open`
@@ -7966,7 +8742,7 @@ mod tests {
         fs::write(&db, b"SQLite format 3\0meta").unwrap();
         let spelled = db.to_str().unwrap().to_string();
         let allowlist = SessionAllowlist::default();
-        allowlist.0.lock().unwrap().insert(db.clone());
+        allowlist.add_picked(db.clone());
         let files = native::OpenFiles::default();
         let state = WindowState::default();
         assert_eq!(read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap(), b"SQLite format 3\0meta");
@@ -8029,7 +8805,7 @@ mod tests {
         fs::write(&db, b"SQLite format 3\0mine").unwrap();
         let spelled = db.to_str().unwrap().to_string();
         let allowlist = SessionAllowlist::default();
-        allowlist.0.lock().unwrap().insert(db.clone());
+        allowlist.add_picked(db.clone());
         let files = native::OpenFiles::default();
         let state = WindowState::default();
         read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap();
@@ -8286,7 +9062,7 @@ mod tests {
         };
 
         expect("not picked", both(&allowlist, &db, None), &|e| e.starts_with("path not allowlisted: "));
-        allowlist.0.lock().unwrap().insert(db.clone());
+        allowlist.add_picked(db.clone());
         expect("over the page's size bound", both(&allowlist, &db, Some(4)), &|e| e.starts_with("ERR_FILE_TOO_LARGE: "));
 
         // Another window's read holds it (as its open does until its page reports it).
@@ -8306,11 +9082,11 @@ mod tests {
 
         let folder = dir.join("folder.db");
         fs::create_dir(&folder).unwrap();
-        allowlist.0.lock().unwrap().insert(folder.clone());
+        allowlist.add_picked(folder.clone());
         expect("a folder at the picked path", both(&allowlist, &folder, None), &|e| e.contains("not a regular file"));
 
         let gone = dir.join("gone.db");
-        allowlist.0.lock().unwrap().insert(gone.clone());
+        allowlist.add_picked(gone.clone());
         expect("gone from its name", both(&allowlist, &gone, None), &|e| !e.is_empty());
 
         let locked = dir.join("locked");
@@ -8318,7 +9094,7 @@ mod tests {
         fs::write(locked.join("x.db"), b"SQLite format 3\0").unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         let hidden = locked.join("x.db");
-        allowlist.0.lock().unwrap().insert(hidden.clone());
+        allowlist.add_picked(hidden.clone());
         let unresolvable = both(&allowlist, &hidden, None);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         expect("a location the volume will not resolve", unresolvable, &|e| e.starts_with("ERR_FILE_UNRESOLVABLE: "));
@@ -8350,7 +9126,8 @@ mod tests {
         std::os::unix::fs::symlink(&dir, dir.join("alias")).unwrap();
         let alias = dir.join("alias").join("kept.db").to_str().unwrap().to_string();
         let allowlist = SessionAllowlist::default();
-        allowlist.0.lock().unwrap().extend([db.clone(), PathBuf::from(&alias)]);
+        allowlist.add_picked(db.clone());
+        allowlist.add_picked(PathBuf::from(&alias));
         let files = native::OpenFiles::default();
         let state = WindowState::default();
         let ask = |path: &str| database_still_read(&allowlist, &files, &state, "main", path, None).unwrap();

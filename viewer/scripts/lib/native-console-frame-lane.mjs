@@ -14,14 +14,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createFrameReader, encodeFrame, encodeFrameValue } from '../../core/native/frame-codec.js';
-import { BUNDLE_PATH } from './native-sidecar-lane.mjs';
+import { BUNDLE_PATH, boundArguments } from './native-sidecar-lane.mjs';
 
 /** "Already in a transaction" as the host's BEGIN tolerance reads it (desktop-host.js BEGIN_ALREADY_IN_TXN). */
 const BEGIN_ALREADY_IN_TXN = /within a transaction|SQL logic error/i;
 
 /** A sequential client that also keeps each answer's raw payload. */
 function startSession(binary, dbPath) {
-    const child = spawn(binary, ['run', path.basename(BUNDLE_PATH), `--path-utf8=${encodeURIComponent(dbPath)}`, 'rw'], {
+    const child = spawn(binary, ['run', path.basename(BUNDLE_PATH), ...boundArguments(dbPath, 'rw')], {
         cwd: path.dirname(BUNDLE_PATH), stdio: ['pipe', 'pipe', 'pipe']
     });
     let waiter = null;

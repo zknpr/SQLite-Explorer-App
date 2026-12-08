@@ -140,8 +140,12 @@ async function requestCloseDatabase(dbId) {
         // in-page dialog; cancellation and database switches settle it false.
         const discard = await confirmClose({
             title: 'Unsaved changes',
-            message: `"${database.name}" has unsaved changes.\n\n`
-                + 'Closing it discards them. Close without saving?',
+            // The file's own name is a `{name}` part, never text spliced into
+            // the app's: on most systems a file name may hold a newline.
+            message: [
+                ['"', { name: database.name, quote: '"' }, '" has unsaved changes.'],
+                'Closing it discards them. Close without saving?'
+            ],
             confirmLabel: 'Close without saving'
         });
         if (discard !== true) return false;

@@ -49,7 +49,9 @@
 //! SHELL-ORIGINATED EXPORT ROUTE. Exports larger than the 16 MiB frame cap
 //! never ride a frame: the two `native_export_*` commands dialog-pick a dest,
 //! create a shell-owned 0700 temp directory NEXT TO it, and send the sidecar
-//! a `{channel:"shell", content:{kind:"export", …, tempPath}}` request; the
+//! a `{channel:"shell", content:{kind:"export", …, tempPath, stage}}` request
+//! (`stage`: the temp directory's identity, which the sidecar checks the folder it
+//! writes in against; `ExportStage`); the
 //! sidecar writes the export at that exact path and replies with a path-sized
 //! result, which the shell atomically renames into the dest. The envelope is
 //! SHELL-CONSTRUCTED and does not pass `gate_envelope` — and, conversely, the
@@ -66,7 +68,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
@@ -196,9 +198,12 @@ const MAX_QUERY_TIMEOUT_MS: f64 = 300_000.0;
 /// stale pre-export-route bundle) is DROP with only a stderr log, so no
 /// fanout would ever resolve the wait. 120 s covers a 512 MiB (the desktop
 /// export ceiling) VACUUM INTO / CSV materialisation on the supported
-/// hardware with a wide margin. On timeout the temp dir is removed while the
-/// sidecar may still hold the file open — POSIX keeps its writes harmless on
-/// the unlinked inode, and its late reply routes nowhere (logged, dropped).
+/// hardware with a wide margin. On timeout the sidecar is not stopped (its
+/// session holds the user's unsaved edits), so it may still write to the path
+/// it was given: the staging folder is parked on the sidecar
+/// (`SidecarCore::park`) and removed when its late reply routes or the
+/// sidecar process is reaped, never freed for someone else to take the name
+/// meanwhile.
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Monotonic counter for export messageIds and temp-dir names. Uniqueness
@@ -863,6 +868,9 @@ pub(crate) struct SidecarCore {
     /// `open_inner`, the sole production constructor, always pins one (a
     /// source-pinned test holds that).
     identity: Option<FileIdentity>,
+    /// The sidecar's process, for the audit of the files it holds
+    /// (`assert_holds_only_its_files`). `None` for the test fakes, which run none.
+    process: Option<SidecarProcess>,
     pending: Mutex<PendingMap>,
     /// Sender side of the writer thread's bounded frame queue. `None` once
     /// shutdown began (submissions after that fail with a structured error).
@@ -876,6 +884,24 @@ pub(crate) struct SidecarCore {
     /// `submit` (which checks it under the pending lock) can never insert an
     /// entry that no one will ever resolve.
     dead: Mutex<Option<String>>,
+    /// What an export that timed out must keep in place until the sidecar stops
+    /// writing for it (its staging folder), by the request's id: released when the
+    /// late answer routes, when the sidecar fails, or with the core.
+    /// `None` once the sidecar is reaped (`release_parked`).
+    parked: Mutex<Option<HashMap<MessageKey, Box<dyn Send>>>>,
+    /// The staging folders of the exports the sidecar is running, by the request's id
+    /// (`export_via_sidecar`): from before the frame is sent until the sidecar answers
+    /// it, which it does only after closing the export's files, or, for an export the
+    /// shell stopped waiting for, until the late answer or the reap. The audit admits
+    /// the files each one holds (`staged_files`), and nothing once it is gone.
+    exporting: Mutex<HashMap<MessageKey, StagingFolder>>,
+    /// Staging folders in another thread's hands that a close must wait for
+    /// (`settle_exports`, `ExportUnsettled`): an export sent to the sidecar whose thread
+    /// has not yet parked or dropped its folder, or taken its answer (`export_via_sidecar`;
+    /// the fanout wakes it, but its thread may run only after what was parked is released,
+    /// and `park` then drops the folder on that thread), and a folder an answer took off the
+    /// parked map, until it is removed (`route_payload`, `settle_timed_out_export`).
+    unsettled_exports: Arc<UnsettledExports>,
 }
 
 impl SidecarCore {
@@ -887,10 +913,92 @@ impl SidecarCore {
         Self {
             bound_path,
             identity,
+            process: None,
             pending: Mutex::new(HashMap::new()),
             writer_tx: Mutex::new(Some(writer_tx)),
             dead: Mutex::new(None),
+            parked: Mutex::new(Some(HashMap::new())),
+            exporting: Mutex::new(HashMap::new()),
+            unsettled_exports: Arc::default(),
         }
+    }
+
+    fn with_process(self, pid: u32, child: Arc<Mutex<Child>>) -> Self {
+        let inherited = inherited_files(pid);
+        Self { process: Some(SidecarProcess { pid, child, inherited }), ..self }
+    }
+
+    /// Keeps `kept` until request `key` is answered or the sidecar process is reaped
+    /// (`release_parked`). One already reaped writes nothing more, so it is released
+    /// at once, outside the lock.
+    fn park(&self, key: MessageKey, kept: Box<dyn Send>) {
+        let rejected = match self.parked.lock().unwrap().as_mut() {
+            Some(parked) => {
+                parked.insert(key, kept);
+                None
+            }
+            None => Some(kept),
+        };
+        drop(rejected);
+    }
+
+    /// Also ends the export's admission: the sidecar answered it, so it holds none of
+    /// its files.
+    fn unpark(&self, key: &MessageKey) -> Option<Box<dyn Send>> {
+        self.export_ended(key);
+        self.parked.lock().unwrap().as_mut().and_then(|parked| parked.remove(key))
+    }
+
+    /// An export the sidecar is about to run, until `export_ended` (see `exporting`).
+    fn export_started(&self, key: MessageKey, staging: StagingFolder) {
+        self.exporting.lock().unwrap().insert(key, staging);
+    }
+
+    /// Counts a staging folder as unsettled until the guard goes (see `unsettled_exports`).
+    fn export_unsettled(&self) -> ExportUnsettled {
+        *self.unsettled_exports.count.lock().unwrap() += 1;
+        ExportUnsettled(Arc::clone(&self.unsettled_exports))
+    }
+
+    /// Waits, at most `bound`, until no export is unsettled; at once when none is.
+    fn settle_exports(&self, bound: Duration) {
+        let unsettled = &self.unsettled_exports;
+        let count = unsettled.count.lock().unwrap();
+        let (left, waited) = unsettled.settled.wait_timeout_while(count, bound, |n| *n > 0).unwrap();
+        if waited.timed_out() {
+            eprintln!("[native] {} export(s) still held a staging folder {bound:?} after the sidecar was reaped", *left);
+        }
+    }
+
+    fn export_ended(&self, key: &MessageKey) {
+        // Bound, not dropped in the statement: the folder goes after the lock is let go.
+        // (`drop(..)` of it is a lint on Windows, where a staging folder is `()`.)
+        let _ended = self.exporting.lock().unwrap().remove(key);
+    }
+
+    /// What the exports the sidecar is running may hold: in each one's staging folder,
+    /// the file it writes and the journal SQLite keeps beside it (`EXPORT_IN_FLIGHT_FILES`),
+    /// as a lookup through the folder's own descriptor that follows no link finds them
+    /// now. Another file in the folder, or one anywhere else, is not among them.
+    #[cfg(unix)]
+    fn staged_files(&self) -> Vec<FileIdentity> {
+        let stages: Vec<StagingFolder> = self.exporting.lock().unwrap().values().cloned().collect();
+        let mut files = Vec::new();
+        for stage in stages {
+            for name in EXPORT_IN_FLIGHT_FILES {
+                // Not there (not made yet, or a journal already deleted) is nothing to admit.
+                if let Ok(st) = stage.stat(std::ffi::OsStr::new(name), false) {
+                    if st.st_mode & libc::S_IFMT == libc::S_IFREG {
+                        // As held_regular_files and MetadataExt::dev read them: the device
+                        // widened by sign extension on macOS.
+                        #[allow(clippy::unnecessary_cast)]
+                        let identity = FileIdentity { dev: st.st_dev as u64, ino: u128::from(st.st_ino) };
+                        files.push(identity);
+                    }
+                }
+            }
+        }
+        files
     }
 
     /// Crash fanout: marks the sidecar dead and resolves EVERY pending
@@ -910,6 +1018,25 @@ impl SidecarCore {
         for (_key, tx) in drained {
             tx.respond(Err(reason.to_string()));
         }
+    }
+
+    /// Releases what exports kept (`park`), and keeps nothing parked after it. Only
+    /// once the sidecar process is reaped: until then it may still write to the paths
+    /// it was given. Returns only once everything parked is dropped, whoever dropped it.
+    pub(crate) fn release_parked(&self) {
+        // Dropped with the lock held, unlike what `park` and `unpark` let go: the reader
+        // thread and a close both release once the process is reaped, and the one that
+        // comes second waits here until the first has removed every staging folder. Taken
+        // and dropped outside the lock, the second found nothing and returned at once, and
+        // an app exit right after (`close_all_sidecars` joins no reader thread) could leave
+        // a folder, with the partial export in it, in dest's folder. A staging folder's
+        // drop takes no lock of this core.
+        {
+            let mut parked = self.parked.lock().unwrap();
+            drop(parked.take());
+        }
+        let ended: Vec<StagingFolder> = self.exporting.lock().unwrap().drain().map(|(_, stage)| stage).collect();
+        drop(ended);
     }
 
     /// Read-only views of the two private fields the cross-WINDOW tests in
@@ -974,8 +1101,10 @@ impl SidecarCore {
     /// messageId would stay occupied for the life of the sidecar; a late
     /// reply for a cancelled id routes nowhere and is logged by
     /// `route_payload`.
-    fn cancel(&self, key: &MessageKey) {
-        self.pending.lock().unwrap().remove(key);
+    /// Whether the entry was still pending: false when an answer (or a fanout) took it
+    /// first and is being delivered.
+    fn cancel(&self, key: &MessageKey) -> bool {
+        self.pending.lock().unwrap().remove(key).is_some()
     }
 
     /// A frame that has no answer (the bind, `bind_frame`), queued as
@@ -1220,10 +1349,27 @@ pub(crate) fn route_payload(core: &SidecarCore, payload: Vec<u8>) {
                 // Forward the payload BYTES verbatim — never re-serialised,
                 // so the webview codec sees exactly what the sidecar sent.
                 Some(tx) => tx.respond(Ok(text)),
-                None => eprintln!(
-                    "[native] sidecar response for unknown messageId {key:?}: {}",
-                    excerpt(&text)
-                ),
+                None => {
+                    // Counted before the folder leaves the parked map, so a close whose
+                    // release comes after this waits until it is removed.
+                    let unsettled = core.export_unsettled();
+                    match core.unpark(&key) {
+                        // The late answer of an export the shell gave up on: the sidecar
+                        // is done with its staging folder, which goes now. Off this
+                        // thread, as removing it may pause (TEMP_CLEANUP_RETRY_DELAY).
+                        Some(kept) => {
+                            eprintln!("[native] late answer to export {key:?}; releasing its staging folder");
+                            std::thread::spawn(move || {
+                                drop(kept);
+                                drop(unsettled);
+                            });
+                        }
+                        None => eprintln!(
+                            "[native] sidecar response for unknown messageId {key:?}: {}",
+                            excerpt(&text)
+                        ),
+                    }
+                }
             }
         }
         None => {
@@ -1447,6 +1593,8 @@ fn reader_thread(mut stdout: ChildStdout, core: Arc<SidecarCore>, child: Arc<Mut
         eprintln!("[native] {reason}");
     }
     core.fail_all(&reason);
+    // wait_or_kill above reaped the process: nothing writes for an export any more.
+    core.release_parked();
 }
 
 /// Drains the child's stderr into the shell's own stderr. Load-bearing even
@@ -1520,7 +1668,7 @@ fn native_dir_candidates(app: &AppHandle) -> Vec<PathBuf> {
 /// Spawns the sidecar with the milestone's spawn hygiene: explicit argv
 /// (never a shell), absolute binary and script paths, cwd pinned to the
 /// artifact dir, env REPLACED by the allowlist, all three stdio piped.
-fn spawn_sidecar(paths: &NativePaths, bound_path: &str, read_only: bool) -> Result<Child, String> {
+fn spawn_sidecar(paths: &NativePaths, bound_path: &str, read_only: bool, identity: &FileIdentity) -> Result<Child, String> {
     #[cfg(windows)]
     let bound_argument = format!(
         "--path-utf8={}",
@@ -1528,7 +1676,8 @@ fn spawn_sidecar(paths: &NativePaths, bound_path: &str, read_only: bool) -> Resu
     );
     #[cfg(not(windows))]
     let bound_argument = bound_path.to_string();
-    spawn_with(paths, &[bound_argument.as_str(), if read_only { "ro" } else { "rw" }])
+    let identity_argument = format!("--identity={}", identity.sidecar_argument());
+    spawn_with(paths, &[bound_argument.as_str(), if read_only { "ro" } else { "rw" }, identity_argument.as_str()])
 }
 
 /// A sidecar with no database yet (`UNBOUND_ARGUMENT`): it loads its runtime
@@ -1719,8 +1868,11 @@ fn wire_child(
         }
     };
     let (writer_tx, writer_rx) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAP);
-    let core = Arc::new(SidecarCore::new(bound_path.to_string(), identity, writer_tx));
+    let pid = child.id();
     let child = Arc::new(Mutex::new(child));
+    let core = Arc::new(
+        SidecarCore::new(bound_path.to_string(), identity, writer_tx).with_process(pid, Arc::clone(&child)),
+    );
 
     {
         let core = Arc::clone(&core);
@@ -1742,24 +1894,30 @@ pub(crate) fn launch_sidecar(
     paths: &NativePaths,
     bound_path: &str,
     read_only: bool,
-    identity: Option<FileIdentity>,
+    identity: FileIdentity,
 ) -> Result<(Arc<SidecarCore>, Arc<Mutex<Child>>), String> {
-    let child = spawn_sidecar(paths, bound_path, read_only)?;
-    let (core, child) = wire_child(child, bound_path, identity)?;
+    let child = spawn_sidecar(paths, bound_path, read_only, &identity)?;
+    let (core, child) = wire_child(child, bound_path, Some(identity))?;
     handshake(core, child)
 }
 
 /// The frame that binds a sidecar started unbound (`spawn_unbound`) to its
 /// database, exactly as `spawn_sidecar`'s argv would have: the canonical
-/// path `open_inner` resolved, allowlisted and pinned, and the mode. Built
+/// path `open_inner` resolved, allowlisted and pinned, the mode, and the pin
+/// (`FileIdentity::sidecar_argument`). Built
 /// here only; the page cannot send a shell-channel frame (`gate_envelope`
 /// forwards channel "rpc" alone), and the sidecar takes one bind, as the
 /// first frame it reads, and exits on any other first frame or a second bind
 /// (native-host.js bindFromShell).
-fn bind_frame(bound_path: &str, read_only: bool) -> String {
+fn bind_frame(bound_path: &str, read_only: bool, identity: &FileIdentity) -> String {
     serde_json::json!({
         "channel": "shell",
-        "content": { "kind": "bind", "path": bound_path, "mode": if read_only { "ro" } else { "rw" } }
+        "content": {
+            "kind": "bind",
+            "path": bound_path,
+            "mode": if read_only { "ro" } else { "rw" },
+            "identity": identity.sidecar_argument()
+        }
     })
     .to_string()
 }
@@ -1773,10 +1931,10 @@ fn bind_spare(
     child: Child,
     bound_path: &str,
     read_only: bool,
-    identity: Option<FileIdentity>,
+    identity: FileIdentity,
 ) -> Result<(Arc<SidecarCore>, Arc<Mutex<Child>>), String> {
-    let (core, child) = wire_child(child, bound_path, identity)?;
-    if let Err(e) = core.send_unanswered(&bind_frame(bound_path, read_only)) {
+    let (core, child) = wire_child(child, bound_path, Some(identity))?;
+    if let Err(e) = core.send_unanswered(&bind_frame(bound_path, read_only, &identity)) {
         let status = wait_or_kill(&child, SHUTDOWN_WAIT, true);
         core.fail_all(&e);
         eprintln!("[native] could not bind the started sidecar ({e}); reaped: {status}");
@@ -1858,6 +2016,15 @@ pub(crate) struct FileIdentity {
 }
 
 impl FileIdentity {
+    /// The pin as the sidecar is handed it (`spawn_sidecar`, `bind_frame`) and
+    /// compares it with the file its own open reached (native-host.js
+    /// `assertOpenedPinnedFile`): `<dev>:<ino>` in decimal, the device read as
+    /// signed, as the runtime's `stat` gives it (a macOS `dev_t` is a signed 32-bit
+    /// value, which `MetadataExt::dev` widens to u64 by sign extension).
+    pub(crate) fn sidecar_argument(&self) -> String {
+        format!("{}:{}", self.dev as i64, self.ino)
+    }
+
     /// `stat` on the path, following symlinks: `bound_path` is canonical with
     /// no final-component symlink at open (`resolve_bound_path`), so a symlink
     /// planted there later resolves to a DIFFERENT inode and is refused too.
@@ -1873,6 +2040,21 @@ impl FileIdentity {
         {
             let meta = fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
             Self::of_metadata(path, &meta)
+        }
+    }
+
+    /// The identity of the open `file` and how many names it has (the WebAssembly
+    /// read's descriptor, `crate::open_database_at`).
+    pub(crate) fn of_open(path: &Path, file: &fs::File) -> Result<(Self, u64), String> {
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok((Self::of_metadata(path, &meta)?, meta.nlink()))
+        }
+        #[cfg(windows)]
+        {
+            Ok((Self::of_file(path, file, &meta)?, crate::windows_file_info::links(file)?))
         }
     }
 
@@ -1898,33 +2080,183 @@ impl FileIdentity {
     }
 }
 
+/// The hard-link half of F13: refuses a picked file that was replaced since the pick
+/// (`picked`, `crate::PickedRoute`) by a file with more than one name (`links`). A
+/// user can give a file they do not own a second name in a folder they can write (macOS
+/// checks nothing on the file itself) and rename that name over the picked one, which
+/// no link check sees: both engines would then open, edit and save that file under the
+/// picked name. A file an ordinary save, a download or a restore puts in place has one
+/// name, so this refuses nothing those do; nor the picked file itself, however many
+/// names it has.
+pub(crate) fn assert_not_relinked(
+    path: &Path,
+    picked: Option<FileIdentity>,
+    now: FileIdentity,
+    links: u64,
+) -> Result<(), String> {
+    match picked {
+        Some(picked) if picked != now && links > 1 => Err(crate::relinked_since_picked(path)),
+        _ => Ok(()),
+    }
+}
+
+/// What `admit_file` admitted: the pin, and on Windows the handle it was taken
+/// from, which the open keeps for as long as the sidecar is registered
+/// (`SidecarHandle::_pin_hold`).
+#[derive(Debug)]
+pub(crate) struct Admitted {
+    pub(crate) identity: FileIdentity,
+    pub(crate) hold: Option<fs::File>,
+}
+
 /// Admits the file at `bound` for a native open: it must be a regular file
 /// within the configured `max_bytes` (0/None = unlimited — the same bound the
 /// WASM lane's read enforces, so no engine can admit a file the other refused),
-/// and its identity is pinned from the SAME `stat` so nothing can slip between
+/// and its identity is pinned from the SAME lookup so nothing can slip between
 /// the size check and the pin. Runs BEFORE any hold is claimed or child is
 /// spawned: a refused open leaves nothing to release or reap.
-pub(crate) fn admit_file(bound: &Path, max_bytes: Option<u64>) -> Result<FileIdentity, String> {
-    #[cfg(windows)]
-    let file = crate::regular_read_options().open(bound)
-        .map_err(|e| format!("ERR_NATIVE_PATH_NOT_ALLOWED: cannot open {}: {e}", bound.display()))?;
-    #[cfg(windows)]
-    let meta = file.metadata().map_err(|e| format!("ERR_NATIVE_PATH_NOT_ALLOWED: {e}"))?;
-    #[cfg(unix)]
-    let meta = fs::metadata(bound).map_err(|e| {
+///
+/// The lookup follows no link anywhere on `bound` (canonical, so an ordinary
+/// file has none): a folder on it, or the file, swapped for a link after
+/// `resolve_bound_path` would otherwise have the link's TARGET pinned, and every
+/// later identity check pass while the link stayed (F13).
+/// - macOS: `fstatat` with `AT_SYMLINK_NOFOLLOW_ANY` (macOS 11; the pinned
+///   runtime needs macOS 15), a `stat` with the kernel refusing a link at any
+///   component. Like the `stat` it replaces, it needs no read permission.
+/// - Linux: an `O_PATH` descriptor (no permission needed either) opened with
+///   `RESOLVE_NO_SYMLINKS` (`crate::open_no_symlinks`; without openat2, `O_NOFOLLOW`).
+/// - Windows: the handle the pin is read from, whose final path must be `bound` but
+///   for case (`crate::reached_at`), is KEPT.
+///
+/// `picked` is the file the path reached when its route was recorded
+/// (`SessionAllowlist::picked_file`): another file with more than one name in its place
+/// is refused (`assert_not_relinked`).
+///
+/// On each platform: It shares read and write but not delete, as SQLite's own handle does
+///   (os_win.c winOpen), so it refuses nothing SQLite's open would not; held from
+///   here, it keeps the file from being renamed or deleted, and so its folders
+///   from being renamed (Windows refuses to rename a folder that holds an open
+///   file), until the sidecar's own open has the file: there is no way to ask a
+///   Windows sidecar which file its SQLite handle reached, which native-host.js
+///   checks on Unix.
+pub(crate) fn admit_file(bound: &Path, max_bytes: Option<u64>, picked: Option<FileIdentity>) -> Result<Admitted, String> {
+    let not_allowed = |e: String| format!("ERR_NATIVE_PATH_NOT_ALLOWED: {e}");
+    let linked = || {
         format!(
-            "ERR_NATIVE_PATH_NOT_ALLOWED: cannot stat {}: {e}",
+            "ERR_NATIVE_PATH_NOT_ALLOWED: {} is reached through a link; refusing to bind the native engine through it",
             bound.display()
         )
-    })?;
-    #[cfg(unix)]
-    let identity = FileIdentity::of_metadata(bound, &meta);
+    };
     #[cfg(windows)]
-    let identity = FileIdentity::of_file(bound, &file, &meta);
-    let identity = identity
-        .map_err(|e| format!("ERR_NATIVE_PATH_NOT_ALLOWED: {e}"))?;
-    crate::assert_within_size_limit(meta.len(), max_bytes)?;
-    Ok(identity)
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let file = crate::regular_read_options()
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(bound)
+            .map_err(|e| not_allowed(format!("cannot open {}: {e}", bound.display())))?;
+        if !crate::reached_at(&file, bound).map_err(|e| not_allowed(e.to_string()))? {
+            return Err(linked());
+        }
+        let meta = file.metadata().map_err(|e| not_allowed(e.to_string()))?;
+        let identity = FileIdentity::of_file(bound, &file, &meta).map_err(not_allowed)?;
+        let links = crate::windows_file_info::links(&file).map_err(not_allowed)?;
+        assert_not_relinked(bound, picked, identity, links)?;
+        crate::assert_within_size_limit(meta.len(), max_bytes)?;
+        Ok(Admitted { identity, hold: Some(file) })
+    }
+    #[cfg(unix)]
+    {
+        let found = match unlinked_stat(bound) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Err(linked()),
+            Err(e) => return Err(not_allowed(format!("cannot stat {}: {e}", bound.display()))),
+        };
+        if !found.is_file {
+            return Err(not_allowed(format!("{} is not a regular file", bound.display())));
+        }
+        assert_not_relinked(bound, picked, found.identity, found.links)?;
+        crate::assert_within_size_limit(found.len, max_bytes)?;
+        Ok(Admitted { identity: found.identity, hold: None })
+    }
+}
+
+/// `admit_file`'s lookup on Unix: what `unlinked_stat` found at a path.
+#[cfg(unix)]
+struct Unlinked {
+    is_file: bool,
+    len: u64,
+    /// The file's link count: how many names it has.
+    links: u64,
+    identity: FileIdentity,
+}
+
+/// `admit_file`'s lookup on Unix: whether `path` is a regular file, its size, link count
+/// and identity, found with no link followed anywhere on the way; `Ok(None)` when a
+/// link stands on it.
+#[cfg(unix)]
+fn unlinked_stat(path: &Path) -> io::Result<Option<Unlinked>> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        /// sys/fcntl.h (macOS 11): no symbolic link may stand anywhere on the path.
+        /// The libc crate at the locked version does not name it.
+        const AT_SYMLINK_NOFOLLOW_ANY: libc::c_int = 0x0800;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path holds a NUL"))?;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // The name is NUL-terminated and outlives the call; `st` is written by it.
+        let status = unsafe { libc::fstatat(libc::AT_FDCWD, name.as_ptr(), st.as_mut_ptr(), AT_SYMLINK_NOFOLLOW_ANY) };
+        if status != 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(libc::ELOOP) { Ok(None) } else { Err(error) };
+        }
+        // Initialised: fstatat returned 0.
+        let st = unsafe { st.assume_init() };
+        Ok(Some(Unlinked {
+            is_file: (st.st_mode & libc::S_IFMT) == libc::S_IFREG,
+            len: st.st_size as u64,
+            links: u64::from(st.st_nlink),
+            identity: FileIdentity { dev: st.st_dev as u64, ino: st.st_ino as u128 },
+        }))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // O_PATH: a descriptor to look at, never to read, so it needs no permission
+        // on the file. Where there is no openat2 (`crate::open_no_symlinks`), O_NOFOLLOW
+        // makes a link at the file itself the link's own descriptor, which is no
+        // regular file; a folder link is then followed, as before.
+        let file = match crate::open_no_symlinks(path, libc::O_PATH) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Ok(None),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EPERM)) => fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+                .open(path)?,
+            Err(e) => return Err(e),
+        };
+        let meta = file.metadata()?;
+        Ok(Some(Unlinked {
+            is_file: meta.is_file(),
+            len: meta.len(),
+            links: meta.nlink(),
+            identity: FileIdentity { dev: meta.dev(), ino: meta.ino() as u128 },
+        }))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // No call here refuses a folder link on the way: a link at the file itself is
+        // the link's own entry, which is no regular file, and a folder link is followed.
+        let meta = fs::symlink_metadata(path)?;
+        Ok(Some(Unlinked {
+            is_file: meta.is_file(),
+            len: meta.len(),
+            links: meta.nlink(),
+            identity: FileIdentity { dev: meta.dev(), ino: meta.ino() as u128 },
+        }))
+    }
 }
 
 fn file_changed_error(bound: &str, detail: &str) -> String {
@@ -1953,6 +2285,302 @@ fn assert_file_current(core: &SidecarCore) -> Result<(), String> {
     }
 }
 
+/// A sidecar's process: its id, the handle that can kill it, and the regular files it
+/// held when it was started (`inherited`).
+struct SidecarProcess {
+    // The held-file audit reads these on Unix only; Windows keeps the pin's handle instead.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pid: u32,
+    child: Arc<Mutex<Child>>,
+    /// Files the shell held without close-on-exec when it started the sidecar, which the
+    /// sidecar holds too (a library in the shell's process can open one so). Read right
+    /// after the spawn, before the sidecar is registered or bound, so before it can open
+    /// any database: none of SQLite's files can be among them.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    inherited: Vec<FileIdentity>,
+}
+
+/// After every answer, before the page sees it: every regular file open in the sidecar
+/// is the pinned database; the database's own `-wal`, `-shm` or `-journal`, with one
+/// name, as a lookup that follows no link finds it beside the bound path
+/// (`unlinked_stat`); or a temporary file of SQLite's own (no name left, ours, mode
+/// 0600: os_unix.c creates its delete-on-close files so and unlinks them at once).
+///
+/// SQLite opens the journals BY NAME, after the open the sidecar checked
+/// (`opened-file.js`): a rollback database looks for a `-wal` at the start of every
+/// read transaction and, finding one, opens it and its `-shm` and keeps them; a write
+/// transaction creates its `-journal`. A folder on the bound path swapped for a link
+/// during a request and put back before its answer so tied the session to another
+/// database's `-wal` and `-shm` (its pages read in place of the picked file's, the
+/// session's writes added to its log) or put the session's journal in another folder,
+/// and every identity check of the bound path still passed. A sidecar found holding
+/// anything else is killed at once, not shut down: on stdin EOF it closes its
+/// connection, and SQLite's close of a WAL connection checkpoints the `-wal` it holds
+/// into the database file it holds (the picked one) and deletes the log by name (read
+/// from SQLite's source; not observed: in the reviewer's swap with this audit off, a
+/// clean close left the picked file as it was, the other program still holding its
+/// database or closed first). The answer is refused with `ERR_NATIVE_FILE_CHANGED`, so
+/// the page retires the database. A sidecar closed after an answer the shell stopped
+/// waiting for, or during a call, is audited at its close (`shutdown_handle`). What happened inside that one request is not undone:
+/// CLAUDE.md, deferred hardening, names it.
+///
+/// Also admitted: what the sidecar held when it was started (`SidecarProcess::inherited`),
+/// a file a library in the shell opened without close-on-exec; and, while an export runs
+/// (`SidecarCore::exporting`, from before its frame is sent until its answer), the file
+/// it writes in its own staging folder and the journal SQLite's VACUUM INTO keeps beside
+/// it, each with one name, found through that folder's descriptor. Without that, an
+/// answer audited while an export queued behind it ran, and a close during an export,
+/// killed the sidecar. The second look before
+/// refusing is for a file the sidecar opened or closed between the list and the lookups. macOS reads the sidecar's descriptors with
+/// `proc_pidfdinfo`, Linux through /proc; Windows needs none (the shell's handle on
+/// the file keeps its folders from being renamed, `admit_file`). A list that cannot be
+/// read refuses the answer as unchecked, without retiring anything.
+fn assert_holds_only_its_files(core: &SidecarCore) -> Result<(), String> {
+    let (Some(process), Some(pinned)) = (core.process.as_ref(), core.identity) else {
+        return Ok(()); // the test fakes: no process, no pin
+    };
+    if core.dead.lock().unwrap().is_some() {
+        return Ok(()); // the request has failed already, or is failing
+    }
+    let Some(foreign) = confirmed_foreign_file(core, process, pinned)? else {
+        return Ok(());
+    };
+    let error = format!(
+        "ERR_NATIVE_FILE_CHANGED: the database file at {} was reached through a link while the engine was using it: \
+         the engine held {foreign}, and was stopped",
+        core.bound_path
+    );
+    kill_now(&process.child);
+    core.fail_all(&error);
+    Err(error)
+}
+
+/// `foreign_held_file`, looked at again when the first look finds something: the second
+/// look is for a file the sidecar opened or closed between the list and the lookups (a
+/// journal deleted by name at a commit while its descriptor was still listed).
+fn confirmed_foreign_file(core: &SidecarCore, process: &SidecarProcess, pinned: FileIdentity) -> Result<Option<String>, String> {
+    if foreign_held_file(core, process, pinned)?.is_none() {
+        return Ok(None);
+    }
+    foreign_held_file(core, process, pinned)
+}
+
+/// Kills the sidecar without the graceful EOF (see `assert_holds_only_its_files`). A
+/// handle someone else holds is being reaped or shut down already.
+fn kill_now(child: &Mutex<Child>) {
+    let killed = match child.try_lock() {
+        Ok(mut child) => child.kill(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().kill(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            eprintln!("[native] a sidecar holding a foreign file is being shut down already; not killed here");
+            return;
+        }
+    };
+    // std's kill sends nothing to a child already reaped, so never to a reused pid.
+    if let Err(e) = killed {
+        eprintln!("[native] killing a sidecar holding a foreign file failed: {e}");
+    }
+}
+
+/// A regular file open in a sidecar: its identity, how many names it has, owner, mode.
+#[cfg(unix)]
+struct HeldFile {
+    identity: FileIdentity,
+    links: u64,
+    uid: u32,
+    mode: u32,
+}
+
+/// The regular files a just-started sidecar holds (`SidecarProcess::inherited`); none
+/// where they cannot be read, so that every later answer is refused as holding them
+/// rather than any admitted unread.
+#[cfg(unix)]
+fn inherited_files(pid: u32) -> Vec<FileIdentity> {
+    match held_regular_files(pid) {
+        Ok(Some(held)) => held.into_iter().map(|file| file.identity).collect(),
+        Ok(None) => Vec::new(),
+        Err(e) => {
+            eprintln!("[native] cannot read the files a started sidecar holds: {e}");
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(windows)]
+fn inherited_files(_pid: u32) -> Vec<FileIdentity> {
+    Vec::new()
+}
+
+/// The first file the sidecar holds that `assert_holds_only_its_files` does not admit,
+/// described; `None` when there is none, or the process is gone.
+#[cfg(unix)]
+fn foreign_held_file(core: &SidecarCore, process: &SidecarProcess, pinned: FileIdentity) -> Result<Option<String>, String> {
+    let bound = &core.bound_path;
+    let held = held_regular_files(process.pid).map_err(|e| {
+        format!("ERR_NATIVE_FILE_UNCHECKED: cannot tell which files the engine for {bound} holds: {e}")
+    })?;
+    let Some(held) = held else {
+        return Ok(None);
+    };
+    // geteuid takes nothing and cannot fail.
+    let own_uid = unsafe { libc::geteuid() };
+    let mut logs: Option<Vec<FileIdentity>> = None;
+    let mut staged: Option<Vec<FileIdentity>> = None;
+    for file in held {
+        if file.identity == pinned || process.inherited.contains(&file.identity) {
+            continue;
+        }
+        if file.links == 0 && file.uid == own_uid && file.mode == 0o600 {
+            continue;
+        }
+        // Looked up only when a file other than the database is open.
+        let logs = logs.get_or_insert_with(|| {
+            ["-wal", "-shm", "-journal"]
+                .iter()
+                .filter_map(|suffix| match unlinked_stat(Path::new(&format!("{bound}{suffix}"))) {
+                    Ok(Some(found)) if found.is_file => Some(found.identity),
+                    _ => None,
+                })
+                .collect()
+        });
+        if file.links == 1 && logs.contains(&file.identity) {
+            continue;
+        }
+        // An export the sidecar is running: the file it writes in that export's own
+        // staging folder, or SQLite's journal beside it, with one name; looked up only
+        // when nothing above admitted the file.
+        let staged = staged.get_or_insert_with(|| core.staged_files());
+        if file.links == 1 && staged.contains(&file.identity) {
+            continue;
+        }
+        return Ok(Some(format!(
+            "a file that is not this database's own -wal, -shm or journal (device {}, inode {}, {} names)",
+            file.identity.dev as i64, file.identity.ino, file.links
+        )));
+    }
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn foreign_held_file(_core: &SidecarCore, _process: &SidecarProcess, _pinned: FileIdentity) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+/// The regular files open in process `pid`; `None` when it is gone.
+#[cfg(target_os = "macos")]
+fn held_regular_files(pid: u32) -> Result<Option<Vec<HeldFile>>, String> {
+    use std::mem::size_of;
+    /// sys/proc_info.h `struct proc_fileinfo`, which libc does not name.
+    #[repr(C)]
+    struct ProcFileInfo {
+        fi_openflags: u32,
+        fi_status: u32,
+        fi_offset: libc::off_t,
+        fi_type: i32,
+        fi_guardflags: u32,
+    }
+    /// sys/proc_info.h `struct vnode_fdinfo`: PROC_PIDFDVNODEINFO's answer.
+    #[repr(C)]
+    struct VnodeFdInfo {
+        pfi: ProcFileInfo,
+        pvi: libc::vnode_info,
+    }
+    /// sys/proc_info.h: the flavour that answers a `vnode_fdinfo`.
+    const PROC_PIDFDVNODEINFO: libc::c_int = 1;
+    let pid = pid as libc::c_int;
+    let gone = |e: &io::Error| e.raw_os_error() == Some(libc::ESRCH);
+    // With no buffer the call answers the bytes the list needs now; room is left for
+    // descriptors opened since, and the second call answers the bytes it wrote.
+    let needed = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        let e = io::Error::last_os_error();
+        return if gone(&e) { Ok(None) } else { Err(format!("proc_pidinfo: {e}")) };
+    }
+    let entry = size_of::<libc::proc_fdinfo>();
+    let mut fds = vec![libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; needed as usize / entry + 32];
+    // The buffer is `fds.len() * entry` bytes of proc_fdinfo, which the call fills.
+    let written = unsafe {
+        libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), (fds.len() * entry) as libc::c_int)
+    };
+    if written <= 0 {
+        let e = io::Error::last_os_error();
+        return if gone(&e) { Ok(None) } else { Err(format!("proc_pidinfo: {e}")) };
+    }
+    fds.truncate(written as usize / entry);
+    let mut held = Vec::new();
+    for fd in fds.iter().filter(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32) {
+        let mut info = std::mem::MaybeUninit::<VnodeFdInfo>::zeroed();
+        // The buffer is one VnodeFdInfo; the call answers how many bytes it wrote.
+        let got = unsafe {
+            libc::proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEINFO, info.as_mut_ptr().cast(), size_of::<VnodeFdInfo>() as libc::c_int)
+        };
+        if got <= 0 {
+            let e = io::Error::last_os_error();
+            match e.raw_os_error() {
+                Some(libc::EBADF) => continue, // closed since it was listed
+                Some(libc::ESRCH) => return Ok(None),
+                _ => return Err(format!("proc_pidfdinfo({}): {e}", fd.proc_fd)),
+            }
+        }
+        if got as usize != size_of::<VnodeFdInfo>() {
+            return Err(format!("proc_pidfdinfo({}) answered {got} bytes, not {}", fd.proc_fd, size_of::<VnodeFdInfo>()));
+        }
+        // Written whole: the call answered the struct's full size.
+        let info = unsafe { info.assume_init() };
+        let st = &info.pvi.vi_stat;
+        if st.vst_mode & libc::S_IFMT != libc::S_IFREG {
+            continue;
+        }
+        held.push(HeldFile {
+            // st_dev as a stat gives it (a signed 32-bit dev_t, widened as MetadataExt::dev does).
+            identity: FileIdentity { dev: st.vst_dev as i32 as u64, ino: u128::from(st.vst_ino) },
+            links: u64::from(st.vst_nlink),
+            uid: st.vst_uid,
+            mode: u32::from(st.vst_mode) & 0o7777,
+        });
+    }
+    Ok(Some(held))
+}
+
+/// The regular files open in process `pid`, through /proc (each `/proc/<pid>/fd/N` is
+/// followed to the open file, renamed or deleted as it may be); `None` when the
+/// process is gone. Not run: written for Linux, checked on macOS only.
+#[cfg(target_os = "linux")]
+fn held_regular_files(pid: u32) -> Result<Option<Vec<HeldFile>>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = format!("/proc/{pid}/fd");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot list {dir}: {e}")),
+    };
+    let mut held = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot list {dir}: {e}"))?;
+        let meta = match fs::metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue, // closed since it was listed
+            Err(e) => return Err(format!("cannot stat {}: {e}", entry.path().display())),
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        held.push(HeldFile {
+            identity: FileIdentity { dev: meta.dev(), ino: u128::from(meta.ino()) },
+            links: meta.nlink(),
+            uid: meta.uid(),
+            mode: meta.mode() & 0o7777,
+        });
+    }
+    Ok(Some(held))
+}
+
+/// No way to list another process's files here: not audited.
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn held_regular_files(_pid: u32) -> Result<Option<Vec<HeldFile>>, String> {
+    Ok(None)
+}
+
 // ---------------------------------------------------------------------------
 // Managed state + path-authority layer 1
 // ---------------------------------------------------------------------------
@@ -1966,6 +2594,12 @@ struct SidecarHandle {
     /// window-destroyed drain, the page-load reap, app exit, and a refused
     /// `register_sidecar` — releases it without having to remember to.
     _native_hold: Option<NativeHold>,
+    /// Windows: the handle `admit_file` took the pin from, kept while the
+    /// sidecar is registered so the file it names cannot be renamed, deleted or
+    /// reached through a swapped folder before the sidecar's own open (and any
+    /// re-open, Refresh From Disk) has it. `None` elsewhere: on Unix the sidecar
+    /// checks what its open reached itself.
+    _pin_hold: Option<fs::File>,
 }
 
 impl SidecarHandle {
@@ -1978,6 +2612,7 @@ impl SidecarHandle {
             core,
             child,
             _native_hold: None,
+            _pin_hold: None,
         }
     }
 }
@@ -3050,9 +3685,30 @@ fn shutdown_handle(handle: SidecarHandle, reason: &str) {
     // state, including when it runs on the main thread at app exit. Fanout
     // FIRST is deliberate — pending requests get their structured error
     // immediately instead of waiting out the reap.
+    //
+    // Unless it holds a file that is not its database's (`assert_holds_only_its_files`):
+    // an answer the shell stopped waiting for (RPC_TIMEOUT), or a call in flight at this
+    // close, was never audited, and a clean close could checkpoint such a log. An export
+    // in flight holds its own files, which the audit admits: a tab closed during an
+    // export shuts its sidecar down as it always did. Looked at twice, as after an
+    // answer, so a journal deleted between the list and the lookups is not foreign.
+    if let (Some(process), Some(pinned)) = (handle.core.process.as_ref(), handle.core.identity) {
+        if let Ok(Some(foreign)) = confirmed_foreign_file(&handle.core, process, pinned) {
+            eprintln!("[native] a sidecar closing with {foreign} is killed, not shut down");
+            kill_now(&handle.child);
+        }
+    }
     *handle.core.writer_tx.lock().unwrap() = None;
     handle.core.fail_all(reason);
     let status = wait_or_kill(&handle.child, SHUTDOWN_WAIT, false);
+    // Reaped: what its exports kept goes now (at app exit too, on this thread).
+    handle.core.release_parked();
+    // A staging folder that was not parked when the release took the map is in another
+    // thread's hands: an export the fanout woke whose thread had not run yet (it parks
+    // after the release and drops its folder itself), or one an answer took off the map.
+    // Each is counted from before it could leave the map, so the close does not return
+    // (at app exit, the process end) before they are removed.
+    handle.core.settle_exports(EXPORT_SETTLE_WAIT);
     eprintln!("[native] sidecar shut down: {status}");
 }
 
@@ -3071,10 +3727,13 @@ fn shutdown_handle(handle: SidecarHandle, reason: &str) {
 ///    — this check preserves that invariant for the native engine. Checked
 ///    by comparing full canonicalisation against canonical-parent + name
 ///    (directory-level symlinks like /tmp → /private/tmp still resolve).
-///    NOTE: still TOCTOU-racy against a swap between this check and the
-///    sidecar's open — that residue is the deferred F3 symlink-race cluster
-///    (see lib.rs), not newly introduced here; this closes the pre-planted
-///    variant the way `File::create_new` does for saves.
+///    A swap between this check and the sidecar's open is `admit_file`'s and
+///    the sidecar's to refuse: the pin is taken with no link followed anywhere
+///    on the bound path, and the sidecar refuses an open that did not reach
+///    the pinned file (native-host.js `assertOpenedPinnedFile`).
+/// 4. Where the picked path leads must be where it led when it was picked
+///    (`crate::picked_location`): a folder on it replaced by a link after the
+///    pick would otherwise resolve, here, into another of the user's files.
 pub(crate) fn resolve_bound_path(
     allowlist: &crate::SessionAllowlist,
     requested: &Path,
@@ -3087,6 +3746,15 @@ pub(crate) fn resolve_bound_path(
             requested.display()
         )
     })?;
+    // Links the path had when it was picked resolve as they always did; a folder on it,
+    // or the file, replaced by a link since then is not followed (`crate::PickedRoute`).
+    let location = crate::picked_location(allowlist, requested)
+        .map_err(|e| format!("ERR_NATIVE_PATH_NOT_ALLOWED: {e}"))?;
+    if let Some(location) = location {
+        if !reached_by_route(&location, &full)? {
+            return Err(format!("ERR_NATIVE_PATH_NOT_ALLOWED: {}", crate::linked_since_picked(requested)));
+        }
+    }
     let parent = requested
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -3104,6 +3772,37 @@ pub(crate) fn resolve_bound_path(
         );
     }
     Ok(full)
+}
+
+/// Whether `full`, where the picked path resolves now, is the file its route leads to
+/// (`location`), found there with no link followed on the way. A folder on the path,
+/// or the file, replaced by a link since the pick resolves `full` to another file, or
+/// puts a link on `location`. Compared by the file, not the spelling: a folder renamed
+/// in case only on a volume that ignores case (APFS's default, NTFS) is the same route,
+/// though `fs::canonicalize` now spells it the new way.
+fn reached_by_route(location: &Path, full: &Path) -> Result<bool, String> {
+    let not_allowed = |e: String| format!("ERR_NATIVE_PATH_NOT_ALLOWED: {e}");
+    #[cfg(unix)]
+    let at_location = match unlinked_stat(location) {
+        Ok(Some(found)) => found.identity,
+        Ok(None) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(not_allowed(format!("cannot stat {}: {e}", location.display()))),
+    };
+    #[cfg(windows)]
+    let at_location = {
+        let file = match crate::regular_read_options().open(location) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(not_allowed(format!("cannot open {}: {e}", location.display()))),
+        };
+        if !crate::reached_at(&file, location).map_err(|e| not_allowed(e.to_string()))? {
+            return Ok(false);
+        }
+        let meta = file.metadata().map_err(|e| not_allowed(e.to_string()))?;
+        FileIdentity::of_file(location, &file, &meta).map_err(not_allowed)?
+    };
+    Ok(FileIdentity::of(full).map_err(not_allowed)? == at_location)
 }
 
 /// What `native_open` hands back to the webview: the routing token plus the
@@ -3240,6 +3939,7 @@ fn try_fake_entry_with(
             core: Arc::clone(&core),
             child: Arc::new(Mutex::new(child)),
             _native_hold: native_hold,
+            _pin_hold: None,
         },
     )?;
     Ok((id, core, rx))
@@ -3267,9 +3967,10 @@ pub(crate) fn open_inner(
         .to_str()
         .ok_or("ERR_NATIVE_PATH_NOT_ALLOWED: non-UTF-8 paths cannot cross the JSON transport")?
         .to_string();
-    // The configured maxFileSize refusal and the identity pin, from one stat,
-    // before anything is claimed or spawned (see `admit_file`).
-    let identity = admit_file(&bound, max_bytes)?;
+    // The configured maxFileSize refusal and the identity pin, from one lookup
+    // that follows no link, before anything is claimed or spawned (see `admit_file`).
+    let admitted = admit_file(&bound, max_bytes, allowlist.picked_file(Path::new(path)))?;
+    let identity = admitted.identity;
     // Before the spawn, and app-globally: two windows editing one file is
     // silent data loss (see `OpenFiles`). `open_serial` only serialises opens
     // WITHIN a window, so this is where cross-window opens are ordered. The
@@ -3292,11 +3993,11 @@ pub(crate) fn open_inner(
         // Bound to this file now, after every check above, as the argv of
         // a spawned one would have bound it; a spare that fails is reaped and
         // the open spawns its own, as it did before there were spares.
-        Some(spare) => bind_spare(spare, &bound_str, read_only, Some(identity)).or_else(|e| {
+        Some(spare) => bind_spare(spare, &bound_str, read_only, identity).or_else(|e| {
             eprintln!("[native] the started sidecar was not bound ({e}); spawning one for this open");
-            launch_sidecar(&paths, &bound_str, read_only, Some(identity))
+            launch_sidecar(&paths, &bound_str, read_only, identity)
         }),
-        None => launch_sidecar(&paths, &bound_str, read_only, Some(identity)),
+        None => launch_sidecar(&paths, &bound_str, read_only, identity),
     };
     let (core, child) = launched?;
     let db_id = register_sidecar(
@@ -3305,6 +4006,7 @@ pub(crate) fn open_inner(
             core,
             child,
             _native_hold: native_hold,
+            _pin_hold: admitted.hold,
         },
     )?;
     Ok(OpenedDatabase {
@@ -3382,6 +4084,10 @@ async fn rpc_awaited(
         // Post-check: a replacement that landed DURING the statement makes the
         // refusal the actionable answer, whatever the sidecar said.
         Ok(Ok(outcome)) => {
+            // The audit first: a sidecar holding another database's logs is killed
+            // even when the identity check refuses too (the page closes a refused
+            // database, and a clean close would checkpoint them).
+            assert_holds_only_its_files(&core)?;
             assert_file_current(&core)?;
             outcome
         }
@@ -3417,7 +4123,9 @@ pub(crate) fn rpc_inner(
     let rx = core.submit(key, envelope)?;
     match rx.recv() {
         Ok(outcome) => {
-            assert_file_current(&core)?; // same post-check as the awaited path
+            // Same post-checks, in the same order, as the awaited path.
+            assert_holds_only_its_files(&core)?;
+            assert_file_current(&core)?;
             outcome
         }
         Err(_) => Err("ERR_NATIVE_SIDECAR_EXITED: the sidecar closed before answering".into()),
@@ -3475,7 +4183,11 @@ async fn page_awaited(manager: &NativeSidecar, db_id: &str, envelope: String) ->
     // Post-check, as rpc_awaited's: a replacement that landed during the read
     // is the answer, whatever the sidecar said.
     let checked = Arc::clone(&core);
-    crate::blocking(move || assert_file_current(&checked)).await?;
+    crate::blocking(move || {
+        assert_holds_only_its_files(&checked)?;
+        assert_file_current(&checked)
+    })
+    .await?;
     let answer = outcome?;
     if answer.len() > MAX_PAGE_ANSWER_BYTES {
         return Err(format!(
@@ -3653,99 +4365,489 @@ pub(crate) fn reap_orphaned_sidecars(
 // Shell-originated export route (out-of-band large exports)
 // ---------------------------------------------------------------------------
 
-/// Exclusive mkdir at the exact path, mode 0700. mkdir(2) EEXISTs on ANY
-/// pre-existing entry — file, directory, or symlink, dangling included — and
-/// never follows a final-component symlink, so a planted occupant fails
-/// closed the way `File::create_new` does for saves. The 0700 dir, not any
-/// property of the target file inside it, is the export route's security
-/// boundary: VACUUM INTO refuses only a NON-EMPTY existing target (not a
-/// fail-closed guard — a planted zero-byte file would be written into and a
-/// symlink followed), so the target must live where nothing can be planted.
-fn create_export_temp_dir_at(dir: &Path) -> Result<(), String> {
-    let builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = builder;
-        builder.mode(0o700);
-        builder
-    };
-    builder.create(dir).map_err(|e| {
-        format!(
-            "ERR_NATIVE_EXPORT_FAILED: could not create the export temp directory {}: {e}",
-            dir.display()
-        )
-    })?;
-    // mkdir's mode is masked by the umask; pin 0700 exactly on the directory
-    // we just exclusively created. A failure removes it — no junk left.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
-            let _ = fs::remove_dir(dir);
-            return Err(format!(
-                "ERR_NATIVE_EXPORT_FAILED: could not restrict the export temp directory: {e}"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Fresh shell-owned 0700 temp directory inside `parent` (dest's parent, so
-/// the final rename stays on one filesystem and is atomic).
-fn create_export_temp_dir(parent: &Path) -> Result<PathBuf, String> {
+/// The name of one export's staging folder; unique within the process, so two
+/// exports never share one.
+fn export_stage_name() -> std::ffi::OsString {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or(0);
-    let dir = parent.join(format!(
+    format!(
         ".sqlite-export-{}-{}-{}",
         std::process::id(),
         EXPORT_SEQ.fetch_add(1, Ordering::Relaxed),
         nanos
-    ));
-    create_export_temp_dir_at(&dir)?;
-    Ok(dir)
+    )
+    .into()
 }
 
-/// Brief pause before `TempDirCleanup`'s single retry — long enough for an
-/// in-flight sidecar write to land, short enough to stay imperceptible on the
-/// rare timeout-race path (this is the only place it is ever waited).
+/// What the sidecar may leave in its staging folder, by name: the export, and any
+/// journal SQLite keeps beside a database it writes.
+#[cfg(not(unix))]
+const EXPORT_STAGE_FILES: [&str; 4] = ["export", "export-journal", "export-wal", "export-shm"];
+
+/// What an export the sidecar is running holds in its staging folder, by name, for the
+/// audit (`SidecarCore::staged_files`): the file it writes, and the rollback journal
+/// VACUUM INTO keeps for it (measured: a database export holds both, from a rollback and
+/// from a WAL database alike; a table export holds `export` alone).
+#[cfg(unix)]
+const EXPORT_IN_FLIGHT_FILES: [&str; 2] = ["export", "export-journal"];
+
+/// An export's staging folder as the audit looks into it (`SidecarCore::exporting`): the
+/// folder's own descriptor, shared with its `ExportStage`. Nothing on Windows, where no
+/// audit runs.
+#[cfg(unix)]
+pub(crate) type StagingFolder = Arc<crate::folder::Folder>;
+#[cfg(not(unix))]
+pub(crate) type StagingFolder = ();
+
+/// Brief pause before the staging folder's single cleanup retry — long enough for an
+/// in-flight sidecar write to land, short enough to stay imperceptible.
 const TEMP_CLEANUP_RETRY_DELAY: Duration = Duration::from_millis(50);
 
-/// Removes the export temp directory (and contents) when dropped, so every
-/// exit from the export flow — success (the export was renamed out, the dir
-/// is empty), failure, timeout, panic — cleans up exactly once. Removal
-/// failure is logged, never panicked, in a Drop.
-struct TempDirCleanup(PathBuf);
+/// How long a close waits for the exports it woke to let go of their staging folders
+/// (`settle_exports`): each only needs its thread to run, so this bounds a stalled one.
+const EXPORT_SETTLE_WAIT: Duration = Duration::from_millis(500);
 
-impl Drop for TempDirCleanup {
+/// How many staging folders a close must wait for (`SidecarCore::unsettled_exports`).
+#[derive(Default)]
+struct UnsettledExports {
+    count: Mutex<usize>,
+    settled: Condvar,
+}
+
+/// One staging folder counted in `UnsettledExports`, until it is parked or removed or its
+/// export's answer taken. Owned, so the thread that removes a folder can hold it.
+struct ExportUnsettled(Arc<UnsettledExports>);
+
+impl Drop for ExportUnsettled {
     fn drop(&mut self) {
-        match fs::remove_dir_all(&self.0) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
-                // EXPORT_TIMEOUT race: the sidecar is not killed on timeout, so
-                // it can still be mid-write (a VACUUM journal, the chunk
-                // target) and drop a fresh file into the dir between
-                // remove_dir_all's readdir and its final rmdir → ENOTEMPTY,
-                // leaving the 0700 dir orphaned next to dest. One brief pause
-                // lets the in-flight write settle, then a single retry clears
-                // it. Still best-effort: a persistent failure logs and leaks
-                // (shell-owned 0700 dir, dest untouched — non-security).
+        *self.0.count.lock().unwrap() -= 1;
+        self.0.settled.notify_all();
+    }
+}
+
+/// One export's staging folder: a fresh 0700 folder inside dest's folder (so the final
+/// rename stays on one filesystem and is atomic), where the sidecar writes `export`.
+/// The folder, not any property of the file inside it, is the export route's
+/// boundary: VACUUM INTO refuses only a NON-EMPTY existing target (a planted zero-byte
+/// file would be written into and a symlink followed), so the target must live where
+/// nothing can be planted.
+///
+/// On Unix dest's folder and the staging folder are held by descriptor from the
+/// start (`folder.rs`): the staging folder is made, checked, published from, renamed
+/// out of and emptied through them, so a folder swapped in along dest's path or at
+/// the staging name is never read, published, given a mode or emptied. The sidecar is
+/// told the path and the staging folder's identity (`facts`, the frame's `stage`): it
+/// moves into the folder by that path, checks the folder it is then in against the
+/// identity, and creates the file relative to it (native-host.js `inStagingFolder`),
+/// so a folder or link put at the staging name is refused. A table export then
+/// writes through that file; VACUUM INTO still has SQLite turn the name into a full
+/// path and open it, a window inside SQLite that remains (see SECURITY.md, known
+/// limitations).
+///
+/// Dropped on every exit from the export — success (the export was renamed out and
+/// the folder is empty), failure, panic — except a timeout or a sidecar failure, where
+/// it is parked on the sidecar until the sidecar answers or its process is reaped
+/// (`SidecarCore::park`): until then the sidecar may still write to the path it was
+/// given, and the name must stay this export's. Removal failure is logged, never
+/// panicked, in a Drop.
+#[cfg(unix)]
+pub(crate) struct ExportStage {
+    /// Dest's folder, opened once.
+    folder: crate::folder::Folder,
+    dest_name: std::ffi::OsString,
+    /// The file the export replaces, as it was at the start (`folder::Prior`).
+    prior: Option<crate::folder::Prior>,
+    /// The staging folder's name in `folder`, the folder itself (shared with the audit
+    /// while the sidecar writes in it: `staging`), and its identity.
+    name: std::ffi::OsString,
+    stage: StagingFolder,
+    identity: crate::folder::Identity,
+    /// The path the sidecar is told: `<dest's folder>/<name>/export`.
+    target: PathBuf,
+    /// Dest as the dialog gave it, for messages only.
+    dest: PathBuf,
+    /// The staging folder as its descriptor reports it, for the sidecar to check the
+    /// folder it writes in against (`stage` in the export frame, native-host.js
+    /// `inStagingFolder`).
+    facts: serde_json::Value,
+}
+
+#[cfg(unix)]
+impl ExportStage {
+    pub(crate) fn create(dest: &Path) -> Result<ExportStage, String> {
+        let (parent, dest_name) = export_dest_parts(dest)?;
+        let name = export_stage_name();
+        // Worded as the path-based mkdir failed for the same cause (a folder that is
+        // gone or closed to this user).
+        let folder = crate::folder::Folder::open(parent).map_err(|e| {
+            format!(
+                "ERR_NATIVE_EXPORT_FAILED: could not create the export temp directory {}: {e}",
+                parent.join(&name).display()
+            )
+        })?;
+        let prior = crate::folder::Prior::of(&folder, dest_name);
+        let (stage, identity, facts) = make_export_stage(&folder, &name, parent)?;
+        Ok(ExportStage {
+            target: parent.join(&name).join("export"),
+            dest: dest.to_path_buf(),
+            facts,
+            folder,
+            dest_name: dest_name.to_os_string(),
+            prior,
+            name,
+            stage: Arc::new(stage),
+            identity,
+        })
+    }
+
+    pub(crate) fn target(&self) -> &Path {
+        &self.target
+    }
+
+    pub(crate) fn facts(&self) -> serde_json::Value {
+        self.facts.clone()
+    }
+
+    /// The staging folder, for the audit to look into while the sidecar writes there.
+    pub(crate) fn staging(&self) -> Option<StagingFolder> {
+        Some(Arc::clone(&self.stage))
+    }
+
+    /// Cross-checks what landed in the staging folder against the sidecar's report and
+    /// moves it into dest. The file must be in THIS staging folder (opened through its
+    /// descriptor, never by a path someone could have swapped), a REGULAR file (a
+    /// symlink here would mean the boundary failed; never follow it), and the reported
+    /// size; and it must be the file the sidecar made (`made`), with no other name.
+    /// It takes the mode of the file it replaces through its own descriptor, is
+    /// synced, renamed into dest's folder relative to both descriptors (a link at
+    /// dest's name is REPLACED, never followed), and the folder is synced after.
+    pub(crate) fn publish(&mut self, bytes_written: u64, made: Option<ReportedFile>) -> Result<(), String> {
+        // The shell named this staging folder in the frame, so the sidecar made the
+        // file itself, and a success that does not say which file is malformed.
+        let reported = made.ok_or(
+            "ERR_NATIVE_EXPORT_FAILED: malformed export-result from the sidecar (success without the file it made)",
+        )?;
+        let export_name = std::ffi::OsStr::new("export");
+        let export = self.stage.open_file(export_name, false).map_err(|e| {
+            format!("ERR_NATIVE_EXPORT_FAILED: the sidecar reported success but no export file exists: {e}")
+        })?;
+        let meta = export
+            .metadata()
+            .map_err(|e| format!("ERR_NATIVE_EXPORT_FAILED: could not examine the export file: {e}"))?;
+        if !meta.file_type().is_file() || meta.len() != bytes_written {
+            return Err(format!(
+                "ERR_NATIVE_EXPORT_FAILED: the export on disk does not match the sidecar's report \
+                 (regular file: {}, {} bytes on disk vs {} reported)",
+                meta.file_type().is_file(),
+                meta.len(),
+                bytes_written
+            ));
+        }
+        let made = crate::folder::identity(&export)
+            .map_err(|e| format!("ERR_NATIVE_EXPORT_FAILED: could not examine the export file: {e}"))?;
+        // Only the file the sidecar made, and only while it has no other name. Whoever
+        // can write in the staging folder (its access list put back, or kept by a volume
+        // that refused the change: `make_export_stage`) could otherwise put another file
+        // of this user's at the name, of the reported size, and have it take dest's old
+        // mode below and dest's name; or keep a second name for the export, through
+        // which it would stay reachable with that mode.
+        if !reported.names(made) {
+            return Err("ERR_NATIVE_EXPORT_FAILED: the export file is not the one the sidecar made".to_string());
+        }
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err(format!(
+                    "ERR_NATIVE_EXPORT_FAILED: the export file has {} names; it must have only its own",
+                    meta.nlink()
+                ));
+            }
+        }
+        // Taken, and so let go, before the rename: on NFS a file held open while it is
+        // renamed over stays behind as a `.nfs` file until it is closed.
+        if let Some(prior) = self.prior.take() {
+            prior.give_mode_to(&self.folder, &self.dest_name, &export);
+        }
+        // Flush the data before the rename: a crash right after it must not surface a
+        // torn file at dest.
+        // Messages as move_atomically words them.
+        export
+            .sync_all()
+            .map_err(|e| format!("ERR_NATIVE_EXPORT_FAILED: could not sync {}: {e}", self.target.display()))?;
+        self.stage.rename(export_name, made, &self.folder, &self.dest_name).map_err(|e| {
+            format!("ERR_NATIVE_EXPORT_FAILED: could not move the file into {}: {e}", self.dest.display())
+        })?;
+        // Best effort, as for a save.
+        let _ = self.folder.sync();
+        Ok(())
+    }
+}
+
+/// Makes the staging folder `name` in `folder` and closes it to everyone but this
+/// user. mkdir(2) EEXISTs on ANY pre-existing entry — file, directory, or symlink,
+/// dangling included — and the open after it never follows a link, so a planted
+/// occupant fails closed the way the save's exclusive create does.
+#[cfg(unix)]
+fn make_export_stage(
+    folder: &crate::folder::Folder,
+    name: &std::ffi::OsStr,
+    parent: &Path,
+) -> Result<(crate::folder::Folder, crate::folder::Identity, serde_json::Value), String> {
+    let shown = || parent.join(name).display().to_string();
+    // Refuses, and leaves as it is, a folder someone else put at the name before it
+    // could be opened (`create_folder`): only an empty one this user owns is taken.
+    let stage = folder.create_folder(name).map_err(|e| {
+        match e.get_ref().and_then(|inner| inner.downcast_ref::<crate::folder::ModeRefused>()) {
+            // Worded as the path-based code's chmod failure.
+            Some(refused) => format!("ERR_NATIVE_EXPORT_FAILED: could not restrict the export temp directory: {}", refused.0),
+            None => format!("ERR_NATIVE_EXPORT_FAILED: could not create the export temp directory {}: {e}", shown()),
+        }
+    })?;
+    let identity = stage.identity().map_err(|e| {
+        format!("ERR_NATIVE_EXPORT_FAILED: could not examine the export temp directory {}: {e}", shown())
+    })?;
+    // From here a failure removes the folder this export made, and only it.
+    let fail = |why: String| {
+        let _ = folder.remove_folder_if(name, identity);
+        why
+    };
+    // mkdir's mode is masked by the umask; pin 0700 exactly, through the folder's own
+    // descriptor.
+    stage
+        .set_mode(0o700)
+        .map_err(|e| fail(format!("ERR_NATIVE_EXPORT_FAILED: could not restrict the export temp directory: {e}")))?;
+    // macOS keeps access-list entries a folder inherits whatever its mode, so an entry
+    // dest's folder hands its subfolders would let whoever it names add or remove
+    // files here. Each is marked to apply only to what is made inside, which the export
+    // file then inherits exactly as before; anything put here before that is refused.
+    #[cfg(target_os = "macos")]
+    match stage.keep_inherited_entries_off_itself() {
+        Ok(None) => {}
+        Ok(Some(ours)) => {
+            let entries = stage.entries().map_err(|e| {
+                fail(format!("ERR_NATIVE_EXPORT_FAILED: could not examine the export temp directory: {e}"))
+            })?;
+            // Nothing but what that check made and could not remove, as it made it.
+            let made_here = |name: &std::ffi::OsString| {
+                ours.iter().any(|(ours, made)| {
+                    ours == name
+                        && stage.stat(name, false).is_ok_and(|st| crate::folder::identity_of(&st) == *made)
+                })
+            };
+            if !entries.iter().all(|(name, _)| made_here(name)) {
+                // Not removed: it holds what someone else put there, which is theirs.
+                return Err(format!(
+                    "ERR_NATIVE_EXPORT_FAILED: something was put in the export temp directory {} before it was closed to others",
+                    shown()
+                ));
+            }
+        }
+        // A volume that will not take the change (a network share's server may refuse
+        // it) leaves the folder as every export had it before. Refusing the export
+        // there would fail ordinary exports to that volume, so it goes ahead.
+        Err(e) => eprintln!(
+            "[native] the export temp directory {} keeps the access entries it inherited: {e}",
+            shown()
+        ),
+    }
+    let status = stage.status().map_err(|e| {
+        fail(format!("ERR_NATIVE_EXPORT_FAILED: could not examine the export temp directory {}: {e}", shown()))
+    })?;
+    Ok((stage, identity, stage_facts(&status)))
+}
+
+/// A staging folder as the export frame describes it (`stage`): device and inode as
+/// decimal strings (64-bit, past what a JSON number holds exactly). Nothing else: an
+/// inode on its device already is the folder, and an owner or mode read through a
+/// network volume's attribute cache could only refuse the shell's own folder.
+#[cfg(unix)]
+pub(crate) fn stage_facts(status: &libc::stat) -> serde_json::Value {
+    serde_json::json!({
+        "dev": status.st_dev.to_string(),
+        "ino": status.st_ino.to_string(),
+    })
+}
+
+#[cfg(unix)]
+impl Drop for ExportStage {
+    /// Removes what the sidecar left inside THIS staging folder, through its own
+    /// descriptor, then the folder itself, only while its name still names it: a
+    /// folder renamed to the staging name is never emptied, and a subfolder inside is
+    /// never descended into.
+    fn drop(&mut self) {
+        let shown = self.target.parent().unwrap_or(&self.target).display().to_string();
+        for retry in [false, true] {
+            if retry {
+                // The sidecar can drop a fresh file (a VACUUM journal) in between the
+                // listing and the rmdir; one brief pause lets it settle.
                 std::thread::sleep(TEMP_CLEANUP_RETRY_DELAY);
-                if let Err(e) = fs::remove_dir_all(&self.0) {
-                    eprintln!(
-                        "[native] could not remove the export temp dir {} (after one retry): {e}",
-                        self.0.display()
-                    );
+            }
+            match self.stage.entries() {
+                Ok(entries) => {
+                    for (entry, is_folder) in entries {
+                        if is_folder {
+                            eprintln!("[native] leaving a folder {} found inside the export temp dir {shown}", entry.to_string_lossy());
+                        } else if let Err(e) = self.stage.remove_file(&entry) {
+                            eprintln!("[native] could not remove {} from the export temp dir {shown}: {e}", entry.to_string_lossy());
+                        }
+                    }
+                }
+                Err(e) => eprintln!("[native] could not list the export temp dir {shown}: {e}"),
+            }
+            match self.folder.remove_folder_if(&self.name, self.identity) {
+                Ok(()) => return,
+                Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty && !retry => continue,
+                Err(e) => {
+                    eprintln!("[native] could not remove the export temp dir {shown}: {e}");
+                    return;
                 }
             }
-            Err(e) => eprintln!(
-                "[native] could not remove the export temp dir {}: {e}",
-                self.0.display()
-            ),
         }
     }
+}
+
+/// The non-Unix staging folder: made and published by path, as before; emptied only
+/// of what the sidecar writes there, and only while its name still names the folder
+/// this export made.
+#[cfg(not(unix))]
+pub(crate) struct ExportStage {
+    dir: PathBuf,
+    dest: PathBuf,
+    identity: Option<(u64, u128)>,
+    target: PathBuf,
+}
+
+#[cfg(not(unix))]
+impl ExportStage {
+    pub(crate) fn create(dest: &Path) -> Result<ExportStage, String> {
+        let (parent, _) = export_dest_parts(dest)?;
+        let dir = parent.join(export_stage_name());
+        fs::DirBuilder::new().create(&dir).map_err(|e| {
+            format!("ERR_NATIVE_EXPORT_FAILED: could not create the export temp directory {}: {e}", dir.display())
+        })?;
+        let identity = stage_identity(&dir);
+        Ok(ExportStage { target: dir.join("export"), dir, dest: dest.to_path_buf(), identity })
+    }
+
+    pub(crate) fn target(&self) -> &Path {
+        &self.target
+    }
+
+    /// Nothing: the sidecar writes by path here, as before.
+    pub(crate) fn facts(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+
+    /// Nothing: no audit runs here.
+    pub(crate) fn staging(&self) -> Option<StagingFolder> {
+        None
+    }
+
+    /// Cross-checks the reply against what landed inside the staging folder before
+    /// publishing anything to dest: the file must exist, be a REGULAR file
+    /// (symlink_metadata — never follow a link here), and match the reported size.
+    /// The sidecar writes by path here (`stage: null`) and names no file.
+    pub(crate) fn publish(&mut self, bytes_written: u64, _made: Option<ReportedFile>) -> Result<(), String> {
+        let meta = fs::symlink_metadata(&self.target).map_err(|e| {
+            format!("ERR_NATIVE_EXPORT_FAILED: the sidecar reported success but no export file exists: {e}")
+        })?;
+        if !meta.file_type().is_file() || meta.len() != bytes_written {
+            return Err(format!(
+                "ERR_NATIVE_EXPORT_FAILED: the export on disk does not match the sidecar's report \
+                 (regular file: {}, {} bytes on disk vs {} reported)",
+                meta.file_type().is_file(),
+                meta.len(),
+                bytes_written
+            ));
+        }
+        crate::move_atomically(&self.target, &self.dest).map_err(|e| format!("ERR_NATIVE_EXPORT_FAILED: {e}"))
+    }
+}
+
+/// The staging folder's identity, from a handle on the folder itself (a link or a
+/// junction at the name is opened, not followed).
+#[cfg(windows)]
+fn stage_identity(dir: &Path) -> Option<(u64, u128)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT};
+    let handle = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)
+        .ok()?;
+    crate::windows_file_info::identity(&handle).ok()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn stage_identity(_dir: &Path) -> Option<(u64, u128)> {
+    None
+}
+
+#[cfg(not(unix))]
+impl Drop for ExportStage {
+    fn drop(&mut self) {
+        match (self.identity, stage_identity(&self.dir)) {
+            // A folder renamed to the staging name is not this export's: leave it whole.
+            (Some(made), Some(now)) if made != now => {
+                eprintln!(
+                    "[native] the export temp dir {} is not the folder this export made; leaving it",
+                    self.dir.display()
+                );
+                return;
+            }
+            (Some(_), Some(_)) => {}
+            // Identified when made, not now: gone, or something this export cannot open
+            // is at the name, which is not removed by name.
+            (Some(_), None) => {
+                if fs::symlink_metadata(&self.dir).is_ok() {
+                    eprintln!(
+                        "[native] the export temp dir {} can no longer be identified; leaving it",
+                        self.dir.display()
+                    );
+                }
+                return;
+            }
+            // Never identified (the volume would not say): emptied of the files an export
+            // leaves, by name, and removed only if that leaves it empty, as below. Never
+            // recursively: whatever is at the name could not be opened to say it is the
+            // folder this export made.
+            (None, _) => {}
+        }
+        for retry in [false, true] {
+            if retry {
+                std::thread::sleep(TEMP_CLEANUP_RETRY_DELAY);
+            }
+            for name in EXPORT_STAGE_FILES {
+                match fs::remove_file(self.dir.join(name)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => eprintln!("[native] could not remove {name} from the export temp dir {}: {e}", self.dir.display()),
+                }
+            }
+            match fs::remove_dir(&self.dir) {
+                Ok(()) => return,
+                Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty && !retry => continue,
+                Err(e) => {
+                    eprintln!("[native] could not remove the export temp dir {}: {e}", self.dir.display());
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Dest's folder and file name, refusing a dest with neither.
+fn export_dest_parts(dest: &Path) -> Result<(&Path, &std::ffi::OsStr), String> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or("ERR_NATIVE_EXPORT_FAILED: the destination has no parent directory")?;
+    let name = dest
+        .file_name()
+        .ok_or("ERR_NATIVE_EXPORT_FAILED: the destination has no file name")?;
+    Ok((parent, name))
 }
 
 /// Frames one shell-originated export request through the existing writer +
@@ -3754,14 +4856,24 @@ impl Drop for TempDirCleanup {
 /// JSON embedded as a value — nothing is string-spliced), so it does not pass
 /// `gate_envelope`; the reply routes back through `route_payload` by the
 /// echoed messageId exactly like every webview response. Returns the
-/// sidecar's reported bytesWritten.
-fn export_via_sidecar(
+/// sidecar's reported bytesWritten and the file it made, with `keep` (the export's
+/// staging folder) handed back. `staging`, the folder the sidecar writes in, is the
+/// audit's to admit until the sidecar answers (`SidecarCore::exporting`). On a timeout or a fanout `keep` is parked on `core` instead of dropped: the
+/// sidecar is not stopped on a timeout (its session holds the user's unsaved edits),
+/// and a shutdown fans out before it reaps the process, so it may still write to
+/// `temp_path`, and what `keep` guards must stay in place until it answers or its
+/// process is reaped.
+#[allow(clippy::too_many_arguments)]
+fn export_via_sidecar<K: Send + 'static>(
     core: &SidecarCore,
     method: &str,
     temp_path: &str,
+    stage: serde_json::Value,
+    staging: Option<StagingFolder>,
     args: Option<serde_json::Value>,
     timeout: Duration,
-) -> Result<u64, String> {
+    keep: K,
+) -> Result<(u64, Option<ReportedFile>, K), String> {
     let message_id = format!(
         "{SHELL_MESSAGE_ID_PREFIX}_export_{}",
         EXPORT_SEQ.fetch_add(1, Ordering::Relaxed)
@@ -3771,6 +4883,7 @@ fn export_via_sidecar(
         "messageId": message_id,
         "method": method,
         "tempPath": temp_path,
+        "stage": stage,
     });
     if let Some(args) = args {
         content["args"] = args;
@@ -3788,16 +4901,46 @@ fn export_via_sidecar(
         ));
     }
     let key = MessageKey::Str(message_id.clone());
-    let rx = core.submit(key.clone(), &envelope)?;
+    // Before the frame goes: the answer the sidecar gives just before it starts this
+    // export may be audited while the export runs.
+    if let Some(staging) = staging {
+        core.export_started(key.clone(), staging);
+    }
+    // Before the frame goes, so a close that fans this export out waits for it. `keep` is
+    // let go before the guard on every return: a parameter outlives the function's locals.
+    let unsettled = core.export_unsettled();
+    let rx = match core.submit(key.clone(), &envelope) {
+        Ok(rx) => rx,
+        Err(e) => {
+            core.export_ended(&key);
+            drop(keep);
+            return Err(e);
+        }
+    };
     let text = match rx.recv_timeout(timeout) {
-        Ok(Ok(text)) => text,
-        // Crash fanout resolved the wait with the sidecar's failure reason.
-        Ok(Err(e)) => return Err(e),
+        // The sidecar closed the export's files before it answered.
+        Ok(Ok(text)) => {
+            core.export_ended(&key);
+            text
+        }
+        // Crash fanout resolved the wait with the sidecar's failure reason. A shutdown
+        // fans out before it waits for the process, which may still be writing for
+        // this export: what `keep` guards stays until the process is reaped.
+        Ok(Err(e)) => {
+            core.park(key, Box::new(keep));
+            return Err(e);
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             // The drop-without-reply contract (unknown kind / stale bundle)
             // or a genuinely wedged export: unregister so the map cannot
-            // leak; a late reply then routes nowhere and is logged.
-            core.cancel(&key);
+            // leak; a late reply then releases what was parked here. Parked
+            // BEFORE the pending entry goes, so a reply racing the timeout
+            // finds one of the two; an answer that already arrived releases it
+            // now (a fanout leaves it to `release_parked`).
+            core.park(key.clone(), Box::new(keep));
+            // Parked: settled, and the wait below may take TAKEN_ANSWER_WAIT.
+            drop(unsettled);
+            settle_timed_out_export(core, &key, &rx);
             return Err(format!(
                 "ERR_NATIVE_EXPORT_TIMEOUT: the sidecar did not answer the {method} export within {}s",
                 timeout.as_secs()
@@ -3809,18 +4952,60 @@ fn export_via_sidecar(
             // drops, so a disconnect means the entry is already gone. Kept
             // distinct so a future removal-without-send surfaces as a channel
             // close instead of being misreported as a full-timeout wait.
+            core.export_ended(&key);
+            drop(keep);
             return Err(
                 "ERR_NATIVE_SIDECAR_EXITED: the native sidecar channel closed before replying to the export".into(),
             );
         }
     };
-    parse_export_result(&text)
+    parse_export_result(&text).map(|(bytes, file)| (bytes, file, keep))
+}
+
+/// How long a timed-out export waits for an answer `route_payload` already took off
+/// the pending map: it is being delivered, so this is a bound, not a wait.
+const TAKEN_ANSWER_WAIT: Duration = Duration::from_secs(5);
+
+/// After an export's timeout, with its staging folder parked under `key`: takes the
+/// request off the pending map, so a later answer finds the folder parked and releases
+/// it (`route_payload`). When an answer had already taken the request, it is waited
+/// for here: that answer will not look for the parked folder, which would otherwise
+/// stay until the process is reaped. An answer from the sidecar releases it now; a
+/// fanout leaves it to `release_parked`.
+fn settle_timed_out_export(core: &SidecarCore, key: &MessageKey, rx: &mpsc::Receiver<RpcOutcome>) {
+    if core.cancel(key) {
+        return;
+    }
+    if let Ok(Ok(_)) = rx.recv_timeout(TAKEN_ANSWER_WAIT) {
+        // Counted until the folder is removed, as in `route_payload`.
+        let _unsettled = core.export_unsettled();
+        drop(core.unpark(key));
+    }
+}
+
+/// The file the sidecar says it made for an export (`fileDev`, `fileIno`): device
+/// and inode as its runtime reports them, a JS number from a signed 64-bit value,
+/// sent as a decimal string. Exact below 2^53; above it both sides round alike
+/// (`names`), as the sidecar does with the staging folder's identity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ReportedFile {
+    dev: f64,
+    ino: f64,
+}
+
+impl ReportedFile {
+    #[cfg(unix)]
+    fn names(&self, (dev, ino): crate::folder::Identity) -> bool {
+        self.dev == dev as i64 as f64 && self.ino == ino as i64 as f64
+    }
 }
 
 /// Structural validation of the sidecar's export-result reply. Fail closed on
 /// every malformed shape — version skew must surface loudly, not as a
-/// mysteriously empty dest file.
-fn parse_export_result(text: &str) -> Result<u64, String> {
+/// mysteriously empty dest file. A success names the file the sidecar made when it
+/// was handed a staging folder (`ReportedFile`); whether it must is the caller's
+/// (`ExportStage::publish`).
+fn parse_export_result(text: &str) -> Result<(u64, Option<ReportedFile>), String> {
     let malformed = |what: &str| {
         format!("ERR_NATIVE_EXPORT_FAILED: malformed export-result from the sidecar ({what})")
     };
@@ -3834,10 +5019,29 @@ fn parse_export_result(text: &str) -> Result<u64, String> {
         return Err(malformed("kind is not export-result"));
     }
     match content.get("success").and_then(|v| v.as_bool()) {
-        Some(true) => content
-            .get("bytesWritten")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| malformed("success without a bytesWritten count")),
+        Some(true) => {
+            let bytes = content
+                .get("bytesWritten")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| malformed("success without a bytesWritten count"))?;
+            let decimal = |text: &str| {
+                let digits = text.strip_prefix('-').unwrap_or(text);
+                (1..=20).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+            };
+            let number = |name: &str| match content.get(name) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(text)) if decimal(text) => {
+                    text.parse::<f64>().map(Some).map_err(|_| malformed(&format!("{name} is not a number")))
+                }
+                Some(_) => Err(malformed(&format!("{name} is not a decimal string"))),
+            };
+            let file = match (number("fileDev")?, number("fileIno")?) {
+                (Some(dev), Some(ino)) => Some(ReportedFile { dev, ino }),
+                (None, None) => None,
+                _ => return Err(malformed("fileDev and fileIno must come together")),
+            };
+            Ok((bytes, file))
+        }
         Some(false) => {
             let error = content.get("error");
             let field = |name: &str| {
@@ -3862,9 +5066,10 @@ fn parse_export_result(text: &str) -> Result<u64, String> {
     }
 }
 
-/// Everything after the dialog: shell-owned temp dir next to dest, sidecar
-/// writes `<tempdir>/export`, cross-check the result, atomic rename into
-/// dest, temp dir removed on every path. Returns dest's file name (savedAs).
+/// Everything after the dialog: a staging folder next to dest (`ExportStage`), the
+/// sidecar writes `<staging folder>/export`, the result is cross-checked and renamed
+/// into dest, and the staging folder is removed on every path (kept past a timeout
+/// until the sidecar answers). Returns dest's file name (savedAs).
 pub(crate) fn export_to_dest(
     core: &SidecarCore,
     method: &str,
@@ -3872,37 +5077,19 @@ pub(crate) fn export_to_dest(
     dest: &Path,
     timeout: Duration,
 ) -> Result<String, String> {
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("ERR_NATIVE_EXPORT_FAILED: the destination has no parent directory")?;
-    let temp_dir = create_export_temp_dir(parent)?;
-    let _cleanup = TempDirCleanup(temp_dir.clone());
-    let target = temp_dir.join("export");
-    let target_str = target
+    let stage = ExportStage::create(dest)?;
+    let target_str = stage
+        .target()
         .to_str()
-        .ok_or("ERR_NATIVE_EXPORT_FAILED: the destination directory's path is not valid UTF-8, so it cannot cross the JSON transport")?;
+        .ok_or("ERR_NATIVE_EXPORT_FAILED: the destination directory's path is not valid UTF-8, so it cannot cross the JSON transport")?
+        .to_string();
 
-    let bytes_written = export_via_sidecar(core, method, target_str, args, timeout)?;
-
-    // Cross-check the reply against what actually landed inside the shell's
-    // own directory before publishing anything to dest: the file must exist,
-    // be a REGULAR file (symlink_metadata — a symlink here would mean the
-    // boundary failed; never follow it), and match the reported size.
-    let meta = fs::symlink_metadata(&target).map_err(|e| {
-        format!("ERR_NATIVE_EXPORT_FAILED: the sidecar reported success but no export file exists: {e}")
-    })?;
-    if !meta.file_type().is_file() || meta.len() != bytes_written {
-        return Err(format!(
-            "ERR_NATIVE_EXPORT_FAILED: the export on disk does not match the sidecar's report \
-             (regular file: {}, {} bytes on disk vs {} reported)",
-            meta.file_type().is_file(),
-            meta.len(),
-            bytes_written
-        ));
-    }
-
-    crate::move_atomically(&target, dest).map_err(|e| format!("ERR_NATIVE_EXPORT_FAILED: {e}"))?;
+    let facts = stage.facts();
+    let staging = stage.staging();
+    let (bytes_written, made, mut stage) = export_via_sidecar(core, method, &target_str, facts, staging, args, timeout, stage)?;
+    // What the export read came from the database's own files only.
+    assert_holds_only_its_files(core)?;
+    stage.publish(bytes_written, made)?;
     Ok(dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -5530,9 +6717,13 @@ mod tests {
         let core = Arc::new(SidecarCore {
             bound_path: BOUND.to_string(),
             identity: None,
+            process: None,
             pending: Mutex::new(HashMap::new()),
             writer_tx: Mutex::new(None),
             dead: Mutex::new(None),
+            parked: Mutex::new(Some(HashMap::new())),
+            exporting: Mutex::new(HashMap::new()),
+            unsettled_exports: Arc::default(),
         });
         let mut receivers = Vec::new();
         for id in ids {
@@ -6360,20 +7551,22 @@ mod tests {
     /// hold or spawn — a refused open leaves nothing behind.
     #[test]
     fn admission_refuses_oversize_files_and_pins_admitted_ones() {
-        let dir = scratch("admit");
+        // Canonical, as `open_inner` hands it over: the lookup follows no link,
+        // and a temp folder can be reached through one (/var on macOS).
+        let dir = fs::canonicalize(scratch("admit")).unwrap();
         let db = dir.join("picked.db");
         fs::write(&db, vec![0u8; 3 * 1024 * 1024]).unwrap(); // 3 MiB
-        let err = admit_file(&db, Some(2 * 1024 * 1024)).unwrap_err();
+        let err = admit_file(&db, Some(2 * 1024 * 1024), None).unwrap_err();
         assert!(err.starts_with("ERR_FILE_TOO_LARGE:"), "{err}");
         assert!(err.contains("File size (3.00 MB) exceeds the maximum allowed size (2.00 MB)"), "{err}");
         assert!(err.contains("maxFileSize"), "{err}");
         // At the bound, unlimited (0), and absent all admit — and pin.
-        let pinned = admit_file(&db, Some(3 * 1024 * 1024)).unwrap();
+        let pinned = admit_file(&db, Some(3 * 1024 * 1024), None).unwrap().identity;
         assert_eq!(pinned, FileIdentity::of(&db).unwrap());
-        assert_eq!(admit_file(&db, Some(0)).unwrap(), pinned);
-        assert_eq!(admit_file(&db, None).unwrap(), pinned);
+        assert_eq!(admit_file(&db, Some(0), None).unwrap().identity, pinned);
+        assert_eq!(admit_file(&db, None, None).unwrap().identity, pinned);
         // Not a regular file: refused as a path-authority failure.
-        let err = admit_file(&dir, None).unwrap_err();
+        let err = admit_file(&dir, None, None).unwrap_err();
         assert!(err.contains("not a regular file"), "{err}");
         fs::remove_dir_all(&dir).unwrap();
 
@@ -6385,11 +7578,101 @@ mod tests {
         let body = source.split("pub(crate) fn open_inner(").nth(1).expect("open_inner");
         let body = &body[..body.find("fn core_for(").expect("core_for follows")];
         let layer1 = body.find("resolve_bound_path(").expect("layer 1");
-        let admit = body.find("admit_file(&bound, max_bytes)").expect("admission");
+        let admit = body.find("admit_file(&bound, max_bytes, allowlist.picked_file(").expect("admission");
         let hold = body.find("claim_native(").expect("the hold");
         let spawn = body.find("launch_sidecar(").expect("the spawn");
         assert!(layer1 < admit && admit < hold && hold < spawn, "order: allowlist, admit, hold, spawn");
-        assert!(body.contains("Some(identity)"), "the launched sidecar must carry the pin");
+        assert!(
+            body.contains("bind_spare(spare, &bound_str, read_only, identity)")
+                && body.contains("launch_sidecar(&paths, &bound_str, read_only, identity)"),
+            "the launched or bound sidecar must carry the pin"
+        );
+        assert!(body.contains("_pin_hold: admitted.hold"), "the admitted handle (Windows) lives with the sidecar");
+        // The pin reaches the sidecar in its argv and in the bind, which it compares
+        // with the file its own open reached (native-host.js assertOpenedPinnedFile).
+        let spawn = source.split("fn spawn_sidecar(").nth(1).expect("spawn_sidecar");
+        let spawn = &spawn[..spawn.find("fn spawn_unbound(").expect("spawn_unbound follows")];
+        assert!(spawn.contains("format!(\"--identity={}\", identity.sidecar_argument())"), "the argv carries the pin");
+    }
+
+    /// F13, the folder route before the open: the picked file's folder renamed away and
+    /// replaced by a link after the pick. Layer 1 canonicalised the link into the bound
+    /// path, so the native engine bound itself to another of the user's files under the
+    /// picked name. A link that was on the path when the user picked it still resolves
+    /// (`layer1_binds_allowlisted_paths_to_their_canonical_form`, and below).
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_swapped_in_after_the_pick_does_not_bind_the_native_engine() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("layer1-swapped-folder");
+        let sub = dir.join("shared").join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let picked = sub.join("x.db");
+        fs::write(&picked, b"").unwrap();
+        let private = dir.join("private");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("x.db"), b"").unwrap();
+        let allowlist = crate::SessionAllowlist::default();
+        crate::allowlist_insert_for_tests(&allowlist, picked.clone());
+        assert_eq!(resolve_bound_path(&allowlist, &picked).unwrap(), fs::canonicalize(&picked).unwrap());
+        fs::rename(&sub, dir.join("shared").join("sub.away")).unwrap();
+        symlink(&private, &sub).unwrap();
+        let bound = resolve_bound_path(&allowlist, &picked);
+        assert!(bound.is_err(), "bound through a folder link swapped in after the pick: {bound:?}");
+        assert!(bound.unwrap_err().contains("ERR_NATIVE_PATH_NOT_ALLOWED"));
+        // Control: a folder link the path had when it was picked still resolves.
+        let through = dir.join("through");
+        symlink(dir.join("shared").join("sub.away"), &through).unwrap();
+        let picked_through = through.join("x.db");
+        crate::allowlist_insert_for_tests(&allowlist, picked_through.clone());
+        assert_eq!(
+            resolve_bound_path(&allowlist, &picked_through).unwrap(),
+            fs::canonicalize(dir.join("shared").join("sub.away").join("x.db")).unwrap()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// F13, the race the finding names: between layer 1 and the pin, a folder on the bound
+    /// path, or the file itself, is swapped for a link. The pin was a `stat` that followed
+    /// it, so the TARGET was pinned and every later identity check passed while the link
+    /// stayed. The pin now comes from a lookup that follows no link anywhere on the path.
+    #[cfg(unix)]
+    #[test]
+    fn the_native_pin_follows_no_link_on_the_bound_path() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("pin-no-link");
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let picked = sub.join("x.db");
+        fs::write(&picked, b"SQLite format 3\0").unwrap();
+        let private = dir.join("private");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("x.db"), b"SQLite format 3\0").unwrap();
+        let allowlist = crate::SessionAllowlist::default();
+        crate::allowlist_insert_for_tests(&allowlist, picked.clone());
+        let bound = resolve_bound_path(&allowlist, &picked).unwrap();
+        let picked_identity = FileIdentity::of(&bound).unwrap();
+        assert_eq!(admit_file(&bound, None, None).map(|admitted| identity_of(&admitted)), Ok(picked_identity), "control: the picked file is pinned");
+
+        // A folder swapped for a link after layer 1.
+        fs::rename(&sub, dir.join("sub.away")).unwrap();
+        symlink(&private, &sub).unwrap();
+        let pinned = admit_file(&bound, None, None).map(|admitted| identity_of(&admitted));
+        assert!(pinned.is_err(), "pinned through a folder link: {pinned:?}");
+        fs::remove_file(&sub).unwrap();
+        fs::rename(dir.join("sub.away"), &sub).unwrap();
+
+        // The file itself swapped for a link after layer 1.
+        fs::rename(&bound, sub.join("x.db.away")).unwrap();
+        symlink(private.join("x.db"), &bound).unwrap();
+        let pinned = admit_file(&bound, None, None).map(|admitted| identity_of(&admitted));
+        assert!(pinned.is_err(), "pinned through a file link: {pinned:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn identity_of(admitted: &Admitted) -> FileIdentity {
+        admitted.identity
     }
 
     #[test]
@@ -7619,8 +8902,10 @@ mod tests {
     fn export_temp_dir_is_fresh_0700_and_fails_closed_on_planted_paths() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let parent = scratch("export-tempdir");
-        let d1 = create_export_temp_dir(&parent).unwrap();
-        let d2 = create_export_temp_dir(&parent).unwrap();
+        let dest = parent.join("out.db");
+        let s1 = ExportStage::create(&dest).unwrap();
+        let s2 = ExportStage::create(&dest).unwrap();
+        let (d1, d2) = (s1.target().parent().unwrap().to_path_buf(), s2.target().parent().unwrap().to_path_buf());
         assert_ne!(d1, d2, "two exports must never share a temp dir");
         for dir in [&d1, &d2] {
             let meta = fs::metadata(dir).unwrap();
@@ -7634,51 +8919,50 @@ mod tests {
                 .unwrap()
                 .starts_with(".sqlite-export-"));
         }
+        drop((s1, s2));
+        assert_no_export_temp_dirs(&parent);
 
-        // Planted occupants at the exact path fail closed: a file…
-        let occupied_file = parent.join("occupied-file");
-        fs::write(&occupied_file, b"x").unwrap();
-        assert!(create_export_temp_dir_at(&occupied_file).is_err());
+        // Planted occupants at the exact name fail closed: a file…
+        let folder = crate::folder::Folder::open(&parent).unwrap();
+        let make = |name: &str| make_export_stage(&folder, std::ffi::OsStr::new(name), &parent);
+        fs::write(parent.join("occupied-file"), b"x").unwrap();
+        assert!(make("occupied-file").is_err());
         // …a directory (an attacker-owned dir must never be adopted)…
-        let occupied_dir = parent.join("occupied-dir");
-        fs::create_dir(&occupied_dir).unwrap();
-        assert!(create_export_temp_dir_at(&occupied_dir).is_err());
+        fs::create_dir(parent.join("occupied-dir")).unwrap();
+        assert!(make("occupied-dir").is_err());
         // …a symlink to a directory (mkdir must not follow and create behind it)…
         let lure = parent.join("lure-target");
         fs::create_dir(&lure).unwrap();
-        let link = parent.join("planted-link");
-        symlink(&lure, &link).unwrap();
-        assert!(create_export_temp_dir_at(&link).is_err());
+        symlink(&lure, parent.join("planted-link")).unwrap();
+        assert!(make("planted-link").is_err());
         assert_eq!(
             fs::read_dir(&lure).unwrap().count(),
             0,
             "nothing may appear behind the planted symlink"
         );
         // …and a dangling symlink (mkdir EEXISTs on the entry itself).
-        let dangling = parent.join("dangling-link");
-        symlink(parent.join("nowhere"), &dangling).unwrap();
-        assert!(create_export_temp_dir_at(&dangling).is_err());
+        symlink(parent.join("nowhere"), parent.join("dangling-link")).unwrap();
+        assert!(make("dangling-link").is_err());
+        assert!(fs::symlink_metadata(parent.join("dangling-link")).unwrap().file_type().is_symlink());
 
         fs::remove_dir_all(&parent).unwrap();
     }
 
-    /// `TempDirCleanup`'s Drop clears a NON-EMPTY temp dir — the base case the
-    /// timeout-race retry must preserve (a partial export plus its VACUUM
-    /// journal still standing when the guard runs). The ENOTEMPTY retry branch
-    /// itself is deliberately NOT unit-tested: forcing the first remove_dir_all
-    /// to fail not-empty and a retry to then succeed needs a writer racing the
-    /// readdir↔rmdir window, which is inherently flaky; the branch is a brief
-    /// sleep plus one identical retry and is self-evidently correct.
+    /// The staging folder's Drop clears a NON-EMPTY folder — the base case the
+    /// timeout-race retry must preserve (a partial export plus its VACUUM journal
+    /// still standing when the guard runs). The ENOTEMPTY retry branch itself is
+    /// deliberately NOT unit-tested: forcing the first removal to fail not-empty and
+    /// a retry to then succeed needs a writer racing the listing↔rmdir window, which
+    /// is inherently flaky; the branch is a brief sleep plus one identical retry.
     #[test]
     fn temp_dir_cleanup_removes_a_populated_dir_on_drop() {
         let parent = scratch("cleanup-drop");
-        let temp = create_export_temp_dir(&parent).unwrap();
+        let stage = ExportStage::create(&parent.join("out.db")).unwrap();
+        let temp = stage.target().parent().unwrap().to_path_buf();
         fs::write(temp.join("export"), b"partial export bytes").unwrap();
         fs::write(temp.join("export-journal"), b"vacuum journal").unwrap();
         assert!(temp.exists());
-        {
-            let _cleanup = TempDirCleanup(temp.clone());
-        } // Drop runs here.
+        drop(stage);
         assert!(!temp.exists(), "cleanup must remove the populated temp dir");
         assert_no_export_temp_dirs(&parent);
         fs::remove_dir_all(&parent).unwrap();
@@ -7723,6 +9007,15 @@ mod tests {
                         .expect("envelope carries a tempPath"),
                 );
                 let mut content = act(&temp);
+                // A sidecar names the file it made; a fake that means otherwise says so.
+                #[cfg(unix)]
+                if content.get("success") == Some(&serde_json::Value::Bool(true)) && content.get("fileDev").is_none() {
+                    if let Ok(made) = fs::symlink_metadata(&temp) {
+                        use std::os::unix::fs::MetadataExt;
+                        content["fileDev"] = (made.dev() as i64).to_string().into();
+                        content["fileIno"] = made.ino().to_string().into();
+                    }
+                }
                 content["kind"] = "export-result".into();
                 content["messageId"] = env.pointer("/content/messageId").unwrap().clone();
                 let reply =
@@ -7779,6 +9072,173 @@ mod tests {
         assert!(!temp_dir.exists(), "the temp dir must be removed after success");
         assert_no_export_temp_dirs(&dir);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What the fake sidecar reports about the file it made, as native-host.js
+    /// reports it: the runtime's device and inode, as decimal strings.
+    #[cfg(unix)]
+    fn reported_file(path: &Path) -> (String, String) {
+        use std::os::unix::fs::MetadataExt;
+        let made = fs::symlink_metadata(path).unwrap();
+        ((made.dev() as i64).to_string(), made.ino().to_string())
+    }
+
+    /// Someone who can write in the staging folder (its ACL put back: see
+    /// `keep_inherited_entries_off_itself`) replaces the file the sidecar made
+    /// with a hard link to another file of this user's, of the same size. That
+    /// file must keep its mode and must not be published: the shell publishes
+    /// and modes only the file the sidecar made.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_in_at_the_export_name_is_neither_moded_nor_published() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("export-swapped-in");
+        let dest = dir.join("t.csv");
+        fs::write(&dest, b"x").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o666)).unwrap();
+        let victim = dir.join("victim-secret");
+        fs::write(&victim, b"0123456789").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        let planted = victim.clone();
+        let (outcome, _) = drive_fake_export(&dest, "exportDatabase", None, move |temp| {
+            fs::write(temp, b"abcdefghij").unwrap();
+            let (dev, ino) = reported_file(temp);
+            fs::remove_file(temp).unwrap();
+            fs::hard_link(&planted, temp).unwrap();
+            serde_json::json!({ "success": true, "bytesWritten": 10, "fileDev": dev, "fileIno": ino })
+        });
+        let mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600, "the swapped-in file must keep its mode");
+        let err = outcome.expect_err("a file the sidecar did not make must not be published");
+        assert!(err.contains("ERR_NATIVE_EXPORT_FAILED"), "{err}");
+        assert_eq!(fs::read(&dest).unwrap(), b"x", "dest must be untouched");
+        assert_no_export_temp_dirs(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The file the sidecar made, with a second name someone gave it meanwhile:
+    /// published, it would stay reachable (and, given dest's old mode, readable
+    /// or writable) through that name.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_file_with_another_name_is_not_published() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("export-second-name");
+        let dest = dir.join("t.csv");
+        fs::write(&dest, b"x").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o666)).unwrap();
+        let kept = dir.join("kept");
+        let other = kept.clone();
+        let (outcome, _) = drive_fake_export(&dest, "exportDatabase", None, move |temp| {
+            fs::write(temp, b"abcdefghij").unwrap();
+            fs::set_permissions(temp, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::hard_link(temp, &other).unwrap();
+            let (dev, ino) = reported_file(temp);
+            serde_json::json!({ "success": true, "bytesWritten": 10, "fileDev": dev, "fileIno": ino })
+        });
+        let err = outcome.expect_err("a file with a second name must not be published");
+        assert!(err.contains("ERR_NATIVE_EXPORT_FAILED"), "{err}");
+        let mode = fs::metadata(&kept).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600, "the file must not take dest's old mode");
+        assert_eq!(fs::read(&dest).unwrap(), b"x", "dest must be untouched");
+        assert_no_export_temp_dirs(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// On Unix the shell always names the staging folder, so a success that does
+    /// not say which file the sidecar made is malformed.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_success_that_does_not_name_its_file_is_refused() {
+        let dir = scratch("export-unnamed-file");
+        let dest = dir.join("out.db");
+        let (outcome, _) = drive_fake_export(&dest, "exportDatabase", None, |temp| {
+            fs::write(temp, b"export bytes").unwrap();
+            serde_json::json!({ "success": true, "bytesWritten": 12, "fileDev": null, "fileIno": null })
+        });
+        let err = outcome.expect_err("a success without the file's identity is malformed");
+        assert!(err.contains("malformed export-result"), "{err}");
+        assert!(!dest.exists(), "nothing may be published");
+        assert_no_export_temp_dirs(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The reviewer's scenario (macOS): dest's folder grants everyone, by an
+    /// inherited entry, adding and removing files in every new subfolder, and
+    /// denies this user delete, so the staging folder's access check fails (and
+    /// its entries were put back, before `keep_inherited_entries_off_itself` tried
+    /// the list as it was too). Someone then replaces the export with a hard link
+    /// to a file of this user's. That file must keep its mode, whatever the staging
+    /// folder's access list.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_staging_folder_whose_acl_was_put_back_still_never_modes_another_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("export-acl-put-back");
+        let dir = root.join("shared");
+        fs::create_dir(&dir).unwrap();
+        let dest = dir.join("t.csv");
+        fs::write(&dest, b"x").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o666)).unwrap();
+        let me = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout).unwrap();
+        for ace in [
+            "group:everyone allow add_file,delete_child,list,search,directory_inherit".to_string(),
+            format!("user:{} deny delete,file_inherit,directory_inherit", me.trim()),
+        ] {
+            assert!(Command::new("chmod").arg("+a").arg(&ace).arg(&dir).status().unwrap().success(), "{ace}");
+        }
+        let victim = root.join("victim-secret");
+        fs::write(&victim, b"0123456789").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        let planted = victim.clone();
+        let (outcome, _) = drive_fake_export(&dest, "exportDatabase", None, move |temp| {
+            fs::write(temp, b"abcdefghij").unwrap();
+            let (dev, ino) = reported_file(temp);
+            // The deny entry binds this user only; the other user it stands in
+            // for is not bound by it, so take it off the file before removing it.
+            assert!(Command::new("chmod").arg("-N").arg(temp).status().unwrap().success());
+            fs::remove_file(temp).unwrap();
+            fs::hard_link(&planted, temp).unwrap();
+            serde_json::json!({ "success": true, "bytesWritten": 10, "fileDev": dev, "fileIno": ino })
+        });
+        let mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o7777;
+        let _ = Command::new("chmod").arg("-R").arg("-N").arg(&root).status();
+        assert_eq!(mode, 0o600, "the swapped-in file must keep its mode");
+        assert!(outcome.is_err(), "a file the sidecar did not make must not be published: {outcome:?}");
+        assert_eq!(fs::read(&dest).unwrap(), b"x", "dest must be untouched");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Dest's folder hands every new subfolder an entry letting everyone add and
+    /// remove files, and one denying this user delete (its owner can add both). This
+    /// user's own files are then refused in the staging folder under either access
+    /// list, so putting the list back would gain them nothing and open the folder to
+    /// everyone: it must stay marked, and the export go ahead.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_staging_folder_this_user_is_refused_in_either_way_stays_closed_to_others() {
+        let root = scratch("export-acl-either-way");
+        let dir = root.join("shared");
+        fs::create_dir(&dir).unwrap();
+        let me = String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout).unwrap();
+        for ace in [
+            "group:everyone allow add_file,delete_child,list,search,directory_inherit".to_string(),
+            format!("user:{} deny delete,file_inherit,directory_inherit", me.trim()),
+        ] {
+            assert!(Command::new("chmod").arg("+a").arg(&ace).arg(&dir).status().unwrap().success(), "{ace}");
+        }
+        let stage = ExportStage::create(&dir.join("out.db"));
+        let listing = stage.as_ref().ok().map(|stage| {
+            let out = Command::new("ls").arg("-led").arg(stage.target().parent().unwrap()).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        });
+        drop(stage);
+        let _ = Command::new("chmod").arg("-R").arg("-N").arg(&root).status();
+        fs::remove_dir_all(&root).unwrap();
+        let listing = listing.expect("the export must go ahead");
+        let entries: Vec<&str> = listing.lines().skip(1).collect();
+        assert!(!entries.is_empty(), "{listing}");
+        assert!(entries.iter().all(|entry| entry.contains("only_inherit")), "the entries were put back:\n{listing}");
     }
 
     #[test]
@@ -7868,10 +9328,334 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// An export over an existing file takes that file's mode, and the staged file is
+    /// moved, not copied.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_over_a_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("export-keeps-mode");
+        let dest = dir.join("secret.db");
+        fs::write(&dest, b"old").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
+        let (outcome, _env) = drive_fake_export(&dest, "exportDatabase", None, |temp| {
+            fs::write(temp, b"new contents").unwrap();
+            serde_json::json!({ "success": true, "bytesWritten": 12 })
+        });
+        outcome.unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"new contents");
+        let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "mode was changed to {mode:o}");
+        assert_no_export_temp_dirs(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A symlink planted at DEST is replaced, never followed, matching
+    /// `write_atomically`'s final-component semantics (rename(2) replaces newpath
+    /// symlinks).
+    #[cfg(unix)]
+    #[test]
+    fn an_export_replaces_a_link_at_dest_rather_than_follow_it() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch("export-link-dest");
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"victim contents").unwrap();
+        let dest = dir.join("planted.db");
+        symlink(&victim, &dest).unwrap();
+        let (outcome, _env) = drive_fake_export(&dest, "exportDatabase", None, |temp| {
+            fs::write(temp, b"real export").unwrap();
+            serde_json::json!({ "success": true, "bytesWritten": 11 })
+        });
+        outcome.unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"victim contents");
+        assert!(fs::symlink_metadata(&dest).unwrap().file_type().is_file(), "dest must now be a regular file");
+        assert_eq!(fs::read(&dest).unwrap(), b"real export");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// F37, between the mkdir and the open: someone who can rename entries in dest's
+    /// folder puts another folder (here one of this user's, with a file in it) at the
+    /// staging name. It must be refused and left exactly as it was: not given 0700,
+    /// not marked, not emptied.
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_folder_never_adopts_a_folder_put_at_its_name_before_it_is_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("export-adopt");
+        let planted = dir.join("users-folder");
+        fs::create_dir(&planted).unwrap();
+        fs::write(planted.join("keep.txt"), b"keep").unwrap();
+        fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).unwrap();
+        let (root, source) = (dir.clone(), planted.clone());
+        let outcome = crate::folder::with_mkdir_hook(
+            move |name| {
+                let made = root.join(name);
+                fs::rename(&made, root.join("made-moved")).unwrap();
+                fs::rename(&source, &made).unwrap();
+            },
+            || ExportStage::create(&dir.join("out.db")).map(drop),
+        );
+        let taken = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|e| e.file_name().to_string_lossy().starts_with(".sqlite-export-"))
+            .map(|e| e.path());
+        let mode = taken.as_ref().map(|t| fs::metadata(t).unwrap().permissions().mode() & 0o7777);
+        let kept = taken.as_ref().and_then(|t| fs::read(t.join("keep.txt")).ok());
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(outcome.is_err(), "a folder put at the staging name was adopted (then: mode {mode:?}, file {kept:?})");
+        assert_eq!(mode, Some(0o755), "the planted folder's mode was changed, or it was removed");
+        assert_eq!(kept.as_deref(), Some(&b"keep"[..]), "the planted folder was emptied");
+    }
+
+    /// An export into a folder its user may enter and write but not list (a drop box)
+    /// still lands, as a save into one does.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_into_a_folder_that_cannot_be_listed_still_works() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("export-drop-box");
+        let dest = dir.join("out.db");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        let (outcome, _env) = drive_fake_export(&dest, "exportDatabase", None, |temp| {
+            fs::write(temp, b"export bytes").unwrap();
+            serde_json::json!({ "success": true, "bytesWritten": 12 })
+        });
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let landed = fs::read(&dest).ok();
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert_eq!(landed.as_deref(), Some(&b"export bytes"[..]));
+    }
+
+    /// Issue 7: an answer that took the request off the pending map just before the
+    /// timeout cancelled it never looks for the parked staging folder; the timeout must
+    /// then wait for that answer and release the folder, not leave it until the
+    /// sidecar process is reaped.
+    #[test]
+    fn a_timed_out_export_whose_answer_was_already_taken_still_releases_its_folder() {
+        let dir = scratch("export-taken-answer");
+        let (core, _writer_rx) = export_core();
+        let key = MessageKey::Str("__shell_export_taken".into());
+        let rx = core.submit(key.clone(), "{}").unwrap();
+        let stage = ExportStage::create(&dir.join("out.db")).unwrap();
+        let staged = stage.target().parent().unwrap().to_path_buf();
+        core.park(key.clone(), Box::new(stage));
+        // route_payload has the request and delivers its answer a moment later.
+        let taken = core.pending.lock().unwrap().remove(&key).unwrap();
+        let deliver = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            taken.respond(Ok("{}".into()));
+        });
+        settle_timed_out_export(&core, &key, &rx);
+        deliver.join().unwrap();
+        let left = staged.exists();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!left, "the staging folder stayed parked after the sidecar answered");
+    }
+
+    /// An export into a folder that is gone fails with the words the path-based code used.
+    #[test]
+    fn an_export_to_a_folder_that_is_gone_says_what_it_always_said() {
+        let dir = scratch("export-gone-folder");
+        let Err(err) = ExportStage::create(&dir.join("gone").join("out.db")) else {
+            panic!("an export into a missing folder must fail")
+        };
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(err.starts_with("ERR_NATIVE_EXPORT_FAILED: could not create the export temp directory "), "{err}");
+    }
+
+    /// The staging folder a sidecar writes into sits in the destination's folder, where
+    /// whoever can rename entries can swap it for one of their own. Whatever the sidecar
+    /// was steered into writing, the shell publishes only from the staging folder it
+    /// made, never from what now sits at that name.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_never_publishes_from_a_staging_folder_swapped_under_it() {
+        let dir = scratch("export-swapped-stage");
+        let dest = dir.join("out.db");
+        let (outcome, _env) = drive_fake_export(&dest, "exportDatabase", None, |temp| {
+            let stage = temp.parent().unwrap();
+            fs::rename(stage, PathBuf::from(format!("{}-away", stage.display()))).unwrap();
+            fs::create_dir(stage).unwrap();
+            fs::write(temp, b"attacker!!!!").unwrap();
+            serde_json::json!({ "success": true, "bytesWritten": 12 })
+        });
+        let published = fs::read(&dest).ok();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_ne!(published.as_deref(), Some(&b"attacker!!!!"[..]), "a swapped-in file was published ({outcome:?})");
+        let err = outcome.unwrap_err();
+        assert!(err.contains("ERR_NATIVE_EXPORT_FAILED"), "{err}");
+    }
+
+    /// F22: a hard link to another of the user's files put at the staging name, inside a
+    /// swapped staging folder, must not receive the destination's mode, and must not be
+    /// published in the export's place.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_cannot_chmod_a_file_linked_into_a_swapped_staging_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("export-linked-victim");
+        let victim = dir.join("victim");
+        fs::write(&victim, b"victim bytes").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).unwrap();
+        let dest = dir.join("out.db");
+        fs::write(&dest, b"old").unwrap();
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o666)).unwrap();
+        let linked = victim.clone();
+        let (outcome, _env) = drive_fake_export(&dest, "exportDatabase", None, move |temp| {
+            let stage = temp.parent().unwrap();
+            fs::rename(stage, PathBuf::from(format!("{}-away", stage.display()))).unwrap();
+            fs::create_dir(stage).unwrap();
+            fs::hard_link(&linked, temp).unwrap();
+            serde_json::json!({ "success": true, "bytesWritten": 12 })
+        });
+        let mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o7777;
+        let dest_now = fs::read(&dest).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(mode, 0o600, "the destination's mode went onto another file ({outcome:?})");
+        assert_eq!(dest_now, b"old", "another file was published as the export");
+        assert!(outcome.is_err());
+    }
+
+    /// F37: the cleanup removes what the export made and nothing else. A folder renamed
+    /// to the staging name keeps its contents.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_cleanup_never_empties_a_folder_renamed_into_its_place() {
+        let dir = scratch("export-cleanup-swap");
+        let dest = dir.join("out.db");
+        let (outcome, _env) = drive_fake_export(&dest, "exportDatabase", None, |temp| {
+            let stage = temp.parent().unwrap();
+            fs::rename(stage, PathBuf::from(format!("{}-away", stage.display()))).unwrap();
+            fs::create_dir(stage).unwrap();
+            fs::write(stage.join("precious"), b"keep me").unwrap();
+            serde_json::json!({ "success": false, "error": { "name": "Error", "message": "gave up" } })
+        });
+        let kept: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().join("precious").exists())
+            .collect();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(kept.len(), 1, "the cleanup emptied a folder it did not make");
+    }
+
+    /// The parent-folder route, for an export: the destination's folder is swapped for a
+    /// link to another folder while the sidecar works. The export is published into the
+    /// folder the shell settled on, and nothing appears in the other one.
+    #[cfg(unix)]
+    #[test]
+    fn an_export_lands_in_the_folder_it_settled_on_when_the_path_is_swapped() {
+        use std::os::unix::fs::symlink;
+        let root = scratch("export-swap-folder");
+        let folder = root.join("d");
+        fs::create_dir(&folder).unwrap();
+        let dest = folder.join("out.db");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let moved = root.join("d-moved");
+        let (from, to, lure) = (folder.clone(), moved.clone(), elsewhere.clone());
+        let (outcome, _env) = drive_fake_export(&dest, "exportDatabase", None, move |temp| {
+            fs::write(temp, b"real export!").unwrap();
+            let (dev, ino) = reported_file(temp);
+            let stage_name = temp.parent().unwrap().file_name().unwrap().to_os_string();
+            fs::rename(&from, &to).unwrap();
+            fs::create_dir(lure.join(&stage_name)).unwrap();
+            fs::write(lure.join(&stage_name).join("export"), b"attacker!!!!").unwrap();
+            symlink(&lure, &from).unwrap();
+            serde_json::json!({ "success": true, "bytesWritten": 12, "fileDev": dev, "fileIno": ino })
+        });
+        let in_elsewhere = fs::read(elsewhere.join("out.db")).ok();
+        let in_moved = fs::read(moved.join("out.db")).ok();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(in_elsewhere, None, "the export was published through the swapped path ({outcome:?})");
+        outcome.unwrap();
+        assert_eq!(in_moved.as_deref(), Some(&b"real export!"[..]));
+    }
+
+    /// After `EXPORT_TIMEOUT` the sidecar may still write to the path it was given, so
+    /// the shell keeps the staging folder (and its name) until the sidecar answers or
+    /// ends; only then does it go.
+    #[test]
+    fn a_timed_out_export_keeps_its_staging_folder_until_the_sidecar_answers() {
+        let dir = scratch("export-late-answer");
+        let dest = dir.join("out.db");
+        let (core, writer_rx) = export_core();
+        let err = export_to_dest(&core, "exportDatabase", None, &dest, Duration::from_millis(100)).unwrap_err();
+        assert!(err.contains("ERR_NATIVE_EXPORT_TIMEOUT"), "{err}");
+        let env: serde_json::Value = serde_json::from_slice(&writer_rx.recv().unwrap()).unwrap();
+        let temp = PathBuf::from(env.pointer("/content/tempPath").unwrap().as_str().unwrap());
+        let stage = temp.parent().unwrap().to_path_buf();
+        let kept = stage.is_dir();
+        let late = serde_json::json!({ "channel": "shell", "content": {
+            "kind": "export-result", "messageId": env.pointer("/content/messageId").unwrap().clone(),
+            "success": true, "bytesWritten": 0 } });
+        route_payload(&core, late.to_string().into_bytes());
+        let released = Instant::now();
+        while stage.exists() && released.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let gone = !stage.exists();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(kept, "the staging folder was released while the sidecar could still write into it");
+        assert!(gone, "the late answer must release the staging folder");
+        assert!(!dest.exists());
+    }
+
+    /// macOS: a folder made inside another takes the entries of its access list that are
+    /// marked to be inherited by folders. The staging folder must not let anyone those
+    /// entries name add or remove files in it, and the export file made inside must still
+    /// take what a file made in an ordinary folder there takes.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_staging_folder_takes_no_access_from_the_folder_it_is_made_in() {
+        let root = scratch("export-inherited-acl");
+        let folder = root.join("shared");
+        fs::create_dir(&folder).unwrap();
+        let ace = "user:nobody allow add_file,add_subdirectory,delete_child,file_inherit,directory_inherit";
+        let added = Command::new("chmod").arg("+a").arg(ace).arg(&folder).output().unwrap();
+        assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+        let entries = |path: &Path| -> Vec<String> {
+            let out = Command::new("ls").arg("-led").arg(path).output().unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .skip(1)
+                .map(|line| line.split_once(": ").map(|(_, entry)| entry.trim().to_string()).unwrap_or_default())
+                .collect()
+        };
+        // What base gives a file made in an ordinary folder inside `folder`.
+        let plain = folder.join("plain");
+        fs::create_dir(&plain).unwrap();
+        fs::write(plain.join("f"), b"x").unwrap();
+        let expected = entries(&plain.join("f"));
+        let dest = folder.join("out.db");
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let saw = std::sync::Arc::clone(&seen);
+        let (outcome, _env) = drive_fake_export(&dest, "exportDatabase", None, move |temp| {
+            *saw.lock().unwrap() = entries(temp.parent().unwrap());
+            fs::write(temp, b"export bytes").unwrap();
+            serde_json::json!({ "success": true, "bytesWritten": 12 })
+        });
+        let published = entries(&dest);
+        let stage_entries = seen.lock().unwrap().clone();
+        fs::remove_dir_all(&root).unwrap();
+        outcome.unwrap();
+        assert!(!expected.is_empty(), "the folder's entry must reach a file made below it");
+        assert!(
+            stage_entries.iter().all(|entry| entry.contains("only_inherit")),
+            "an inherited entry applies to the staging folder itself: {stage_entries:?}"
+        );
+        assert_eq!(published, expected, "the export's access list differs from what a file made there gets");
+    }
+
     /// The sidecar's documented non-reply behaviour (unknown kind / stale
     /// bundle → DROP with a stderr log) must never strand the shell: the
-    /// bounded timeout fires, the pending entry is unregistered, the temp dir
-    /// is removed, and no dest file exists.
+    /// bounded timeout fires, the pending entry is unregistered and no dest file
+    /// exists. The temp dir stays while the sidecar may still write to it, and
+    /// goes once the sidecar fails (or answers late: see
+    /// `a_timed_out_export_keeps_its_staging_folder_until_the_sidecar_answers`).
     #[test]
     fn export_timeout_surfaces_structurally_and_cleans_up() {
         let dir = scratch("export-timeout");
@@ -7893,9 +9677,172 @@ mod tests {
             "the timed-out entry must be unregistered"
         );
         assert!(!dest.exists());
+        let kept = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".sqlite-export-"))
+            .count();
+        assert_eq!(kept, 1, "the sidecar may still write to the temp dir: it stays");
+        // A fanout comes before the process is reaped (shutdown_handle): still kept.
+        core.fail_all("ERR_NATIVE_SIDECAR_EXITED: gone");
+        let still = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".sqlite-export-"))
+            .count();
+        assert_eq!(still, 1, "released before the sidecar was reaped");
+        core.release_parked();
         assert_no_export_temp_dirs(&dir);
         drop(writer_rx);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The reader thread and a close both release what exports parked once the process is
+    /// reaped (`reader_thread`, `shutdown_handle`). The second to come found nothing left to
+    /// take and returned at once, while the first was still removing a staging folder: a
+    /// close could return with the folder, and the partial export in it, still in dest's
+    /// folder (6 of 960 closes during an export under load, all among the 11 where the
+    /// reader released first), and an app exit (`close_all_sidecars`, which joins no reader
+    /// thread) could end the process there. A second release now returns only once the
+    /// first has dropped everything parked.
+    #[test]
+    fn a_second_release_returns_only_once_the_first_has_dropped_what_was_parked() {
+        let (core, _writer_rx) = export_core();
+        let (slow, state) = SlowDrop::new(300);
+        core.park(MessageKey::Str("__shell_export_slow".into()), Box::new(slow));
+        let first = {
+            let core = Arc::clone(&core);
+            std::thread::spawn(move || core.release_parked())
+        };
+        wait_until(&state.0, "the first release never dropped what was parked");
+        core.release_parked();
+        assert!(
+            state.1.load(Ordering::SeqCst),
+            "the second release returned while the first was still dropping what was parked"
+        );
+        first.join().unwrap();
+    }
+
+    /// An export the fanout woke parks its staging folder only when its thread runs. One
+    /// that ran after what was parked had been released (here by the reader thread, before
+    /// the close) found the release done, and `park` dropped its folder on that thread
+    /// after the close had returned, where an app exit could end the process first. A close
+    /// now returns only once every export it woke has parked or dropped its folder.
+    #[test]
+    fn a_close_waits_for_an_export_that_parks_after_the_release() {
+        let (core, _writer_rx) = export_core();
+        // Well inside EXPORT_SETTLE_WAIT.
+        let (keep, state) = SlowDrop::new(200);
+        let exporter = {
+            let core = Arc::clone(&core);
+            std::thread::spawn(move || {
+                export_via_sidecar(&core, "exportTable", "/nowhere/export", serde_json::Value::Null, None, None, Duration::from_secs(60), keep)
+                    .map(|_| ())
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while core.pending.lock().unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "the export was never sent");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let child = Arc::new(Mutex::new(placeholder_child()));
+        {
+            // Woken while the release holds what was parked, so it parks after it.
+            let mut parked = core.parked.lock().unwrap();
+            core.fail_all("ERR_NATIVE_SIDECAR_EXITED: closed by native_close");
+            drop(parked.take());
+        }
+        shutdown_handle(SidecarHandle::unclaimed(Arc::clone(&core), child), "ERR_NATIVE_SIDECAR_EXITED: closed by native_close");
+        assert!(
+            state.1.load(Ordering::SeqCst),
+            "the close returned before the export it woke had dropped its staging folder"
+        );
+        let failed = exporter.join().unwrap().unwrap_err();
+        assert!(failed.contains("closed by native_close"), "{failed}");
+    }
+
+    /// A late answer releases its export's staging folder off the reader thread
+    /// (`route_payload`). A close whose release came after that found nothing parked and
+    /// returned while the folder was still being removed, where an app exit could end the
+    /// process first. A close now waits for that removal too.
+    #[test]
+    fn a_close_waits_for_the_folder_a_late_answer_released() {
+        let (core, _writer_rx) = export_core();
+        let (slow, state) = SlowDrop::new(200);
+        core.park(MessageKey::Str("__shell_export_late".into()), Box::new(slow));
+        let late = serde_json::json!({ "channel": "shell", "content": {
+            "kind": "export-result", "messageId": "__shell_export_late", "success": true, "bytesWritten": 0 } });
+        route_payload(&core, late.to_string().into_bytes());
+        wait_until(&state.0, "the late answer never released the folder");
+        close_placeholder(&core);
+        assert!(
+            state.1.load(Ordering::SeqCst),
+            "the close returned while the folder a late answer released was still being removed"
+        );
+    }
+
+    /// The same for a timed-out export whose answer had already taken the request: it
+    /// waits for that answer and releases its folder on its own thread
+    /// (`settle_timed_out_export`).
+    #[test]
+    fn a_close_waits_for_the_folder_a_timed_out_export_released_after_its_answer() {
+        let (core, _writer_rx) = export_core();
+        let (slow, state) = SlowDrop::new(200);
+        let key = MessageKey::Str("__shell_export_taken".into());
+        core.park(key.clone(), Box::new(slow));
+        let (tx, rx) = mpsc::channel::<RpcOutcome>();
+        tx.send(Ok("{}".into())).unwrap();
+        let settling = {
+            let core = Arc::clone(&core);
+            std::thread::spawn(move || settle_timed_out_export(&core, &key, &rx))
+        };
+        wait_until(&state.0, "the taken answer never released the folder");
+        close_placeholder(&core);
+        assert!(
+            state.1.load(Ordering::SeqCst),
+            "the close returned while the folder a timed-out export released was still being removed"
+        );
+        settling.join().unwrap();
+    }
+
+    /// Closes `core` as a tab close does, with a child that has nothing to wait for.
+    fn close_placeholder(core: &Arc<SidecarCore>) {
+        shutdown_handle(
+            SidecarHandle::unclaimed(Arc::clone(core), Arc::new(Mutex::new(placeholder_child()))),
+            "ERR_NATIVE_SIDECAR_EXITED: closed by native_close",
+        );
+    }
+
+    /// Stands in for a staging folder whose removal takes a while: dropping it sets
+    /// `state.0`, sleeps `ms`, then sets `state.1`, so a test can tell whether a call
+    /// returned before the removal was done.
+    struct SlowDrop {
+        ms: u64,
+        state: Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>,
+    }
+
+    impl SlowDrop {
+        #[allow(clippy::type_complexity)]
+        fn new(ms: u64) -> (Self, Arc<(std::sync::atomic::AtomicBool, std::sync::atomic::AtomicBool)>) {
+            let state = Arc::new((std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false)));
+            (SlowDrop { ms, state: Arc::clone(&state) }, state)
+        }
+    }
+
+    impl Drop for SlowDrop {
+        fn drop(&mut self) {
+            self.state.0.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(self.ms));
+            self.state.1.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn wait_until(flag: &std::sync::atomic::AtomicBool, never: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !flag.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "{never}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// A dead sidecar refuses the submit with its recorded reason; the temp
@@ -7959,7 +9906,7 @@ mod tests {
         let bound_str = bound.to_str().unwrap().to_string();
 
         let identity = FileIdentity::of(Path::new(&bound_str)).expect("identity");
-        let (core, child) = launch_sidecar(&paths, &bound_str, false, Some(identity)).expect("spawn + handshake");
+        let (core, child) = launch_sidecar(&paths, &bound_str, false, identity).expect("spawn + handshake");
 
         let rpc = |method: &str, id: &str, payload: serde_json::Value| -> serde_json::Value {
             let envelope = serde_json::json!({
@@ -8022,7 +9969,7 @@ mod tests {
         let bound = fs::canonicalize(&db).unwrap().to_str().unwrap().to_string();
         let identity = FileIdentity::of(Path::new(&bound)).expect("identity");
 
-        let (core, child) = bind_spare(spawn_unbound(&paths).expect("spawn unbound"), &bound, false, Some(identity))
+        let (core, child) = bind_spare(spawn_unbound(&paths).expect("spawn unbound"), &bound, false, identity)
             .expect("bind + handshake");
         let rpc = |method: &str, id: &str, payload: serde_json::Value| -> serde_json::Value {
             let envelope = serde_json::json!({
@@ -8065,8 +10012,9 @@ mod tests {
         // A second bind, and an RPC before any bind: both end the process
         // with the usage code (2), and the file stays as it was.
         let before = fs::read(&other).unwrap();
+        let other_identity = FileIdentity::of(&other).expect("identity");
         for first in [
-            vec![bind_frame(&other_str, false), bind_frame(&other_str, false)],
+            vec![bind_frame(&other_str, false, &other_identity), bind_frame(&other_str, false, &other_identity)],
             vec![serde_json::json!({ "channel": "rpc", "content": { "kind": "invoke", "messageId": "early",
                 "targetMethod": "initializeDatabase", "payload": ["other.db", { "path": other_str }] } }).to_string()],
             vec![serde_json::json!({ "channel": "shell", "content": { "kind": "bind", "path": "", "mode": "rw" } }).to_string()],
@@ -8128,9 +10076,17 @@ mod tests {
     /// channel "rpc" alone.
     #[test]
     fn the_bind_frame_is_the_shells_alone() {
-        let frame: serde_json::Value = serde_json::from_str(&bind_frame("/tmp/a \"b\".db", true)).unwrap();
-        assert_eq!(frame, serde_json::json!({ "channel": "shell", "content": { "kind": "bind", "path": "/tmp/a \"b\".db", "mode": "ro" } }));
-        let err = gate_envelope(&bind_frame("/tmp/a.db", false), "/tmp/a.db").unwrap_err();
+        // The pin as the runtime's stat spells it: a macOS dev_t is signed.
+        let identity = FileIdentity { dev: (-2009560679i64) as u64, ino: 1191720065 };
+        let frame: serde_json::Value = serde_json::from_str(&bind_frame("/tmp/a \"b\".db", true, &identity)).unwrap();
+        assert_eq!(
+            frame,
+            serde_json::json!({ "channel": "shell", "content": {
+                "kind": "bind", "path": "/tmp/a \"b\".db", "mode": "ro", "identity": "-2009560679:1191720065"
+            } })
+        );
+        assert_eq!(FileIdentity { dev: 16777232, ino: 42 }.sidecar_argument(), "16777232:42");
+        let err = gate_envelope(&bind_frame("/tmp/a.db", false, &identity), "/tmp/a.db").unwrap_err();
         assert!(err.contains("envelope.channel must be"), "{err}");
     }
 
@@ -8151,7 +10107,7 @@ mod tests {
         let bound = fs::canonicalize(&db).unwrap().to_str().unwrap().to_string();
         let manager = NativeSidecar::default();
         let identity = FileIdentity::of(Path::new(&bound)).expect("identity");
-        let (core, child) = launch_sidecar(&paths, &bound, false, Some(identity)).expect("spawn");
+        let (core, child) = launch_sidecar(&paths, &bound, false, identity).expect("spawn");
         let id = register_sidecar(&manager, SidecarHandle::unclaimed(Arc::clone(&core), Arc::clone(&child))).expect("register");
         let rpc = |method: &str, mid: &str, payload: serde_json::Value| -> serde_json::Value {
             let text = tauri::async_runtime::block_on(rpc_awaited(&manager, &id, &invoke_with_id(method, mid, payload)))
@@ -8220,8 +10176,8 @@ mod tests {
         let manager = NativeSidecar::default();
         let identity_a = FileIdentity::of(Path::new(&bound_a)).expect("identity A");
         let identity_b = FileIdentity::of(Path::new(&bound_b)).expect("identity B");
-        let (core_a, child_a) = launch_sidecar(&paths, &bound_a, false, Some(identity_a)).expect("spawn A");
-        let (core_b, child_b) = launch_sidecar(&paths, &bound_b, false, Some(identity_b)).expect("spawn B");
+        let (core_a, child_a) = launch_sidecar(&paths, &bound_a, false, identity_a).expect("spawn A");
+        let (core_b, child_b) = launch_sidecar(&paths, &bound_b, false, identity_b).expect("spawn B");
         let id_a = register_sidecar(
             &manager,
             SidecarHandle::unclaimed(Arc::clone(&core_a), Arc::clone(&child_a)),
@@ -8320,6 +10276,95 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Saves and native exports onto FAT32 and exFAT, as onto a USB stick. Both give an
+    /// empty file a stand-in inode number and its own only once it holds data
+    /// (measured), so a file identified while empty is no longer that file when it is
+    /// renamed or published: every save and database export there failed, leaving its
+    /// temp file behind, while the identity was taken before the write. macOS only
+    /// (hdiutil); each image is made and mounted inside the test's scratch folder.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs hdiutil, the native artifacts and the sqlite3 CLI; run: cargo test --lib -- --ignored"]
+    fn live_saves_and_exports_reach_fat32_and_exfat() {
+        let native_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("viewer-dist").join("native");
+        let paths = locate_native_dir(&[native_dir]).expect("build the native artifacts first: npm run build:viewer");
+        let dir = scratch("live-fat");
+        let db = dir.join("src.db");
+        let seed = Command::new("sqlite3")
+            .arg(&db)
+            .arg("CREATE TABLE t(a); INSERT INTO t VALUES ('payload-line');")
+            .output()
+            .expect("sqlite3 CLI must be available");
+        assert!(seed.status.success(), "{}", String::from_utf8_lossy(&seed.stderr));
+        let bound_str = fs::canonicalize(&db).unwrap().to_str().unwrap().to_string();
+        let identity = FileIdentity::of(Path::new(&bound_str)).expect("identity");
+        let (core, child) = launch_sidecar(&paths, &bound_str, false, identity).expect("spawn + handshake");
+        let init = serde_json::json!({
+            "channel": "rpc",
+            "content": { "kind": "invoke", "messageId": "t-init", "targetMethod": "initializeDatabase",
+                          "payload": ["src.db", { "path": bound_str, "readOnlyMode": false }] }
+        })
+        .to_string();
+        let key = gate_envelope(&init, &core.bound_path).expect("gate");
+        let text = core.submit(key, &init).expect("submit").recv_timeout(Duration::from_secs(15)).expect("init").expect("init ok");
+        assert!(text.contains("\"success\":true"), "{text}");
+        let table = serde_json::json!([{ "table": "t" }, null, null, null, { "format": "csv", "maxExportBytes": 1048576u64 }]);
+        let mut failures = Vec::new();
+        for (format, tag) in [("MS-DOS FAT32", "fat32"), ("ExFAT", "exfat")] {
+            let image = dir.join(format!("{tag}.dmg"));
+            let mount = dir.join(format!("mount-{tag}"));
+            fs::create_dir(&mount).unwrap();
+            let made = Command::new("hdiutil")
+                .args(["create", "-quiet", "-size", "40m", "-fs", format, "-volname", tag])
+                .arg(&image)
+                .status()
+                .unwrap();
+            assert!(made.success(), "hdiutil create {format}");
+            let attached = Command::new("hdiutil")
+                .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+                .arg(&mount)
+                .arg(&image)
+                .status()
+                .unwrap();
+            assert!(attached.success(), "hdiutil attach {format}");
+            let outcome = (|| -> Result<(), String> {
+                let saved = mount.join("saved.db");
+                crate::write_atomically(&saved, b"first").map_err(|e| format!("save: {e}"))?;
+                crate::write_atomically(&saved, b"second, longer").map_err(|e| format!("save over: {e}"))?;
+                if fs::read(&saved).map_err(|e| e.to_string())? != b"second, longer" {
+                    return Err("the save over the file did not land".into());
+                }
+                for round in ["new", "over"] {
+                    export_to_dest(&core, "exportDatabase", None, &mount.join("db.sqlite"), Duration::from_secs(60))
+                        .map_err(|e| format!("database export ({round}): {e}"))?;
+                    export_to_dest(&core, "exportTable", Some(table.clone()), &mount.join("t.csv"), Duration::from_secs(60))
+                        .map_err(|e| format!("table export ({round}): {e}"))?;
+                }
+                let header = fs::read(mount.join("db.sqlite")).map_err(|e| e.to_string())?;
+                if !header.starts_with(b"SQLite format 3\0") {
+                    return Err("the database export is not a database".into());
+                }
+                let mut names: Vec<String> =
+                    fs::read_dir(&mount).unwrap().filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                names.retain(|name| !name.starts_with(".fseventsd") && !name.starts_with(".Spotlight") && !name.starts_with(".Trashes"));
+                names.sort();
+                if names != ["db.sqlite", "saved.db", "t.csv"] {
+                    return Err(format!("left behind: {names:?}"));
+                }
+                Ok(())
+            })();
+            let _ = Command::new("hdiutil").args(["detach", "-quiet"]).arg(&mount).status();
+            if let Err(e) = outcome {
+                failures.push(format!("{tag}: {e}"));
+            }
+        }
+        *core.writer_tx.lock().unwrap() = None;
+        let _ = wait_or_kill(&child, Duration::from_secs(5), false);
+        core.fail_all("test over");
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// The full export route against the REAL sidecar (requires a bundle that
     /// carries the shell-export handler, as every build from viewer/ does —
     /// `npm run build:viewer`): a > 16 MiB database
@@ -8358,7 +10403,7 @@ mod tests {
         let bound = fs::canonicalize(&db).unwrap();
         let bound_str = bound.to_str().unwrap().to_string();
         let identity = FileIdentity::of(Path::new(&bound_str)).expect("identity");
-        let (core, child) = launch_sidecar(&paths, &bound_str, false, Some(identity)).expect("spawn + handshake");
+        let (core, child) = launch_sidecar(&paths, &bound_str, false, identity).expect("spawn + handshake");
 
         // Initialize through the production gate+submit path.
         let init = serde_json::json!({
@@ -8444,12 +10489,16 @@ mod tests {
             let args = serde_json::json!([
                 { "table": "t" }, null, null, null, { "format": "csv", "maxExportBytes": 536870912u64 }
             ]);
+            let facts = stage_facts(&crate::folder::Folder::open(&planted_dir).unwrap().status().unwrap());
             let err = export_via_sidecar(
                 &core,
                 "exportTable",
                 planted.to_str().unwrap(),
+                facts,
+                None,
                 Some(args),
                 Duration::from_secs(60),
+                (),
             )
             .expect_err("a planted symlink at the target must fail closed");
             assert!(err.contains("ERR_NATIVE_EXPORT_FAILED"), "{err}");
@@ -8640,4 +10689,375 @@ mod tests {
         assert!(call.contains("decodeUtf8("), "{call}");
         assert_eq!(bridge.matches("'native_rpc'").count(), 1, "one call site");
     }
+
+    /// What the audit admits for an export (`SidecarCore::staged_files`): the file it
+    /// writes and SQLite's journal beside it, in that export's own staging folder, while
+    /// it runs. Not another file in the folder, not one of them under a second name, and
+    /// nothing once the export has ended. The files are held by a shell process, which the
+    /// audit reads as it reads a sidecar.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_audit_admits_an_exports_own_files_only_while_it_runs() {
+        use std::io::{BufRead, BufReader};
+        let dir = fs::canonicalize(scratch("staged-admission")).unwrap();
+        let db = dir.join("x.db");
+        fs::write(&db, b"").unwrap();
+        let stage = ExportStage::create(&dir.join("out.db")).unwrap();
+        let staged_dir = stage.target().parent().unwrap().to_path_buf();
+        for name in ["export", "export-journal", "other"] {
+            fs::write(staged_dir.join(name), b"x").unwrap();
+        }
+        // A process holding `names` open, as the sidecar would: its own files are read
+        // before it opens them (`with_process`), as a sidecar's are before it opens any.
+        let holding = |names: &[&str]| {
+            let mut child = Command::new("sh")
+                .arg("-c")
+                .arg(r#"read _; i=3; for f in "$@"; do eval "exec $i<\"\$f\""; i=$((i+1)); done; echo ready; read _ || true"#)
+                .arg("sh")
+                .args(names.iter().map(|name| staged_dir.join(name)))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("sh");
+            let mut input = child.stdin.take().unwrap();
+            let output = child.stdout.take().unwrap();
+            let pid = child.id();
+            let (writer_tx, _writer_rx) = mpsc::sync_channel(1);
+            let core = SidecarCore::new(db.to_str().unwrap().to_string(), Some(FileIdentity::of(&db).unwrap()), writer_tx)
+                .with_process(pid, Arc::new(Mutex::new(child)));
+            writeln!(input, "open").unwrap();
+            let mut line = String::new();
+            BufReader::new(output).read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "ready");
+            (core, input)
+        };
+        let foreign = |core: &SidecarCore| {
+            foreign_held_file(core, core.process.as_ref().unwrap(), core.identity.unwrap()).expect("listed")
+        };
+        let key = MessageKey::Str("__shell_export_test".into());
+
+        let (own, own_input) = holding(&["export", "export-journal"]);
+        assert!(foreign(&own).is_some(), "no export is running: its files are foreign");
+        own.export_started(key.clone(), stage.staging().unwrap());
+        assert_eq!(foreign(&own), None, "the running export's file and journal");
+        let (other, other_input) = holding(&["other"]);
+        other.export_started(key.clone(), stage.staging().unwrap());
+        assert!(foreign(&other).is_some(), "another file in the staging folder");
+        fs::hard_link(staged_dir.join("export"), dir.join("second-name")).unwrap();
+        assert!(foreign(&own).is_some(), "the export's file with a second name");
+        fs::remove_file(dir.join("second-name")).unwrap();
+        assert_eq!(foreign(&own), None);
+        own.export_ended(&key);
+        assert!(foreign(&own).is_some(), "the export has ended");
+        // Answered late, or reaped: the same.
+        own.export_started(key.clone(), stage.staging().unwrap());
+        drop(own.unpark(&key));
+        assert!(foreign(&own).is_some(), "a late answer ended the export");
+        own.export_started(key.clone(), stage.staging().unwrap());
+        own.release_parked();
+        assert!(foreign(&own).is_some(), "the sidecar was reaped");
+
+        for (core, input) in [(own, own_input), (other, other_input)] {
+            drop(input);
+            let child = &core.process.as_ref().unwrap().child;
+            assert!(wait_or_kill(child, Duration::from_secs(5), false).contains("exit code 0"));
+        }
+        drop(stage);
+        assert_no_export_temp_dirs(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An export the sidecar is running holds the file it writes in its staging folder
+    /// (`export`) and, for a database export, the journal SQLite keeps beside it
+    /// (`export-journal`). The audit takes them for the export's own while it runs: an
+    /// answer audited then (the page sends one call per database at a time,
+    /// desktop-host.js `runNativeTurn`, but nothing orders an answer's audit against the
+    /// frame sent after it) killed the sidecar in 5 of 20 database exports, and a tab
+    /// closed during an export had its sidecar killed rather than shut down. Each export
+    /// below runs while the audit is called again and again, on a rollback and a WAL
+    /// database; the control is that those audits saw the export's file held. Then a
+    /// close during each export shuts the sidecar down with exit code 0, as before the
+    /// audit.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    #[ignore = "needs viewer-dist/native artifacts (npm run build:viewer) and sqlite3; run: cargo test --lib -- --ignored"]
+    fn live_an_export_in_flight_keeps_its_files_through_the_audit() {
+        let native_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("viewer-dist").join("native");
+        let paths = locate_native_dir(&[native_dir]).expect("build the native artifacts first: npm run build:viewer");
+        let root = fs::canonicalize(scratch("live-export-audit")).unwrap();
+        let sqlite3 = |db: &Path, sql: &str| {
+            let out = Command::new("sqlite3").arg(db).arg(sql).output().expect("sqlite3");
+            assert!(out.status.success(), "{out:?}");
+        };
+        let send = |core: &SidecarCore, method: &str, id: &str, payload: serde_json::Value| -> serde_json::Value {
+            let envelope = serde_json::json!({
+                "channel": "rpc",
+                "content": { "kind": "invoke", "messageId": id, "targetMethod": method, "payload": payload }
+            })
+            .to_string();
+            let key = gate_envelope(&envelope, &core.bound_path).expect("gate");
+            let rx = core.submit(key, &envelope).expect("submit");
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(60)).expect("answer").expect("rpc ok")).expect("parses")
+        };
+        let ok = |answer: &serde_json::Value| assert_eq!(answer["content"]["success"], serde_json::json!(true), "{answer}");
+        let csv_args = || serde_json::json!([{ "table": "t" }, null, null, null, { "format": "csv", "maxExportBytes": 536870912u64 }]);
+        // The files in the staging folders under `dir`, by identity, with their names.
+        let staged = |dir: &Path| -> Vec<(FileIdentity, String, u64)> {
+            let mut found = Vec::new();
+            for stage in fs::read_dir(dir).unwrap().filter_map(Result::ok) {
+                if !stage.file_name().to_string_lossy().starts_with(".sqlite-export-") {
+                    continue;
+                }
+                for file in fs::read_dir(stage.path()).into_iter().flatten().filter_map(Result::ok) {
+                    if let (Ok(identity), Ok(meta)) = (FileIdentity::of(&file.path()), file.metadata()) {
+                        found.push((identity, file.file_name().to_string_lossy().into_owned(), meta.len()));
+                    }
+                }
+            }
+            found
+        };
+        let start = |db: &Path| {
+            let bound = db.to_str().unwrap().to_string();
+            let (core, child) = launch_sidecar(&paths, &bound, false, FileIdentity::of(db).unwrap()).expect("spawn");
+            ok(&send(&core, "initializeDatabase", "init", serde_json::json!(["x.db", { "path": bound, "readOnlyMode": false }])));
+            (core, child)
+        };
+        let export = |core: &Arc<SidecarCore>, method: &'static str, dest: PathBuf| {
+            let core = Arc::clone(core);
+            std::thread::spawn(move || export_to_dest(&core, method, (method == "exportTable").then(csv_args), &dest, Duration::from_secs(120)))
+        };
+        for mode in ["DELETE", "WAL"] {
+            let dir = root.join(mode);
+            fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("x.db");
+            sqlite3(&db, &format!(
+                "PRAGMA journal_mode={mode}; CREATE TABLE t(id INTEGER PRIMARY KEY, data TEXT); \
+                 WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<300000) INSERT INTO t(data) SELECT hex(randomblob(48)) FROM c;"
+            ));
+            for method in ["exportDatabase", "exportTable"] {
+                // Audited while the export runs, as an answer given just before it would be.
+                let (core, child) = start(&db);
+                let pid = core.process.as_ref().unwrap().pid;
+                let exporter = export(&core, method, dir.join(format!("{method}.out")));
+                let mut audits = 0u32;
+                let mut seen = std::collections::BTreeSet::new();
+                while !exporter.is_finished() {
+                    let held = held_regular_files(pid).unwrap().unwrap_or_default();
+                    for (identity, name, _) in staged(&dir) {
+                        if held.iter().any(|file| file.identity == identity) {
+                            seen.insert(name);
+                        }
+                    }
+                    assert_holds_only_its_files(&core)
+                        .unwrap_or_else(|e| panic!("{mode} {method}: audit {audits} while the export ran: {e}"));
+                    audits += 1;
+                }
+                exporter.join().unwrap().unwrap_or_else(|e| panic!("{mode} {method}: {e}"));
+                assert!(seen.contains("export"), "{mode} {method}: no audit saw the export's file held ({audits} audits)");
+                eprintln!("[export-audit] {mode} {method}: {audits} audits while the export ran, all passed; held: {seen:?}");
+                ok(&send(&core, "runQuery", "after", serde_json::json!(["SELECT 1"])));
+                assert_holds_only_its_files(&core).expect("after the export");
+                assert_no_export_temp_dirs(&dir);
+                *core.writer_tx.lock().unwrap() = None;
+                assert!(wait_or_kill(&child, Duration::from_secs(5), false).contains("exit code 0"));
+
+                // A tab closed while the export writes its file: shut down, not killed.
+                let (core, child) = start(&db);
+                let exporter = export(&core, method, dir.join(format!("{method}-closed.out")));
+                while !staged(&dir).iter().any(|(_, name, len)| name == "export" && *len > 0) {
+                    assert!(!exporter.is_finished(), "{mode} {method}: the export ended before the close");
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                shutdown_handle(
+                    SidecarHandle::unclaimed(Arc::clone(&core), Arc::clone(&child)),
+                    "ERR_NATIVE_SIDECAR_EXITED: closed by native_close",
+                );
+                let status = child.lock().unwrap().try_wait().unwrap().expect("reaped by the close");
+                assert_eq!(status.code(), Some(0), "{mode} {method}: a close during the export ended the sidecar with {status:?}");
+                let failed = exporter.join().unwrap().expect_err("an export whose sidecar closed");
+                assert!(failed.contains("closed by native_close"), "{failed}");
+                assert_no_export_temp_dirs(&dir);
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A folder on the bound path swapped for a link to another folder during a request
+    /// and put back before its answer. The picked database is in rollback mode; at the
+    /// start of its next read SQLite looked for its `-wal` by name, found that folder's
+    /// (another of the user's databases, in WAL mode, held open by another program, with
+    /// frames not yet checkpointed), and opened and kept it and its `-shm`: the read
+    /// showed that database's rows, and every later write would have gone into its log.
+    /// The audit after the answer refuses it and kills the sidecar, and neither database
+    /// changes. Controls: no swap, a write transaction's journal, SQLite's own temporary
+    /// files, and a WAL-mode database's own logs all pass the same audit.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs viewer-dist/native artifacts (npm run build:viewer) and sqlite3; run: cargo test --lib -- --ignored"]
+    fn live_a_session_caught_holding_another_databases_logs_is_stopped() {
+        let native_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("viewer-dist").join("native");
+        let paths = locate_native_dir(&[native_dir]).expect("build the native artifacts first: npm run build:viewer");
+        let root = fs::canonicalize(scratch("live-held-logs")).unwrap();
+        let sub = root.join("shared").join("sub");
+        let victim = root.join("victim");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&victim).unwrap();
+        let sqlite3 = |db: &Path, sql: &str| {
+            let out = Command::new("sqlite3").arg(db).arg(sql).output().expect("sqlite3");
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let picked = sub.join("x.db");
+        sqlite3(&picked, "PRAGMA page_size=4096; PRAGMA journal_mode=DELETE; CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('PICKED');");
+        let victim_db = victim.join("x.db");
+        let mut other_program = Command::new("sqlite3")
+            .arg(&victim_db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("sqlite3");
+        let mut other_in = other_program.stdin.take().unwrap();
+        writeln!(
+            other_in,
+            "PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(v TEXT); \
+             INSERT INTO t VALUES ('victim-checkpointed'); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES ('VICTIM-SECRET');"
+        )
+        .unwrap();
+        other_in.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs::metadata(victim.join("x.db-wal")).map(|m| m.len()).unwrap_or(0) <= 32 {
+            assert!(Instant::now() < deadline, "the other program wrote no frames");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let start = |db: &Path| {
+            let bound = db.to_str().unwrap().to_string();
+            let (core, child) = launch_sidecar(&paths, &bound, false, FileIdentity::of(db).unwrap()).expect("spawn");
+            (core, child, bound)
+        };
+        // Past the shell's gate but not its post-checks: the audit is called by hand.
+        let send = |core: &SidecarCore, method: &str, id: &str, payload: serde_json::Value| -> serde_json::Value {
+            let envelope = serde_json::json!({
+                "channel": "rpc",
+                "content": { "kind": "invoke", "messageId": id, "targetMethod": method, "payload": payload }
+            })
+            .to_string();
+            let key = gate_envelope(&envelope, &core.bound_path).expect("gate");
+            let rx = core.submit(key, &envelope).expect("submit");
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(15)).expect("answer").expect("rpc ok")).expect("parses")
+        };
+        let ok = |answer: &serde_json::Value| assert_eq!(answer["content"]["success"], serde_json::json!(true), "{answer}");
+
+        // A file the shell holds without close-on-exec when it starts a sidecar is the
+        // sidecar's too: admitted as inherited, not taken for a foreign file.
+        let leaked = fs::File::create(root.join("inherited.txt")).unwrap();
+        {
+            use std::os::fd::AsRawFd;
+            // The live File's own descriptor; only its close-on-exec flag is cleared.
+            assert_eq!(unsafe { libc::fcntl(leaked.as_raw_fd(), libc::F_SETFD, 0) }, 0);
+        }
+        let (core, child, bound) = start(&picked);
+        drop(leaked);
+        ok(&send(&core, "initializeDatabase", "init", serde_json::json!(["x.db", { "path": bound, "readOnlyMode": false }])));
+        assert_holds_only_its_files(&core).expect("a file inherited from the shell");
+        *core.writer_tx.lock().unwrap() = None;
+        assert!(wait_or_kill(&child, Duration::from_secs(5), false).contains("exit code 0"));
+
+        // Controls on the rollback database: each answer passes the audit.
+        let (core, child, bound) = start(&picked);
+        ok(&send(&core, "initializeDatabase", "init", serde_json::json!(["x.db", { "path": bound, "readOnlyMode": false }])));
+        assert_holds_only_its_files(&core).expect("the database alone");
+        let read = send(&core, "runQuery", "read", serde_json::json!(["SELECT group_concat(v, '|') FROM t"]));
+        ok(&read);
+        assert!(read.to_string().contains("PICKED") && !read.to_string().contains("VICTIM"), "{read}");
+        assert_holds_only_its_files(&core).expect("after a read");
+        for (id, sql) in [("begin", "BEGIN"), ("write", "INSERT INTO t VALUES ('in a transaction')")] {
+            ok(&send(&core, "runQuery", id, serde_json::json!([sql])));
+        }
+        assert!(fs::metadata(sub.join("x.db-journal")).is_ok(), "the open transaction holds its journal");
+        assert_holds_only_its_files(&core).expect("a write transaction's own journal");
+        ok(&send(&core, "runQuery", "commit", serde_json::json!(["COMMIT"])));
+        // A TEMP table past its cache spills to a file of SQLite's own.
+        for (id, sql) in [
+            ("temp-file", "PRAGMA temp_store = FILE"),
+            ("temp-table", "CREATE TEMP TABLE scratch_rows(v)"),
+            ("temp-cache", "PRAGMA temp.cache_size = 2"),
+            ("temp-rows", "INSERT INTO scratch_rows SELECT randomblob(4000) FROM (WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 200) SELECT i FROM c)"),
+        ] {
+            ok(&send(&core, "runQuery", id, serde_json::json!([sql])));
+        }
+        assert_holds_only_its_files(&core).expect("SQLite's own temporary file");
+        ok(&send(&core, "runQuery", "temp-memory", serde_json::json!(["PRAGMA temp_store = MEMORY"])));
+        let picked_before = fs::read(&picked).unwrap();
+
+        // The swap, during one request.
+        fs::rename(&sub, root.join("shared").join("sub.away")).unwrap();
+        std::os::unix::fs::symlink(&victim, &sub).unwrap();
+        let read = send(&core, "runQuery", "swapped", serde_json::json!(["SELECT group_concat(v, '|') FROM t"]));
+        fs::remove_file(&sub).unwrap();
+        fs::rename(root.join("shared").join("sub.away"), &sub).unwrap();
+        assert!(read.to_string().contains("VICTIM-SECRET"), "the swap did not reach the other database's log: {read}");
+        let refused = assert_holds_only_its_files(&core);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.starts_with("ERR_NATIVE_FILE_CHANGED: ") && e.contains("was stopped")),
+            "the session holding another database's logs was let through: {refused:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.lock().unwrap().try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the sidecar was not stopped");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(!status.success(), "killed, not shut down: {status:?}");
+        assert!(core.submit(MessageKey::Str("after".into()), "{}").is_err(), "nothing more reaches it");
+
+
+        // No swap, but the other database's -wal and -shm given second names beside the
+        // picked file (by someone who can write its folder): the lookup finds them where
+        // the picked file's own would be, and their second name gives them away.
+        let (core, child, bound) = start(&picked);
+        ok(&send(&core, "initializeDatabase", "init", serde_json::json!(["x.db", { "path": bound, "readOnlyMode": false }])));
+        fs::hard_link(victim.join("x.db-wal"), sub.join("x.db-wal")).unwrap();
+        fs::hard_link(victim.join("x.db-shm"), sub.join("x.db-shm")).unwrap();
+        let read = send(&core, "runQuery", "linked", serde_json::json!(["SELECT group_concat(v, '|') FROM t"]));
+        let refused = assert_holds_only_its_files(&core);
+        fs::remove_file(sub.join("x.db-wal")).unwrap();
+        fs::remove_file(sub.join("x.db-shm")).unwrap();
+        assert!(read.to_string().contains("VICTIM-SECRET"), "the second names did not reach the other database's log: {read}");
+        assert!(refused.as_ref().is_err_and(|e| e.contains("2 names")), "{refused:?}");
+        let _ = wait_or_kill(&child, Duration::from_secs(5), true);
+
+        writeln!(other_in, "SELECT 'OTHER-PROGRAM-SEES:' || group_concat(v, '|') FROM t;").unwrap();
+        drop(other_in);
+        let seen = other_program.wait_with_output().unwrap();
+        let seen = String::from_utf8_lossy(&seen.stdout).to_string();
+        assert!(seen.contains("OTHER-PROGRAM-SEES:victim-checkpointed|VICTIM-SECRET\n"), "{seen}");
+        assert_eq!(sqlite3(&victim_db, "SELECT group_concat(v, '|') FROM t"), "victim-checkpointed|VICTIM-SECRET");
+        assert_eq!(fs::read(&picked).unwrap(), picked_before, "the picked file took nothing of the other database");
+
+        // A WAL-mode database's own -wal and -shm pass, and what the audit costs.
+        let wal_db = root.join("wal.db");
+        sqlite3(&wal_db, "PRAGMA journal_mode=WAL; CREATE TABLE t(v); INSERT INTO t VALUES (1);");
+        let (core, child, bound) = start(&wal_db);
+        ok(&send(&core, "initializeDatabase", "init", serde_json::json!(["wal.db", { "path": bound, "readOnlyMode": false }])));
+        ok(&send(&core, "runQuery", "write", serde_json::json!(["INSERT INTO t VALUES (2)"])));
+        assert!(fs::metadata(root.join("wal.db-shm")).is_ok(), "WAL mode");
+        let rounds = 2000;
+        let began = Instant::now();
+        for _ in 0..rounds {
+            assert_holds_only_its_files(&core).expect("its own -wal and -shm");
+        }
+        eprintln!(
+            "audit of a WAL-mode sidecar (the database, its -wal and -shm): {:.1} us each over {rounds}",
+            began.elapsed().as_secs_f64() * 1e6 / f64::from(rounds)
+        );
+        *core.writer_tx.lock().unwrap() = None;
+        let status = wait_or_kill(&child, Duration::from_secs(5), false);
+        assert!(status.contains("exit code 0"), "{status}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
 }
