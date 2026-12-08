@@ -43,6 +43,19 @@ tokio = { version = "1", features = ["sync", "time"] }
 # under the updater's rustls on every platform, with these default features, so
 # this adds no package and no feature.
 ring = "0.17"
+# The order of two versions, for the check just before an update installs that
+# it is not older than the copy on disk (src/updater.rs `not_older_than_installed`), as the updater
+# plugin orders them. Already in the lock at 1.0.28 underneath tauri-utils and
+# tauri-plugin-updater, declared as tauri-utils declares it, so this adds no
+# package and no feature.
+semver = "1"
+# The update manifest's request (src/updater.rs `fetch_manifest`), made by the
+# shell so that it stops at MAX_MANIFEST_BYTES: tauri-plugin-updater's check reads
+# a manifest of any size. Both are already in the lock underneath the plugin, with
+# these features (ring is the provider the plugin installs), so this adds no
+# package and no feature.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # `applicationShouldTerminate:` — the only veto macOS offers on an OS-initiated
@@ -80,6 +93,8 @@ windows = "0.62"
 # File IDs and change times from the same handle that supplied the bytes;
 # modifier key state for the menu shortcuts (src/shell_keys.rs); the job
 # object that ends the sidecars with the shell (src/native.rs SidecarJob;
-# CreateJobObjectW is declared under Win32_Security, for its attributes type).
-windows-sys = { version = "0.60", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_System_IO", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_JobObjects", "Win32_Security"] }
+# CreateJobObjectW is declared under Win32_Security, for its attributes type);
+# the installed version in the installer's uninstall entry, the floor an update
+# must not fall below (src/updater.rs registered_version).
+windows-sys = { version = "0.60", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_System_IO", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Registry"] }
 percent-encoding = "2"

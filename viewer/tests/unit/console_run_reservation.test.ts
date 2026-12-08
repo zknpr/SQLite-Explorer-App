@@ -38,8 +38,11 @@ export const defaultKeymap = [];
 export const historyKeymap = [];
 export const history = () => [];
 export const sql = () => [];
-export const SQLite = {};
+export const SQLite = { language: { data: { of: () => [] } } };
+export const schemaCompletionSource = () => () => null;
 export const autocompletion = () => [];
+export const insertCompletionText = () => ({});
+export const pickedCompletion = { of: () => null };
 `;
 
 let consoleModule: Promise<{ createConsole: (deps: Record<string, unknown>) => unknown }> | undefined;

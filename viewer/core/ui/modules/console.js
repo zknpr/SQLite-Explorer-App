@@ -10,8 +10,8 @@
 import { EditorState, Compartment } from '@codemirror/state';
 import { EditorView, keymap, lineNumbers } from '@codemirror/view';
 import { defaultKeymap, history as cmHistory, historyKeymap } from '@codemirror/commands';
-import { sql, SQLite } from '@codemirror/lang-sql';
-import { autocompletion } from '@codemirror/autocomplete';
+import { sql, SQLite, schemaCompletionSource } from '@codemirror/lang-sql';
+import { autocompletion, insertCompletionText, pickedCompletion } from '@codemirror/autocomplete';
 import { modLabel } from './platform.js';
 import { parseQueryParameters } from '../../../src/core/sql-workspace.ts';
 import { consoleRunReducer, consoleRunView, initialConsoleRunState, stopConfirmation } from './console-run.js';
@@ -148,9 +148,279 @@ const consoleTheme = EditorView.theme({
  *   desktop-host.js stopConsoleRun and the in-page confirmation); without it
  *   a run shows no Stop.
  */
+/**
+ * The SQL language for the console's editor, with completion from `schema`
+ * (table and view name → column names), names read from the open database.
+ *
+ * lang-sql completes a name by inserting it in backticks (or in the quote the
+ * user typed) with nothing escaped, and inserts it at the cursor wherever that
+ * is: in a comment, a string or a variable as well. A name holding the
+ * character that closes its place (a backtick, the typed quote, a quote in a
+ * string, a line break in a comment, a ')' after a Tcl variable '$a(') would
+ * put the rest of itself into the script as SQL, which Run executes. So every
+ * schema option goes through consoleSchemaCompletion: it inserts what lang-sql
+ * inserts when that is one identifier token, the escaped name otherwise, and
+ * only where the text stays inside the one token it lands in, as SQLite reads
+ * the script (sqlTokenEnd).
+ */
+export function consoleLanguage(schema) {
+    return [
+        SQLite.language.data.of({ autocomplete: consoleSchemaCompletion(schema) }),
+        sql({ dialect: SQLite })
+    ];
+}
+
+/** lang-sql's own schema completion, each option checked and given its escaped text (consoleLanguage). */
+function consoleSchemaCompletion(schema) {
+    const complete = schemaCompletionSource({ dialect: SQLite, schema });
+    return (context) => {
+        const result = complete(context);
+        if (!result) return result;
+        const { state } = context;
+        // lang-sql replaces from a quote the user typed (its QuotedIdentifier
+        // case); every other result starts at a word or at the cursor.
+        const opener = result.from < context.pos ? state.sliceDoc(result.from, result.from + 1) : '';
+        const typedQuote = opener === '\x60' || opener === '"' ? opener : null;
+        const before = state.doc.sliceString(0, result.from);
+        // Inside a comment or a string only a name that needs no quotes is
+        // offered, and bare (completionFits).
+        const inCommentOrString = landsInCommentOrString(before);
+        const options = [];
+        for (const option of result.options) {
+            if (inCommentOrString && !BARE_NAME.test(option.label)) continue;
+            const text = inCommentOrString ? option.label : completionText(option, typedQuote);
+            if (completionFits(before, text)) options.push({ ...option, apply: insertChecked(text) });
+        }
+        return { ...result, options };
+    };
+}
+
+/**
+ * What lang-sql inserts for `option` (its apply text, or the label, which
+ * after a typed quote is the name in that quote), as the editor will hold it;
+ * when that is not exactly one identifier token, the name escaped instead:
+ * the quote doubled inside the backticks lang-sql uses, or inside the quote
+ * the user typed.
+ */
+function completionText(option, typedQuote) {
+    const inserted = lineBreaksAsEditorHolds(typeof option.apply === 'string' ? option.apply : option.label);
+    if (isOneIdentifierToken(inserted)) return inserted;
+    const quote = typedQuote ?? '\x60';
+    let name = option.label;
+    // After a typed quote lang-sql's label is the name in that quote, unless
+    // the name itself starts with it (maybeQuoteCompletions).
+    if (typedQuote && name.length >= 2 && name.startsWith(typedQuote) && name.endsWith(typedQuote)) name = name.slice(1, -1);
+    return lineBreaksAsEditorHolds(quote + name.split(quote).join(quote + quote) + quote);
+}
+
+/** CodeMirror stores CR and CRLF as LF (its default line separator), and Run sends that text. */
+function lineBreaksAsEditorHolds(text) {
+    return text.replace(/\r\n?/g, '\n');
+}
+
+/** A name SQLite reads as one identifier with no quotes around it. */
+const BARE_NAME = /^[A-Za-z_\u0080-￿][A-Za-z0-9_$\u0080-￿]*$/;
+
+/** A bare word, or a name in backticks, double quotes or brackets, closed at its end; no NUL (where SQLite stops reading). */
+function isOneIdentifierToken(text) {
+    if (text.includes('\0')) return false;
+    if (BARE_NAME.test(text)) return true;
+    if (/^\x60(?:[^\x60]|\x60\x60)*\x60$/.test(text) || /^"(?:[^"]|"")*"$/.test(text)) return true;
+    return /^\[[^\]]*\]$/.test(text);
+}
+
+/**
+ * Whether `text` inserted after `before` stays inside one token: it starts a
+ * token of its own and is exactly that token, or it continues a token begun
+ * before it (a comment, a string, a quoted name, a variable) and leaves that
+ * token open, as it found it. Inside a comment or a string it must also hold
+ * no quote or bracket at all (' " ` [ ]): a comment may be taken away later,
+ * and a string's quote, and then any quote the text brought (its own, or the
+ * ones that wrap a name) could pair with one the comment held.
+ */
+function completionFits(before, text) {
+    const start = landingTokenStart(before, text);
+    if (start === null) return false;
+    return start < 0 || !opensCommentOrString(before, start) || !QUOTE_OR_BRACKET.test(text);
+}
+
+const QUOTE_OR_BRACKET = /['"\x60[\]]/;
+
+/**
+ * Where the token `text` continues starts in `before` (-1 when `text` is a
+ * token of its own), or null when it is neither.
+ */
+function landingTokenStart(before, text) {
+    if (text.includes('\0')) return null;
+    const sqlText = before + text;
+    for (let start = 0; start < before.length;) {
+        const end = sqlTokenEnd(sqlText, start);
+        if (end > before.length) {
+            // 'a' continues every token still open at the end and starts a new
+            // one after a closed quote, so it tells the two apart.
+            return sqlTokenEnd(sqlText + 'a', start) > sqlText.length ? start : null;
+        }
+        start = end;
+    }
+    return sqlTokenEnd(sqlText, before.length) === sqlText.length ? -1 : null;
+}
+
+/** Whether text inserted after `before` continues a comment, a string or a blob literal. */
+function landsInCommentOrString(before) {
+    const start = landingTokenStart(before, 'a');
+    return start !== null && start >= 0 && opensCommentOrString(before, start);
+}
+
+/** Whether the token at `start` is a comment, a string or a blob literal. */
+function opensCommentOrString(text, start) {
+    const first = text[start];
+    const second = text[start + 1];
+    return first === "'"
+        || (first === '-' && second === '-')
+        || (first === '/' && second === '*')
+        || ((first === 'x' || first === 'X') && second === "'");
+}
+
+/**
+ * An option's apply: the text, as the completion package's own insertion
+ * places it at every selection range, once each place is checked again on the
+ * document as it is now (the list may be reused while the user types).
+ */
+function insertChecked(text) {
+    return (view, completion, from, to) => {
+        const { state } = view;
+        const offset = from - state.selection.main.from;
+        for (const range of state.selection.ranges) {
+            if (!completionFits(state.doc.sliceString(0, range.from + offset), text)) return;
+        }
+        view.dispatch({ ...insertCompletionText(state, text, from, to), annotations: pickedCompletion.of(completion) });
+    };
+}
+
+const isSqlSpace = (code) => code === 32 || (code >= 9 && code <= 13);
+const isSqlDigit = (code) => code >= 48 && code <= 57;
+const isSqlHexDigit = (code) => isSqlDigit(code) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
+/** SQLite's IdChar: letters, digits, '_', '$' and every character at or above U+0080. */
+const isSqlIdChar = (code) => isSqlDigit(code) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
+    code === 95 || code === 36 || code >= 0x80;
+
+/**
+ * Where the token starting at `start` ends, as SQLite's tokenizer
+ * (tokenize.c sqlite3GetToken) reads it, Tcl variables included as sql.js has
+ * them. An unterminated comment, string or quoted name runs to the end.
+ */
+function sqlTokenEnd(text, start) {
+    const length = text.length;
+    const code = text.charCodeAt(start);
+    const next = text[start + 1];
+    if (isSqlSpace(code)) {
+        let end = start + 1;
+        while (end < length && isSqlSpace(text.charCodeAt(end))) end++;
+        return end;
+    }
+    switch (text[start]) {
+        case '-':
+            if (next === '-') {
+                const end = text.indexOf('\n', start + 2);
+                return end < 0 ? length : end;
+            }
+            return start + (next === '>' ? (text[start + 2] === '>' ? 3 : 2) : 1);
+        case '/':
+            if (next === '*') {
+                const end = text.indexOf('*/', start + 2);
+                return end < 0 ? length : end + 2;
+            }
+            return start + 1;
+        case '=': return start + (next === '=' ? 2 : 1);
+        case '<': return start + (next === '=' || next === '>' || next === '<' ? 2 : 1);
+        case '>': return start + (next === '=' || next === '>' ? 2 : 1);
+        case '!': return start + (next === '=' ? 2 : 1);
+        case '|': return start + (next === '|' ? 2 : 1);
+        case "'": case '"': case '\x60': {
+            // A doubled quote is part of the token.
+            const quote = text[start];
+            for (let at = start + 1; ;) {
+                const close = text.indexOf(quote, at);
+                if (close < 0) return length;
+                if (text[close + 1] !== quote) return close + 1;
+                at = close + 2;
+            }
+        }
+        case '[': {
+            const close = text.indexOf(']', start + 1);
+            return close < 0 ? length : close + 1;
+        }
+        case '.':
+            return next !== undefined && isSqlDigit(next.charCodeAt(0)) ? sqlNumberEnd(text, start) : start + 1;
+        case '?': {
+            let end = start + 1;
+            while (end < length && isSqlDigit(text.charCodeAt(end))) end++;
+            return end;
+        }
+        case '$': case '@': case ':': case '#': {
+            // A name of IdChars and '::', then at most one '(...)' suffix that
+            // ends at the first ')' or whitespace.
+            let end = start + 1;
+            let named = false;
+            while (end < length) {
+                const c = text.charCodeAt(end);
+                if (isSqlIdChar(c)) {
+                    named = true;
+                    end++;
+                } else if (c === 40 && named) {
+                    end++;
+                    while (end < length && !isSqlSpace(text.charCodeAt(end)) && text[end] !== ')') end++;
+                    return end < length && text[end] === ')' ? end + 1 : end;
+                } else if (c === 58 && text[end + 1] === ':') {
+                    end += 2;
+                } else {
+                    break;
+                }
+            }
+            return end;
+        }
+        case 'x': case 'X':
+            if (next === "'") {
+                const close = text.indexOf("'", start + 2);
+                return close < 0 ? length : close + 1;
+            }
+            break;
+    }
+    if (isSqlDigit(code)) return sqlNumberEnd(text, start);
+    if (isSqlIdChar(code)) {
+        let end = start + 1;
+        while (end < length && isSqlIdChar(text.charCodeAt(end))) end++;
+        return end;
+    }
+    return start + 1;
+}
+
+/** A numeric literal, and the identifier characters SQLite then reads into the same (illegal) token. */
+function sqlNumberEnd(text, start) {
+    const length = text.length;
+    const at = (index) => (index < length ? text.charCodeAt(index) : -1);
+    const digitsFrom = (index, isDigit) => {
+        while (isDigit(at(index)) || (at(index) === 95 && isDigit(at(index + 1)))) index++;
+        return index;
+    };
+    let end;
+    if (text[start] === '0' && (text[start + 1] === 'x' || text[start + 1] === 'X') && isSqlHexDigit(at(start + 2))) {
+        end = digitsFrom(start + 2, isSqlHexDigit);
+    } else {
+        end = digitsFrom(start, isSqlDigit);
+        if (text[end] === '.') end = digitsFrom(end + 1, isSqlDigit);
+        if ((text[end] === 'e' || text[end] === 'E') &&
+            (isSqlDigit(at(end + 1)) || ((text[end + 1] === '+' || text[end + 1] === '-') && isSqlDigit(at(end + 2))))) {
+            end = digitsFrom(end + 2, isSqlDigit);
+        }
+    }
+    while (end < length && isSqlIdChar(text.charCodeAt(end))) end++;
+    return end;
+}
+
 export function createConsole({ container, runSql, loadHistory, saveHistory, getSchema, onClose, stop }) {
     const schemaCompartment = new Compartment();
-    const sqlExtension = () => sql({ dialect: SQLite, schema: getSchema() });
+    const sqlExtension = () => consoleLanguage(getSchema());
 
     container.replaceChildren();
 

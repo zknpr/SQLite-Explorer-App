@@ -4,7 +4,7 @@
  * and run inside
  * the pinned txiki fork:
  *
- *     tjs run native-worker-desktop.js <dbPath> ro|rw
+ *     tjs run native-worker-desktop.js <dbPath> ro|rw --identity=<dev>:<ino>
  *     tjs run native-worker-desktop.js --unbound
  *
  * It is the SAME worker method layer the WASM engine uses —
@@ -26,12 +26,15 @@
  *   argv[1]  the literal string `ro` (read-only session) or `rw` (writable).
  *            Required: an omitted or unknown token is a spawn bug and fails
  *            closed with the usage exit rather than defaulting to writable.
+ *   argv[2]  `--identity=<dev>:<ino>`: the file the shell checked at argv[0]
+ *            (native.rs admit_file, FileIdentity::sidecar_argument), which the
+ *            open must reach (opened-file.js). Required, like argv[1].
  *
  *   or, alone, `--unbound`: a sidecar the shell starts ahead of an open. It
  *   loads and waits; the first frame it reads must be the shell's bind,
  *   `{ "channel": "shell", "content": { "kind": "bind", "path": <canonical
- *   path>, "mode": "ro"|"rw" } }`, which binds it exactly as argv[0] and
- *   argv[1] would have (native-host.js bindFromShell). Any other first frame,
+ *   path>, "mode": "ro"|"rw", "identity": "<dev>:<ino>" } }`, which binds it
+ *   exactly as argv[0], argv[1] and argv[2] would have (native-host.js bindFromShell). Any other first frame,
  *   or a second bind, exits with the usage code; until bound no database opens.
  *
  * EXIT CODES:

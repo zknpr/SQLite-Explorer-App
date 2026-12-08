@@ -161,17 +161,24 @@ export function assertOversizedCellReplacementExpectation(
   return effectiveLimit;
 }
 
+/**
+ * The question before an oversized cell is replaced, as one paragraph of the
+ * in-page confirmation (modals.js confirmDestructiveAction). The table and the
+ * column are `{ name }` parts, never spliced into the sentence: they come out
+ * of the database file, and a newline in one would start a paragraph of the
+ * app's.
+ */
 export function formatOversizedCellReplacementWarning(
   table: string,
   column: string,
   metadata: OversizedCellMetadata
-): string {
-  return (
-    `Replace oversized cell "${table}"."${column}"? ` +
+): Array<string | { name: string; quote?: string }> {
+  return [
+    'Replace oversized cell "', { name: table, quote: '"' }, '"."', { name: column, quote: '"' }, '"? ' +
     `Current storage class: ${metadata.storageClass.toUpperCase()}. ` +
     `Exact size: ${metadata.byteLength.toLocaleString()} bytes. ` +
     'This edit cannot be undone. Undo will not cross this edit, and existing redo history will be discarded.'
-  );
+  ];
 }
 
 export function toCellEditPolicyErrorData(error: unknown): CellEditPolicyErrorData | undefined {

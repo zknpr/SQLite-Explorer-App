@@ -254,8 +254,14 @@ export interface CreateDesktopHostOptions {
      * Asks the user before a destructive host operation (Refresh over unsaved
      * edits, the save an export needs first); the desktop entry passes the
      * in-page `confirmDestructiveAction`. Absent, every such question answers no.
+     * A message that names a file is paragraphs of parts, the name a `{ name }`
+     * part, never text spliced into the app's words.
      */
-    confirmAction?: (request: { title?: string; message: string; confirmLabel?: string }) => Promise<boolean>;
+    confirmAction?: (request: {
+        title?: string;
+        message: string | ReadonlyArray<string | ReadonlyArray<string | { name: string; quote?: string }>>;
+        confirmLabel?: string;
+    }) => Promise<boolean>;
 }
 
 /**

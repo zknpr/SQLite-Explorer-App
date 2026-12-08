@@ -30,6 +30,7 @@ import {
   isSharedInt32Array
 } from '../src/core/console-stop.ts';
 import { answerFileImage } from '../src/core/file-image.ts';
+import { isChangeSessionBegin } from '../src/core/session-transaction.ts';
 import {
   assertViewDefinitionSnapshotCurrent,
   assertViewDefinitionStateCurrent,
@@ -138,6 +139,7 @@ import {
   decodePrimaryKeyRecordId,
   encodePrimaryKeyRecordId,
   isPrimaryKeyRecordId,
+  isReadOnlyPrimaryKeyRecordId,
   MAIN_TABLE_ROOT_PAGE_SQL,
   parseMainTableRootPage,
   primaryKeyColumnsFromTableInfo,
@@ -253,7 +255,7 @@ import {
   IMPORT_MAX_ROWS
 } from '../src/core/bulk-import.ts';
 import { estimateUndoMemoryBytes } from '../src/core/undo-history.ts';
-import { encodeRowIds, HISTORY_VALUE_TAG } from '../src/core/history-codec.ts';
+import { encodeRowIds, HISTORY_VALUE_TAG, pushKeyMemberValue } from '../src/core/history-codec.ts';
 import { assertHistoryId, createEngineHistory, HistoryEntryGoneError } from './engine-history.js';
 
 // ============================================================================
@@ -367,6 +369,8 @@ let pagedExactCountMaxFileBytes = resolvePagedExactCountMaxFileBytes(undefined);
 let cellReadSessionIdleTimeoutMs = DEFAULT_CELL_READ_SESSION_IDLE_TIMEOUT_MS;
 let cellReadSessionAbsoluteTimeoutMs = DEFAULT_CELL_READ_SESSION_ABSOLUTE_TIMEOUT_MS;
 let activeCellReadSession = null;
+/** Set when the current message's close of a cell read session ended the transaction that session began; cleared as each message arrives. */
+let cellReadSessionEndedItsTransaction = false;
 const closedCellReadSessionIds = new Set();
 
 // ============================================================================
@@ -426,7 +430,47 @@ async function loadSqlJsModule(wasmBinary) {
     }
   }
 
-  return self.initSqlJs(sqlConfig);
+  const module = await self.initSqlJs(sqlConfig);
+  recordSqlJsFailures(module);
+  return module;
+}
+
+/**
+ * What a failed sql.js call knew of its failure, which the Error it throws
+ * does not carry: sql.js passes the SQLite result code of every call to
+ * Database.prototype.handleError, which throws an Error of the message alone.
+ * The wrapper records on that Error (under this symbol, never as `errno`,
+ * which other paths read with the native engine's meaning) the code and
+ * whether a transaction was still open right after the failure
+ * (sqlite3_get_autocommit): whether SQLite kept the transaction or rolled it
+ * back. Read by sqliteCodeOf and keyOrderAfterFailure.
+ */
+const SQLJS_FAILURE = Symbol('sql.js failure');
+
+function recordSqlJsFailures(module) {
+  const proto = module?.Database?.prototype;
+  if (!proto || typeof proto.handleError !== 'function' || proto.handleError[SQLJS_FAILURE] === true) return;
+  const handleError = proto.handleError;
+  const recording = function (code) {
+    if (code === 0) return null;
+    try {
+      return handleError.call(this, code);
+    } catch (error) {
+      // An Error of sql.js's own realm (a test's vm loads sql.js outside it).
+      if (typeof error === 'object' && error !== null && Number.isInteger(code)) {
+        let transactionOpen = null;
+        try {
+          transactionOpen = module._sqlite3_get_autocommit(this.db) === 0;
+        } catch {
+          // Not known: kept as null, which keeps nothing.
+        }
+        Object.defineProperty(error, SQLJS_FAILURE, { value: { code, transactionOpen }, configurable: true });
+      }
+      throw error;
+    }
+  };
+  recording[SQLJS_FAILURE] = true;
+  proto.handleError = recording;
 }
 
 /**
@@ -859,6 +903,9 @@ async function executeWithProgressHandlerAsync(operation, cancellationFlag, cont
   }
 }
 
+/** How many runners (watchProgress) have the query deadline armed now. */
+let progressWatches = 0;
+
 /**
  * Arm the query deadline (and the cancellation flag, and a console run's stop)
  * for the two runners above. `fail(error)` rethrows an operation's failure as
@@ -905,6 +952,7 @@ function watchProgress(cancellationFlag, control, stop) {
     return true;
   };
   setProgressHandler(handler);
+  progressWatches++;
   if (control) {
     control.suspendDeadline = () => {
       suspended = true;
@@ -935,6 +983,7 @@ function watchProgress(cancellationFlag, control, stop) {
       throw error;
     },
     end() {
+      progressWatches--;
       setProgressHandler(null);
     }
   };
@@ -1154,6 +1203,10 @@ function closeActiveCellReadSession(expectedSessionId) {
       );
     }
   }
+  // The transaction this session's own SAVEPOINT began has just ended, and
+  // only the session's reads ran in it (assertCellReadSessionAllowsMethod):
+  // it wrote nothing, so the key order read before it holds (onmessage).
+  if (session.beganTransaction && connectionInTransaction() === false) cellReadSessionEndedItsTransaction = true;
   return true;
 }
 
@@ -1175,6 +1228,7 @@ function scheduleCellReadSessionExpiry(session) {
 async function resolveCellReadSqlTarget(target) {
   validateCellReadTarget(target);
   const identity = await resolveTableIdentity(target.table);
+  assertPrimaryKeyOrder(target.table, identity, 'read a cell of', false);
   const predicate = buildRecordIdentityPredicate(target.rowId, identity);
   return {
     table: target.table,
@@ -1405,6 +1459,9 @@ async function openCellReadSession(target) {
   }
   const sqlTarget = await resolveCellReadSqlTarget(target);
   const savepointName = createViewSavepointName('sp_cell_read');
+  // Whether this savepoint begins the transaction, which the session's close
+  // then ends (closeActiveCellReadSession).
+  const beganTransaction = connectionInTransaction() === false;
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   try {
     // This first read fixes sql.js's connection snapshot before returning.
@@ -1416,6 +1473,7 @@ async function openCellReadSession(target) {
       sqlTarget,
       metadata,
       savepointName,
+      beganTransaction,
       lastAccessAt: now,
       absoluteExpiresAt: now + cellReadSessionAbsoluteTimeoutMs,
       expiresAt: now + cellReadSessionIdleTimeoutMs,
@@ -2097,25 +2155,24 @@ async function executeReadQuery(sql, parameterText = '[]', cancellationFlag) {
     }
   }
   // Match the WASM engine: query_only makes SQLite refuse every write, nested
-  // statements included. Hold it around the user's statement only and restore
-  // it outside the deadline.
-  if (!queryOnly) runSingleStatement('PRAGMA query_only = ON');
-  try {
-    return executeWithProgressHandler(() => {
-      const transport = buildReadTransport(prepared.sql, headers.length);
-      const statement = prepareSingleStatement(transport.sql);
-      try {
-        statement.bind(prepared.params);
-        const rows = [];
-        while (rows.length <= SQL_RESULT_ROWS && statement.step()) {
-          rows.push(statement.get(null, { useBigInt: true }));
-        }
-        return containForEngine((valueWire) => decodeReadTransport(headers, rows, transport, valueWire), headers);
-      } finally { statement.free(); }
-    }, cancellationFlag);
-  } finally {
-    if (!queryOnly) runSingleStatement('PRAGMA query_only = OFF');
-  }
+  // statements included. Held around the user's statement only, through the
+  // read boundary, which restores it outside the deadline. Natively the shim
+  // holds it there and lifts it for its own column-name probe's TEMP VIEW
+  // only; armed here behind its back, that CREATE was refused, and the failed
+  // statement moved the shim's schemaGeneration, so the next write by key read
+  // its table's whole key order again (keyOrderTables: 445 ms at a million rows).
+  return readRefusingWrites(() => executeWithProgressHandler(() => {
+    const transport = buildReadTransport(prepared.sql, headers.length);
+    const statement = prepareSingleStatement(transport.sql);
+    try {
+      statement.bind(prepared.params);
+      const rows = [];
+      while (rows.length <= SQL_RESULT_ROWS && statement.step()) {
+        rows.push(statement.get(null, { useBigInt: true }));
+      }
+      return containForEngine((valueWire) => decodeReadTransport(headers, rows, transport, valueWire), headers);
+    } finally { statement.free(); }
+  }, cancellationFlag));
 }
 
 /**
@@ -3035,16 +3092,32 @@ function consoleRunRolledBack(run) {
  * for itself costs a compile and a binding round of its own, and these two
  * were most of a COUNT(*)'s. One column of their decimal texts, which
  * readFirstColumnValues reads without the native shim's column-name probe.
+ * Each pragma is named in SQLite's `pragma` schema: SQLite resolves a bare
+ * `pragma_schema_version` to a table or view of that name in the opened file
+ * first, whose constant answer hid DDL and header writes from the run (the
+ * sidecar then committed them before Save) and whose body ran here.
  */
-const MUTATION_COUNTERS_SQL = "SELECT total_changes() || ',' || (SELECT schema_version FROM pragma_schema_version) || ',' || " +
+const MUTATION_COUNTERS_SQL = "SELECT total_changes() || ',' || (SELECT schema_version FROM pragma.pragma_schema_version) || ',' || " +
   // Header fields a PRAGMA writes with neither counter moving.
-  "(SELECT user_version FROM pragma_user_version) || ',' || (SELECT application_id FROM pragma_application_id)";
+  "(SELECT user_version FROM pragma.pragma_user_version) || ',' || (SELECT application_id FROM pragma.pragma_application_id)";
+/** MUTATION_COUNTERS_SQL's line: four decimal integers. */
+const MUTATION_COUNTERS_LINE = /^-?[0-9]+,-?[0-9]+,-?[0-9]+,-?[0-9]+$/;
 
-/** The counters MUTATION_COUNTERS_SQL reads; throws when they cannot be read. */
+/**
+ * The counters MUTATION_COUNTERS_SQL reads; throws when they cannot be read or
+ * do not read as four integers (readConsoleCounters' callers count either as
+ * a change; runConsole's first read, before anything runs, refuses the run).
+ * Under the query deadline: a run's reads are under its runner's
+ * (watchProgress), and a read outside every runner arms one of its own, never
+ * one inside another (its end would disarm the run's).
+ */
 function readCounters() {
-  const [line] = readFirstColumnValues(MUTATION_COUNTERS_SQL);
-  const [changes, schema, user, application] = String(line).split(',');
-  if (application === undefined) throw new Error('Internal error: the mutation counters read as ' + String(line));
+  const read = () => readFirstColumnValues(MUTATION_COUNTERS_SQL);
+  const [line] = progressWatches > 0 ? read() : executeWithProgressHandler(read);
+  if (typeof line !== 'string' || !MUTATION_COUNTERS_LINE.test(line)) {
+    throw new Error('Internal error: the mutation counters read as ' + String(line));
+  }
+  const [changes, schema, user, application] = line.split(',');
   return { changes: Number(changes), schema: Number(schema), header: user + ':' + application };
 }
 
@@ -3102,15 +3175,16 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   // redundant undo barrier and a Save prompt, while a false "clean" silently
   // discards real writes, which is the exact bug this whole resolve-on-failure
   // path exists to prevent.
-  const mutationMetadataAfterFailure = () => {
+  const mutationMetadataAfterFailure = (countersNow = null) => {
     try {
-      return mutationMetadata();
+      return mutationMetadata(countersNow);
     } catch {
       return { mutated: true, changes: 0, durationMs: Date.now() - startedAt };
     }
   };
 
   if (options.explain === true) {
+    if (typeof sql !== 'string' || !isReadStatement(sql)) keyOrderConsoleWrites += 1;
     // Measured, not assumed: a plan lookup compiles and lists and never
     // executes, and `mutated` here is what proves it to the host on every
     // run (the host skips its session-transaction bracket for EXPLAIN on the
@@ -3202,6 +3276,12 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           if (keyword !== '' && !PURE_READ_KEYWORDS.has(String(keyword ?? '').toUpperCase())) markRun();
         }
         statementIndex++;
+        // A statement that may write, counted before it compiles (a pragma acts
+        // while it is prepared) and again below once it is not classed a read:
+        // a run that counts none ran only reads, under query_only, and changed
+        // no table, so the key order keyOrderTables found still holds after it.
+        const nextKeyword = nextStatementKeyword(iterator.getRemainingSQL());
+        if (nextKeyword !== '' && !READ_STATEMENT_KEYWORDS.has(String(nextKeyword ?? '').toUpperCase())) keyOrderConsoleWrites += 1;
         // READ-ONLY: a statement that is not a read is refused BEFORE it is
         // compiled, from the text where SQLite starts its next prepare. Refusing
         // only after next() would be too late: some pragmas act while being
@@ -3341,6 +3421,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           const text = statement.getSQL();
           boundedReadText = text.slice(statementStart(text));
           read = isReadStatement(boundedReadText);
+          if (!read) keyOrderConsoleWrites += 1;
           currentStatementText = boundedReadText;
           // Compiled (it starts as a read can) but never stepped: a WITH that
           // leads into a write. isReadStatement is not the boundary itself --
@@ -3506,8 +3587,10 @@ async function runConsole(sql, options = {}, cancellationFlag) {
 
   // The counters the tracker read after the last statement: the drain of a
   // capped run's tail compiles and runs nothing (a tail that may hold a
-  // pragma is left alone), so they are still the database's.
-  const metadata = { ...mutationMetadata(consoleTransaction.lastCounters), ...consoleMutation(consoleTransaction) };
+  // pragma is left alone), so they are still the database's. Where they could
+  // not be read, they are read again, and a run they still cannot be read
+  // after answers as the failure path does: its statements ran.
+  const metadata = { ...mutationMetadataAfterFailure(consoleTransaction.lastCounters), ...consoleMutation(consoleTransaction) };
   const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
   settleHistoryDrops('runConsole');
   return fitConsoleAnswer({ results, statementsSkipped, ...metadata, ...untimedWriteNotice(untimedPastDeadlineMs), ...rollback });
@@ -3673,13 +3756,38 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
   const utf8Chunks = utf8ChunksRequested === true && textEncoding === 'utf-8';
   const jsonKeys = lineFormat === 'json' ? jsonExportKeys(selectedColumns) : null;
   const jsonFixedText = jsonKeys ? jsonExportLineSql(selectedColumns, jsonKeys).fixedText : null;
+  // A table's column is what its row stores (SQLite refuses a
+  // non-deterministic function in a generated column), and so is a view's
+  // when its program reads the same value at every mention
+  // (readsOneValueAMention): those are read straight. Any other source's
+  // column (a virtual table's; a view's that calls random(), a time function
+  // or a module) can be a new value at each mention: it is read once a row
+  // through the cells subquery below (cellsFrom), and the line expressions
+  // read each column under the positional name ("c0", "c1", ...) it gives it.
+  // Decided in the export's savepoint, below.
+  let readCellsOnce = true;
+  let lineColumns = selectedColumns;
   // One line per row stays within SQLite's 2,000-result-column ceiling;
   // UTF-8 lines may also carry TEXT as its own bytes (rawText, export-lines.ts).
   const lineSqlFor = (rawText) => lineFormat === 'json'
-    ? jsonExportLineSql(selectedColumns, jsonKeys, { rawText }).sql
+    ? jsonExportLineSql(lineColumns, jsonKeys, { rawText }).sql
     : lineFormat === 'sql'
-      ? sqlExportValuesSql(selectedColumns, { rawText })
-      : csvExportLineSql(selectedColumns, { rawText });
+      ? sqlExportValuesSql(lineColumns, { rawText })
+      : csvExportLineSql(lineColumns, { rawText });
+  // A line mentions its column many times: the typeof() that picks a branch,
+  // then the text that branch writes. Read straight from a view, SQLite
+  // flattens the view into the line's query and evaluates the column once a
+  // mention, so a random() column could be tested as an INTEGER and written
+  // as TEXT, unquoted, into a CSV, JSON or SQL file. Each cell is read once a
+  // row in a subquery the OFFSET keeps SQLite from flattening (it runs as a
+  // co-routine, a row at a time), so every mention reads the value that was
+  // tested. The filter stays inside: it names the table's own identity
+  // columns, which need not be selected.
+  const cellsFrom = (whereSql) => readCellsOnce
+    ? `FROM (SELECT ${selectedColumns.map((column, index) =>
+      `${escapeIdentifier(column)} AS ${escapeIdentifier(lineColumns[index])}`).join(', ')} ` +
+      `FROM ${escapeMainIdentifier(table)}${whereSql} LIMIT -1 OFFSET 0)`
+    : `FROM ${escapeMainIdentifier(table)}${whereSql}`;
   const projectionFor = (rawText) =>
     `${utf8Chunks ? 'CAST(' : ''}${lineSqlFor(rawText)}${utf8Chunks ? ' AS BLOB)' : ''} ` +
     `AS ${escapeIdentifier('__export_line')}`;
@@ -3703,11 +3811,16 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
         throw exportLimitError(exportCapBytes);
       }
     }
+    // After the estimate's read, which holds the savepoint's read lock: the
+    // definition judged here is the one the lines read, even where another
+    // connection can change the schema (the native engine).
+    readCellsOnce = !isMainTable(table) && !readsOneValueAMention(table, selectedColumns);
+    if (readCellsOnce) lineColumns = selectedColumns.map((_column, index) => `c${index}`);
     const readRows = (rawText) => {
       const rows = [];
       for (const predicate of predicateChunks) {
         const whereSql = predicate.sql ? ` WHERE ${predicate.sql}` : '';
-        const from = `FROM ${escapeMainIdentifier(table)}${whereSql}`;
+        const from = cellsFrom(whereSql);
         // Raw TEXT tokens leave SQLite unmarked: each line is read with its
         // U+0003 marks removed and its length with them, so a marked line is
         // told by its length alone (checkRawTextLines) and its bytes need no
@@ -4257,6 +4370,75 @@ function exportLinesToSql(table, headers, lines, includeTableName, output, parse
   }
 }
 
+/**
+ * Functions SQLite marks deterministic that read the clock: 'now' is read
+ * again at each sqlite3_step, and a call whose arguments are constant runs
+ * once where its code is first reached (OP_Once), so two mentions of one
+ * column can see two times in one export.
+ */
+const CLOCK_FUNCTIONS = new Set([
+  'julianday', 'unixepoch', 'date', 'time', 'datetime', 'strftime', 'timediff',
+  'datedebug', 'current_date', 'current_time', 'current_timestamp'
+]);
+// SQLITE_DETERMINISTIC in pragma_function_list's flags.
+const SQLITE_DETERMINISTIC_FLAG = 0x800;
+
+/**
+ * Whether reading `columns` of main.`source` gives one value at every
+ * mention in a row, judged from the program SQLite compiles for it: no
+ * virtual table (a module answers each read of a column itself), and no
+ * scalar function but those every scalar overload of whose name SQLite marks
+ * deterministic (SQLite's own list: the `pragma.` schema, since a view or
+ * table of the file's named pragma_function_list would answer for the bare
+ * name), clock functions excepted. Aggregate and window functions are
+ * not judged: SQLite does not flatten a view that computes them ("We no
+ * longer attempt to flatten aggregate subqueries"; nor one with a window
+ * function), so its rows come from its own co-routine and every mention reads
+ * the one result; the scalar functions in their arguments are judged. A view
+ * of views is judged whole: the program is the flattened one. Anything this
+ * cannot read, or an EXPLAIN that fails or answers in another shape, is false:
+ * the cells are then read once a row, and that read reports any error.
+ */
+function readsOneValueAMention(source, columns) {
+  try {
+    const program = db.exec(
+      `EXPLAIN SELECT ${columns.map(escapeIdentifier).join(', ')} FROM ${escapeMainIdentifier(source)}`
+    )[0];
+    if (program?.columns?.[1] !== 'opcode' || program.columns[5] !== 'p4') return false;
+    const called = new Set();
+    for (const row of program.values) {
+      const opcode = String(row[1]);
+      // VOpen, VFilter, VColumn, ...: a virtual table.
+      if (/^V[A-Z]/.test(opcode)) return false;
+      if (opcode !== 'Function' && opcode !== 'PureFunc') continue;
+      // P4 names the function as "name(nArg)".
+      const name = /^(.+)\(-?\d+\)$/.exec(String(row[5]))?.[1]?.toLowerCase();
+      if (!name || CLOCK_FUNCTIONS.has(name)) return false;
+      called.add(name);
+    }
+    if (called.size === 0) return true;
+    const names = [...called];
+    const deterministic = new Map((db.exec(
+      `SELECT lower(name), min((flags & ${SQLITE_DETERMINISTIC_FLAG}) <> 0) FROM pragma.pragma_function_list ` +
+      `WHERE type = 's' AND lower(name) IN (${names.map(() => '?').join(', ')}) GROUP BY lower(name)`,
+      names
+    )[0]?.values ?? []).map(([name, all]) => [name, Number(all) === 1]));
+    return names.every(name => deterministic.get(name) === true);
+  } catch {
+    return false;
+  }
+}
+
+/** True for an ordinary table of main (not a view, a virtual or a shadow table). */
+function isMainTable(table) {
+  const result = db.exec(
+    `SELECT 1 FROM pragma.pragma_table_list ` +
+    `WHERE "schema" = 'main' AND "name" = ? COLLATE NOCASE AND "type" = 'table' LIMIT 1`,
+    [table]
+  );
+  return (result[0]?.values.length ?? 0) > 0;
+}
+
 async function findTableIdentity(table) {
   const metadata = db.exec(
     `SELECT "type", "wr" FROM pragma.pragma_table_list ` +
@@ -4794,9 +4976,13 @@ async function fetchTableData(table, options = {}) {
   // Pages and counts run under the query deadline, as every read does on the
   // extension's engines since 1.9.0: a view that never finishes fails with a
   // timeout instead of holding the engine.
+  // The statement the page's rows come from.
+  const pageReadSql = packDecoder
+    ? buildCellPackWrappedQuery(sql, containmentQuery, / OFFSET \d+$/.test(sql))
+    : transportQuery.sql;
   const packedRead = packDecoder
     ? readRefusingWrites(() => executeWithProgressHandler(() => readPackedRows(
-        buildCellPackWrappedQuery(sql, containmentQuery, / OFFSET \d+$/.test(sql)),
+        pageReadSql,
         params,
         packHeap,
         packDecoder,
@@ -4823,7 +5009,7 @@ async function fetchTableData(table, options = {}) {
     ? packedRead.rows ?? packDecoder.decodeKeptRows()
     : mergeCellContainmentMetadataRows(
         readRefusingWrites(() => executeWithProgressHandler(
-          () => db.exec(transportQuery.sql, params, { useBigInt: true })
+          () => db.exec(pageReadSql, params, { useBigInt: true })
         ))[0]?.values ?? [],
         undefined,
         containmentQuery
@@ -4895,6 +5081,12 @@ async function fetchTableData(table, options = {}) {
         transportQuery.realTextColumnCount,
         transportQuery.packedRealTextColumnCount
       );
+  // Whether the key b-tree holds each row's key as read, asked once a row
+  // whatever rounds the containment takes (unheldKeyRowsOf). Only a page
+  // whose statement reads an index can list a key the table does not hold: one
+  // that reads the table's own key b-tree reads the keys it holds.
+  const keyHeld = [];
+  const keysReadThroughIndex = primaryKeyContext !== undefined && statementReadsAnIndex(pageReadSql, params);
   // From here on the page is contained (containForEngine): its values within
   // valueWire, the identity column it gains after them within pageWire.
   return containForEngine((valueWire, pageWire, cut, reservedAnchors) => {
@@ -4950,26 +5142,32 @@ async function fetchTableData(table, options = {}) {
           wire: pageWire
         })
       : undefined;
-    const remapped = primaryKeyContext && textEncoding
-      // A frame round may cut key cells for room (remapGivingWayKeys); the
-      // webview pass stays as the WebAssembly worker contains it.
-      ? (pageWire === WEBVIEW_CELL_WIRE ? remapPrimaryKeyContainment : remapGivingWayKeys)({
-          identity: primaryKeyContext.identity,
-          sourceColumns: headers,
-          visibleColumnCount: primaryKeyContext.visibleColumns.length,
-          identityRows: sourceRows,
-          rawTextBytes: rawTextRows,
-          rawTextColumnIndices: sourceRawTextColumnIndices,
-          rawTextValidationUnavailable: containmentQuery.rawTextValidationUnavailable,
-          textEncoding,
-          rows,
-          oversizedCells,
-          exactIntegerTexts,
-          effectiveInlineCellBytes: containmentQuery.effectiveInlineCellBytes,
-          rowOffset: parseInt(offset, 10),
-          wire: pageWire
-        })
-      : undefined;
+    // A frame round may cut key cells for room (remapGivingWayKeys); the
+    // webview pass stays as the WebAssembly worker contains it.
+    const remapPrimaryKey = (unheldKeyRows) => (pageWire === WEBVIEW_CELL_WIRE ? remapPrimaryKeyContainment : remapGivingWayKeys)({
+      identity: primaryKeyContext.identity,
+      sourceColumns: headers,
+      visibleColumnCount: primaryKeyContext.visibleColumns.length,
+      identityRows: sourceRows,
+      rawTextBytes: rawTextRows,
+      rawTextColumnIndices: sourceRawTextColumnIndices,
+      rawTextValidationUnavailable: containmentQuery.rawTextValidationUnavailable,
+      textEncoding,
+      rows,
+      oversizedCells,
+      exactIntegerTexts,
+      effectiveInlineCellBytes: containmentQuery.effectiveInlineCellBytes,
+      rowOffset: parseInt(offset, 10),
+      wire: pageWire,
+      ...(unheldKeyRows ? { unheldKeyRows } : {})
+    });
+    let remapped = primaryKeyContext && textEncoding ? remapPrimaryKey(undefined) : undefined;
+    // A row whose key the key b-tree does not hold as the page read it is
+    // read-only (unheldKeyRowsOf); a sound file has none.
+    if (remapped && keysReadThroughIndex) {
+      const unheld = unheldKeyRowsOf(table, primaryKeyContext.identity, headers, sourceRows, remapped.rows, keyHeld);
+      if (unheld.size > 0) remapped = remapPrimaryKey(unheld);
+    }
     const unrepresentableKeysetTextRows = keysetKey && textEncoding
       ? findUnrepresentableTextRows({
           sourceRows,
@@ -5841,6 +6039,7 @@ async function replaceOversizedCell(
   assertWritableMutation('Oversized cell replacement');
 
   const identity = await resolveTableIdentity(table);
+  assertPrimaryKeyOrder(table, identity, 'update', true);
   const predicate = buildRecordIdentityPredicate(rowId, identity);
   const escapedColumn = escapeIdentifier(column);
   const applyGuardedUpdate = () => {
@@ -5991,6 +6190,8 @@ async function insertRowInternal(
   db.run(`SAVEPOINT ${savepointName}`);
   try {
     factAssertMutationHasNoUntrackedPrograms('INSERT', table, columns);
+    // The read-back below and the row's history find it by `rowid`.
+    if (!factRowIdIsTheRowsOwn(table)) throw rowIdNotTheRowsOwnError(table);
     statements.run(insertSql, normalizeBindParams(values));
     // The new row's rowid, and that exactly one row has it, in one read.
     const [metadata] = statements.rows(
@@ -6141,6 +6342,38 @@ function validateImportRows(rows, maxEditValueBytes) {
     rowColumns[index] = columns;
   }
   return rowColumns;
+}
+
+/**
+ * Whether the literal `rowid` in `table` reads the rowid SQLite gives a row,
+ * the one last_insert_rowid() reports: how an insert and an import find the
+ * rows they wrote (`rowid = last_insert_rowid()`) and their history names them
+ * (engine-history.js). Read from how SQLite compiles it, not from the column
+ * list ROWID_TABLE_AUTHORITY_SQL reads (whose table_info once left out the
+ * generated column that took the name, and the read-back found an earlier
+ * row): the one value `SELECT rowid` returns must be the register a Rowid or
+ * IdxRowid instruction writes just before it (an ordinary, shadow or virtual
+ * table, an INTEGER PRIMARY KEY of that name), in a program that reads no
+ * column (Column, VColumn) and computes no generated one (IfNullRow; a
+ * generated `rowid` computed from an INTEGER PRIMARY KEY reads the key with a
+ * Rowid instruction too). Compiled, never run.
+ */
+function rowIdIsTheRowsOwn(table) {
+  const program = db.exec(`EXPLAIN SELECT rowid FROM ${escapeMainIdentifier(table)}`)[0]?.values ?? [];
+  const opcodes = program.map(instruction => String(instruction[1]));
+  const result = opcodes.indexOf('ResultRow');
+  if (result < 1 || opcodes.indexOf('ResultRow', result + 1) !== -1) return false;
+  // EXPLAIN's columns are addr, opcode, p1, p2, ...: Rowid and IdxRowid write
+  // register p2; ResultRow returns p2 registers from p1.
+  const read = program[result - 1];
+  const returned = program[result];
+  return (opcodes[result - 1] === 'Rowid' || opcodes[result - 1] === 'IdxRowid')
+    && Number(read[3]) === Number(returned[2]) && Number(returned[3]) === 1
+    && !opcodes.some(opcode => opcode === 'Column' || opcode === 'VColumn' || opcode === 'IfNullRow');
+}
+
+function rowIdNotTheRowsOwnError(table) {
+  return new Error(`Table ${table} is read-only because its "rowid" does not read SQLite's own row id`);
 }
 
 /**
@@ -6308,6 +6541,8 @@ async function importRows(table, rows, options = {}) {
       throw new Error('The destination database schema changed after the preview was prepared. Start the import again.');
     }
     const identity = await resolveTableIdentity(table);
+    // Its rows are found, and their history names them, by `rowid`.
+    if (identity.kind === 'rowid' && !rowIdIsTheRowsOwn(table)) throw rowIdNotTheRowsOwnError(table);
     const textEncoding = getCellTextEncoding();
     const rowIds = new Array(rows.length);
     const statements = new Map();
@@ -6425,6 +6660,7 @@ async function deleteRows(table, request, maxUndoSnapshotBytes) {
     throw new Error(`Rowid identity cannot target WITHOUT ROWID table ${table}`);
   }
   if (identity.kind === 'primaryKey') assertRequestNamesTheDeclaredKey(request, identity);
+  assertPrimaryKeyOrder(table, identity, 'delete from', true);
   const insertableColumns = factInsertableColumnNames(table);
   const budget = resolveUndoBudget(maxUndoSnapshotBytes, 'Delete');
   // What the tracker charged these rows held as DeletedRow objects
@@ -7159,6 +7395,7 @@ async function replayCellHistory(table, modification, direction) {
   if (!usesPrimaryKey && identity.kind !== 'rowid') {
     throw new Error(`Rowid identity cannot target WITHOUT ROWID table ${table}`);
   }
+  assertPrimaryKeyOrder(table, identity, 'undo or redo an edit in', true);
   const textEncoding = getCellTextEncoding();
 
   const grouped = new Map();
@@ -7709,6 +7946,7 @@ async function updateCellBatch(
     if (identity.kind !== 'primaryKey') {
       throw new Error(`Primary-key identity cannot target rowid table ${table}`);
     }
+    assertPrimaryKeyOrder(table, identity, 'update', true);
 
     const savepointName = createViewSavepointName('sp_update_pk_batch');
     runSingleStatement(`SAVEPOINT ${savepointName}`);
@@ -8176,7 +8414,9 @@ let schemaCookieStatement = null;
 
 function readMainSchemaCookie() {
   if (schemaCookieStatement?.db !== db) {
-    schemaCookieStatement = { db, statement: db.prepare('SELECT schema_version FROM pragma_schema_version') };
+    // SQLite's pragma schema: a file's table of the name would answer a
+    // cookie that never moves, and its view would run here.
+    schemaCookieStatement = { db, statement: db.prepare('SELECT schema_version FROM pragma.pragma_schema_version') };
   }
   const { statement } = schemaCookieStatement;
   try {
@@ -8245,6 +8485,7 @@ function frozenIdentity(identity) {
 const factTableIdentity = (table) =>
   schemaFactAsync(schemaFactKey('identity', table), async () => frozenIdentity(await resolveTableIdentity(table)));
 const factRowIdAliasColumn = (table) => schemaFact(schemaFactKey('alias', table), () => readRowIdAliasColumn(table));
+const factRowIdIsTheRowsOwn = (table) => schemaFact(schemaFactKey('own rowid', table), () => rowIdIsTheRowsOwn(table));
 const factInsertableColumnNames = (table) =>
   schemaFact(schemaFactKey('insertable', table), () => Object.freeze(getInsertableColumnNames(table)));
 const factCellTextEncoding = () => schemaFact(schemaFactKey('encoding'), getCellTextEncoding);
@@ -8259,6 +8500,382 @@ function factAssertMutationHasNoUntrackedPrograms(operation, table, columns = []
     assertMutationHasNoUntrackedPrograms(operation, table, columns);
     return true;
   });
+}
+
+// ============================================================================
+// Primary-key order: what a WITHOUT ROWID write by key relies on
+// ============================================================================
+
+/**
+ * SQLite finds a WITHOUT ROWID row by binary search over the table's own key
+ * b-tree, and one write searches more than once: the statement's WHERE seek,
+ * then the write's own (the IdxInsert that writes the row back, the NotFound
+ * before a key move's delete, the reseek after a trigger), each by its own
+ * route through the tree. A file whose key b-tree is not strictly increasing
+ * under the key's comparison (rows 'A' and 'a' written under BINARY and the
+ * key declared COLLATE NOCASE after, a key narrowed over duplicates by
+ * writable_schema, rows stored out of order) sends those searches to
+ * different rows: an edit of 'A' overwrote 'a', a key move of 'B' deleted
+ * 'b', a delete of 'B' deleted 'b' (key_twin_writes.test.ts). No term a
+ * statement carries can see the row a later search lands on. So a write,
+ * replay or cell read by key runs only on a table whose key b-tree was read
+ * strictly increasing in physical order, through the key's own index
+ * (INDEXED BY: a covering secondary index, which a crafted file can leave
+ * without the twin, never answers) and compared as index_xinfo says the key
+ * compares (each member's collation and direction; a NULL member fails). A
+ * sound file always is: PRAGMA integrity_check reports "row not in PRIMARY
+ * KEY order" otherwise, which the refusal quotes.
+ *
+ * The scan reads the whole table, holding one row at a time (measured once
+ * each on an Apple-silicon Mac, a first edit at a million narrow rows: 0.34 s
+ * native, 0.81 s on WebAssembly; at 2,000,000 rows with 105-byte keys, a
+ * 292 MB file: 0.80 s and 1.85 s; the native engine peaking at 34 MiB and
+ * WebAssembly growing 9-11 MiB at either size, where lag() over the whole
+ * table took 83 and 910 MiB natively and grew 221 MiB and 5.2 GiB; no search
+ * by a page's key can stand in for it, since a crafted tree can put the twin
+ * a write's own search lands on anywhere), so what it found is kept
+ * per connection and table while only KEY_ORDER_STABLE_METHODS run: they
+ * read, or write through SQLite's own b-tree writes, which keep a strictly
+ * increasing key b-tree so (each insert and key move is placed, and its
+ * UNIQUE check made, by a search that is exact on such a tree); a cell read
+ * session's ROLLBACK TO takes back no write, since none can run inside it,
+ * and the savepoints getImportTarget and findDependentIndexes roll back hold
+ * only their own TEMP probes. So is a console run none of whose statements
+ * may write (keyOrderConsoleWrites): it ran reads only, under query_only. Any
+ * other message (a console ROLLBACK can bring back rows the scan never saw, a
+ * writable_schema write can change the key's collation), any failure (but
+ * the two keyOrderAfterFailure keeps: the host's deferred BEGIN refused
+ * inside a transaction, and a write refused at statement level whose reply
+ * savepoint the host rolls back, or on the WebAssembly engine in a transaction SQLite
+ * kept through the refusal, which keeps what was read before it), a
+ * message that ends with the transaction it started in gone other than by
+ * the host's COMMIT (an error SQLite answers by rolling the transaction back,
+ * a trigger's RAISE(ROLLBACK); not the close of a cell read session that
+ * began it, in which only its reads ran), the native shim's schemaGeneration and
+ * another connection's schema or data change drop it. A refusal is never
+ * kept.
+ */
+const KEY_ORDER_STABLE_METHODS = new Set([
+  ...SCHEMA_STABLE_METHODS,
+  fetchSchema, exportTable, exportDatabase, updateCell, replaceOversizedCell, insertRow, importRows,
+  openCellReadSession, readCellChunk, closeCellReadSession,
+  getPragmas, getViewDefinition, getImportTarget, findDependentIndexes, executeReadQuery
+]);
+/**
+ * The writes a refusal at statement level keeps the key order through on the
+ * WebAssembly engine (keyOrderAfterFailure): the ones the native host runs in
+ * a reply savepoint (core/native/native-transfer.js REPLY_TRANSFER_METHODS),
+ * so both engines keep it after the same refusals. The handlers, as the sets
+ * above keep them.
+ */
+const KEY_ORDER_REFUSAL_KEEPS = new Set([updateCellBatch, deleteRows, insertRowWithHistory, importRows]);
+/** Console statements that may write, counted by runConsole before each runs (and before it compiles). */
+let keyOrderConsoleWrites = 0;
+let keyOrderEpoch = 0;
+/** Messages in flight that are not KEY_ORDER_STABLE_METHODS: while any is, nothing is kept. */
+let keyOrderUnsafe = 0;
+/** @type {null | {db: object, epoch: number, generation: number, versions: string, tables: Set<string>}} */
+let keyOrderFacts = null;
+
+/**
+ * What a failed message knew of the key order on entry, kept for the host to
+ * take back once it has rolled back the savepoint it opened just before that
+ * message (keyOrderAfterSavepointRollback); null when there is none. Set by the
+ * dispatcher's catch, cleared when any message arrives.
+ */
+let keyOrderBeforeFailure = null;
+
+/**
+ * SQLite's primary result codes for a statement refused as it stood, which end
+ * that statement and nothing more: SQLITE_ERROR (an unknown column, met as the
+ * statement compiles; a nested BEGIN), READONLY (query_only), TOOBIG,
+ * CONSTRAINT (every edit write here says OR ABORT, so a schema ON CONFLICT
+ * ROLLBACK clause does not apply to it), MISMATCH and RANGE. Not CORRUPT,
+ * NOTADB, IOERR, FULL, NOMEM, INTERRUPT, ABORT, BUSY, LOCKED, nor a failure
+ * that carries no code (the worker's own refusals, a thrown null).
+ */
+const STATEMENT_LEVEL_CODES = new Set([1, 8, 18, 19, 20, 25]);
+const SQLITE_ERROR_CODE = 1;
+
+/** The primary SQLite result code `error` carries (the native engine's errno, what sql.js passed handleError), or null. */
+function sqliteCodeOf(error) {
+  try {
+    const errno = typeof error !== 'object' || error === null ? undefined
+      : import.meta.env.DESKTOP_NATIVE_ENGINE ? error.errno : error[SQLJS_FAILURE]?.code;
+    return Number.isInteger(errno) ? errno & 0xff : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The key order kept when a message begins, as {facts, size}, or null when
+ * none is: only for a message that keeps the key order or the host's deferred
+ * BEGIN. A kept set only ever grows (keyOrderTables' callers add to it), so its first
+ * `size` tables are what was kept on entry; a table first read inside the
+ * message is not among them.
+ */
+function keyOrderOnEntry(handler, payload) {
+  if (!db || keyOrderUnsafe > 0) return null;
+  if (!KEY_ORDER_STABLE_METHODS.has(handler) && !(handler === runQuery && payload[0] === 'BEGIN')) return null;
+  const facts = keyOrderFacts;
+  if (facts === null || facts.db !== db || facts.epoch !== keyOrderEpoch
+    || facts.generation !== Number(db.schemaGeneration ?? 0) || facts.tables.size === 0) return null;
+  return { facts, size: facts.tables.size };
+}
+
+/**
+ * Keep again what was kept on a message's entry, under the current epoch and
+ * generation: only while nothing else that may change the key order runs, and
+ * only with a transaction open (open), or none (a WebAssembly write that began
+ * in autocommit, keyOrderAfterFailure). The versions stay as they were read,
+ * so another connection's schema or data change since is still seen
+ * (keyOrderTables).
+ */
+function keepKeyOrderFrom(entry, open = true) {
+  if (!db || entry.facts.db !== db || keyOrderUnsafe > 0 || connectionInTransaction() !== open) return false;
+  keyOrderFacts = {
+    db,
+    epoch: keyOrderEpoch,
+    generation: Number(db.schemaGeneration ?? 0),
+    versions: entry.facts.versions,
+    tables: new Set([...entry.facts.tables].slice(0, entry.size))
+  };
+  return true;
+}
+
+/**
+ * What the dispatcher's catch keeps of the key order (it drops what is kept on
+ * every failure, keyOrderEpoch):
+ *
+ * - The host's deferred BEGIN (desktop-host.js probeTxnOpen, ensureSessionTxn)
+ *   refused because a transaction is open ran nothing: what was kept on entry
+ *   holds, at once.
+ * - A message that keeps the key order, failing at statement level
+ *   (STATEMENT_LEVEL_CODES) in the transaction it began in: it may have
+ *   written before its failure, through SQLite's own b-tree writes, and a
+ *   savepoint it rolled back may stand before a table it first read. So it is
+ *   kept for the host only (keyOrderBeforeFailure), which takes it back after
+ *   rolling back its own savepoint, opened just before the message: that
+ *   rollback succeeding puts the connection, in the same transaction, where
+ *   the message found it.
+ *
+ * On the WebAssembly engine no host wraps a write in a savepoint or a session:
+ * an edit starts in autocommit and its own savepoint begins the transaction.
+ * One of the writes the native host would run in a reply savepoint
+ * (KEY_ORDER_REFUSAL_KEEPS), refused at statement level (STATEMENT_LEVEL_CODES,
+ * from sql.js's handleError: SQLITE_FULL, IOERR, NOMEM, INTERRUPT, CORRUPT and
+ * a failure that carries no code are not), in a transaction SQLite kept open
+ * through that failure (sqlite3_get_autocommit at the failure: a trigger's
+ * RAISE(ROLLBACK) is a constraint code that ends the transaction, though these
+ * writes refuse a table with an applicable trigger before writing; an insert,
+ * import or delete whose transaction ended under it still reports its
+ * statement's own code), and that ends in the transaction state it began in
+ * (none, or the console's: keepKeyOrderFrom's own check; one that ends with it
+ * gone is dropped by the dispatcher as well), keeps what was kept on entry at
+ * once. SQLite took back the refused statement; what else the
+ * message wrote before it either went with the savepoint it rolled back or
+ * stays as SQLite's own b-tree writes, which a write that succeeds leaves too.
+ * The verdicts it read inside are not kept, as natively.
+ */
+function keyOrderAfterFailure(entry, handler, payload, error, openAtStart) {
+  if (entry === null) return;
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE) {
+    if (KEY_ORDER_REFUSAL_KEEPS.has(handler) && STATEMENT_LEVEL_CODES.has(sqliteCodeOf(error))
+      && error[SQLJS_FAILURE]?.transactionOpen === true) {
+      keepKeyOrderFrom(entry, openAtStart);
+    }
+    return;
+  }
+  if (!openAtStart || connectionInTransaction() !== true) return;
+  const code = sqliteCodeOf(error);
+  if (handler === runQuery) {
+    if (payload.length === 1 && payload[0] === 'BEGIN' && code === SQLITE_ERROR_CODE) keepKeyOrderFrom(entry);
+    return;
+  }
+  if (STATEMENT_LEVEL_CODES.has(code)) keyOrderBeforeFailure = entry;
+}
+
+/**
+ * core/native/native-host.js runWithReplyTransfer, after a failed write's
+ * reply savepoint rolled back (ROLLBACK TO and RELEASE both went through): the
+ * key order the write found on entry holds again, when the write failed at
+ * statement level. True when kept.
+ */
+function keyOrderAfterSavepointRollback() {
+  const entry = keyOrderBeforeFailure;
+  keyOrderBeforeFailure = null;
+  return entry !== null && keepKeyOrderFrom(entry);
+}
+
+if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
+  self.__sqliteExplorerKeyOrderAfterSavepointRollback = keyOrderAfterSavepointRollback;
+}
+
+/** The tables whose key order this connection found strictly increasing, or null when none may be kept now. */
+function keyOrderTables() {
+  if (!db || keyOrderUnsafe > 0) return null;
+  const generation = Number(db.schemaGeneration ?? 0);
+  // Only a file another connection can open changes behind this one.
+  const versions = import.meta.env.DESKTOP_NATIVE_ENGINE || storageMode !== 'memory'
+    ? String(db.exec('SELECT (SELECT schema_version FROM pragma.pragma_schema_version) || \':\' || (SELECT data_version FROM pragma.pragma_data_version)')[0]?.values?.[0]?.[0])
+    : '';
+  const current = keyOrderFacts;
+  if (current && current.db === db && current.epoch === keyOrderEpoch && current.generation === generation
+    && current.versions === versions) return current.tables;
+  keyOrderFacts = { db, epoch: keyOrderEpoch, generation, versions, tables: new Set() };
+  return keyOrderFacts.tables;
+}
+
+/** The name of main.table's key index, or null when it has not exactly one (the pragma schema: no table of the file can stand in for it). */
+function primaryKeyIndexName(table) {
+  const index = db.exec("SELECT name FROM pragma.pragma_index_list(?, 'main') WHERE origin = 'pk'", [table])[0]?.values ?? [];
+  return index.length === 1 && typeof index[0][0] === 'string' ? index[0][0] : null;
+}
+
+/** Whether main.table's key b-tree holds its rows strictly increasing, in physical order, under the key's comparison. */
+function primaryKeyInOrder(table) {
+  const keyIndex = primaryKeyIndexName(table);
+  if (keyIndex === null) return false;
+  const members = db.exec(
+    'SELECT name, "desc", coll FROM pragma.pragma_index_xinfo(?, \'main\') WHERE key = 1 ORDER BY seqno',
+    [keyIndex]
+  )[0]?.values ?? [];
+  if (members.length === 0 || members.some(([name, , coll]) => typeof name !== 'string' || typeof coll !== 'string')) return false;
+  const column = (i) => escapeIdentifier(members[i][0]);
+  const collation = (i) => ' COLLATE ' + escapeIdentifier(members[i][2]);
+  const descending = (i) => Number(members[i][1]) !== 0;
+  // The window walks the key's own index in its own order (no sorter). Its
+  // frame is the one row before (ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING),
+  // so SQLite keeps only that row while it walks (lag() over the default
+  // frame kept the whole table in an ephemeral table). max() over that one
+  // row is the row's value: c is the row's member without affinity, p the
+  // previous row's, NULL on the first row.
+  const scan = 'SELECT ' + members.map((_, i) => '+' + column(i) + ' AS c' + i + ', max(' + column(i) + ') OVER w AS p' + i).join(', ') +
+    ' FROM ' + escapeMainIdentifier(table) + ' INDEXED BY ' + escapeIdentifier(keyIndex) +
+    ' WINDOW w AS (ORDER BY ' + members.map((_, i) => column(i) + collation(i) + (descending(i) ? ' DESC' : '')).join(', ') +
+    ' ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)';
+  const compare = (i, op) => 'c' + i + collation(i) + ' ' + op + ' p' + i;
+  // The row is after the previous one: the first member that differs differs upwards (downwards for DESC).
+  const after = (i) => {
+    const step = compare(i, descending(i) ? '<' : '>');
+    return i === members.length - 1 ? step : '(' + step + ' OR (' + compare(i, '=') + ' AND ' + after(i + 1) + '))';
+  };
+  // A NULL member is out of order (a sound key holds none); with none before
+  // it, a row's p0 is NULL only on the first row.
+  const outOfOrder = db.exec('SELECT EXISTS (SELECT 1 FROM (' + scan + ') WHERE ' +
+    members.map((_, i) => 'c' + i + ' IS NULL').join(' OR ') + ' OR (p0 IS NOT NULL AND NOT ' + after(0) + '))')[0]?.values?.[0]?.[0];
+  return Number(outOfOrder) === 0;
+}
+
+/**
+ * Whether SQLite runs sql through any index but a WITHOUT ROWID table's own
+ * key b-tree: EXPLAIN QUERY PLAN names each index a plan uses ("USING INDEX
+ * x", "USING COVERING INDEX x", an automatic one) and the key b-tree as
+ * "USING PRIMARY KEY" or a bare SCAN. A plan it cannot read counts as one.
+ */
+function statementReadsAnIndex(sql, params) {
+  const plan = db.exec('EXPLAIN QUERY PLAN ' + sql, params)[0]?.values ?? [];
+  return plan.length === 0 || plan.some(row => typeof row[3] !== 'string' || /\bINDEX\b/.test(row[3]));
+}
+
+/**
+ * The rows of a WITHOUT ROWID page (rows: remapPrimaryKeyContainment's, a
+ * record id first, minted from identityRows, whose columns are sourceColumns)
+ * whose key the table's key b-tree does not hold exactly as the page read it. The grid can read a page through a covering index, and a crafted
+ * file's index can list a row the table does not have under a key only
+ * another spelling of is stored ('admin' and role 'user' over the table's
+ * 'ADMIN' and 'superuser', the key COLLATE NOCASE): an edit of that row finds
+ * its row by the key's comparison and wrote 'ADMIN'. Such a row is made
+ * read-only (cell-containment.ts UNHELD_PRIMARY_KEY_REASON). In a sound file
+ * every index holds a copy of its row's values, so every key read is held.
+ * held: an array, rowIndex -> whether it is (undefined: not asked yet),
+ * filled for the editable rows not yet asked, one statement for them all
+ * (engine-history.js unheldKeys). Answers the rows found not held.
+ */
+function unheldKeyRowsOf(table, identity, sourceColumns, identityRows, rows, held) {
+  const asked = [];
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
+    const recordId = rows[rowIndex][0];
+    if (held[rowIndex] === undefined && isPrimaryKeyRecordId(recordId) && !isReadOnlyPrimaryKeyRecordId(recordId)) asked.push(rowIndex);
+  }
+  if (asked.length > 0) {
+    const keyIndex = primaryKeyIndexName(table);
+    // The members of each editable row's record id, from the values it was
+    // minted from (remapPrimaryKeyContainment), tagged as an edit's.
+    const keyColumns = identity.columns.map(column => sourceColumns.indexOf(column.identifier));
+    const ids = JSON.stringify(asked.map(rowIndex => {
+      const members = [];
+      for (const column of keyColumns) {
+        const at = members.length;
+        pushKeyMemberValue(members, identityRows[rowIndex][column]);
+        while (members.length < at + 3) members.push(null);
+      }
+      return members;
+    }));
+    // A WITHOUT ROWID table always has its key index; without one, no row is held.
+    const missing = keyIndex === null
+      ? asked.map((_, seq) => seq)
+      : engineHistory.unheldKeys({ ids }, { table, identity, keyIndex });
+    for (const rowIndex of asked) held[rowIndex] = true;
+    for (const seq of missing) held[asked[seq]] = false;
+  }
+  const unheld = new Set();
+  for (let rowIndex = 0; rowIndex < held.length; rowIndex++) if (held[rowIndex] === false) unheld.add(rowIndex);
+  return unheld;
+}
+
+/** SQLite's primary result code 5, SQLITE_BUSY (and SQLITE_BUSY_SNAPSHOT, 517, under it). */
+const SQLITE_BUSY_CODE = 5;
+
+/**
+ * The write lock, natively, before the key-order scan of a write by key in an
+ * open transaction. The scan reads the whole table (0.35 s at a million rows)
+ * and the write comes after it; in a transaction that holds no write lock yet
+ * (one the console began with a deferred BEGIN, which the change adopts),
+ * another program's commit during the scan left the write unable to take the
+ * lock: SQLITE_BUSY_SNAPSHOT in WAL mode, SQLITE_BUSY with no busy-handler
+ * retry under a rollback journal, where SQLite gives a transaction that has
+ * already read no wait. So the lock is taken first, by a statement that takes
+ * it and writes nothing: a DELETE whose WHERE is false opens main for writing
+ * (RESERVED, or WAL's write lock) and deletes no row, so no trigger or
+ * foreign-key action runs, total_changes(), schema_version and the file stay
+ * as they were (measured on the pinned engine, WAL and rollback journal;
+ * changes() reads 0 after it, before the write's own statement sets it), and
+ * in a transaction that already holds the lock (a change's BEGIN IMMEDIATE)
+ * it changes nothing. Refused for the lock, it fails as the write would have,
+ * with the write's message, and the change with it. Any other refusal
+ * (query_only, a defensive-mode shadow table, a trigger that no longer
+ * compiles) leaves the scan to run as it did before this lock, and the change
+ * meets its own refusal in its own words. Not for a read by key, nor outside a
+ * transaction, nor on WebAssembly, whose file no other program writes.
+ */
+function lockBeforeKeyOrderScan(table) {
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || connectionInTransaction() !== true) return;
+  try {
+    db.run('DELETE FROM ' + escapeMainIdentifier(table) + ' WHERE 0', []);
+  } catch (error) {
+    if ((Number(error?.errno) & 0xff) === SQLITE_BUSY_CODE) throw error;
+  }
+}
+
+/**
+ * Refuses action (a verb phrase naming what was asked: 'update', 'delete
+ * from', ...) on a WITHOUT ROWID table whose key b-tree is not strictly in
+ * order; nothing for a rowid table. write: whether a write by key follows
+ * (lockBeforeKeyOrderScan), false for a read by key.
+ */
+function assertPrimaryKeyOrder(table, identity, action, write) {
+  if (identity.kind !== 'primaryKey') return;
+  const tables = keyOrderTables();
+  if (tables?.has(table)) return;
+  if (write === true) lockBeforeKeyOrderScan(table);
+  if (!primaryKeyInOrder(table)) {
+    throw new Error(
+      `Cannot ${action} ${table}: its rows are not in primary-key order (PRAGMA integrity_check reports "row not in PRIMARY KEY order for ${table}"), so SQLite could find another row than the one named.`
+    );
+  }
+  if (tables && keyOrderFacts?.tables === tables) tables.add(table);
 }
 
 const engineHistory = createEngineHistory({
@@ -8375,7 +8992,7 @@ function declaredColumnTypes(table) {
 }
 
 function readDeclaredColumnTypes(table) {
-  const result = db.exec("SELECT name, type FROM pragma_table_xinfo(?, 'main')", [table]);
+  const result = db.exec("SELECT name, type FROM pragma.pragma_table_xinfo(?, 'main')", [table]);
   return new Map((result[0]?.values ?? []).map(([name, type]) => [foldSqliteIdentifier(String(name)), String(type ?? '')]));
 }
 
@@ -8417,6 +9034,7 @@ async function updateCellBatchWithEngineHistory(table, request, maxEditValueByte
     throw new Error('Rowid identity cannot target WITHOUT ROWID table ' + table);
   }
   if (identity.kind === 'primaryKey') assertRequestNamesTheDeclaredKey(request, identity);
+  assertPrimaryKeyOrder(table, identity, 'update', true);
   const textEncoding = factCellTextEncoding();
   if (request.patch) return updateCellBatchKeepingJsHistory(table, request, identity, textEncoding, maxEditValueBytes, maxUndoSnapshotBytes);
   const editLimitBytes = maxEditValueBytes === undefined
@@ -8679,6 +9297,7 @@ function keepImportedRowsInEngine(table, identity, rowIds, limits) {
 /** What a replay needs to know about the table now (the rowid alias only a cell replay reads). */
 async function historyReplayContext(table, kind) {
   const identity = await factTableIdentity(table);
+  assertPrimaryKeyOrder(table, identity, kind === 'rows' ? 'undo or redo a row change in' : 'undo or redo an edit in', true);
   return { identity, aliasColumn: kind === 'cells' && identity.kind === 'rowid' ? factRowIdAliasColumn(table) : undefined };
 }
 
@@ -8875,6 +9494,10 @@ const methods = {
  */
 self.onmessage = async (event) => {
   const envelope = event.data;
+  // A failed write's key order is the host's to take back only right after
+  // that write (keyOrderAfterSavepointRollback): any message ends the chance.
+  keyOrderBeforeFailure = null;
+  cellReadSessionEndedItsTransaction = false;
 
   // The page's check that its shared memory reaches this worker shared
   // (desktop-host.js probeSharedWords), answered at once and before any RPC
@@ -8957,6 +9580,17 @@ self.onmessage = async (event) => {
   schemaFactsMessage += 1;
   const keepsSchemaFacts = SCHEMA_STABLE_METHODS.has(handler);
   if (!keepsSchemaFacts) schemaFactsUnsafe += 1;
+  // The same for the key order the writes by key rely on (keyOrderTables);
+  // the host's own BEGINs (a change's: src/core/session-transaction.ts) and
+  // Save's COMMIT change no row.
+  const keepsKeyOrder = KEY_ORDER_STABLE_METHODS.has(handler)
+    || (handler === runQuery && (payload[0] === 'BEGIN' || isChangeSessionBegin(payload[0]) || payload[0] === 'COMMIT'));
+  if (!keepsKeyOrder) keyOrderUnsafe += 1;
+  // A console run keeps it too when none of its statements could write.
+  const consoleWritesAtStart = keyOrderConsoleWrites;
+  const openAtStart = connectionInTransaction() === true;
+  // What a failure of this message may keep (keyOrderAfterFailure).
+  const keyOrderAtEntry = keyOrderOnEntry(handler, payload);
   if (connectionInTransaction() !== true) transactionHoldsWork = false;
   try {
     assertCellReadSessionAllowsMethod(targetMethod);
@@ -8999,6 +9633,8 @@ self.onmessage = async (event) => {
     }
   } catch (caught) {
     schemaFactsEpoch += 1;
+    keyOrderEpoch += 1;
+    keyOrderAfterFailure(keyOrderAtEntry, handler, payload, caught, openAtStart);
     // The native engine reports running out of heap as a thrown null; the
     // sidecar names it (core/native/native-host.js nameEngineFailure).
     let error = caught;
@@ -9026,6 +9662,19 @@ self.onmessage = async (event) => {
     if (!keepsSchemaFacts) {
       schemaFactsUnsafe -= 1;
       schemaFactsEpoch += 1;
+    }
+    if (!keepsKeyOrder) {
+      keyOrderUnsafe -= 1;
+      if (handler !== runConsole || keyOrderConsoleWrites !== consoleWritesAtStart) keyOrderEpoch += 1;
+    }
+    // The transaction this message started in is gone, and not by the host's
+    // COMMIT nor by the close of a cell read session that began it (only its
+    // reads ran in it): SQLite rolled it back (an out-of-memory or I/O error in
+    // any statement, a trigger's RAISE(ROLLBACK)), which can bring back rows
+    // the scan never saw, inside a message that otherwise keeps what it found.
+    if (openAtStart && connectionInTransaction() === false && !(handler === runQuery && payload[0] === 'COMMIT')
+      && !(handler === closeCellReadSession && cellReadSessionEndedItsTransaction)) {
+      keyOrderEpoch += 1;
     }
     if (connectionInTransaction() !== true) transactionHoldsWork = false;
   }

@@ -1155,6 +1155,35 @@ test('maxFileSize is sanitized before it reaches the shell: 0 = unlimited, non-n
   }
 });
 
+test('refreshFile re-reads a WebAssembly database under the configured maxFileSize and keeps it open when the shell refuses', async () => {
+  // The file may have grown or been replaced since it was opened: the refresh
+  // read carries the same bound as the open's, so the shell refuses it before
+  // it allocates, and the refusal comes before the engine is touched.
+  const reads: unknown[][] = [];
+  const { host, posted } = makeHost({}, {
+    readDatabaseBytes: async (...args: unknown[]) => {
+      reads.push(args);
+      if (reads.length > 1) throw new Error(SIZE_REFUSAL);
+      return new Uint8Array([1, 2, 3]);
+    },
+    loadSettings: async () => ({ maxFileSize: 1 })   // 1 MiB cap
+  });
+  await host.start();
+  await host.openDatabaseViaDialog();
+  const inits = posted.filter(p => p.content.targetMethod === 'initializeDatabase').length;
+  await assert.rejects(() => host.invoke('refreshFile', []), (error: Error & { code?: string }) => {
+    assert.equal(error.message, SIZE_SENTENCE);
+    assert.equal(error.code, 'ERR_FILE_TOO_LARGE');
+    return true;
+  });
+  assert.deepEqual(reads, [['/tmp/x.db', 1024 * 1024], ['/tmp/x.db', 1024 * 1024]]);
+  assert.equal(posted.filter(p => p.content.targetMethod === 'initializeDatabase').length, inits);
+  assert.ok(host.listDatabases().some(d => d.name === 'x.db'));
+  const state = await host.invoke('initialize', []) as Record<string, unknown>;
+  assert.equal(state.connected, true);
+  assert.equal(state.filename, 'x.db');
+});
+
 test('exportDb routes exported bytes through bridge.saveFileAs', async () => {
   let savedAs: { name?: string; len?: number } = {};
   const { host } = makeHost(
@@ -1556,10 +1585,12 @@ function makeTxnFake(flavor: 'classic' | 'fork' = 'classic') {
   const msg = (classic: string) => (flavor === 'fork' ? 'SQL logic error' : classic);
   const exec = (sql: unknown) => {
     const s = String(sql).trim().toUpperCase();
-    if (s === 'BEGIN') {
+    // A change's session BEGIN (src/core/session-transaction.ts) opens one as
+    // BEGIN does; recorded as spelled, so a test reads which BEGIN ran.
+    if (s === 'BEGIN' || s === 'BEGIN IMMEDIATE' || s === 'BEGIN DEFERRED') {
       if (txn.open) throw new Error(msg('cannot start a transaction within a transaction'));
       txn.open = true;
-      txn.applied.push('BEGIN');
+      txn.applied.push(s);
     } else if (s === 'COMMIT' || s === 'END') {
       if (!txn.open) throw new Error(msg('cannot commit - no transaction is active'));
       if (txn.autoRollbackNextCommit) {
@@ -1835,18 +1866,18 @@ test('native txn model: first mutation BEGINs once, save COMMITs without exporti
 
   await host.invoke('updateCell', ['t', 1, 'c', 'v1', 'o1', 1048576]);
   await host.invoke('updateCell', ['t', 1, 'c', 'v2', 'v1', 1048576]);
-  assert.deepEqual(nativeSql(nativeLog), ['BEGIN']);    // exactly one BEGIN for two mutations
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE']);    // exactly one BEGIN for two mutations
   assert.equal(host.hasUnsavedChanges(), true);
 
   const ok = await host.saveToDisk();
   assert.equal(ok.success, true);
-  assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'COMMIT']);
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE', 'COMMIT']);
   assert.equal(nativeMethods(nativeLog).includes('exportDatabase'), false);  // no byte export
   assert.equal(saved.path, undefined);                  // and no bridge.saveDatabase file rewrite
   assert.equal(host.hasUnsavedChanges(), false);
 
   await host.invoke('updateCell', ['t', 1, 'c', 'v3', 'v2', 1048576]);
-  assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'COMMIT', 'BEGIN']);
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE', 'COMMIT', 'BEGIN IMMEDIATE']);
 });
 
 test('no desktop module asks through window.confirm, and the desktop entry hands the host the in-page question', async () => {
@@ -1873,7 +1904,16 @@ test('refresh asks before it discards unsaved edits, from the menu and from the 
     {},
     {},
     {},
-    { confirmAction: async ({ message }: { message: string }) => { asked.push(message); return answer; } }
+    {
+      // The file's name arrives as a part of its own (modals.js
+      // confirmDestructiveAction); joined here as it was given.
+      confirmAction: async ({ message }: { message: string | ReadonlyArray<string | ReadonlyArray<string | { name: string }>> }) => {
+        asked.push(typeof message === 'string' ? message : message.map(paragraph => typeof paragraph === 'string'
+          ? paragraph
+          : paragraph.map(part => (typeof part === 'string' ? part : part.name)).join('')).join('\n'));
+        return answer;
+      }
+    }
   );
   await host.start();
   host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
@@ -1892,12 +1932,12 @@ test('refresh asks before it discards unsaved edits, from the menu and from the 
   assert.equal(asked.length, 2);
   assert.match(asked[0], /"r\.db" has unsaved changes/);
   assert.equal(host.hasUnsavedChanges(), true);
-  assert.deepEqual(nativeSql(nativeLog), ['BEGIN']);      // no ROLLBACK
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE']);      // no ROLLBACK
 
   answer = true;                                          // confirmed: discarded
   await host.refreshFromDisk();
   assert.equal(asked.length, 3);
-  assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'ROLLBACK']);
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE', 'ROLLBACK']);
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
@@ -1914,7 +1954,7 @@ test('native refresh with an open transaction ROLLBACKs then reopens the bound p
   await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
 
   await host.refreshFromDisk();
-  assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'ROLLBACK']);
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE', 'ROLLBACK']);
   assert.equal(initConfigs.length, 2);                  // open + refresh reopen
   const [, refreshConfig] = initConfigs[1] as [string, Record<string, unknown>];
   assert.equal(refreshConfig.path, '/private/tmp/y.db');
@@ -1932,9 +1972,9 @@ test("instantCommit='always' on native commits each mutation immediately", async
   host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
   await host.openFromShellPath('/tmp/y.db');
   await host.invoke('updateCell', ['t', 1, 'c', 'v1', 'o1', 1048576]);
-  assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'COMMIT']);
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE', 'COMMIT']);
   await host.invoke('updateCell', ['t', 1, 'c', 'v2', 'v1', 1048576]);
-  assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE', 'COMMIT', 'BEGIN IMMEDIATE', 'COMMIT']);
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
@@ -1954,7 +1994,7 @@ test('undo/redo replay through the native engine inside the open session transac
   // Replay rides the SAME transaction: no extra BEGIN, and both replay
   // envelopes (a cell edit's: its engine-history handle) went over the
   // native transport.
-  assert.deepEqual(nativeSql(nativeLog), ['BEGIN']);
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE']);
   assert.equal(nativeMethods(nativeLog).includes('undoHistoryEntry'), true);
   assert.equal(nativeMethods(nativeLog).includes('redoHistoryEntry'), true);
 });
@@ -1970,7 +2010,7 @@ test('undo after a save opens a fresh transaction before replaying', async () =>
   await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
   await host.saveToDisk();
   await host.invoke('triggerUndo', []);
-  assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'COMMIT', 'BEGIN']);
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE', 'COMMIT', 'BEGIN IMMEDIATE']);
   const undoIndex = nativeMethods(nativeLog).lastIndexOf('undoHistoryEntry');
   const beginIndex = nativeMethods(nativeLog).lastIndexOf('runQuery');
   assert.equal(undoIndex >= 0, true);
@@ -2184,7 +2224,7 @@ test('a native console EXPLAIN opens no session transaction and runs no probe', 
 test('BEGIN tolerance: a console-opened transaction is adopted instead of failing the mutation', async () => {
   const { host, nativeLog } = makeNativeHost({
     runQuery: (args) => {
-      if (args[0] === 'BEGIN') throw new Error('cannot start a transaction within a transaction');
+      if (args[0] === 'BEGIN' || args[0] === 'BEGIN IMMEDIATE') throw new Error('cannot start a transaction within a transaction');
       return [];
     },
     updateCell: () => 1
@@ -2194,7 +2234,7 @@ test('BEGIN tolerance: a console-opened transaction is adopted instead of failin
   await host.openFromShellPath('/tmp/y.db');
   await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);   // must not reject
   await host.saveToDisk();
-  assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'COMMIT']);         // adopted, then committed
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE', 'COMMIT']);         // adopted, then committed
 });
 
 test('COMMIT tolerance: a console-committed transaction still saves cleanly', async () => {
@@ -2217,7 +2257,7 @@ test('COMMIT tolerance: a console-committed transaction still saves cleanly', as
 test('a genuine BEGIN failure fails the mutation before it executes', async () => {
   const { host, nativeLog } = makeNativeHost({
     runQuery: (args) => {
-      if (args[0] === 'BEGIN') throw new Error('database is locked');
+      if (String(args[0]).startsWith('BEGIN')) throw new Error('database is locked');
       return [];
     },
     updateCell: () => 1
@@ -2228,6 +2268,51 @@ test('a genuine BEGIN failure fails the mutation before it executes', async () =
   await assert.rejects(() => host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]), /database is locked/);
   // The edit rides updateCellBatch on the wire; neither spelling may have gone out.
   assert.equal(nativeMethods(nativeLog).some(m => m === 'updateCell' || m === 'updateCellBatch'), false);
+  assert.equal(host.hasUnsavedChanges(), false);
+});
+
+test('a change BEGIN refused for anything but its lock or nesting fails the change as 0.4.1\'s BEGIN did, with no DEFERRED retry', async () => {
+  // Only SQLite's two refusals of IMMEDIATE that a deferred BEGIN does not
+  // share (the write lock, a connection that may not write) begin DEFERRED.
+  // Any other refusal (here the worker's cell read snapshot guard) is what
+  // 0.4.1's BEGIN met too: it reaches the caller as it was, after one frame.
+  const snapshot = 'A cell read snapshot is active; close it before another database operation';
+  const { host, nativeLog } = makeNativeHost({
+    runQuery: (args) => {
+      if (String(args[0]).startsWith('BEGIN')) throw new Error(snapshot);
+      return [];
+    },
+    updateCell: () => 1
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  await assert.rejects(() => host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]), (error: Error) => error.message === snapshot);
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE']);
+  assert.equal(nativeMethods(nativeLog).includes('updateCellBatch'), false);
+  assert.equal(host.hasUnsavedChanges(), false);
+});
+
+test('a change BEGIN is sent once: the page sends no DEFERRED BEGIN after it, whatever it answers', async () => {
+  // The sidecar answers a lock refusal of the change's BEGIN IMMEDIATE in that
+  // one frame, beginning DEFERRED there (native-host.js
+  // answerChangeSessionBegin), so a second BEGIN from the page could only open
+  // a window for the calls issued meanwhile. A refusal that does reach the page
+  // fails the change as 0.4.1's BEGIN did.
+  const busy = 'database is locked (SQLITE_BUSY: another connection holds a write lock on this file)';
+  const { host, nativeLog } = makeNativeHost({
+    runQuery: (args) => {
+      if (args[0] === 'BEGIN IMMEDIATE') throw new Error(busy);
+      return [];
+    },
+    updateCell: () => 1
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  await assert.rejects(() => host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]), (error: Error) => error.message === busy);
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE']);
+  assert.equal(nativeMethods(nativeLog).includes('updateCellBatch'), false);
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
@@ -2649,7 +2734,7 @@ test('a failed open leaves the live native database completely intact: no teardo
   assert.equal(saved.path, undefined);                           // bridge.saveDatabase never ran
   assert.equal(posted.filter(p => p.content.targetMethod === 'exportDatabase').length, 0);
   assert.equal(host.hasUnsavedChanges(), false);
-  assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'COMMIT']);
 
   const init = await host.invoke('initialize', []) as Record<string, unknown>;
   assert.equal(init.filename, 'precious.db');
@@ -2724,7 +2809,7 @@ test('console COMMIT divergence: the next grid edit still runs inside a fresh tr
   // Engine-side truth, in order: edit#1's BEGIN, the script's COMMIT, edit#2's
   // fresh BEGIN, then the real ⌘S COMMIT. The run's frame read the engine's
   // state (inTransaction), so no probe transaction was opened in between.
-  assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'COMMIT', 'BEGIN IMMEDIATE', 'COMMIT']);
 });
 
 test('console ROLLBACK divergence reconciles the same way: later edits are pending again, not autocommitted', async () => {
@@ -2802,7 +2887,7 @@ test('a genuine COMMIT failure keeps the session dirty and open; a second save r
   assert.equal(ok.success, true);
   assert.equal(host.hasUnsavedChanges(), false);
   assert.equal(txn.open, false);
-  assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT']);            // one txn: no re-BEGIN between saves
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'COMMIT']);            // one txn: no re-BEGIN between saves
 });
 
 // CONCERN 5: PRAGMA foreign_keys is a SILENT SQLite no-op inside an open
@@ -2956,7 +3041,7 @@ test('fork messages: console COMMIT divergence reconciles through the state prob
   assert.equal(txn.open, false);
   // No probe transaction between the script's COMMIT and edit#2's BEGIN: the
   // run's frame reported the engine's state.
-  assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'COMMIT', 'BEGIN IMMEDIATE', 'COMMIT']);
 });
 
 test('fork messages: a genuine COMMIT failure is still separated from the generic no-txn answer by probing the engine', async () => {
@@ -2988,7 +3073,7 @@ test('fork messages: a genuine COMMIT failure is still separated from the generi
   const ok = await host.saveToDisk();
   assert.equal(ok.success, true);
   assert.equal(txn.open, false);
-  assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT']);    // one txn; retry did not re-BEGIN
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'COMMIT']);    // one txn; retry did not re-BEGIN
 });
 
 // ============================================================================
@@ -3108,14 +3193,14 @@ test('an auto-rolled-back COMMIT is a loud failure, not a fake save (fork messag
   assert.equal(refreshes, 1);                             // grid told to reload the engine truth
   // Edit txn, the engine's auto-rollback, then the classifying probe's own
   // empty open/close pair (real transitions, so the fake logs them).
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
 
   // The session is recoverable: a new edit opens a fresh transaction and a
   // clean save commits it.
   await host.invoke('updateCell', ['t', 1, 'c', 'v2', 'v', 1048576]);
   const ok = await host.saveToDisk();
   assert.equal(ok.success, true);
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN IMMEDIATE', 'COMMIT']);
 });
 
 test('an auto-rolled-back ROLLBACK stays tolerated: the discard intent was fulfilled', async () => {
@@ -3187,21 +3272,21 @@ test('an auto-rolled-back mutation reconciles to engine truth: no phantom edits,
   assert.equal(refreshes, 1);
   // Edit txn, the engine's auto-rollback, then the classifying probe's own
   // empty BEGIN/COMMIT pair — the same signature as the COMMIT-path test.
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
 
   // Edit N+1 must open a FRESH transaction (no early-return on a stale flag)
   // and stay pending until ⌘S. mutationsInTxn records whether an enclosing
   // txn existed when each mutation body ran — a false entry means the edit
   // autocommitted to the real file, the exact defect this fix closes.
   await host.invoke('updateCell', ['t', 1, 'c', 'v4', 'v2', 1048576]);
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN IMMEDIATE']);
   assert.deepEqual(txn.mutationsInTxn, [true, true, true]);  // edits 1, 2 and N+1 all inside a txn
   assert.equal(txn.open, true);                              // still pending…
   assert.equal(host.hasUnsavedChanges(), true);
 
   const ok = await host.saveToDisk();                        // …until Save commits it
   assert.equal(ok.success, true);
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN IMMEDIATE', 'COMMIT']);
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
@@ -3238,7 +3323,7 @@ test('a mutation failure that KEEPS the transaction stays pending: no discard, n
   await host.invoke('updateCell', ['t', 1, 'c', 'v3', 'v1', 1048576]);
   const ok = await host.saveToDisk();
   assert.equal(ok.success, true);
-  assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT']);     // ONE txn throughout — no spurious re-BEGIN
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'COMMIT']);     // ONE txn throughout — no spurious re-BEGIN
   assert.deepEqual(txn.mutationsInTxn, [true, true]);     // both surviving edits ran inside it
 });
 
@@ -3267,10 +3352,10 @@ test('an auto-rolled-back barrier DDL reconciles too: phantom cleared, fresh txn
   assert.equal(host.hasUnsavedChanges(), false);          // the pending edit died with the session
   assert.equal(txn.open, false);
   assert.equal(refreshes, 1);
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
 
   await host.invoke('updateCell', ['t', 1, 'c', 'v2', 'o', 1048576]);   // N+1: fresh txn, pending
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN IMMEDIATE']);
   assert.deepEqual(txn.mutationsInTxn, [true, true]);     // never a bare autocommitted write
   assert.equal(txn.open, true);
   assert.equal(host.hasUnsavedChanges(), true);
@@ -3297,7 +3382,7 @@ test('an auto-rolled-back undo replay reconciles AND leaves no dangling history 
   assert.equal(host.hasUnsavedChanges(), false);          // whole session gone — nothing pending
   assert.equal(txn.open, false);
   assert.equal(refreshes, 1);
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
   // The stepped entry must NOT dangle: the history died with the session, so
   // BOTH directions are empty — no stepForward-resurrected phantom on the
   // fresh tracker, nothing left to undo.
@@ -3307,7 +3392,7 @@ test('an auto-rolled-back undo replay reconciles AND leaves no dangling history 
   assert.deepEqual(await host.invoke('triggerRedo', []), { performed: false, reason: 'empty' });
 
   await host.invoke('updateCell', ['t', 1, 'c', 'v3', 'o', 1048576]);   // fresh txn, pending
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN IMMEDIATE']);
   assert.deepEqual(txn.mutationsInTxn, [true, true, true]);
   assert.equal(txn.open, true);
   assert.equal(host.hasUnsavedChanges(), true);
@@ -3347,7 +3432,7 @@ test('an undo replay failure that KEEPS the transaction restores the stepped ent
   const res = await host.invoke('triggerUndo', []) as Record<string, unknown>;
   assert.equal(res.performed, true);
   assert.deepEqual(undoPayloads, [2, 2]);
-  assert.deepEqual(txn.applied, ['BEGIN']);               // one txn throughout
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE']);               // one txn throughout
 });
 
 test('an auto-rolled-back redo replay reconciles symmetrically', async () => {
@@ -3370,10 +3455,10 @@ test('an auto-rolled-back redo replay reconciles symmetrically', async () => {
   assert.equal(host.hasUnsavedChanges(), false);          // no stepForward-dangled entry on the fresh tracker
   assert.equal(txn.open, false);
   assert.deepEqual(await host.invoke('triggerRedo', []), { performed: false, reason: 'empty' });
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
 
   await host.invoke('updateCell', ['t', 1, 'c', 'v2', 'o', 1048576]);   // fresh txn, pending
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN']);
+  assert.deepEqual(txn.applied, ['BEGIN IMMEDIATE', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN IMMEDIATE']);
   assert.equal(txn.open, true);
 });
 
@@ -3459,13 +3544,13 @@ test('two open databases keep independent undo history, dirty state and session 
   // B's own edit opens B's OWN transaction and does not touch A's history.
   await host.invoke('updateCell', ['t', 2, 'c', 'b1', 'b0', 1048576]);
   assert.equal(txnFor(idB).txn.open, true);
-  assert.deepEqual(txnFor(idA).txn.applied, ['BEGIN']);
-  assert.deepEqual(txnFor(idB).txn.applied, ['BEGIN']);
+  assert.deepEqual(txnFor(idA).txn.applied, ['BEGIN IMMEDIATE']);
+  assert.deepEqual(txnFor(idB).txn.applied, ['BEGIN IMMEDIATE']);
 
   // Saving B commits B's transaction only: A stays dirty and pending.
   assert.equal((await host.saveToDisk()).success, true);
-  assert.deepEqual(txnFor(idB).txn.applied, ['BEGIN', 'COMMIT']);
-  assert.deepEqual(txnFor(idA).txn.applied, ['BEGIN']);
+  assert.deepEqual(txnFor(idB).txn.applied, ['BEGIN IMMEDIATE', 'COMMIT']);
+  assert.deepEqual(txnFor(idA).txn.applied, ['BEGIN IMMEDIATE']);
   assert.deepEqual([dirtyOf('a.db'), dirtyOf('b.db')], [true, false]);
 
   // Switching back finds A exactly as it was left: dirty, with its own undo
@@ -4823,7 +4908,7 @@ test('importRows on a native database asks for no transport cap and opens the se
   // that a transport cap would bound.
   assert.equal('maxSnapshotTransportBytes' in options, false);
   // Pending until Save, like every other native mutation.
-  assert.deepEqual(nativeSql(nativeLog), ['BEGIN']);
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN IMMEDIATE']);
   assert.equal(txn.open, true);
   assert.equal(host.hasUnsavedChanges(), true);
 });
@@ -6772,7 +6857,7 @@ test('a native drop opens no transaction and leaves the database clean', async (
   await host.invoke('updateCell', ['t', 1, 'c', 'b', 'o', 1048576]);
   await settleDrops();
   assert.deepEqual(drops, [[1]]);
-  assert.deepEqual(nativeSql(nativeLog).slice(sqlBefore), ['BEGIN'], 'the drop itself sent no SQL');
+  assert.deepEqual(nativeSql(nativeLog).slice(sqlBefore), ['BEGIN IMMEDIATE'], 'the drop itself sent no SQL');
   assert.equal(nativeMethods(nativeLog).includes('dropHistoryEntries'), true);
 });
 

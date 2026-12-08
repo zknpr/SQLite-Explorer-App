@@ -10,10 +10,16 @@
 //! latest GitHub release) is not signed. The plugin checks the downloaded package
 //! against that key and, with `requireSignedVersion`, that the version the signature
 //! was made for is the version the manifest announces, so an older signed package
-//! cannot be passed off as a newer one; it never installs a lower version. The
-//! private key stays offline with the maintainer (`scripts/release/sign-update.mjs`
-//! signs a draft release's packages before it is published), so control of the
-//! GitHub repository alone cannot ship an update.
+//! cannot be passed off as a newer one. The plugin offers only a release newer than
+//! the version this process started as; the copy an install replaces can be newer
+//! than that by the time the user answers (another instance updated it, or a newer
+//! copy was put in its place), so `not_older_than_installed` also reads that copy's
+//! version (the bundle's Info.plist, dpkg's record, the installer's uninstall entry)
+//! just before the install and refuses any release older than it. The same
+//! version again is installed, as it was before this floor: an instance started
+//! before another one updated is offered the release that one installed. The private key stays offline with the maintainer
+//! (`scripts/release/sign-update.mjs` signs a draft release's packages before it
+//! is published), so control of the GitHub repository alone cannot ship an update.
 //!
 //! Each check is one GET of that manifest from github.com, plus the package's
 //! download when there is an update; GitHub redirects both to its download server
@@ -329,8 +335,13 @@ fn run(app: &AppHandle, trigger: Trigger) {
         }
     }
     let current = app.package_info().version.to_string();
+    // The plugin's own check reads the manifest whole, however large it is: the
+    // shell fetches it within MAX_MANIFEST_BYTES and hands the plugin the parsed
+    // manifest, which it judges as its check would have.
     let found = updater(app).and_then(|updater| {
-        tauri::async_runtime::block_on(updater.check()).map_err(|e| match e {
+        let config = updater_config(app).map_err(Unanswered::Failed)?;
+        let manifest = tauri::async_runtime::block_on(fetch_manifest(&config)).map_err(Unanswered::Failed)?;
+        manifest.map_or(Ok(None), |manifest| updater.restore_update(manifest)).map_err(|e| match e {
             tauri_plugin_updater::Error::TargetNotFound(_) | tauri_plugin_updater::Error::TargetsNotFound(_) => {
                 Unanswered::NoPackageForThisCopy
             }
@@ -379,8 +390,8 @@ fn run(app: &AppHandle, trigger: Trigger) {
         );
         return;
     }
-    // The builder's deadline covers the manifest request only: the plugin builds
-    // the update with `timeout: None`, and the download reads that.
+    // The plugin builds the update with `timeout: None`, and the download reads
+    // that.
     update.timeout = Some(UPDATE_REQUEST_TIMEOUT);
     // The size counted is the larger of what the server announced and what has
     // arrived, so a response with no length is bounded too.
@@ -421,6 +432,15 @@ fn run(app: &AppHandle, trigger: Trigger) {
     let Some(agreed) = agreed_to_close(app, INSTALL_QUESTION, INSTALL_ANYWAY) else {
         return;
     };
+    // The plugin compared the release with this process's own version when it
+    // checked, and the questions since can stay open indefinitely: the copy the
+    // install replaces may have been updated meanwhile, by another instance or
+    // by hand. Read after the last question, with nothing waiting between this
+    // and the install on macOS and Linux.
+    if let Err(reason) = not_older_than_installed(&update.version, &app.package_info().name) {
+        say(app, &format!("SQLite Explorer {} was not installed: {reason}", update.version), MessageDialogKind::Warning);
+        return;
+    }
     // Windows: the plugin closes the engines (about a second), starts the
     // installer and ends the process, with nothing asked in between, so an edit
     // made meanwhile would be lost. The windows go out of reach first.
@@ -548,8 +568,8 @@ fn updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, Unanswered>
     builder.build().map_err(|e| Unanswered::Failed(e.to_string()))
 }
 
-/// A bound on the manifest request (the builder's) and on the package download
-/// (set on the update in `run`), each: without
+/// A bound on the manifest request (`manifest_client`) and on the package
+/// download (set on the update in `run`), each: without
 /// one a stalled connection kept the flight slot, and every later Check for
 /// Updates… said a check was in progress, until the app restarted. Long enough
 /// for a package of about 25 MB on a slow link.
@@ -595,6 +615,122 @@ async fn within_cap<T, E>(download: impl Future<Output = Result<T, E>>, size: im
         polled.map(|done| done.map_err(Capped::Failed))
     })
     .await
+}
+
+/// The largest update manifest a check reads. `latest.json` holds one package
+/// URL and signature for each updater target (three today) and a link for its
+/// notes (scripts/release/sign-update.mjs `updateManifest`). The plugin's own check
+/// reads the whole response into memory and parses it, with no bound but the
+/// request's deadline, so whoever controls the releases could make every check
+/// use as much memory as the body they serve.
+const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+
+/// The User-Agent the plugin's check sends (its `UPDATER_USER_AGENT`), for the
+/// version Cargo.toml pins, so the manifest request stays the one it made.
+const MANIFEST_USER_AGENT: &str = "tauri-plugin-updater/2.14.1";
+
+/// The updater's configuration as the plugin reads it: tauri.conf.json's, or a QA
+/// build's override.
+fn updater_config(app: &AppHandle) -> Result<tauri_plugin_updater::Config, String> {
+    let config = app.config().plugins.0.get("updater").cloned().unwrap_or_default();
+    serde_json::from_value(config).map_err(|e| e.to_string())
+}
+
+/// The update manifest, requested as the plugin's check requested it (each
+/// configured endpoint in order, until one answers with a release; `None` when
+/// one answers 204 No Content) but read to at most `MAX_MANIFEST_BYTES`. A
+/// failure reads as the check's did.
+async fn fetch_manifest(config: &tauri_plugin_updater::Config) -> Result<Option<serde_json::Value>, String> {
+    // The plugin's check fills `{{current_version}}`, `{{target}}`, `{{arch}}` and
+    // `{{bundle_type}}` in an endpoint (URL-encoded where the URL put them in its
+    // path). Nothing here fills them, so an endpoint naming one is refused before
+    // any request, rather than requested as written.
+    if let Some(endpoint) = config
+        .endpoints
+        .iter()
+        .find(|endpoint| endpoint.as_str().contains("{{") || endpoint.as_str().to_ascii_uppercase().contains("%7B%7B"))
+    {
+        return Err(format!("the update endpoint {endpoint} names a variable this app does not fill"));
+    }
+    let client = manifest_client(config)?;
+    let mut last_error = None;
+    for endpoint in &config.endpoints {
+        let response = match client.get(endpoint.clone()).header(reqwest::header::ACCEPT, "application/json").send().await {
+            Ok(response) => response,
+            Err(e) => {
+                last_error = Some(e.to_string());
+                continue;
+            }
+        };
+        // As the check: any other status goes on to the next endpoint and leaves
+        // the last error as it was.
+        if !response.status().is_success() {
+            continue;
+        }
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let manifest = read_manifest(response, MAX_MANIFEST_BYTES).await?;
+        match serde_json::from_value::<tauri_plugin_updater::RemoteRelease>(manifest.clone()) {
+            Ok(_) => return Ok(Some(manifest)),
+            Err(e) => last_error = Some(e.to_string()),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| tauri_plugin_updater::Error::ReleaseNotFound.to_string()))
+}
+
+/// The client the plugin's check builds: its User-Agent, the configuration's
+/// certificate relaxations (a release has none), the requests' deadline, and
+/// reqwest's default proxy and redirects.
+fn manifest_client(config: &tauri_plugin_updater::Config) -> Result<reqwest::Client, String> {
+    // reqwest is built without a crypto provider of its own (the plugin's
+    // `rustls-no-provider`) and panics building a client when none is installed.
+    // The plugin's check installed ring before its request, and its download,
+    // which installs none, relied on that: this does the same.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+    reqwest::Client::builder()
+        .user_agent(MANIFEST_USER_AGENT)
+        .tls_danger_accept_invalid_certs(config.dangerous_accept_invalid_certs)
+        .tls_danger_accept_invalid_hostnames(config.dangerous_accept_invalid_hostnames)
+        .timeout(UPDATE_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// One endpoint's answer, read to at most `cap` bytes and parsed; past the cap
+/// the response is dropped, which closes its connection. A failed read or a
+/// body that is not JSON reads as reqwest's `Response::json` gave it to the
+/// check, naming the URL the answer came from.
+async fn read_manifest(mut response: reqwest::Response, cap: usize) -> Result<serde_json::Value, String> {
+    let url = response.url().clone();
+    let body = read_capped(response.content_length(), async || response.chunk().await, cap).await.map_err(|e| match e {
+        Capped::TooLarge => format!("the update manifest is larger than {} KB", cap / 1024),
+        Capped::Failed(e) => e.with_url(url.clone()).to_string(),
+    })?;
+    serde_json::from_slice(&body).map_err(|_| format!("error decoding response body for url ({url})"))
+}
+
+/// Reads a body chunk by chunk until it ends or would pass `cap` bytes; one
+/// announced larger than `cap` is refused before any of it is read.
+async fn read_capped<B: AsRef<[u8]>, E>(
+    announced: Option<u64>,
+    mut next: impl AsyncFnMut() -> Result<Option<B>, E>,
+    cap: usize,
+) -> Result<Vec<u8>, Capped<E>> {
+    if announced.is_some_and(|length| length > cap as u64) {
+        return Err(Capped::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = next().await.map_err(Capped::Failed)? {
+        let chunk = chunk.as_ref();
+        if body.len() + chunk.len() > cap {
+            return Err(Capped::TooLarge);
+        }
+        body.extend_from_slice(chunk);
+    }
+    Ok(body)
 }
 
 /// The version installed this session whose restart the user put off. Until the
@@ -773,6 +909,146 @@ fn dpkg_route(exe: &Path, is_deb: bool, dpkg_list: Option<&str>) -> Result<Route
     }
 }
 
+/// Refuses an install when `offered` is older than the copy it would replace,
+/// as that copy is on disk now (see `run`). macOS: the bundle the plugin swaps,
+/// three levels above `tauri::utils::platform::current_exe()`, the path its
+/// `build()` takes it from. Linux: what dpkg records for our package. Windows: the
+/// version the uninstall entry of `product` records (`registered_version`), the
+/// installation the plugin's installer replaces.
+fn not_older_than_installed(offered: &str, product: &str) -> Result<(), String> {
+    #[cfg(not(windows))]
+    let _ = product;
+    #[cfg(target_os = "macos")]
+    return not_older_than(offered, &bundle_version()?);
+    #[cfg(target_os = "linux")]
+    return not_older_than(offered, &dpkg_version()?);
+    #[cfg(windows)]
+    return not_older_than_registered(offered, registered_version(product)?.as_deref());
+}
+
+/// Whether `offered` may replace the copy installed as `installed`: unless it is
+/// older, in the semver order the plugin's own check uses. The same version is
+/// installed again, as the plugin installed it before this floor existed; only a
+/// downgrade is refused. An installed version that is not semver is not known to
+/// be older, so it refuses too.
+fn not_older_than(offered: &str, installed: &str) -> Result<(), String> {
+    let on_disk = semver::Version::parse(installed.trim())
+        .map_err(|e| format!("the version installed ({installed:?}) could not be read ({e})"))?;
+    let release = semver::Version::parse(offered).map_err(|e| format!("its version ({offered:?}) could not be read ({e})"))?;
+    if release >= on_disk {
+        Ok(())
+    } else {
+        Err(format!("SQLite Explorer {on_disk} is already installed. Quit the app and open it again to use it."))
+    }
+}
+
+/// Windows: whether `offered` may replace the installation the uninstall entry
+/// records as `registered`. The NSIS installer the plugin starts (with `/P` and
+/// `/UPDATE`) installs into the folder that installation is in, and tauri's
+/// template compiles its own downgrade check out unless `allowDowngrades` is
+/// false, which this app leaves at its default; a process running a copy from
+/// elsewhere (an older copy of the program folder) would replace a newer
+/// installation with an older release. With no entry, nothing is installed for
+/// this user and nothing is replaced.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn not_older_than_registered(offered: &str, registered: Option<&str>) -> Result<(), String> {
+    registered.map_or(Ok(()), |installed| not_older_than(offered, installed))
+}
+
+/// The uninstall entry tauri's NSIS installer writes for `product`, under
+/// HKEY_CURRENT_USER: the template's `UNINSTKEY`, in its default (and this app's)
+/// `currentUser` install mode, where its `SHCTX` is HKCU.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn uninstall_key(product: &str) -> String {
+    format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{product}")
+}
+
+/// Windows: the `DisplayVersion` the installer recorded in the uninstall entry,
+/// `None` when there is no such entry. Any other failure refuses the install,
+/// as an unreadable version does on macOS and Linux.
+#[cfg(windows)]
+fn registered_version(product: &str) -> Result<Option<String>, String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let wide = |text: &str| text.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (key, value) = (wide(&uninstall_key(product)), wide("DisplayVersion"));
+    let mut data = [0u16; 128];
+    let mut size = std::mem::size_of_val(&data) as u32;
+    // SAFETY: both names are NUL-terminated and outlive the call, `data` holds
+    // `size` bytes, and with RRF_RT_REG_SZ the value written there ends in a NUL.
+    let status = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), data.as_mut_ptr().cast(), &mut size)
+    };
+    match status {
+        ERROR_SUCCESS => {
+            let text = &data[..(size as usize / 2).min(data.len())];
+            let text = text.strip_suffix(&[0]).unwrap_or(text);
+            String::from_utf16(text)
+                .map(Some)
+                .map_err(|_| "the version installed could not be read from its uninstall entry".to_string())
+        }
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        error => Err(format!("the version installed could not be read from its uninstall entry (error {error})")),
+    }
+}
+
+/// macOS: the version in the Info.plist of the bundle an install replaces.
+#[cfg(target_os = "macos")]
+fn bundle_version() -> Result<String, String> {
+    let exe = tauri::utils::platform::current_exe()
+        .map_err(|e| format!("the location of the installed copy could not be determined ({e})"))?;
+    let Some(plist) = exe.parent().and_then(Path::parent).map(|contents| contents.join("Info.plist")) else {
+        return Err("the location of the installed copy could not be determined".into());
+    };
+    let text = std::fs::read_to_string(&plist)
+        .map_err(|e| format!("the version installed could not be read from {} ({e})", plist.display()))?;
+    plist_short_version(&text)
+        .map(str::to_string)
+        .ok_or_else(|| format!("the version installed could not be read from {}", plist.display()))
+}
+
+/// `CFBundleShortVersionString` in an Info.plist as tauri-bundler writes it (XML:
+/// the key, then its `<string>`). `None` for anything else, which refuses.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn plist_short_version(plist: &str) -> Option<&str> {
+    let (_, after) = plist.split_once("<key>CFBundleShortVersionString</key>")?;
+    let (version, _) = after.trim_start().strip_prefix("<string>")?.split_once("</string>")?;
+    Some(version)
+}
+
+/// What dpkg records about every installed package.
+#[cfg(target_os = "linux")]
+const DPKG_STATUS: &str = "/var/lib/dpkg/status";
+
+/// The package our .deb installs (scripts/release/deb-control.mjs; `DPKG_LIST`).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+const DPKG_PACKAGE: &str = "sqlite-explorer";
+
+/// Linux: the version dpkg records as installed for our package.
+#[cfg(target_os = "linux")]
+fn dpkg_version() -> Result<String, String> {
+    let status = std::fs::read_to_string(DPKG_STATUS)
+        .map_err(|e| format!("the version installed could not be read from {DPKG_STATUS} ({e})"))?;
+    dpkg_installed_version(&status, DPKG_PACKAGE)
+        .map(str::to_string)
+        .ok_or_else(|| format!("{DPKG_STATUS} records no installed {DPKG_PACKAGE}"))
+}
+
+/// The `Version` of `package`'s stanza in dpkg's status file, when its
+/// `Status` says it is installed (not, say, removed with its configuration kept).
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn dpkg_installed_version<'a>(status: &'a str, package: &str) -> Option<&'a str> {
+    status.split("\n\n").find_map(|stanza| {
+        let field = |name: &str| stanza.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(':')).map(str::trim);
+        let installed = field("Package") == Some(package) && field("Status").is_some_and(|state| state.ends_with(" installed"));
+        if installed {
+            field("Version")
+        } else {
+            None
+        }
+    })
+}
+
 fn install(update: &Update, bytes: &[u8], route: Route) -> Result<(), String> {
     match route {
         Route::Plugin => update.install(bytes).map_err(|e| e.to_string()),
@@ -783,12 +1059,21 @@ fn install(update: &Update, bytes: &[u8], route: Route) -> Result<(), String> {
     }
 }
 
+/// pkexec by its full path. Started by its bare name it was looked up on the
+/// app's PATH, where a program of this user's (`~/.local/bin` comes first under
+/// the stock Debian and Ubuntu `~/.profile`) would run instead and be handed the
+/// verified package's path; it could raise the same prompt for a package of its
+/// own. pkexec's own path is not part of the prompt, which names the command it
+/// runs.
+#[cfg(target_os = "linux")]
+const PKEXEC: &str = "/usr/bin/pkexec";
+
 /// Installs the verified .deb with `pkexec dpkg -i`, never the plugin's .deb
 /// installer: when pkexec fails, or the user cancels its prompt, that one asks
 /// for the password in a zenity or kdialog box of its own and pipes it to sudo.
 /// The app would then hold the user's password, and Cancel would not cancel.
 /// pkexec leaves the password with polkit. The package is written to a private
-/// (0700) temporary folder (`staging_dir`), so only this user can replace it
+/// (0700) temporary folder (`staging_dir`), so no other user can replace it
 /// before dpkg reads it.
 #[cfg(target_os = "linux")]
 fn install_with_dpkg(bytes: &[u8]) -> Result<(), String> {
@@ -798,7 +1083,7 @@ fn install_with_dpkg(bytes: &[u8]) -> Result<(), String> {
     // JavaScriptCore's SharedArrayBuffer is for the app's own web processes
     // (crate::share_memory_with_web_workers); pkexec clears the environment it
     // hands dpkg, and this keeps the option out of pkexec itself.
-    let mut install = std::process::Command::new("pkexec");
+    let mut install = std::process::Command::new(PKEXEC);
     install.arg("/usr/bin/dpkg").arg("-i").arg(&package).env_remove(crate::JSC_SHARED_ARRAY_BUFFER);
     match install.status() {
         Ok(status) if status.success() => Ok(()),
@@ -1272,5 +1557,358 @@ mod tests {
         assert!(gate < run.find("updater(app)").expect("the check"));
         let finish = run.find("finish_after_install(").expect("the finish");
         assert!(run[finish..].contains("*AWAITING_RESTART.lock().unwrap() = Some(update.version.clone());"), "Later does not record the installed version");
+    }
+
+    /// The plugin compares a release with this process's version when it checks;
+    /// by the time the user answers, the copy on disk can be newer (another
+    /// instance updated it). No release older than that copy is installed; the
+    /// same version again is, as it was before the floor (an instance started
+    /// before another one updated is offered the release that one installed).
+    #[test]
+    fn no_release_older_than_the_copy_on_disk_is_installed() {
+        assert_eq!(not_older_than("0.4.2", "0.4.1"), Ok(()));
+        assert_eq!(not_older_than("0.4.2", " 0.4.1\n"), Ok(()));
+        assert_eq!(not_older_than("1.0.0", "1.0.0-beta.2"), Ok(()));
+        assert_eq!(not_older_than("0.4.2", "0.4.2"), Ok(()), "the same version is installed again");
+        for installed in ["0.4.3", "1.0.0"] {
+            let refused = not_older_than("0.4.2", installed);
+            let named = format!("SQLite Explorer {installed} is already installed");
+            assert!(refused.as_ref().is_err_and(|e| e.contains(&named)), "{installed}: {refused:?}");
+        }
+        // Not known to be older.
+        for installed in ["", "0.4", "1:0.4.1", "garbage"] {
+            assert!(not_older_than("0.4.2", installed).is_err(), "{installed:?}");
+        }
+    }
+
+    #[test]
+    fn the_installed_bundle_version_is_read_from_its_info_plist() {
+        let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\
+                     \t<key>CFBundleName</key>\n\t<string>SQLite Explorer</string>\n\
+                     \t<key>CFBundleShortVersionString</key>\n\t<string>0.4.2</string>\n\
+                     \t<key>CFBundleVersion</key>\n\t<string>0.4.2</string>\n</dict>\n</plist>\n";
+        assert_eq!(plist_short_version(plist), Some("0.4.2"));
+        assert_eq!(plist_short_version(&plist.replace("CFBundleShortVersionString", "CFBundleOther")), None);
+        assert_eq!(plist_short_version("<key>CFBundleShortVersionString</key><integer>4</integer>"), None);
+        assert_eq!(plist_short_version("<key>CFBundleShortVersionString</key><string>0.4.2"), None);
+        assert_eq!(plist_short_version("bplist00"), None);
+    }
+
+    #[test]
+    fn the_installed_deb_version_is_the_one_dpkg_records_as_installed() {
+        let status = "Package: sq-lite-explorer\nStatus: deinstall ok config-files\nVersion: 0.3.2\n\n\
+                      Package: sqlite-explorer\nStatus: install ok installed\nPriority: optional\nVersion: 0.4.2\n\
+                      Description: SQLite Explorer\n Package: not-a-field\n\n\
+                      Package: zlib1g\nStatus: install ok installed\nVersion: 1:1.3.dfsg-3\n";
+        assert_eq!(dpkg_installed_version(status, DPKG_PACKAGE), Some("0.4.2"));
+        assert_eq!(dpkg_installed_version(status, "sq-lite-explorer"), None, "removed, its configuration kept");
+        assert_eq!(dpkg_installed_version("Package: sqlite-explorer\nStatus: install ok installed\n", DPKG_PACKAGE), None);
+        assert_eq!(dpkg_installed_version("", DPKG_PACKAGE), None);
+    }
+
+    /// The questions before the install can stay open indefinitely, so the copy
+    /// on disk is read after the last of them, before the Windows handoff and the
+    /// install.
+    #[test]
+    fn the_copy_on_disk_is_read_after_the_last_question_before_the_install() {
+        let source = include_str!("updater.rs");
+        let run = &source[source.find("fn run(app: &AppHandle").expect("fn run")..];
+        let run = &run[..run.find("\n}\n").expect("its end")];
+        let agreed = run.find("agreed_to_close(app, INSTALL_QUESTION, INSTALL_ANYWAY)").expect("the last question");
+        let floor = run.find("not_older_than_installed(&update.version, &app.package_info().name)").expect("the copy on disk is not read");
+        let hidden = run.find("out_of_reach_for_install(app, agreed)").expect("the Windows handoff");
+        let install = run.find("install(&update, &bytes, route)").expect("the install");
+        assert!(agreed < floor && floor < hidden && hidden < install);
+    }
+
+    /// The plugin's check read the manifest whole, with no bound but the
+    /// deadline: `run` fetches it within MAX_MANIFEST_BYTES, under the same
+    /// deadline and User-Agent, and hands the plugin the parsed manifest.
+    #[test]
+    fn the_manifest_is_read_within_its_cap() {
+        let source = include_str!("updater.rs");
+        let body = |signature: &str| {
+            let body = &source[source.find(signature).expect(signature)..];
+            &body[..body.find("\n}\n").expect("its end")]
+        };
+        let run = body("fn run(app: &AppHandle");
+        assert!(!run.contains(".check()"), "run reads the manifest through the plugin's uncapped check");
+        let fetched = run.find("fetch_manifest(&config)").expect("the capped fetch");
+        assert!(fetched < run.find("updater.restore_update(manifest)").expect("the manifest handed to the plugin"));
+        assert!(body("async fn fetch_manifest(").contains("read_manifest(response, MAX_MANIFEST_BYTES)"));
+        let read = body("async fn read_manifest(");
+        assert!(read.find("read_capped(").expect("the capped read") < read.find("serde_json::from_slice(").expect("the parse"));
+        assert!(body("fn manifest_client(").contains(".timeout(UPDATE_REQUEST_TIMEOUT)"), "no deadline on the manifest request");
+        // The client builds (reqwest panics on one with no crypto provider) from
+        // the plugin's own reading of the configuration. Building it connects nowhere.
+        let config: tauri_plugin_updater::Config = serde_json::from_value(updater_config()).expect("the plugin reads its configuration");
+        assert_eq!(config.endpoints.iter().map(tauri::Url::as_str).collect::<Vec<_>>(), [updater_config()["endpoints"][0].as_str().unwrap()]);
+        assert!(!config.dangerous_accept_invalid_certs && !config.dangerous_accept_invalid_hostnames);
+        assert!(manifest_client(&config).is_ok());
+        let version = MANIFEST_USER_AGENT.strip_prefix("tauri-plugin-updater/").expect("the plugin's name");
+        assert!(include_str!("../Cargo.toml").contains(&format!("tauri-plugin-updater = \"={version}\"")), "the User-Agent names another plugin version");
+    }
+
+    /// A body is read until it ends or would pass the cap, whichever comes
+    /// first, and one announced past the cap is not read at all.
+    #[test]
+    fn a_manifest_past_its_cap_is_not_read_on() {
+        let read = |announced: Option<u64>, chunks: &[&'static [u8]], cap: usize| {
+            let mut chunks = chunks.iter().copied();
+            let mut polled = 0;
+            let outcome = tauri::async_runtime::block_on(read_capped(
+                announced,
+                async || {
+                    polled += 1;
+                    Ok::<_, ()>(chunks.next())
+                },
+                cap,
+            ));
+            (outcome, polled)
+        };
+        let (outcome, polled) = read(None, &[b"{\"a\":", b"1}"], 8);
+        assert!(matches!(outcome, Ok(ref body) if body.as_slice() == b"{\"a\":1}"));
+        assert_eq!(polled, 3);
+        let (outcome, _) = read(Some(8), &[b"12345678"], 8);
+        assert!(matches!(outcome, Ok(ref body) if body.len() == 8), "a body of exactly the cap is read");
+        let (outcome, polled) = read(None, &[b"1234", b"5678", b"9", b"never read"], 8);
+        assert!(matches!(outcome, Err(Capped::TooLarge)));
+        assert_eq!(polled, 3, "stopped at the first chunk past the cap");
+        let (outcome, polled) = read(Some(9), &[b"1"], 8);
+        assert!(matches!(outcome, Err(Capped::TooLarge)));
+        assert_eq!(polled, 0, "refused on its announced length");
+        let failed = tauri::async_runtime::block_on(read_capped(None, async || Err::<Option<&[u8]>, _>("reset"), 8));
+        assert!(matches!(failed, Err(Capped::Failed("reset"))));
+    }
+
+    fn answer(body: impl Into<reqwest::Body>) -> reqwest::Response {
+        reqwest::Response::from(tauri::http::Response::new(body))
+    }
+
+    /// A manifest the check would have read is read the same, and one it could
+    /// not parse fails with the text reqwest's `Response::json` gave the check,
+    /// naming the URL. One past the cap is refused, not read.
+    #[test]
+    fn a_manifest_reads_as_the_plugins_check_read_it() {
+        let manifest = r#"{"version":"9.9.9","notes":"n","platforms":{}}"#;
+        let read = tauri::async_runtime::block_on(read_manifest(answer(manifest), MAX_MANIFEST_BYTES));
+        assert_eq!(read, Ok(serde_json::from_str::<serde_json::Value>(manifest).unwrap()));
+        for body in ["<html>", "", "{\"version\":"] {
+            let theirs = tauri::async_runtime::block_on(answer(body).json::<serde_json::Value>()).unwrap_err().to_string();
+            let ours = tauri::async_runtime::block_on(read_manifest(answer(body), MAX_MANIFEST_BYTES));
+            assert_eq!(ours, Err(theirs), "{body:?}");
+        }
+        let past = " ".repeat(MAX_MANIFEST_BYTES + 1);
+        let ours = tauri::async_runtime::block_on(read_manifest(answer(past), MAX_MANIFEST_BYTES));
+        assert_eq!(ours, Err("the update manifest is larger than 256 KB".to_string()));
+        let at = format!("{manifest}{}", " ".repeat(MAX_MANIFEST_BYTES - manifest.len()));
+        let ours = tauri::async_runtime::block_on(read_manifest(answer(at), MAX_MANIFEST_BYTES));
+        assert_eq!(ours, Ok(serde_json::from_str::<serde_json::Value>(manifest).unwrap()), "a manifest of exactly the cap is read");
+    }
+
+    /// One HTTP answer, on a port of its own on 127.0.0.1: `head` (the status line
+    /// and any headers), then `body` piece by piece until the client goes away. The
+    /// handle gives the body bytes written, or `None` when nothing connected within
+    /// `wait`.
+    fn answer_once(
+        head: String,
+        body: impl Iterator<Item = Vec<u8>> + Send + 'static,
+        wait: Duration,
+    ) -> (tauri::Url, std::thread::JoinHandle<Option<u64>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+        let url = tauri::Url::parse(&format!("http://{}/latest.json", listener.local_addr().unwrap())).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + wait;
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(_) => return None,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut request = Vec::new();
+            let mut read = [0u8; 1024];
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                match stream.read(&mut read) {
+                    Ok(0) | Err(_) => return Some(0),
+                    Ok(n) => request.extend_from_slice(&read[..n]),
+                }
+            }
+            if stream.write_all(format!("{head}\r\nConnection: close\r\n\r\n").as_bytes()).is_err() {
+                return Some(0);
+            }
+            let mut written = 0;
+            for piece in body {
+                if stream.write_all(&piece).is_err() {
+                    break;
+                }
+                written += piece.len() as u64;
+            }
+            Some(written)
+        });
+        (url, server)
+    }
+
+    /// A 200 answer carrying `body` with its length.
+    fn answer_json(body: &str) -> (tauri::Url, std::thread::JoinHandle<Option<u64>>) {
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}", body.len());
+        answer_once(head, std::iter::once(body.as_bytes().to_vec()), Duration::from_secs(10))
+    }
+
+    /// `fetch_manifest` over `endpoints`, as a check runs it, within a minute.
+    fn fetch(endpoints: Vec<tauri::Url>) -> Result<Option<serde_json::Value>, String> {
+        let config = tauri_plugin_updater::Config { endpoints, ..Default::default() };
+        tauri::async_runtime::block_on(async { tokio::time::timeout(Duration::from_secs(60), fetch_manifest(&config)).await })
+            .expect("the fetch ended within a minute")
+    }
+
+    const A_RELEASE: &str = r#"{"version":"9.9.9","notes":"n","platforms":{}}"#;
+
+    /// F18: a manifest whose length is not announced is read up to the cap and the
+    /// connection dropped there: the server is cut off long before it has sent the
+    /// 256 MiB it would (what the sockets buffer between the two is a few MiB).
+    #[test]
+    fn a_manifest_without_a_length_is_cut_at_the_cap() {
+        const PIECE: usize = 64 * 1024;
+        const PIECES: usize = 4 * 1024;
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json".to_string();
+        let (endpoint, server) = answer_once(head, std::iter::repeat_n(vec![b' '; PIECE], PIECES), Duration::from_secs(10));
+        assert_eq!(fetch(vec![endpoint]), Err(format!("the update manifest is larger than {} KB", MAX_MANIFEST_BYTES / 1024)));
+        let sent = server.join().unwrap().expect("the request arrived");
+        assert!(sent < (PIECE * PIECES / 8) as u64, "the server sent {sent} bytes before the client went away");
+    }
+
+    /// F18: 204 No Content is the plugin's "no update".
+    #[test]
+    fn a_manifest_answered_with_no_content_is_no_update() {
+        let (endpoint, server) = answer_once("HTTP/1.1 204 No Content".into(), std::iter::empty(), Duration::from_secs(10));
+        assert_eq!(fetch(vec![endpoint]), Ok(None));
+        assert!(server.join().unwrap().is_some(), "the endpoint was not asked");
+    }
+
+    /// F18: an endpoint whose connection fails, or that answers with an error
+    /// status, is passed over for the next, as the plugin's check passes it over.
+    #[test]
+    fn a_failing_endpoint_falls_through_to_the_next() {
+        // Accepted and closed before any answer: the request fails to send. (A
+        // port bound and released could be taken by a listener of a test running
+        // beside this one.)
+        let (dropping, dropper) = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = tauri::Url::parse(&format!("http://{}/latest.json", listener.local_addr().unwrap())).unwrap();
+            (url, std::thread::spawn(move || drop(listener.accept())))
+        };
+        let (failing, failing_server) =
+            answer_once("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0".into(), std::iter::empty(), Duration::from_secs(10));
+        let (answering, answering_server) = answer_json(A_RELEASE);
+        assert_eq!(fetch(vec![dropping, failing, answering]), Ok(Some(serde_json::from_str(A_RELEASE).unwrap())));
+        dropper.join().unwrap();
+        assert!(failing_server.join().unwrap().is_some() && answering_server.join().unwrap().is_some());
+    }
+
+    /// F18: a body that is JSON but not a release, or not JSON, is an error and not
+    /// "no update"; endpoints that all answer with an error status are the plugin's
+    /// ReleaseNotFound.
+    #[test]
+    fn a_manifest_that_is_not_a_release_is_an_error() {
+        let (endpoint, _) = answer_json(r#"{"hello":"world"}"#);
+        let fetched = fetch(vec![endpoint]);
+        assert!(fetched.as_ref().is_err_and(|e| e.contains("missing field `version`")), "{fetched:?}");
+        let (endpoint, _) = answer_json("<html>");
+        let fetched = fetch(vec![endpoint]);
+        assert!(fetched.as_ref().is_err_and(|e| e.starts_with("error decoding response body")), "{fetched:?}");
+        // Not a release first, then an error status: the first endpoint's reason stands.
+        let (first, _) = answer_json(r#"{"hello":"world"}"#);
+        let (second, _) = answer_once("HTTP/1.1 404 Not Found\r\nContent-Length: 0".into(), std::iter::empty(), Duration::from_secs(10));
+        let fetched = fetch(vec![first, second]);
+        assert!(fetched.as_ref().is_err_and(|e| e.contains("missing field `version`")), "{fetched:?}");
+        let (endpoint, _) = answer_once("HTTP/1.1 404 Not Found\r\nContent-Length: 0".into(), std::iter::empty(), Duration::from_secs(10));
+        assert_eq!(fetch(vec![endpoint]), Err(tauri_plugin_updater::Error::ReleaseNotFound.to_string()));
+    }
+
+    /// F18: the plugin's check fills `{{current_version}}`, `{{target}}`, `{{arch}}`
+    /// and `{{bundle_type}}` in an endpoint; this fetch fills none, so an endpoint
+    /// that names one is refused before anything is requested, not requested as
+    /// written. The configuration a release builds with names none.
+    #[test]
+    fn an_endpoint_naming_a_variable_is_refused_unrequested() {
+        for template in ["/{{target}}/{{arch}}/latest.json", "/latest.json?version={{current_version}}", "/%7B%7Bbundle_type%7D%7D.json"] {
+            let (endpoint, server) = answer_once(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}", A_RELEASE.len()),
+                std::iter::once(A_RELEASE.as_bytes().to_vec()),
+                Duration::from_millis(500),
+            );
+            let endpoint = endpoint.join(template).unwrap();
+            let fetched = fetch(vec![endpoint]);
+            assert!(fetched.as_ref().is_err_and(|e| e.contains("names a variable")), "{template}: {fetched:?}");
+            assert_eq!(server.join().unwrap(), None, "{template} was requested");
+        }
+        for endpoint in updater_config()["endpoints"].as_array().expect("endpoints") {
+            let endpoint = endpoint.as_str().unwrap();
+            assert!(!endpoint.contains("{{") && !endpoint.to_ascii_uppercase().contains("%7B%7B"), "{endpoint}");
+        }
+    }
+
+    /// F15: the installer the plugin starts on Windows installs over the copy its
+    /// uninstall entry names, and the plugin's floor is this process's version.
+    #[test]
+    fn windows_reads_the_installed_version_before_it_installs() {
+        let source = include_str!("updater.rs");
+        let floor = &source[source.find("fn not_older_than_installed(").expect("fn not_older_than_installed")..];
+        let floor = &floor[..floor.find("\n}\n").expect("its end")];
+        let windows = &floor[floor.find("#[cfg(windows)]").expect("a Windows arm")..];
+        assert!(windows.contains("registered_version("), "Windows keeps the plugin's floor, this process's version");
+    }
+
+    /// Windows replaces the installation its uninstall entry records: a release
+    /// older than that is refused, and with no entry nothing is replaced.
+    #[test]
+    fn windows_never_installs_over_a_newer_registered_installation() {
+        assert_eq!(not_older_than_registered("0.4.2", Some("0.4.1")), Ok(()));
+        assert_eq!(not_older_than_registered("0.4.2", Some("0.4.2")), Ok(()));
+        assert_eq!(not_older_than_registered("0.4.2", None), Ok(()));
+        assert!(not_older_than_registered("0.4.2", Some("0.4.3")).is_err());
+        assert!(not_older_than_registered("0.4.2", Some("")).is_err(), "a version that cannot be read is not known to be older");
+        let product = serde_json::from_str::<serde_json::Value>(include_str!("../tauri.conf.json")).unwrap()["productName"].clone();
+        assert_eq!(uninstall_key(product.as_str().unwrap()), "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SQLite Explorer");
+    }
+
+    /// The uninstall entry is read under HKEY_CURRENT_USER, where tauri's NSIS
+    /// installer writes it in its default `currentUser` mode. A configuration that
+    /// picked `perMachine` or `both` would move it to HKLM, and the floor would
+    /// find no entry and let any release through.
+    #[test]
+    fn the_windows_installer_records_its_installation_for_the_current_user() {
+        for (name, text) in [
+            ("tauri.conf.json", include_str!("../tauri.conf.json")),
+            ("tauri.windows.conf.json", include_str!("../tauri.windows.conf.json")),
+            ("tauri.qa.conf.json", include_str!("../tauri.qa.conf.json")),
+        ] {
+            let config: serde_json::Value = serde_json::from_str(text).unwrap();
+            let mode = &config["bundle"]["windows"]["nsis"]["installMode"];
+            assert!(mode.is_null() || mode == "currentUser", "{name} installs {mode}");
+            assert!(config["bundle"]["targets"].as_array().is_none_or(|targets| !targets.iter().any(|target| target == "msi")), "{name} builds an MSI, which records its installation elsewhere");
+        }
+    }
+
+    /// F4, route 1: pkexec was started by its bare name, so it was looked up on
+    /// the app's PATH, where a program of this user's (`~/.local/bin`, which the
+    /// stock Debian and Ubuntu `~/.profile` puts first) would have been started
+    /// instead, with the verified package's path, and could have raised the same
+    /// prompt for a package of its own. pkexec is now started by its full path.
+    #[test]
+    fn pkexec_is_started_by_its_full_path() {
+        let source = include_str!("updater.rs");
+        let live = &source[..source.find("#[cfg(test)]\nmod tests").expect("the tests")];
+        let dpkg = &live[live.find("fn install_with_dpkg(").expect("fn install_with_dpkg")..];
+        let dpkg = &dpkg[..dpkg.find("\n}\n").expect("its end")];
+        assert!(dpkg.contains("Command::new(PKEXEC)"), "install_with_dpkg must start pkexec by its full path (PKEXEC), never by a PATH lookup");
+        assert!(live.contains("const PKEXEC: &str = \"/usr/bin/pkexec\";"), "PKEXEC must be pkexec's full path, /usr/bin/pkexec");
     }
 }

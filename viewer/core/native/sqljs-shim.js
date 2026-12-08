@@ -189,13 +189,18 @@ const SCHEMA_PRAGMAS = new Set(['schema_version', 'writable_schema']);
  * connection moves it), the temp schema's own rows (only this connection
  * changes them, and a probe's own CREATE and DROP leave them as they were),
  * the two column-naming pragmas, and query_only, so a query_only armed by
- * something other than the shim is probed and refused as before.
+ * something other than the shim is probed and refused as before. Every name
+ * carries its schema: SQLite resolves a bare `pragma_query_only`, or
+ * `sqlite_temp_schema`, to a table or view of that name in the opened file
+ * first (a main view of the catalog's name is written under writable_schema),
+ * and such a view's body ran here, before a console write that runs with no
+ * query deadline.
  */
-const PROBE_STAMP_SQL = 'SELECT (SELECT schema_version FROM pragma_schema_version) AS m, '
-    + "(SELECT group_concat(type || char(31) || name || char(31) || tbl_name || char(31) || ifnull(sql, ''), char(30)) FROM sqlite_temp_schema) AS t, "
-    + '(SELECT full_column_names FROM pragma_full_column_names) AS f, '
-    + '(SELECT short_column_names FROM pragma_short_column_names) AS s, '
-    + '(SELECT query_only FROM pragma_query_only) AS q';
+const PROBE_STAMP_SQL = 'SELECT (SELECT schema_version FROM pragma.pragma_schema_version) AS m, '
+    + "(SELECT group_concat(type || char(31) || name || char(31) || tbl_name || char(31) || ifnull(sql, ''), char(30)) FROM temp.sqlite_schema) AS t, "
+    + '(SELECT full_column_names FROM pragma.pragma_full_column_names) AS f, '
+    + '(SELECT short_column_names FROM pragma.pragma_short_column_names) AS s, '
+    + '(SELECT query_only FROM pragma.pragma_query_only) AS q';
 
 /** How many probe answers a connection keeps, and the longest probe text it keeps one for. */
 const PROBE_CACHE_ENTRIES = 256;
@@ -1169,10 +1174,13 @@ export function createShimDatabase(config = {}, deps = {}) {
     // `{}` fails with errno 14 on a missing path, where a bare
     // `new Database(path)` would have created it. `create` restores sql.js's
     // create-on-open behaviour, and is MUTUALLY EXCLUSIVE with `readOnly`
-    // (together they raise SQLITE_MISUSE/21). Both probed.
+    // (together they raise SQLITE_MISUSE/21). Both probed. `config.create ===
+    // false` opens writable with no create (`{}`): the native host's open of the
+    // file the shell admitted, which must not create one where a link swapped
+    // in after the check points.
     const opened = config.path === undefined || config.path === null
         ? new sqlite.Database(':memory:')
-        : new sqlite.Database(config.path, readOnly ? { readOnly: true } : { create: true });
+        : new sqlite.Database(config.path, readOnly ? { readOnly: true } : config.create === false ? {} : { create: true });
 
     /**
      * busy_timeout currently set on the connection (a fresh connection has 0).
@@ -1515,7 +1523,7 @@ export function createShimDatabase(config = {}, deps = {}) {
         try {
             statement = backing.prepare(
                 'SELECT count(*) AS c FROM ('
-                + 'SELECT name FROM sqlite_schema UNION ALL SELECT name FROM sqlite_temp_schema'
+                + 'SELECT name FROM main.sqlite_schema UNION ALL SELECT name FROM temp.sqlite_schema'
                 + ') WHERE name = ? COLLATE NOCASE'
             );
         } catch {
@@ -1540,8 +1548,8 @@ export function createShimDatabase(config = {}, deps = {}) {
         try {
             statement = backing.prepare(
                 'SELECT sql FROM ('
-                + 'SELECT name, type, sql FROM sqlite_schema '
-                + 'UNION ALL SELECT name, type, sql FROM sqlite_temp_schema'
+                + 'SELECT name, type, sql FROM main.sqlite_schema '
+                + 'UNION ALL SELECT name, type, sql FROM temp.sqlite_schema'
                 + ") WHERE type = 'view' AND name = ? COLLATE NOCASE LIMIT 1"
             );
         } catch {
@@ -1588,9 +1596,9 @@ export function createShimDatabase(config = {}, deps = {}) {
         return `${probeGeneration}\u001e${row.m}\u001e${row.f}\u001e${row.s}\u001e${row.t ?? ''}`;
     };
 
-    /** A probe view's column names, in column order. */
+    /** A probe view's column names, in column order (SQLite's pragma: a file's table of the name is not a function). */
     const viewColumnNames = (literal) => {
-        const statement = backing.prepare(`SELECT name FROM pragma_table_info(${literal})`);
+        const statement = backing.prepare(`SELECT name FROM pragma.pragma_table_info(${literal})`);
         try {
             return statement.all().map(row => row.name);
         } finally {
@@ -1963,6 +1971,18 @@ export function createShimDatabase(config = {}, deps = {}) {
         restoreLockWait() {
             if (closed || poisoned !== null) return;
             applyLockWait(lockWaitMs, true);
+        },
+
+        /**
+         * No lock wait for the next statements, until `restoreLockWait`: a lock
+         * another connection holds refuses them at once (SQLITE_BUSY), as
+         * SQLite's default of 0 does. The sidecar drops it for a change's
+         * BEGIN IMMEDIATE alone (native-host.js beginChangeSession). Nothing
+         * to drop on a closed connection.
+         */
+        dropLockWait() {
+            if (closed || poisoned !== null) return;
+            applyLockWait(0, true);
         },
 
         /** True while an explicit transaction is open on this connection. */

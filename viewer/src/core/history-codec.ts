@@ -101,6 +101,19 @@ export function pushHistoryValue(out: unknown[], value: CellValue | undefined): 
   }
 }
 
+/**
+ * A WITHOUT ROWID key member as an edit carries it (encodeKeyIdentity), from
+ * the value a page read: the classes encodePrimaryKeyValue gives a record id
+ * (a bigint INTEGER, a number REAL, a string TEXT, bytes BLOB).
+ */
+export function pushKeyMemberValue(out: unknown[], value: CellValue | bigint): void {
+  if (typeof value === 'bigint') pushInteger(out, value);
+  else if (typeof value === 'number') pushReal(out, value);
+  else if (typeof value === 'string') out.push(TAG.TEXT, value);
+  else if (value instanceof Uint8Array) out.push(TAG.BLOB, hex(value));
+  else throw new TypeError(`A primary-key member cannot be ${value === null ? 'NULL' : typeof value}`);
+}
+
 /** A rowid as the request carries it: a JSON integer when safe, else a tagged INTEGER. */
 function encodeRowIdIdentity(rowId: RecordId): number | unknown[] {
   const canonical = validateRowId(rowId);

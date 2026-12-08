@@ -51,6 +51,14 @@ export function historySkipNotice(sqlText: string): string;
 /** Schema shape consumed by @codemirror/lang-sql's `sql({ schema })` option: table/view name → column names. */
 export type ConsoleSchema = Record<string, string[]>;
 
+/**
+ * The console editor's SQL language: lang-sql's SQLite dialect, with
+ * completion from `schema` in which every name is inserted as one identifier
+ * token (escaped when lang-sql's own text is not one) and only where it stays
+ * inside the token it lands in, as SQLite reads the script.
+ */
+export function consoleLanguage(schema: ConsoleSchema): import('@codemirror/state').Extension;
+
 /** The run options console.js hands to `runSql`; forwarded verbatim to the worker's runConsole. */
 export interface ConsoleRunOptions {
     maxRows?: number;
@@ -94,7 +102,12 @@ export interface CreateConsoleOptions {
     stop?: {
         availability(): Promise<{ stoppable: boolean; reason?: string; queryTimeoutMs?: number }>;
         request(force: boolean): Promise<{ outcome: string; engine?: string; databaseName?: string; edits?: number }>;
-        confirm(dialog: { title: string; message: string; confirmLabel: string; cancelLabel: string }): Promise<boolean>;
+        confirm(dialog: {
+            title: string;
+            message: string | ReadonlyArray<string | ReadonlyArray<string | { name: string; quote?: string }>>;
+            confirmLabel: string;
+            cancelLabel: string;
+        }): Promise<boolean>;
         dismiss(answer: Promise<boolean>): void;
     };
 }

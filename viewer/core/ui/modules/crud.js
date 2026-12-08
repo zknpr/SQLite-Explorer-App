@@ -4,7 +4,7 @@
 import { state } from './state.js';
 import { backendApi } from './api.js';
 import { updateStatus, updateToolbarButtons } from './ui.js';
-import { openModal, closeModal, registerModalCloseHandler, showModalError } from './modals.js';
+import { openModal, closeModal, registerModalCloseHandler, showModalError, showMessageParagraph, nameParts } from './modals.js';
 import { loadTableData, loadTableColumns, reloadAfterOwnMutation } from './grid.js';
 import { refreshSchema } from './sidebar.js';
 import { formatCellValueAsText, getErrorMessage, parseGridInputValue } from './utils.js';
@@ -370,11 +370,16 @@ export function openDeleteModal() {
             contentGeneration: state.contentGeneration,
             columns: columnNames
         };
-        document.getElementById('deleteConfirmText').textContent =
-            `Are you sure you want to delete ${columnNames.length} column${multipleColumns ? 's' : ''} (${columnNames.join(', ')})?` +
-            (multipleColumns
+        // The column names come out of the database file: `{name}` parts,
+        // shown as the destructive confirmation shows them (modals.js
+        // showMessageParagraph), so none can reorder or hide this question.
+        showMessageParagraph(document.getElementById('deleteConfirmText'), [
+            `Are you sure you want to delete ${columnNames.length} column${multipleColumns ? 's' : ''} (`,
+            ...nameParts(columnNames),
+            ')?' + (multipleColumns
                 ? ' This will permanently remove the columns and all their data.'
-                : ' This will permanently remove the column and its data.');
+                : ' This will permanently remove the column and its data.')
+        ]);
     } else if (state.selectedRowIds.size > 0) {
         const eligibility = getSelectedRowActionEligibility();
         if (eligibility.rowIds.length === 0) {

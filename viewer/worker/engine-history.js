@@ -32,7 +32,11 @@
  * SQL text. TEMP object names are built only from integers this module mints
  * (entry ids, unit counts) or fixed words; table and column identifiers go
  * through escapeIdentifier; every value is bound. Nothing the page sends lands
- * in SQL text unquoted.
+ * in SQL text unquoted. json_each and jsonb_each are named in the pragma
+ * schema (pragma.json_each), where only SQLite's own eponymous tables live: by
+ * bare name, a file's own table of that name stands in for them, and an FTS4
+ * one answers nothing, so a held entry read as gone and a drop dropped nothing
+ * (engine_history_json_shadow.test.ts).
  *
  * Where an entry's history lives. An entry of at most SMALL_ENTRY_LIMIT cells
  * or rows is kept in the shared TEMP tables of its shape (sharedShape: a work
@@ -474,7 +478,7 @@ export function createEngineHistory(env) {
     for (const [name, sql] of st.rows(STORE_TABLES_SQL, [])) {
       const shape = shapeOfStore(String(name));
       if (shape === null || sql !== shape.storeSql) continue;
-      st.run('DELETE FROM ' + shape.store + ' WHERE id IN (SELECT value FROM json_each(?1))', [json]);
+      st.run('DELETE FROM ' + shape.store + ' WHERE id IN (SELECT value FROM pragma.json_each(?1))', [json]);
     }
   }
 
@@ -490,7 +494,7 @@ export function createEngineHistory(env) {
   function ownTables(st, json) {
     let rows;
     try {
-      rows = st.rows('SELECT h.id, h.kind, h.meta FROM ' + HISTORY_CATALOG + ' AS h WHERE h.id IN (SELECT value FROM json_each(?1))' +
+      rows = st.rows('SELECT h.id, h.kind, h.meta FROM ' + HISTORY_CATALOG + ' AS h WHERE h.id IN (SELECT value FROM pragma.json_each(?1))' +
         " AND EXISTS (SELECT 1 FROM temp.sqlite_schema WHERE type = 'table' AND name = '__sqlx_h' || h.id)", [json]);
     } catch (error) {
       if (/no such table/i.test(String(error?.message))) return [];
@@ -607,7 +611,55 @@ export function createEngineHistory(env) {
 
   // ------------------------------------------------------------- cell edits
 
-  const E_SUBQUERY = '(SELECT key AS seq, value AS el, value ->> 1 AS col FROM jsonb_each(?1))';
+  const E_SUBQUERY = '(SELECT key AS seq, value AS el, value ->> 1 AS col FROM pragma.jsonb_each(?1))';
+
+  /**
+   * The positions in request ({ids}: JSON [[tag, a, b, tag, a, b, ...], ...],
+   * three places a member, each as history-codec.ts pushKeyMemberValue tags
+   * it, as encodeRowIds tags an edit's) of the identities whose key the
+   * table's key b-tree does not hold
+   * exactly: no row there has every member of the class the identity names,
+   * with its value (TEXT its bytes, BLOB its octets, a number by value). A
+   * page read through a covering index a crafted file disagrees with can show
+   * a key only another spelling of is stored ('admin' over 'ADMIN' under
+   * NOCASE), and an edit of it, which finds its row by the key's own
+   * comparison (requestMatch), wrote that other row. Each identity is looked
+   * up as an edit's own search finds it, by the key's comparison, through the
+   * key's own index (ctx keyIndex), one statement for the whole request. The native engine reads
+   * an INTEGER below 2^53 as a JavaScript number, which names REAL, so a REAL
+   * identity there is held by a stored INTEGER of its value too, as an edit
+   * of it would be.
+   */
+  function unheldKeys(request, ctx) {
+    const { table, identity, keyIndex } = ctx;
+    const idn = identitySql(identity);
+    // Each identity's tags and values, read once (member i at [3i, 3i + 2])
+    // and decoded as an edit's (decodeTagged).
+    const k = 'SELECT key AS seq' + identity.columns.map((_, i) =>
+      ', value ->> ' + 3 * i + ' AS g' + i + ', ' + decodeTagged('value', 3 * i) + ' AS v' + i).join('') +
+      ' FROM pragma.jsonb_each(?1)';
+    const exact = identity.columns.map((column, i) => {
+      // No affinity or collation on either side: the comparison is of the values.
+      const stored = '+t.' + Q(column.identifier);
+      const value = '+k.v' + i;
+      return 'CASE k.g' + i +
+        ' WHEN ' + TAG.INTEGER + ' THEN typeof(' + stored + ") = 'integer' AND " + stored + ' = ' + value +
+        ' WHEN ' + TAG.TEXT + ' THEN typeof(' + stored + ") = 'text' AND CAST(" + stored + ' AS BLOB) = CAST(' + value + ' AS BLOB)' +
+        ' WHEN ' + TAG.BLOB + ' THEN typeof(' + stored + ") = 'blob' AND " + stored + ' = ' + value +
+        ' ELSE typeof(' + stored + ') IN (' + (env.nativeEngine ? "'integer', 'real'" : "'real'") + ') AND ' + stored + ' = ' + value + ' END';
+    }).join(' AND ');
+    const st = env.statements();
+    try {
+      return st.rows(
+        'WITH k AS MATERIALIZED (' + k + ') SELECT k.seq FROM k WHERE NOT EXISTS (SELECT 1 FROM ' +
+          escapeMainIdentifier(table) + ' AS t INDEXED BY ' + Q(keyIndex) + ' WHERE ' +
+          idn.match('t', (i) => '+k.v' + i) + ' AND ' + exact + ')',
+        [request.ids]
+      ).map((row) => Number(row[0]));
+    } finally {
+      st.free();
+    }
+  }
   const validCol = (C) => "typeof(e.col) = 'integer' AND e.col BETWEEN 0 AND " + (C - 1);
 
   /** The members of t's row, as a list of SQL expressions. */
@@ -1079,7 +1131,7 @@ export function createEngineHistory(env) {
       for (const id of ids) named.delete(id);
       const known = st.rows("SELECT count(*) FROM temp.sqlite_schema WHERE name = '__sqlx_history'", []);
       if (Number(known[0][0]) === 1) {
-        st.run('DELETE FROM ' + HISTORY_CATALOG + ' WHERE id IN (SELECT value FROM json_each(?))', [JSON.stringify(ids)]);
+        st.run('DELETE FROM ' + HISTORY_CATALOG + ' WHERE id IN (SELECT value FROM pragma.json_each(?))', [JSON.stringify(ids)]);
       }
     } finally {
       st.free();
@@ -1093,7 +1145,7 @@ export function createEngineHistory(env) {
     try {
       const known = st.rows("SELECT count(*) FROM temp.sqlite_schema WHERE name = '__sqlx_history'", []);
       if (Number(known[0][0]) !== 1) return [];
-      return st.rows('SELECT id FROM ' + HISTORY_CATALOG + ' WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id',
+      return st.rows('SELECT id FROM ' + HISTORY_CATALOG + ' WHERE id IN (SELECT value FROM pragma.json_each(?)) ORDER BY id',
         [JSON.stringify(ids)]).map((row) => Number(row[0]));
     } finally {
       st.free();
@@ -1114,7 +1166,7 @@ export function createEngineHistory(env) {
     try {
       let revived = [];
       try {
-        revived = st.rows('SELECT id FROM ' + HISTORY_CATALOG + ' WHERE id IN (SELECT value FROM json_each(?))',
+        revived = st.rows('SELECT id FROM ' + HISTORY_CATALOG + ' WHERE id IN (SELECT value FROM pragma.json_each(?))',
           [JSON.stringify([...pendingDrops])]).map((row) => Number(row[0]));
       } catch (error) {
         // No catalog: whatever revived it went with it.
@@ -1125,7 +1177,7 @@ export function createEngineHistory(env) {
         discardHistory(st, revived);
       }
       if (revived.length > 0) {
-        st.run('DELETE FROM ' + HISTORY_CATALOG + ' WHERE id IN (SELECT value FROM json_each(?))', [JSON.stringify(revived)]);
+        st.run('DELETE FROM ' + HISTORY_CATALOG + ' WHERE id IN (SELECT value FROM pragma.json_each(?))', [JSON.stringify(revived)]);
       }
     } finally {
       st.free();
@@ -1193,7 +1245,7 @@ export function createEngineHistory(env) {
     try {
       st.run('INSERT INTO ' + H + '(seq, ' + kCols(idn).join(', ') + (columns.length > 0 ? ', ' + imageColumns(columns).join(', ') : '') + ') ' +
         'SELECT e.seq, ' + membersOf(idn, 't').join(', ') + (columns.length > 0 ? ', ' + columns.map((c) => 't.' + Q(c)).join(', ') : '') +
-        ' FROM (SELECT key AS seq, value AS el FROM jsonb_each(?1)) AS e CROSS JOIN ' + T + ' AS t ON ' + requestMatch(identity, idn, 't', 'e.el'),
+        ' FROM (SELECT key AS seq, value AS el FROM pragma.jsonb_each(?1)) AS e CROSS JOIN ' + T + ' AS t ON ' + requestMatch(identity, idn, 't', 'e.el'),
         [idsJson]);
     } catch (error) {
       // The same row named twice: as many rows as identities cannot be found.
@@ -1221,7 +1273,7 @@ export function createEngineHistory(env) {
       return "(CASE WHEN typeof(" + stored + ") IN ('integer', 'real') THEN typeof(" + named + ") IN ('integer', 'real') AND " +
         stored + ' = ' + named + ' ELSE ' + exactEq(stored, named) + ' END)';
     }).join(' AND ');
-    return Number(st.rows('SELECT count(*) FROM ' + H + ' AS h JOIN (SELECT key AS seq, value AS el FROM jsonb_each(?1)) AS e ' +
+    return Number(st.rows('SELECT count(*) FROM ' + H + ' AS h JOIN (SELECT key AS seq, value AS el FROM pragma.jsonb_each(?1)) AS e ' +
       'ON e.seq = h.seq WHERE NOT (' + same + ')', [idsJson])[0][0]);
   }
 
@@ -1247,7 +1299,7 @@ export function createEngineHistory(env) {
         // Metadata only, before any value is copied.
         const [count, valueBytes] = st.rows(
           'SELECT count(*), coalesce(sum(' + rowValueBytesSql(columns, 't') + '), 0) ' +
-          'FROM (SELECT key AS seq, value AS el FROM jsonb_each(?1)) AS e CROSS JOIN ' + T + ' AS t ON ' + requestMatch(identity, idn, 't', 'e.el'),
+          'FROM (SELECT key AS seq, value AS el FROM pragma.jsonb_each(?1)) AS e CROSS JOIN ' + T + ' AS t ON ' + requestMatch(identity, idn, 't', 'e.el'),
           [request.ids], { useBigInt: true }
         )[0].map(Number);
         imageBytes = valueBytes;
@@ -1295,7 +1347,7 @@ export function createEngineHistory(env) {
     const st = env.statements();
     try {
       ensureTemp(st, candidate);
-      const join = ' FROM (SELECT key AS seq, value AS el FROM jsonb_each(?1)) AS e CROSS JOIN ' + T + ' AS t ON ' + requestMatch(identity, idn, 't', 'e.el');
+      const join = ' FROM (SELECT key AS seq, value AS el FROM pragma.jsonb_each(?1)) AS e CROSS JOIN ' + T + ' AS t ON ' + requestMatch(identity, idn, 't', 'e.el');
       const [count, valueBytes] = st.rows('SELECT count(*), coalesce(sum(' + rowValueBytesSql(columns, 't') + '), 0)' + join,
         [request.ids], { useBigInt: true })[0].map(Number);
       if (count !== n) throw ctx.missingRows();
@@ -1438,7 +1490,7 @@ export function createEngineHistory(env) {
       const id = mintId();
       const H = entryTable(id);
       st.run('CREATE TEMP TABLE "__sqlx_h' + id + '"(seq INTEGER PRIMARY KEY, cell TEXT NOT NULL)', []);
-      st.run('INSERT INTO ' + H + '(seq, cell) SELECT key, value FROM json_each(?)', [cellsJson]);
+      st.run('INSERT INTO ' + H + '(seq, cell) SELECT key, value FROM pragma.json_each(?)', [cellsJson]);
       if (env.changes() !== count) throw new Error('Could not keep the history of an edit of ' + table);
       // At least what it stores, whatever the caller's estimate.
       const charged = Math.max(bytes, Number(st.rows('SELECT coalesce(sum(octet_length(cell)), 0) FROM ' + H, [])[0][0]));
@@ -1466,6 +1518,7 @@ export function createEngineHistory(env) {
 
   return {
     deleteRows,
+    unheldKeys,
     keepRows,
     replayRows,
     keepJsCells,

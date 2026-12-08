@@ -25,7 +25,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { MAX_FRAME_BYTES } from '../../core/native/frame-codec.js';
 import { createDesktopHost } from '../../core/ui/modules/desktop-host.js';
 import { encodePrimaryKeyRecordId } from '../../src/core/row-identity.ts';
-import { BUNDLE_PATH } from './native-sidecar-lane.mjs';
+import { BUNDLE_PATH, boundArguments } from './native-sidecar-lane.mjs';
 
 const MiB = 1024 * 1024;
 const DEFAULT_UNDO_BUDGET = 52428800;
@@ -108,7 +108,7 @@ function assertWellFormedStrings(value, where) {
 
 /** One sidecar behind the shell's rules; `rpc` takes and returns envelope JSON verbatim. */
 function startShellSidecar(binary, dbPath, mode) {
-    const child = spawn(binary, ['run', path.basename(BUNDLE_PATH), `--path-utf8=${encodeURIComponent(dbPath)}`, mode], {
+    const child = spawn(binary, ['run', path.basename(BUNDLE_PATH), ...boundArguments(dbPath, mode)], {
         cwd: path.dirname(BUNDLE_PATH),
         stdio: ['pipe', 'pipe', 'pipe']
     });

@@ -12,7 +12,7 @@
 import { RPC_TIMEOUT_MS, getRpcTimeoutMs } from './rpc-constants.js';
 import { MAX_WEBVIEW_BINARY_VALUE_BYTES } from './transport.js';
 import { modLabel } from './platform.js';
-import { confirmDestructiveAction } from './modals.js';
+import { confirmDestructiveAction, nameParts } from './modals.js';
 import {
     CellEditPolicyError,
     DEFAULT_MAX_CELL_EDIT_BYTES,
@@ -137,7 +137,7 @@ export const backendApi = {
             ) {
                 const approved = await confirmDestructiveAction({
                     title: 'Replace oversized value',
-                    message: formatOversizedCellReplacementWarning(table, column, metadata),
+                    message: [formatOversizedCellReplacementWarning(table, column, metadata)],
                     confirmLabel: 'Replace'
                 });
                 if (!approved) {
@@ -242,18 +242,25 @@ export const backendApi = {
             }
             return index.identifier;
         });
-        const columnList = columns.join(', ');
-        const lines = [`Drop ${columns.length === 1 ? 'column' : 'columns'} ${columnList} from "${table}"?`, ''];
+        // Every name here comes out of the database file, so each is a
+        // `{name}` part, never text spliced into the app's: a newline in it
+        // would start a paragraph of the app's (modals.js
+        // confirmDestructiveAction). nameParts lists at most LISTED_NAMES_MAX
+        // of them and counts the rest.
+        const paragraphs = [
+            [`Drop ${columns.length === 1 ? 'column' : 'columns'} `, ...nameParts(columns), ' from "', { name: table, quote: '"' }, '"?']
+        ];
         if (indexNames.length > 0) {
-            lines.push(
-                `These indexes depend on ${columns.length === 1 ? 'it' : 'them'} and will be dropped `
-                + `first: ${indexNames.join(', ')}.`
-            );
+            paragraphs.push([
+                `These indexes depend on ${columns.length === 1 ? 'it' : 'them'} and will be dropped first: `,
+                ...nameParts(indexNames),
+                '.'
+            ]);
         }
-        lines.push('This cannot be undone with ' + modLabel('Z') + ' — it ends the undo history for this database.');
+        paragraphs.push('This cannot be undone with ' + modLabel('Z') + ' — it ends the undo history for this database.');
         const approved = await confirmDestructiveAction({
             title: columns.length === 1 ? 'Drop column' : 'Drop columns',
-            message: lines.join('\n'),
+            message: paragraphs,
             confirmLabel: columns.length === 1 ? 'Drop column' : 'Drop columns'
         });
         if (!approved) return { cancelled: true };
@@ -287,12 +294,13 @@ export const backendApi = {
             // the worker rechecks it atomically inside the edit savepoint.
             triggerSnapshot ??= current.triggers ?? [];
             if (current.triggers?.length > 0) {
-                const triggerNames = current.triggers.map(trigger => trigger.identifier).join(', ');
+                const triggerNames = current.triggers.map(trigger => trigger.identifier);
                 const approved = await confirmDestructiveAction({
                     title: 'Drop INSTEAD OF triggers',
-                    message:
-                        `Editing view "${view}" without preserving triggers will permanently drop `
-                        + `these INSTEAD OF triggers: ${triggerNames}. Continue?`,
+                    message: [[
+                        'Editing view "', { name: view, quote: '"' }, '" without preserving triggers will permanently drop '
+                        + 'these INSTEAD OF triggers: ', ...nameParts(triggerNames), '. Continue?'
+                    ]],
                     confirmLabel: 'Edit view'
                 });
                 if (!approved) {
@@ -311,10 +319,11 @@ export const backendApi = {
     dropView: async (view) => {
         const current = await sendRpcRequest('getViewDefinition', [view]);
         const triggerSnapshot = current.triggers ?? [];
-        const triggerNames = triggerSnapshot.map(trigger => trigger.identifier).join(', ');
-        const message = triggerNames
-            ? `Drop view "${view}"? This will permanently drop its INSTEAD OF triggers: ${triggerNames}.`
-            : `Drop view "${view}"?`;
+        const triggerNames = triggerSnapshot.map(trigger => trigger.identifier);
+        const message = triggerNames.length > 0
+            ? [['Drop view "', { name: view, quote: '"' }, '"? This will permanently drop its INSTEAD OF triggers: ',
+                ...nameParts(triggerNames), '.']]
+            : [['Drop view "', { name: view, quote: '"' }, '"?']];
         const approved = await confirmDestructiveAction({
             title: 'Drop view',
             message,

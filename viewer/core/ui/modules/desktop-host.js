@@ -60,6 +60,7 @@ import {
     allocateSharedWords
 } from '../../../src/core/console-stop.ts';
 import { FILE_IMAGE_CHANNEL } from '../../../src/core/file-image.ts';
+import { CHANGE_SESSION_BEGIN } from '../../../src/core/session-transaction.ts';
 import { findTablesWithMissingModules, WASM_ONLY_VIRTUAL_TABLE_MODULES } from '../../../src/core/virtual-table-modules.ts';
 import { MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES } from '../../../src/core/webview-transport.ts';
 // A plain grid page reaches the page as columns, which become its rows here.
@@ -1227,9 +1228,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     // ground truth from the bundled binary: nested BEGIN, txn-less
     // COMMIT/ROLLBACK and even missing tables ALL answer "SQL logic error"
     // (errno 1). Matching that generic string is sound ONLY because the SQL
-    // tested here is the fixed literal 'BEGIN', whose sole errno-1 failure
-    // mode is the transaction-nesting refusal. Never reuse this pattern for
-    // any other statement's errors.
+    // tested here is a fixed literal, 'BEGIN' or the change's BEGIN
+    // (src/core/session-transaction.ts), whose sole errno-1 failure mode is
+    // the transaction-nesting refusal (the sidecar answers the change's BEGIN
+    // inside a transaction with 0.4.1's: native-host.js
+    // answerChangeSessionBegin). Never reuse this pattern for any other
+    // statement's errors.
     const BEGIN_ALREADY_IN_TXN = /within a transaction|SQL logic error/i;
 
     /**
@@ -1260,6 +1264,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return false;
     }
 
+    /** The console's session BEGIN: deferred, so a bracketed run that only reads takes no write lock. */
     async function ensureSessionTxn(entry) {
         if (entry.engine !== 'native' || entry.nativeTxnOpen) return;
         try {
@@ -1267,6 +1272,29 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         } catch (error) {
             // A console script may have left a transaction open — adopt it.
             // Any other failure propagates and the mutation never executes.
+            if (!BEGIN_ALREADY_IN_TXN.test(error?.message ?? '')) throw error;
+        }
+        entry.nativeTxnOpen = true;
+    }
+
+    /**
+     * The session BEGIN for a change (a grid change, an undo or redo, the
+     * barrier lane): IMMEDIATE, so what the change reads before its first
+     * write (the key-order scan a write by key makes first) and the write are
+     * one write transaction, which another program's commit cannot leave
+     * behind (src/core/session-transaction.ts). Sent once, as 0.4.1 sent its
+     * BEGIN: the sidecar answers it in that one frame, beginning DEFERRED
+     * there when SQLite refuses IMMEDIATE for its lock (native-host.js
+     * answerChangeSessionBegin), so no call issued meanwhile runs between the
+     * two. A transaction already open is adopted, as ensureSessionTxn adopts
+     * one; any other failure propagates as 0.4.1's BEGIN's did. Native only,
+     * as ensureSessionTxn: the WebAssembly engine has no session BEGIN.
+     */
+    async function beginSessionForChange(entry) {
+        if (entry.engine !== 'native' || entry.nativeTxnOpen) return;
+        try {
+            await callWorker(entry, 'runQuery', [CHANGE_SESSION_BEGIN]);
+        } catch (error) {
             if (!BEGIN_ALREADY_IN_TXN.test(error?.message ?? '')) throw error;
         }
         entry.nativeTxnOpen = true;
@@ -1934,7 +1962,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     async function invokeMutation(entry, method, args, callOptions, readAnswer) {
-        await ensureSessionTxn(entry);
+        await beginSessionForChange(entry);
         const answer = await callMutationGuarded(entry, method, args, callOptions);
         const result = readAnswer ? readAnswer(answer) : answer;
         if (result && typeof result === 'object' && result.cancelled === true) return result;
@@ -2085,8 +2113,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         if (entry.invalidatedError || !entry.currentPath || !entry.tracker.hasUncommittedChanges()) return true;
         const discard = await confirmAction({
             title: 'Unsaved changes',
-            message: `"${entry.currentName}" has unsaved changes.\n\n`
-                + 'Refreshing from disk discards them. Refresh without saving?',
+            // The file's own name is a `{name}` part (modals.js
+            // confirmDestructiveAction), never text spliced into the app's.
+            message: [
+                ['"', { name: entry.currentName, quote: '"' }, '" has unsaved changes.'],
+                'Refreshing from disk discards them. Refresh without saving?'
+            ],
             confirmLabel: 'Discard and refresh'
         });
         return discard === true && databases.get(entry.dbId) === entry;
@@ -2647,7 +2679,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const tables = check.tables.map(({ table, module }) => `${table} (${module})`).join(', ');
         let journalMode;
         try {
-            journalMode = (await readRows('SELECT journal_mode FROM pragma_journal_mode'))?.[0]?.[0];
+            // SQLite's pragma schema: a file's own table of the name answered
+            // for it, and a WAL file read as one the WebAssembly engine could take.
+            journalMode = (await readRows('SELECT journal_mode FROM pragma.pragma_journal_mode'))?.[0]?.[0];
         } catch (error) {
             console.warn(`"${name}" stays on the native engine (its journal mode could not be read: ${messageOf(error)}); these tables cannot be read there: ${tables}`);
             return null;
@@ -3305,8 +3339,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             }
             // Read BEFORE the engine is touched: a read failure must leave the
             // document exactly as it was, which is why this is not inside
-            // reinitializeOrClose's fail-closed handling.
-            const bytes = await readFile(entry.currentPath);
+            // reinitializeOrClose's fail-closed handling. Bounded by
+            // maxFileSize like every other WebAssembly read (readDatabaseBytes):
+            // the file may have grown or been replaced since it was opened, and
+            // the shell refuses a larger one before it allocates.
+            const bytes = await readDatabaseBytes(entry.currentPath);
             await reinitializeOrClose(entry, { content: bytes });
             updateTitle();
             return connectionResult();
@@ -3332,7 +3369,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // failure means the replay never executed — put the history entry
             // back so tracker and database stay in step.
             try {
-                await ensureSessionTxn(entry);
+                await beginSessionForChange(entry);
             } catch (error) {
                 entry.tracker.stepForward();
                 throw error;
@@ -3368,7 +3405,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // recorded, so "nothing to redo" is the only refusal here.
             if (!entryToRedo) return { performed: false, reason: 'empty' };
             try {
-                await ensureSessionTxn(entry);
+                await beginSessionForChange(entry);
             } catch (error) {
                 entry.tracker.stepBack();
                 throw error;
@@ -3825,7 +3862,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     }
                 }
                 if (method !== 'setPragma') {
-                    await ensureSessionTxn(entry);
+                    await beginSessionForChange(entry);
                 }
                 // Guarded like every mutation: an abort-class failure here
                 // (DDL is still a write) discards the session txn underneath

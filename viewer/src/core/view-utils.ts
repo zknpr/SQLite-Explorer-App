@@ -16,11 +16,13 @@ export const VIEW_TRIGGER_SCHEMA_QUERIES = [
   {
     // sqlite_temp_schema.tbl_name does not retain the target schema. Return the
     // shadow state with every candidate so mapViewTriggerRows can distinguish
-    // an explicit ON main.v from an ambiguous unqualified ON v.
+    // an explicit ON main.v from an ambiguous unqualified ON v. Read as
+    // temp.sqlite_schema: a bare sqlite_temp_schema resolves to a main view of
+    // that name first, which a file can hold (written under writable_schema).
     sql: "SELECT temp_trigger.name, temp_trigger.sql, " +
-      "EXISTS (SELECT 1 FROM sqlite_temp_schema AS temp_view " +
+      "EXISTS (SELECT 1 FROM temp.sqlite_schema AS temp_view " +
       "WHERE temp_view.type = 'view' AND temp_view.name = ? COLLATE NOCASE) " +
-      "FROM sqlite_temp_schema AS temp_trigger WHERE temp_trigger.type = 'trigger' " +
+      "FROM temp.sqlite_schema AS temp_trigger WHERE temp_trigger.type = 'trigger' " +
       "AND temp_trigger.tbl_name = ? COLLATE NOCASE ORDER BY temp_trigger.rowid",
     params: (view: string): CellValue[] => [view, view],
     temporary: true

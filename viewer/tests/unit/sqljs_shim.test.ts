@@ -2112,6 +2112,25 @@ describe('sqljs-shim: waiting for another connection\'s lock', () => {
         }
     }));
 
+    it('dropLockWait refuses at once until restoreLockWait gives the wait back', withLockedFile((file, takeExclusiveLock) => {
+        const db = createShim({ path: file, lockWaitMs: LOCK_WAIT_MS });
+        try {
+            db.exec('SELECT count(*) FROM t');
+            takeExclusiveLock();
+            db.dropLockWait();
+            const dropped = timed(() => db.exec('BEGIN IMMEDIATE'));
+            assert.strictEqual(dropped.errno, 5);
+            assert.ok(dropped.ms < LOCK_WAIT_MS * 0.4, `the refusal with no wait came after ${dropped.ms} ms`);
+            assert.strictEqual(db.inTransaction, false);
+            db.restoreLockWait();
+            const restored = timed(() => db.exec('SELECT v FROM t'));
+            assert.strictEqual(restored.errno, 5);
+            assert.ok(restored.ms >= LOCK_WAIT_MS * 0.8, `the refusal after restoreLockWait came after ${restored.ms} ms`);
+        } finally {
+            db.close();
+        }
+    }));
+
     it('a lock released during the wait does not fail the statement', withLockedFile(async (file) => {
         const db = createShim({ path: file, lockWaitMs: LOCK_WAIT_MS });
         // The holder runs on its own thread: this one is busy inside SQLite
@@ -2679,5 +2698,138 @@ describe('sqljs-shim: readFirstColumn', () => {
         } finally {
             shim.close();
         }
+    });
+});
+
+/**
+ * SQLite resolves an unqualified name to the file's table or view of that name
+ * before its own pragma table (`pragma_schema_version`) or its TEMP catalog
+ * (`sqlite_temp_schema`, which a main view of that name, written under
+ * writable_schema, answers for). The shim's own reads, the column probe's stamp
+ * and view columns and the error describer's catalog, name their schema, so a
+ * file's objects named like them neither answer for SQLite nor run.
+ */
+describe('the shim reads SQLite\'s pragmas and catalog, never the file\'s objects named like them', () => {
+    // A view body that, read, would recurse without end (the stall a crafted
+    // file aims at, which a native console write inside the session
+    // transaction meets with no deadline). Its tripwire raises after a million
+    // rows instead, so that a regression fails here rather than hangs: the
+    // stand-in runs SQLite in this process. The native lane plants the
+    // endless one against the real binary.
+    const endless = 'WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT CASE WHEN n < 1000000 ' +
+        'THEN n + 1 ELSE abs(-9223372036854775807 - 1) END FROM r)';
+    const craftedFile = (ddl: string, writableSchema = '') => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqljs-shim-shadow-'));
+        scratchDirs.push(dir);
+        const file = path.join(dir, 'crafted.sqlite');
+        // Defensive mode (node:sqlite's default from Node 24.20) refuses the
+        // writable_schema write that plants the crafted catalog row.
+        const seed = new DatabaseSync(file, { defensive: false });
+        try {
+            seed.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'a'); " + ddl);
+            if (writableSchema) {
+                seed.exec('PRAGMA writable_schema = ON');
+                seed.exec(writableSchema);
+                seed.exec('PRAGMA writable_schema = OFF');
+            }
+        } finally {
+            seed.close();
+        }
+        return file;
+    };
+    const catalogView = (body: string) => "INSERT INTO sqlite_schema VALUES ('view', 'sqlite_temp_schema', 'sqlite_temp_schema', 0, " +
+        `'CREATE VIEW sqlite_temp_schema (type, name, tbl_name, rootpage, sql) AS ${body.replace(/'/g, "''")}')`;
+
+    const planted: Array<[string, string, string?]> = [
+        ...['schema_version', 'full_column_names', 'short_column_names', 'query_only'].map((pragma): [string, string] => [
+            'pragma_' + pragma, `CREATE VIEW pragma_${pragma} (${pragma}) AS ${endless} SELECT count(*) FROM r`
+        ]),
+        ['pragma_table_info', 'CREATE TABLE pragma_table_info (name)'],
+        ['sqlite_temp_schema', '', catalogView(`${endless} SELECT 'table', 'x', 'x', 0, count(*) FROM r`)]
+    ];
+    for (const [name, ddl, writableSchema] of planted) {
+        it(`reads a statement's columns beside a file's ${name}`, () => {
+            const shim = createShim({ path: craftedFile(ddl, writableSchema) });
+            try {
+                const read = shim.prepare('SELECT id, name FROM t');
+                assert.deepStrictEqual(read.getColumnNames(), ['id', 'name']);
+                read.free();
+                // A write inside an open transaction: the console runs it with
+                // no query deadline, and asks its columns first (none: no view
+                // compiles a write, so they come with its first step).
+                shim.run('BEGIN');
+                const write = shim.prepare("UPDATE t SET name = 'b' RETURNING id, name");
+                assert.deepStrictEqual(write.getColumnNames(), []);
+                assert.strictEqual(write.step(), true);
+                assert.deepStrictEqual(write.getColumnNames(), ['id', 'name']);
+                write.free();
+                shim.run('ROLLBACK');
+            } finally {
+                shim.close();
+            }
+        });
+    }
+
+    it('proves a table missing from SQLite\'s catalogs, not from a file\'s view named sqlite_temp_schema', () => {
+        // The fork's nonspecific message, as 'enriches a nonspecific message'
+        // forces it: the describer then reads the catalogs to prove the name
+        // missing. A planted row there vetoed the proof, and its planted
+        // definition sent the proof into a body naming another table.
+        type BackingDatabase = { prepare(sql: string): unknown; exec(sql: string): unknown; close(): void };
+        const Backing = standInSqliteModule.Database as unknown as new (...ctorArgs: unknown[]) => BackingDatabase;
+        const forkShaped = {
+            Database: class {
+                #inner: BackingDatabase;
+                constructor(...args: unknown[]) {
+                    this.#inner = new Backing(...args);
+                }
+                prepare(sql: string) {
+                    try {
+                        return this.#inner.prepare(sql);
+                    } catch (error) {
+                        const replacement = new Error('SQL logic error');
+                        Object.defineProperty(replacement, 'errno', { value: (error as { errno?: number }).errno ?? 1, enumerable: false });
+                        throw replacement;
+                    }
+                }
+                exec(sql: string) { return this.#inner.exec(sql); }
+                close() { this.#inner.close(); }
+            }
+        };
+        const file = craftedFile('', catalogView("SELECT 'view', 'absent_table', 'absent_table', 0, 'CREATE VIEW absent_table AS SELECT * FROM decoy'"));
+        const shim = createShimDatabase({ path: file }, { sqlite: forkShaped as never });
+        try {
+            assert.throws(() => shim.exec('SELECT * FROM absent_table'), (error: unknown) => {
+                assert.equal((error as Error).message, 'no such table: absent_table');
+                return true;
+            });
+        } finally {
+            shim.close();
+        }
+    });
+});
+
+describe('the native host\'s bound open (native-host.js createNativeEngine)', () => {
+    // The shell admitted an existing file; the sidecar's open must not create one
+    // where a link swapped in after the check points (F13). Passing any options
+    // object turns the fork's create-on-open off; `create: false` asks for that,
+    // and every other caller keeps create-on-open as before.
+    it('opens the bound file writable without creating it, and keeps create-on-open otherwise', () => {
+        const seen: unknown[][] = [];
+        const Base = standInSqliteModule.Database as unknown as new (...args: unknown[]) => object;
+        class Recording extends Base {
+            constructor(...args: unknown[]) {
+                seen.push(args);
+                super(...args);
+            }
+        }
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqljs-shim-bound-open-'));
+        scratchDirs.push(dir);
+        const file = path.join(dir, 'bound.db');
+        new DatabaseSync(file).close();
+        for (const config of [{ path: file, create: false }, { path: file }, { path: file, readOnly: true }]) {
+            createShimDatabase(config, { sqlite: { Database: Recording } as never }).close();
+        }
+        assert.deepStrictEqual(seen.map(([, options]) => options), [{}, { create: true }, { readOnly: true }]);
     });
 });

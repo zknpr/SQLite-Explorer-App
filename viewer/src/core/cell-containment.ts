@@ -1258,7 +1258,18 @@ export interface PrimaryKeyContainmentInput {
   rowOffset?: number;
   /** How the answer travels; the one decodeCellContainment was given. */
   wire?: CellWireModel;
+  /**
+   * Source rows whose key the table's key b-tree does not hold exactly as the
+   * page read it (worker.js unheldKeyRows): read through an index a crafted
+   * file disagrees with, so an edit of the row would write another one.
+   */
+  unheldKeyRows?: ReadonlySet<number>;
 }
+
+/** Why a row whose key the table does not hold as read is read-only. */
+export const UNHELD_PRIMARY_KEY_REASON =
+  'Row is read-only because the table does not hold its primary key as shown: the page was read ' +
+  'through an index that disagrees with the table (PRAGMA integrity_check reports it).';
 
 export interface PrimaryKeyContainmentResult {
   rows: CellValue[][];
@@ -1588,6 +1599,10 @@ export function remapPrimaryKeyContainment(
       readOnlyRowReasons ??= {};
       readOnlyRowReasons[rowIndex] = reason;
       recordId = encodeReadOnlyPrimaryKeyRecordId(reason, rowOffset + rowIndex);
+    } else if (input.unheldKeyRows?.has(rowIndex)) {
+      readOnlyRowReasons ??= {};
+      readOnlyRowReasons[rowIndex] = UNHELD_PRIMARY_KEY_REASON;
+      recordId = encodeReadOnlyPrimaryKeyRecordId(UNHELD_PRIMARY_KEY_REASON, rowOffset + rowIndex);
     } else {
       recordId = encodePrimaryKeyRecordId(
         input.identity.columns,
