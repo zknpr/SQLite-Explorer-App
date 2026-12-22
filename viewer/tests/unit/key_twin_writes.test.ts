@@ -54,10 +54,22 @@ async function workerInvoker(content: Uint8Array) {
 }
 
 describe('primary-key writes on a key b-tree out of order (WebAssembly)', () => {
-    for (const kase of KEY_TWIN_CASES as any[]) {
+    for (const kase of (KEY_TWIN_CASES as any[]).filter(kase => !kase.outside)) {
         it(kase.name, async () => {
             const invoke = await workerInvoker(await seeded(kase.schema));
             await runKeyTwinCase(invoke, kase, { encodeCellEdits, encodeRowIds, encodePrimaryKeyRecordId });
+        });
+    }
+});
+
+// The same cases with the page's word before every write by key (worker.js
+// startKeyOrderRead): the write joins the read it started, stepped in slices,
+// and ends exactly as without it.
+describe('primary-key writes on a key b-tree out of order, each told ahead (WebAssembly)', () => {
+    for (const kase of (KEY_TWIN_CASES as any[]).filter(kase => !kase.outside)) {
+        it(kase.name, async () => {
+            const invoke = await workerInvoker(await seeded(kase.schema));
+            await runKeyTwinCase(invoke, kase, { encodeCellEdits, encodeRowIds, encodePrimaryKeyRecordId, intent: true });
         });
     }
 });

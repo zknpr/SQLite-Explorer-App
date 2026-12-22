@@ -28,6 +28,7 @@ import { handleTextareaTab, resetTextareaTabFocusEscape } from './text-editor.js
 import { revealGridCell } from './grid-reveal.js';
 import { resetMatchNav } from './match-nav.js';
 import { ensureGridCellMaterialized, scheduleVirtualGridUpdate } from './grid-render.js';
+import { noteEditIntent } from './edit-intent.js';
 import { closeModal, openModal, showModalError } from './modals.js';
 
 let blobInspector;
@@ -69,6 +70,7 @@ export function startCellEdit(rowIdx, colIdx, rowId) {
         updateStatus(mutationBlockReason);
         return;
     }
+    noteEditIntent();
 
     if (state.editingCellInfo) {
         // Already editing?
@@ -548,6 +550,7 @@ export async function openCellInVsCode() {
 }
 
 export function openCellPreview(rowIdx, colIdx, rowId) {
+    noteEditIntent();
     const oversizedMetadata = getOversizedCellMetadata(rowIdx, colIdx);
     if (oversizedMetadata) {
         const column = state.tableColumns[colIdx];

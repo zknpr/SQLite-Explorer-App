@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -8,6 +8,11 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const nativeImageModule = pathToFileURL(path.join(repoRoot, 'viewer', 'scripts', 'lib', 'native-image.mjs')).href;
+/// Every folder these tests make is made in this one, which is removed when they
+/// end, whether they passed or failed.
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'build-viewer-test-'));
+after(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 3 }));
 
 /// One list from native.rs, read the way the build script's pins read it — so
 /// the fake bundle below stays in lockstep with native.rs instead of
@@ -81,7 +86,7 @@ const NATIVES = {
 /// script with --from: what a test cannot make the real build produce (a bundle
 /// the pins must refuse) goes in here.
 function makeFakeBuild(bundleContent, target = 'aarch64-macos') {
-  const build = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-build-'));
+  const build = fs.mkdtempSync(path.join(scratch, 'fake-build-'));
   fs.mkdirSync(path.join(build, 'web', 'codicons'), { recursive: true });
   fs.mkdirSync(path.join(build, 'native'), { recursive: true });
   const [binary, library] = NATIVES[target];
@@ -95,15 +100,18 @@ function makeFakeBuild(bundleContent, target = 'aarch64-macos') {
     ['web/codicons/codicon.ttf', 'ttf'],
     ['native/native-worker-desktop.js', bundleContent],
     [`native/${binary}`, own ? 'BINARY' : `BINARY_${target}`],
-    [`native/${library}`, own ? 'QUERY_PLAN' : `READER_${target}`]
+    [`native/${library}`, own ? 'QUERY_PLAN' : `READER_${target}`],
+    // Never staged: the build derives both from the bundle.
+    ['native/native-worker-desktop.bytecode', 'AN IMAGE FROM ELSEWHERE'],
+    ['native/native-worker-loader.js', '// a loader from elsewhere']
   ]) fs.writeFileSync(path.join(build, file), content);
   return build;
 }
 
-test('build-viewer --from stages a built viewer and writes a verifying manifest', () => {
+test('build-viewer --from stages a built viewer and writes a verifying manifest', async () => {
   const bundle = fakeBundle(auditedMethods());
   const fakeUpstream = makeFakeBuild(bundle);
-  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-dist-'));
+  const outDir = fs.mkdtempSync(path.join(scratch, 'viewer-dist-'));
   execFileSync('node', [
     path.join(repoRoot, 'scripts', 'build-viewer.mjs'),
     '--from', fakeUpstream, '--target', 'aarch64-macos', '--out', outDir
@@ -125,6 +133,17 @@ test('build-viewer --from stages a built viewer and writes a verifying manifest'
     fs.readFileSync(path.join(outDir, 'native', 'native-worker-desktop.js'), 'utf8'),
     bundle
   );
+  // The bytecode image and its loader are compiled here from the staged bundle,
+  // never copied in from --from, and the loader names that image.
+  const image = fs.readFileSync(path.join(outDir, 'native', 'native-worker-desktop.bytecode'));
+  assert.notEqual(image.toString('latin1'), 'AN IMAGE FROM ELSEWHERE');
+  assert.equal(manifest.files['native/native-worker-desktop.bytecode'], createHash('sha256').update(image).digest('hex'));
+  const { compileImage, loaderSource, pinnedHostRuntime } = await import(nativeImageModule);
+  const own = fs.mkdtempSync(path.join(scratch, 'image-from-'));
+  fs.writeFileSync(path.join(own, 'native-worker-desktop.js'), bundle);
+  assert.ok(compileImage(pinnedHostRuntime().file, own).equals(image), 'the image is the staged bundle\'s');
+  assert.equal(fs.readFileSync(path.join(outDir, 'native', 'native-worker-loader.js'), 'utf8'), loaderSource(image));
+  assert.equal(manifest.files['native/native-worker-loader.js'].length, 64);
 
   // verify mode passes on intact copy, fails on tamper
   execFileSync('node', [path.join(repoRoot, 'scripts', 'build-viewer.mjs'), '--verify', '--out', outDir]);
@@ -141,7 +160,7 @@ for (const [target, binary, library] of [
 ]) {
   test(`build-viewer records ${target} native artifacts`, () => {
     const source = makeFakeBuild(fakeBundle(auditedMethods()), target);
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-platform-'));
+    const out = fs.mkdtempSync(path.join(scratch, 'viewer-platform-'));
     execFileSync(process.execPath, [path.join(repoRoot, 'scripts', 'build-viewer.mjs'),
       '--from', source, '--target', target, '--out', out]);
     const manifest = JSON.parse(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8'));
@@ -149,14 +168,14 @@ for (const [target, binary, library] of [
     assert.equal(fs.readFileSync(path.join(out, 'native', binary), 'utf8'), `BINARY_${target}`);
     assert.equal(fs.readFileSync(path.join(out, 'native', library), 'utf8'), `READER_${target}`);
     assert.deepEqual(fs.readdirSync(path.join(out, 'native')).sort(),
-      [binary, library, 'native-worker-desktop.js'].sort());
+      [binary, library, 'native-worker-desktop.js', 'native-worker-desktop.bytecode', 'native-worker-loader.js'].sort());
     execFileSync(process.execPath, [path.join(repoRoot, 'scripts', 'build-viewer.mjs'),
       '--verify', '--out', out]);
   });
 }
 
 test('unsupported native target fails before replacing an existing viewer', () => {
-  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-platform-'));
+  const out = fs.mkdtempSync(path.join(scratch, 'viewer-platform-'));
   fs.writeFileSync(path.join(out, 'keep.txt'), 'previous build');
   assert.throws(() => execFileSync(process.execPath,
     [path.join(repoRoot, 'scripts', 'build-viewer.mjs'), '--target', 'unsupported', '--out', out],
@@ -169,7 +188,7 @@ test('build-viewer fails when the bundle method table diverges from KNOWN_METHOD
   // the failed build must not leave a valid-looking manifest behind.
   const divergent = fakeBundle([...auditedMethods(), 'openArbitraryFile']);
   const fakeUpstream = makeFakeBuild(divergent);
-  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-dist-'));
+  const outDir = fs.mkdtempSync(path.join(scratch, 'viewer-dist-'));
   assert.throws(
     () => execFileSync('node', [
       path.join(repoRoot, 'scripts', 'build-viewer.mjs'),
@@ -181,7 +200,7 @@ test('build-viewer fails when the bundle method table diverges from KNOWN_METHOD
 
   // A bundle whose table cannot be found at all is a refusal too.
   const noTable = makeFakeBuild('// no dispatch table here');
-  const outDir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-dist-'));
+  const outDir2 = fs.mkdtempSync(path.join(scratch, 'viewer-dist-'));
   assert.throws(() => execFileSync('node', [
     path.join(repoRoot, 'scripts', 'build-viewer.mjs'),
     '--from', noTable, '--target', 'aarch64-macos', '--out', outDir2
@@ -192,7 +211,7 @@ test('build-viewer fails when the bundle method table diverges from KNOWN_METHOD
 /// no manifest behind.
 function refusedBuild(bundle) {
   const source = makeFakeBuild(bundle);
-  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-dist-'));
+  const outDir = fs.mkdtempSync(path.join(scratch, 'viewer-dist-'));
   let stderr = '';
   assert.throws(() => execFileSync('node', [
     path.join(repoRoot, 'scripts', 'build-viewer.mjs'),
@@ -273,7 +292,7 @@ const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) =>
 
 /// A viewer-dist from a successful build, in a folder of its own.
 function builtViewer() {
-  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-swap-'));
+  const parent = fs.mkdtempSync(path.join(scratch, 'viewer-swap-'));
   const out = path.join(parent, 'viewer-dist');
   execFileSync(process.execPath, [buildScript, '--from', makeFakeBuild(fakeBundle(auditedMethods())),
     '--target', 'aarch64-macos', '--out', out], { stdio: 'pipe' });
@@ -311,7 +330,7 @@ test('a build the pins refuse leaves viewer-dist as it was', () => {
 
 test('a build replaces viewer-dist whole', () => {
   const build = makeFakeBuild(fakeBundle(auditedMethods()));
-  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-swap-'));
+  const parent = fs.mkdtempSync(path.join(scratch, 'viewer-swap-'));
   const out = path.join(parent, 'viewer-dist');
   const run = () => execFileSync(process.execPath, [buildScript, '--from', build, '--target', 'aarch64-macos',
     '--out', out], { stdio: 'pipe' });
@@ -333,7 +352,7 @@ test('the committed sidecar bundle passes both pins and stages to the committed 
   // The real bundle through the real pins: a pin that refuses it would fail
   // the release workflow's build on every platform.
   const committed = JSON.parse(fs.readFileSync(path.join(repoRoot, 'viewer-dist', 'manifest.json'), 'utf8'));
-  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-committed-')), 'viewer-dist');
+  const out = path.join(fs.mkdtempSync(path.join(scratch, 'viewer-committed-')), 'viewer-dist');
   execFileSync(process.execPath, [buildScript, '--from', path.join(repoRoot, 'viewer-dist'), '--target', committed.target,
     '--out', out], { stdio: 'pipe' });
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(out, 'manifest.json'), 'utf8')), committed);
@@ -342,7 +361,7 @@ test('the committed sidecar bundle passes both pins and stages to the committed 
 test('the committed viewer-dist is what the sources in viewer/ build', () => {
   // A source change committed without its rebuilt output, or an output edited by
   // hand, fails here (and in the release workflow, which runs the same check).
-  const copy = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-fresh-')), 'viewer-dist');
+  const copy = path.join(fs.mkdtempSync(path.join(scratch, 'viewer-fresh-')), 'viewer-dist');
   fs.cpSync(path.join(repoRoot, 'viewer-dist'), copy, { recursive: true });
   execFileSync(process.execPath, [buildScript, '--check', '--out', copy], { stdio: 'pipe' });
   fs.appendFileSync(path.join(copy, 'web', 'worker.js'), '\n// edited by hand');
@@ -422,7 +441,7 @@ fs.writeFileSync = function (target, ...rest) {
 };
 `;
 function injector() {
-  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'build-inject-')), 'inject.mjs');
+  const file = path.join(fs.mkdtempSync(path.join(scratch, 'build-inject-')), 'inject.mjs');
   fs.writeFileSync(file, INJECT);
   return pathToFileURL(file).href;
 }
@@ -522,7 +541,7 @@ test('known false pass: a parameter that shadows a declared function of the same
   // the call really goes to. Pinned so that a change to that resolution shows.
   const extra = 'function zb(n,Zb){let{targetMethod:o}=n;Zb(o)}function Zb(m){}';
   const source = makeFakeBuild(fakeBundle(auditedMethods(), { extra }));
-  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-dist-'));
+  const out = fs.mkdtempSync(path.join(scratch, 'viewer-dist-'));
   execFileSync(process.execPath, [buildScript, '--from', source, '--target', 'aarch64-macos', '--out', out],
     { stdio: 'pipe' });
   assert.ok(fs.existsSync(path.join(out, 'manifest.json')));
@@ -568,7 +587,7 @@ test('a method name handed to a built-in error constructor builds', () => {
   for (const ctor of ['Error', 'TypeError', 'RangeError', 'AggregateError']) {
     const extra = `function zp(n){let{targetMethod:o}=n;throw new ${ctor}(o)}`;
     const source = makeFakeBuild(fakeBundle(auditedMethods(), { extra }));
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-dist-'));
+    const out = fs.mkdtempSync(path.join(scratch, 'viewer-dist-'));
     execFileSync(process.execPath, [buildScript, '--from', source, '--target', 'aarch64-macos', '--out', out],
       { stdio: 'pipe' });
     assert.ok(fs.existsSync(path.join(out, 'manifest.json')), ctor);
@@ -605,7 +624,7 @@ test('build-viewer refuses a page that bundled the VS Code backend instead of de
   // where a committed copy exists to compare against.
   const source = makeFakeBuild(fakeBundle(auditedMethods()));
   fs.writeFileSync(path.join(source, 'web', 'viewer.html'), '<html><script>const vscode = acquireVsCodeApi();</script></html>');
-  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'viewer-dist-'));
+  const outDir = fs.mkdtempSync(path.join(scratch, 'viewer-dist-'));
   assert.throws(
     () => execFileSync('node', [
       path.join(repoRoot, 'scripts', 'build-viewer.mjs'),
@@ -614,4 +633,85 @@ test('build-viewer refuses a page that bundled the VS Code backend instead of de
     (err) => /VS Code backend/.test(String(err.stderr))
   );
   assert.ok(!fs.existsSync(path.join(outDir, 'manifest.json')), 'no manifest after a refused build');
+});
+
+test('the build refuses a runtime that cannot name the file SQLite opened', async () => {
+  const { assertRuntimeNamesOpenedFile } = await import(pathToFileURL(path.join(repoRoot, 'viewer', 'scripts', 'build.mjs')).href);
+  assertRuntimeNamesOpenedFile(Buffer.from('\0Database\0mainFileIdentity\0close\0'), 'tjs');
+  assertRuntimeNamesOpenedFile(new Uint8Array(Buffer.from('xmainFileIdentityx')), 'tjs');
+  assert.throws(() => assertRuntimeNamesOpenedFile(Buffer.from('\0Database\0mainFileIdent\0close\0'), '/n/tjs'),
+    /^Error: \/n\/tjs has no tjs:sqlite mainFileIdentity, which the sidecar checks every open with/);
+});
+
+test('every pinned runtime names the file SQLite opened', async () => {
+  const { assertRuntimeNamesOpenedFile } = await import(pathToFileURL(path.join(repoRoot, 'viewer', 'scripts', 'build.mjs')).href);
+  for (const [target, [binary]] of Object.entries(NATIVES)) {
+    const file = path.join(repoRoot, 'viewer', 'natives', target, binary);
+    assertRuntimeNamesOpenedFile(fs.readFileSync(file), file);
+  }
+});
+
+// The sidecar's bytecode image (viewer/scripts/lib/native-image.mjs). Every CI
+// host (macOS, Linux, Windows) runs these with its own pinned runtime, so they
+// hold the one image every target ships to the bytes each host compiles.
+
+test('the sidecar image is a pure function of the bundle', async () => {
+  const { compileImage, pinnedHostRuntime } = await import(nativeImageModule);
+  const runtime = pinnedHostRuntime().file;
+  const bundle = fs.readFileSync(path.join(repoRoot, 'viewer-dist', 'native', 'native-worker-desktop.js'));
+  const compileIn = (dir, source) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'native-worker-desktop.js'), source);
+    return compileImage(runtime, dir);
+  };
+  const first = compileIn(path.join(scratch, 'image-a'), bundle);
+  // Another folder, at another depth, with a space and characters outside ASCII
+  // (and outside a Windows ANSI code page) in its name.
+  const second = compileIn(path.join(scratch, 'image b', 'deeper \u00fc \u6771\u4eac'), bundle);
+  assert.ok(first.equals(second), 'where it is compiled does not reach the image');
+  for (const hostPath of [scratch, repoRoot, os.homedir()]) {
+    assert.ok(!first.includes(Buffer.from(hostPath)), `no host path in the image (${hostPath})`);
+  }
+  const other = compileIn(path.join(scratch, 'image-c'), Buffer.concat([bundle, Buffer.from('\nglobalThis.__other = 1;\n')]));
+  assert.ok(!other.equals(first), 'another bundle is another image');
+});
+
+test('the committed image is this host\'s pinned runtime\'s compile of the committed bundle, and the loader names it', async () => {
+  const { compileImage, loaderSource, pinnedHostRuntime } = await import(nativeImageModule);
+  const native = path.join(repoRoot, 'viewer-dist', 'native');
+  const dir = fs.mkdtempSync(path.join(scratch, 'image-committed-'));
+  fs.copyFileSync(path.join(native, 'native-worker-desktop.js'), path.join(dir, 'native-worker-desktop.js'));
+  const image = compileImage(pinnedHostRuntime().file, dir);
+  assert.ok(image.equals(fs.readFileSync(path.join(native, 'native-worker-desktop.bytecode'))),
+    'this host compiles another image than the committed one: one image ships for every target, so every host must compile the same bytes (run npm run build:viewer, or see which runtime differs)');
+  assert.equal(fs.readFileSync(path.join(native, 'native-worker-loader.js'), 'utf8'), loaderSource(image));
+});
+
+test('the image\'s runtime pin is the one refresh-natives.mjs holds, read strictly', async () => {
+  const { pinnedRuntimeHashes } = await import(nativeImageModule);
+  const pins = pinnedRuntimeHashes();
+  assert.deepEqual(Object.keys(pins).sort(), Object.entries(NATIVES).map(([target, [binary]]) => `${target}/${binary}`).sort());
+  for (const [key, hash] of Object.entries(pins)) {
+    assert.equal(createHash('sha256').update(fs.readFileSync(path.join(repoRoot, 'viewer', 'natives', ...key.split('/')))).digest('hex'), hash, key);
+  }
+  const script = fs.readFileSync(path.join(repoRoot, 'viewer', 'scripts', 'refresh-natives.mjs'), 'utf8');
+  const dir = fs.mkdtempSync(path.join(scratch, 'pin-'));
+  const variant = (text) => { const file = path.join(dir, `refresh-${Math.random().toString(16).slice(2)}.mjs`); fs.writeFileSync(file, text); return file; };
+  assert.throws(() => pinnedRuntimeHashes(variant(script.replace("'aarch64-macos/tjs': '", "'aarch64-macos/tjs': process.env.X ?? '"))), /cannot read the pin line/);
+  assert.throws(() => pinnedRuntimeHashes(variant(script.replace(/'x86_64-macos\/tjs'/, "'aarch64-macos/tjs'"))), /cannot read the pin line/);
+  assert.throws(() => pinnedRuntimeHashes(variant(script.replace('const PINNED_SHA256 = Object.freeze({', 'const PINNED_SHA256 = ({'))), /cannot read PINNED_SHA256/);
+});
+
+test('a host with no runnable pinned runtime cannot compile the image', async () => {
+  const { compileImage, pinnedHostRuntime } = await import(nativeImageModule);
+  assert.throws(() => pinnedHostRuntime({ platform: 'freebsd', arch: 'x64' }), /no pinned tjs runs on this host \(freebsd-x64\)/);
+  assert.throws(() => pinnedHostRuntime({ platform: 'win32', arch: 'arm64' }), /no pinned tjs runs on this host \(win32-arm64\)/);
+  const natives = fs.mkdtempSync(path.join(scratch, 'natives-'));
+  assert.throws(() => pinnedHostRuntime({ natives, platform: 'linux', arch: 'x64' }), /cannot read the host's pinned runtime/);
+  fs.mkdirSync(path.join(natives, 'aarch64-macos'));
+  fs.writeFileSync(path.join(natives, 'aarch64-macos', 'tjs'), 'not the pinned runtime');
+  assert.throws(() => pinnedHostRuntime({ natives, platform: 'darwin', arch: 'arm64' }), /aarch64-macos.tjs is not the pinned runtime/);
+  const dir = fs.mkdtempSync(path.join(scratch, 'image-no-runtime-'));
+  fs.writeFileSync(path.join(dir, 'native-worker-desktop.js'), '1;');
+  assert.throws(() => compileImage(path.join(natives, 'no-such-tjs'), dir), /could not compile native-worker-desktop\.js/);
 });

@@ -1245,6 +1245,33 @@ button.section-title:focus-visible,
     overflow-y: auto;
 }
 
+/* A name, or a list of names, too big for its confirmation (modals.js
+   keepNamesInView): a box of its own that scrolls, with the border showing
+   where it ends, so the app's words around it stay in view. At most 40vh
+   high, less where keepNamesInView sets its height. */
+.confirm-names {
+    display: inline-block;
+    vertical-align: top;
+    box-sizing: border-box;
+    max-width: 100%;
+    max-height: 40vh;
+    overflow: auto;
+    overflow-wrap: anywhere;
+    padding: 0 4px;
+    border: 1px solid var(--border-color);
+    border-radius: 3px;
+}
+
+/* keepNamesInView's last step: a box one line high, in the line of the app's
+   words; its outline takes no room. */
+.confirm-names.confirm-names-line {
+    vertical-align: top;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    outline: 1px solid var(--border-color);
+}
+
 .modal-footer {
     padding: 12px 16px;
     border-top: 1px solid var(--border-color);

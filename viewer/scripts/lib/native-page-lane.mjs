@@ -19,7 +19,7 @@ import { readPackedPage } from '../../core/native/native-page.js';
 import { parsePackedPagePayload } from '../../core/native/packed-page-frame.js';
 import { withGridPageRows } from '../../src/core/grid-page-columns.ts';
 import { decodeKeysetAnchor } from '../../src/core/keyset-pagination.ts';
-import { BUNDLE_PATH, startSidecar } from './native-sidecar-lane.mjs';
+import { startSidecar } from './native-sidecar-lane.mjs';
 
 /** Structural difference: exact values (Object.is), holes, constructor names. */
 function differences(a, b, at = '', found = []) {
@@ -127,7 +127,7 @@ export async function runPackedPageCase(binary, scratch, note) {
     const plainColumns = ['rowid', 'id', 'i', 'r', 't', 'n'];
     const show = (value) => String(JSON.stringify(value, (_key, item) => (typeof item === 'bigint' ? `${item}n` : item))).slice(0, 400);
 
-    const session = startSidecar(binary, dbPath, 'rw', { script: path.basename(BUNDLE_PATH) });
+    const session = startSidecar(binary, dbPath, 'rw');
     try {
         const init = await session.invoke('initializeDatabase', ['packed-page.sqlite', { path: dbPath, readOnlyMode: false }]);
         check(init.content?.success === true, 'sidecar/packed-page/opens', show(init.content));

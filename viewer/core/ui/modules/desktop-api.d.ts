@@ -13,6 +13,7 @@ import type { RecordId, CellValue, ColumnMetadata } from '../../../src/core/type
 
 /** Minimal host surface desktop-api.js depends on (see DesktopHost in desktop-host.d.ts). */
 export interface DesktopApiHost {
+    readonly writesCopies?: boolean;
     invoke(method: string, args: unknown[]): Promise<unknown>;
 }
 
@@ -78,6 +79,8 @@ export interface DesktopBackendApi {
     addColumn(table: string, column: string, type: string, defaultValue?: unknown): Promise<unknown>;
     fetchTableData(table: string, options: unknown): Promise<unknown>;
     fetchTableCount(table: string, options: unknown): Promise<unknown>;
+    /** The page's word that a WITHOUT ROWID grid is about to be edited (worker.js startKeyOrderRead). */
+    noteEditIntent(table: string): Promise<unknown>;
     fetchSchema(): Promise<unknown>;
     /**
      * Desktop-only: runs an ad hoc, possibly multi-statement script for the
@@ -114,6 +117,10 @@ export interface DesktopBackendApi {
      * `{ rowCount, snapshots }` answer.
      */
     pickImportSource(): Promise<{ path: string; name: string; size: number } | null>;
+    /** A grid copy's ticket (copyTicket); undefined where the shell writes no copies. */
+    readonly copyTicket: (() => Promise<unknown>) | undefined;
+    /** A grid copy the shell writes, with its ticket's number; undefined where it cannot. */
+    readonly writeCopy: ((body: Uint8Array, ticket: number) => Promise<unknown>) | undefined;
     readImportSource(path: string): Promise<string>;
     importRows(
         table: string,

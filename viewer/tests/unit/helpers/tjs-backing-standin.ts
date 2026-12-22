@@ -156,7 +156,7 @@ class StandInDatabase {
             // defensive: false, as the fork opens: node:sqlite turns SQLite's
             // defensive mode on by default from Node 24.20 (SQLITE_DBCONFIG_DEFENSIVE),
             // which ignores PRAGMA schema_version = N, while the fork's
-            // tjs:sqlite stores it (probed on the pinned runtime, SQLite 3.54.1).
+            // tjs:sqlite stores it (probed on the pinned runtime, SQLite 3.55.0).
             this.#database = new DatabaseSync(path ?? ':memory:', {
                 readOnly: options?.readOnly === true,
                 defensive: false

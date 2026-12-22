@@ -154,10 +154,9 @@ const consoleTheme = EditorView.theme({
  *
  * lang-sql completes a name by inserting it in backticks (or in the quote the
  * user typed) with nothing escaped, and inserts it at the cursor wherever that
- * is: in a comment, a string or a variable as well. A name holding the
+ * is: in a comment, a string or a variable as well. A name can hold the
  * character that closes its place (a backtick, the typed quote, a quote in a
- * string, a line break in a comment, a ')' after a Tcl variable '$a(') would
- * put the rest of itself into the script as SQL, which Run executes. So every
+ * string, a line break in a comment, a ')' after a Tcl variable '$a('). So every
  * schema option goes through consoleSchemaCompletion: it inserts what lang-sql
  * inserts when that is one identifier token, the escaped name otherwise, and
  * only where the text stays inside the one token it lands in, as SQLite reads
@@ -173,6 +172,7 @@ export function consoleLanguage(schema) {
 /** lang-sql's own schema completion, each option checked and given its escaped text (consoleLanguage). */
 function consoleSchemaCompletion(schema) {
     const complete = schemaCompletionSource({ dialect: SQLite, schema });
+    const checkedOptions = [new WeakMap(), new WeakMap(), new WeakMap()];
     return (context) => {
         const result = complete(context);
         if (!result) return result;
@@ -182,14 +182,22 @@ function consoleSchemaCompletion(schema) {
         const opener = result.from < context.pos ? state.sliceDoc(result.from, result.from + 1) : '';
         const typedQuote = opener === '\x60' || opener === '"' ? opener : null;
         const before = state.doc.sliceString(0, result.from);
-        // Inside a comment or a string only a name that needs no quotes is
-        // offered, and bare (completionFits).
-        const inCommentOrString = landsInCommentOrString(before);
+        const landing = landingText(before);
+        // lang-sql hands back the same option objects for a schema, so each
+        // keeps its text and checked option for the typed quote it was made for.
+        const checkedByOption = checkedOptions[typedQuote === null ? 0 : typedQuote === '"' ? 1 : 2];
         const options = [];
         for (const option of result.options) {
-            if (inCommentOrString && !BARE_NAME.test(option.label)) continue;
-            const text = inCommentOrString ? option.label : completionText(option, typedQuote);
-            if (completionFits(before, text)) options.push({ ...option, apply: insertChecked(text) });
+            let checked = checkedByOption.get(option);
+            if (checked === undefined) {
+                const text = completionText(option, typedQuote);
+                // A bare name fits wherever it lands: it holds no quote, bracket,
+                // comment opener, line break or ';', and it continues the token it
+                // lands in or is one of its own. Only the others need the walk.
+                checked = { text, bare: BARE_NAME.test(text), option: { ...option, apply: insertChecked(text) } };
+                checkedByOption.set(option, checked);
+            }
+            if (checked.bare || completionFits(landing, checked.text)) options.push(checked.option);
         }
         return { ...result, options };
     };
@@ -198,18 +206,19 @@ function consoleSchemaCompletion(schema) {
 /**
  * What lang-sql inserts for `option` (its apply text, or the label, which
  * after a typed quote is the name in that quote), as the editor will hold it;
- * when that is not exactly one identifier token, the name escaped instead:
- * the quote doubled inside the backticks lang-sql uses, or inside the quote
- * the user typed.
+ * when that is not exactly one identifier token, or SQLite would read another
+ * name in it (a doubled quote stands for one), the name escaped instead: the
+ * quote doubled inside the backticks lang-sql uses, or inside the quote the
+ * user typed.
  */
 function completionText(option, typedQuote) {
     const inserted = lineBreaksAsEditorHolds(typeof option.apply === 'string' ? option.apply : option.label);
-    if (isOneIdentifierToken(inserted)) return inserted;
     const quote = typedQuote ?? '\x60';
     let name = option.label;
     // After a typed quote lang-sql's label is the name in that quote, unless
     // the name itself starts with it (maybeQuoteCompletions).
     if (typedQuote && name.length >= 2 && name.startsWith(typedQuote) && name.endsWith(typedQuote)) name = name.slice(1, -1);
+    if (isOneIdentifierToken(inserted) && identifierName(inserted) === lineBreaksAsEditorHolds(name)) return inserted;
     return lineBreaksAsEditorHolds(quote + name.split(quote).join(quote + quote) + quote);
 }
 
@@ -229,46 +238,99 @@ function isOneIdentifierToken(text) {
     return /^\[[^\]]*\]$/.test(text);
 }
 
-/**
- * Whether `text` inserted after `before` stays inside one token: it starts a
- * token of its own and is exactly that token, or it continues a token begun
- * before it (a comment, a string, a quoted name, a variable) and leaves that
- * token open, as it found it. Inside a comment or a string it must also hold
- * no quote or bracket at all (' " ` [ ]): a comment may be taken away later,
- * and a string's quote, and then any quote the text brought (its own, or the
- * ones that wrap a name) could pair with one the comment held.
- */
-function completionFits(before, text) {
-    const start = landingTokenStart(before, text);
-    if (start === null) return false;
-    return start < 0 || !opensCommentOrString(before, start) || !QUOTE_OR_BRACKET.test(text);
+/** The name SQLite reads in one identifier token (isOneIdentifierToken). */
+function identifierName(text) {
+    const quote = text[0];
+    if (quote === '[') return text.slice(1, -1);
+    if (quote !== '\x60' && quote !== '"') return text;
+    return text.slice(1, -1).split(quote + quote).join(quote);
 }
 
-const QUOTE_OR_BRACKET = /['"\x60[\]]/;
+/**
+ * Whether `text` inserted after the text `landing` stands for (landingText)
+ * stays inside one token: it starts a token of its own and is exactly that
+ * token, or it continues a token begun before it (a comment, a string, a
+ * quoted name, a variable) and leaves that token open, as it found it. Inside
+ * a comment or a string it must also hold no ';': a comment may be taken away
+ * later, and a string's quote, and then a quote the text brought (its own, or
+ * the ones that wrap a name) could pair with one the comment held, and a ';'
+ * after it would end the statement there.
+ */
+function completionFits(landing, text) {
+    const start = landingTokenStart(landing, text);
+    if (start === null) return false;
+    return start < 0 || !opensCommentOrString(landing, start) || !text.includes(';');
+}
 
 /**
- * Where the token `text` continues starts in `before` (-1 when `text` is a
+ * Characters past a token's end that sqlTokenEnd may read to find it (a
+ * number's exponent reads two): a token that ends at least this far from the
+ * end of the text before the cursor ends there whatever text follows.
+ */
+const TOKEN_LOOKAHEAD = 8;
+
+/** A token still open at the cursor longer than this is read shortened (landingText). */
+const LONG_OPEN_TOKEN = 256;
+
+/**
+ * What completionFits reads of the text before the cursor: from the first
+ * token that ends within TOKEN_LOOKAHEAD characters of its end (sqlTokenEnd
+ * reads forward only, so the tokens from there on are those of the whole
+ * script). A comment, string, quoted name or blob literal that runs to the
+ * cursor keeps its opener and its last characters, cut after a letter, digit
+ * or space: where the cut falls, the token holds no '*' of a closing '*\/' and
+ * no quote of a doubled pair, so its middle decides nothing about where text
+ * after it ends it (a block commented out stays one short comment).
+ */
+function landingText(before) {
+    const tail = before.slice(landingScanStart(before));
+    if (tail.length <= LONG_OPEN_TOKEN || sqlTokenEnd(tail, 0) !== tail.length) return tail;
+    const first = tail[0];
+    const second = tail[1];
+    const opener = (first === '-' && second === '-') || (first === '/' && second === '*') ||
+        ((first === 'x' || first === 'X') && second === "'") ? 2
+        : first === "'" || first === '"' || first === '\x60' || first === '[' ? 1 : 0;
+    if (opener === 0) return tail;
+    let cut = tail.length - TOKEN_LOOKAHEAD * 8;
+    while (cut > opener && !/[A-Za-z0-9 ]/.test(tail[cut - 1])) cut--;
+    return cut > opener ? tail.slice(0, opener) + tail.slice(cut) : tail;
+}
+
+/** Where landingText starts reading `before`: the first token of it that ends within TOKEN_LOOKAHEAD characters of its end. */
+function landingScanStart(before) {
+    // Typing grows the text before the cursor: the tokens ahead of the last
+    // completion's scan start are the same, so the walk resumes there.
+    let start = lastScan !== null && before.length >= lastScan.before.length && before.startsWith(lastScan.before)
+        ? lastScan.scanFrom
+        : 0;
+    while (start < before.length) {
+        const end = sqlTokenEnd(before, start);
+        if (end >= before.length - TOKEN_LOOKAHEAD) break;
+        start = end;
+    }
+    lastScan = { before, scanFrom: start };
+    return start;
+}
+
+let lastScan = null;
+
+/**
+ * Where the token `text` continues starts in `landing` (-1 when `text` is a
  * token of its own), or null when it is neither.
  */
-function landingTokenStart(before, text) {
+function landingTokenStart(landing, text) {
     if (text.includes('\0')) return null;
-    const sqlText = before + text;
-    for (let start = 0; start < before.length;) {
+    const sqlText = landing + text;
+    for (let start = 0; start < landing.length;) {
         const end = sqlTokenEnd(sqlText, start);
-        if (end > before.length) {
+        if (end > landing.length) {
             // 'a' continues every token still open at the end and starts a new
             // one after a closed quote, so it tells the two apart.
             return sqlTokenEnd(sqlText + 'a', start) > sqlText.length ? start : null;
         }
         start = end;
     }
-    return sqlTokenEnd(sqlText, before.length) === sqlText.length ? -1 : null;
-}
-
-/** Whether text inserted after `before` continues a comment, a string or a blob literal. */
-function landsInCommentOrString(before) {
-    const start = landingTokenStart(before, 'a');
-    return start !== null && start >= 0 && opensCommentOrString(before, start);
+    return sqlTokenEnd(sqlText, landing.length) === sqlText.length ? -1 : null;
 }
 
 /** Whether the token at `start` is a comment, a string or a blob literal. */
@@ -291,7 +353,7 @@ function insertChecked(text) {
         const { state } = view;
         const offset = from - state.selection.main.from;
         for (const range of state.selection.ranges) {
-            if (!completionFits(state.doc.sliceString(0, range.from + offset), text)) return;
+            if (!completionFits(landingText(state.doc.sliceString(0, range.from + offset)), text)) return;
         }
         view.dispatch({ ...insertCompletionText(state, text, from, to), annotations: pickedCompletion.of(completion) });
     };

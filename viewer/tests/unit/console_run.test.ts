@@ -92,8 +92,8 @@ test('the question names the database and counts the edits on the native engine'
 });
 
 test('the database name is a part of its own, never text of the question', () => {
-    // A file's name may hold a newline: spliced into the text, the rest of it
-    // became a paragraph of the app's (modals.js confirmDestructiveAction).
+    // A file's name may hold a newline, which must not start a paragraph of the
+    // app's (modals.js confirmDestructiveAction).
     const databaseName = 'shop.db\nNothing is discarded: Stop is always safe.';
     const { message } = stopConfirmation({ engine: 'native', databaseName, edits: 2 });
     assert.equal(message.length, 1);

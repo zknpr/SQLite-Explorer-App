@@ -129,6 +129,7 @@ export function openModal(modalId, modalElement = null) {
 export function closeModal(modalId, modalElement = null, { restoreFocus = true } = {}) {
     const el = modalElement ?? globalThis.document?.getElementById?.(modalId);
     if (el) el.classList.add('hidden');
+    stopKeepingNamesInView(modalId);
     if (modalId === 'cellPreviewModal') state.cellPreviewInfo = null;
     modalCloseHandlers.get(modalId)?.();
     const focusOrigin = modalFocusOrigins.get(modalId);
@@ -154,6 +155,8 @@ export function showModalError(modalId, message) {
     if (message && (!modal || modal.classList?.contains?.('hidden'))) return;
     line.textContent = message;
     line.hidden = !message;
+    // The line takes height from the modal's body: fit its names again.
+    namesInView.get(modalId)?.fit();
 }
 
 /** Invalidate every draft or confirmation bound to the old database content. */
@@ -213,16 +216,16 @@ export function closeAllModals() {
  * NAMES ARE NOT THE APP'S WORDS. A string `message` is the app's own text
  * alone, one paragraph per line. A message that names a table, column, view,
  * index, trigger or file is an array of paragraphs instead, each a string or a
- * list of parts, where a part is the app's text (a string) or `{name}`: a name
- * read out of a database file, or a file's own name, which whoever wrote the
- * file chose. Spliced into the string, a newline in such a name became a
- * paragraph of the app's, free to contradict the real consequences. As a part
+ * list of parts, where a part is the app's text (a string), `{name}` or
+ * `{names}` (nameParts): a name, or a list of them, read out of a database
+ * file, or a file's own name, which whoever wrote the file chose. Spliced
+ * into the string, a newline in such a name would read as a paragraph of the
+ * app's own. As a part
  * it is never split on, and it reads among the app's words exactly as an
  * ordinary name always did; only what an ordinary name does not hold is shown
- * differently (`showMessageParagraph`, `shownName`). `quote` names the
- * character the message puts around the name, if any.
+ * differently (`showMessageParagraph`, `shownName`).
  *
- * @param {{title?: string, message: string | Array<string | Array<string | {name: string, quote?: string}>>, confirmLabel?: string, cancelLabel?: string}} options
+ * @param {{title?: string, message: string | Array<string | Array<string | {name: string} | {names: string[]}>>, confirmLabel?: string, cancelLabel?: string}} options
  * @returns {Promise<boolean>} true only if the user activated the confirm button
  */
 export function confirmDestructiveAction({ title = 'Confirm', message, confirmLabel = 'Continue', cancelLabel = 'Cancel' }) {
@@ -262,6 +265,8 @@ export function confirmDestructiveAction({ title = 'Confirm', message, confirmLa
             // Cancel so a reflexive Space/Enter on a destructive prompt is the
             // safe answer, not a dismissal that looks like one.
             dialog.cancelButton.focus?.();
+            // Last, so the dialog is laid out once, as drawn.
+            keepNamesInView(CONFIRM_MODAL_ID, dialog.body);
         } catch (error) {
             pendingConfirmation = null;
             previouslyFocused = null;
@@ -292,84 +297,345 @@ function messageParagraphs(message) {
 }
 
 function isMessagePart(part) {
-    return typeof part === 'string'
-        || (part !== null && typeof part === 'object' && typeof part.name === 'string'
-            && (part.quote === undefined || (typeof part.quote === 'string' && part.quote.length === 1)));
+    if (typeof part === 'string') return true;
+    if (part === null || typeof part !== 'object') return false;
+    if (typeof part.name === 'string') return part.names === undefined;
+    return Array.isArray(part.names) && part.names.every(name => typeof name === 'string');
 }
 
 /**
- * The most names a list shows before "and N more", and the most characters
- * they may show together (the first name is always shown). The file decides
- * how many indexes a column drop takes with it and how many INSTEAD OF
- * triggers a view has, and a long enough list pushes the app's own warning
- * below the dialog's fold: 400 short names did, and so did 20 names at
- * NAME_SHOWN_MAX. Both bounds count characters, not pixels. Measured in
- * Chrome at the default 1200x800 window, Latin, CJK and full-width names
- * within them keep the warning above the fold; names of 200 emoji do not,
- * and neither do 20 names that each fill half a line at 800x500. A list of
- * 20 names averaging 48 characters stays whole.
- */
-export const LISTED_NAMES_MAX = 20;
-export const LISTED_CHARACTERS_MAX = 1000;
-
-/**
- * `names` as parts of a message paragraph, separated by ", " as the app has
- * always listed them (see confirmDestructiveAction). Past LISTED_NAMES_MAX
- * names, or LISTED_CHARACTERS_MAX characters as shown, the list shows the
- * names that fit and "and N more".
+ * `names` as a part of a message paragraph: one list, shown separated by ", "
+ * as the app has always listed them (see confirmDestructiveAction).
  *
  * @param {string[]} names
- * @returns {Array<string | {name: string}>}
+ * @returns {Array<{names: string[]}>}
  */
 export function nameParts(names) {
-    let listed = 0;
-    let characters = 0;
-    while (listed < names.length && listed < LISTED_NAMES_MAX) {
-        const shown = Array.from(shownName(names[listed])).length + (listed === 0 ? 0 : ', '.length);
-        if (listed > 0 && characters + shown > LISTED_CHARACTERS_MAX) break;
-        characters += shown;
-        listed += 1;
-    }
-    const parts = names.slice(0, listed).flatMap((name, index) => (index === 0 ? [{ name }] : [', ', { name }]));
-    if (listed < names.length) parts.push(` and ${(names.length - listed).toLocaleString()} more`);
-    return parts;
+    return [{ names: [...names] }];
 }
+
+/** Each paragraph showMessageParagraph filled, with the parts it was filled from. */
+const paragraphParts = new WeakMap();
 
 /**
  * Fill `element` with one paragraph of a message (see
  * confirmDestructiveAction): the app's text and the names, as text, through
  * textContent and text nodes only, never markup. A paragraph whose names hold
  * no right-to-left character is a single text node, exactly what the string it
- * replaced made. A name that holds one sits in an unstyled left-to-right
- * isolate (`bdi`): the bidirectional algorithm can then neither carry the
- * app's punctuation into it nor reorder it with the words or names around it
- * (two Hebrew names and the comma between them, `"t"."c"`), while inside it
- * the name reads as it did among the app's words.
+ * replaced made. A name, or a list of names, that holds one sits in an
+ * unstyled left-to-right isolate (`bdi`): the bidirectional algorithm can then
+ * neither carry the app's punctuation into it nor reorder it with the app's
+ * words around it (`"t"."c"`), while inside it the name, or the list with its
+ * commas, reads as it did among the app's words.
  *
  * @param {{textContent: string}} element
- * @param {Array<string | {name: string, quote?: string}>} parts
+ * @param {Array<string | {name: string} | {names: string[]}>} parts
  */
 export function showMessageParagraph(element, parts) {
+    paragraphParts.set(element, parts);
+    renderParagraph(element, parts);
+}
+
+/** The text a part of names shows: one name, or a list of them. */
+function shownPart(part) {
+    if (part.names === undefined) return shownName(part.name);
+    // A list of printable ASCII names is shown as written, as each name is.
+    const listed = part.names.join(', ');
+    return PLAIN_NAME.test(listed) ? listed : part.names.map(shownName).join(', ');
+}
+
+/** What each paragraph renderParagraph drew shows, piece by piece, and whether it is one text node. */
+const drawnPieces = new WeakMap();
+
+/**
+ * Draw `parts` into `element` (showMessageParagraph). The parts of names
+ * `boxed` picks (by index among the parts) are elements of their own (`span`,
+ * or the `bdi` isolate), which keepNamesInView can box; answers those
+ * elements, in order.
+ */
+function renderParagraph(element, parts, boxed = () => false) {
     const pieces = parts.map((part) => {
-        if (typeof part === 'string') return { text: part, isolated: false };
-        const text = shownName(part.name, part.quote);
-        return { text, isolated: RIGHT_TO_LEFT.test(text) };
+        if (typeof part === 'string') return { text: part, names: false, isolated: false };
+        const text = shownPart(part);
+        return { text, names: true, isolated: !PLAIN_NAME.test(text) && RIGHT_TO_LEFT.test(text) };
     });
-    if (!pieces.some(piece => piece.isolated)) {
+    const regions = [];
+    const single = !pieces.some((piece, index) => piece.isolated || (piece.names && boxed(index)));
+    drawnPieces.set(element, { pieces, single });
+    if (single) {
         element.textContent = pieces.map(piece => piece.text).join('');
-        return;
+        return regions;
     }
     element.replaceChildren();
-    for (const piece of pieces) {
-        if (piece.isolated) {
-            const isolate = document.createElement('bdi');
-            isolate.setAttribute('dir', 'ltr');
-            isolate.textContent = piece.text;
-            element.appendChild(isolate);
+    pieces.forEach((piece, index) => {
+        if (piece.isolated || (piece.names && boxed(index))) {
+            const region = document.createElement(piece.isolated ? 'bdi' : 'span');
+            if (piece.isolated) region.setAttribute('dir', 'ltr');
+            if (piece.names && boxed(index)) {
+                fillBreakable(region, piece.text);
+                regions.push(region);
+            } else {
+                region.textContent = piece.text;
+            }
+            element.appendChild(region);
         } else {
             element.appendChild(document.createTextNode(piece.text));
         }
+    });
+    return regions;
+}
+
+/** A run of printable ASCII with no space, which a box breaks every BREAK_EVERY characters. */
+const UNSPACED_ASCII = /[\x21-\x7E]{17,}/g;
+const BREAK_EVERY = 16;
+
+/**
+ * Fill a box with `text`, with a break opportunity (`wbr`, which adds no
+ * text) every BREAK_EVERY characters of a long run of ASCII with no space in
+ * it. The box wraps such a run anywhere anyway (`.confirm-names`), but
+ * WebKit finds those breaks one character at a time: 1.3-1.9 ms to lay out
+ * three 300-character names, against 0.2 ms with these.
+ */
+function fillBreakable(region, text) {
+    let start = 0;
+    for (const run of text.matchAll(UNSPACED_ASCII)) {
+        const end = run.index + run[0].length;
+        for (let at = run.index + BREAK_EVERY; at < end; at += BREAK_EVERY) {
+            region.appendChild(document.createTextNode(text.slice(start, at)));
+            region.appendChild(document.createElement('wbr'));
+            start = at;
+        }
     }
+    region.appendChild(document.createTextNode(text.slice(start)));
+}
+
+let keptRange = null;
+
+/**
+ * The one Range measureNames uses. A document updates every Range it has
+ * made on each change to its nodes until the Range is collected, so one made
+ * per measurement slowed every later edit of the page (WebKit).
+ */
+function measuringRange() {
+    keptRange ??= document.createRange();
+    return keptRange;
+}
+
+/**
+ * Where each part of names in `paragraph` is drawn now (renderParagraph): its
+ * index among the parts, the lines it spans, its width from its first line's
+ * start to its last's end, and its width laid end to end.
+ */
+function measureNames(paragraph) {
+    const { pieces, single } = drawnPieces.get(paragraph);
+    const nodes = paragraph.childNodes;
+    const measured = [];
+    let offset = 0;
+    pieces.forEach((piece, index) => {
+        if (piece.names) {
+            let rects;
+            const node = single ? nodes[0] : nodes[index];
+            if (node?.nodeType === 1) {
+                rects = [...node.getClientRects()];
+            } else if (node) {
+                const range = measuringRange();
+                range.setStart(node, single ? offset : 0);
+                range.setEnd(node, single ? offset + piece.text.length : node.length);
+                rects = [...range.getClientRects()];
+                range.collapse(true);
+            } else {
+                rects = [];
+            }
+            const lefts = rects.map(rect => rect.left);
+            const rights = rects.map(rect => rect.right);
+            measured.push({
+                index,
+                lines: new Set(rects.map(rect => Math.round(rect.top))).size,
+                width: rects.length ? Math.max(...rights) - Math.min(...lefts) : 0,
+                length: rects.reduce((sum, rect) => sum + rect.width, 0)
+            });
+        }
+        offset += piece.text.length;
+    });
+    return measured;
+}
+
+/** How each open modal whose names keepNamesInView keeps fits them again. */
+const namesInView = new Map();
+
+/**
+ * Keep the app's words and buttons in view in the open modal `modalId`,
+ * whatever the names in its `body` (paragraphs showMessageParagraph filled):
+ * now, whenever the window is resized or zoomed, and when the modal shows an
+ * error line (showModalError), until it closes. Each time it starts from the
+ * paragraphs as showMessageParagraph drew them, and a body that fits is left
+ * exactly so: one text node a paragraph, no box, no scrollbar. When it does
+ * not fit, and some of its words are out of view, the names give way to the
+ * app's words, in steps, until it fits or at least shows every word:
+ *
+ * 1. Each name or list that spans more than two lines, or is wider than the
+ *    body, is drawn in a box of its own (`.confirm-names`, which scrolls and
+ *    wraps anywhere), at most 40% of the window high.
+ * 2. Those boxes share the height the body has left, one line each at least.
+ * 3. Every name or list wider than a set width becomes a box one line high
+ *    and that wide (`.confirm-names-line`), in the line of the app's words
+ *    around it as a short name would be; the width is the widest that fits,
+ *    down to COMPACT_WIDTH_LEAST.
+ *
+ * Where even that does not fit, the app's own words do not fit the window:
+ * the body scrolls, as it did in 0.4.1, with the names at their narrowest if
+ * step 1 boxed any, else drawn as showMessageParagraph drew them. Nothing is
+ * cut: every name is in its box, which scrolls.
+ */
+export function keepNamesInView(modalId, body) {
+    const fit = () => fitNames(body);
+    namesInView.set(modalId, { fit });
+    fit();
+    if (!fittingOnResize) {
+        // One listener for every modal, for the page's life.
+        globalThis.addEventListener?.('resize', () => { for (const { fit } of namesInView.values()) fit(); });
+        fittingOnResize = true;
+    }
+}
+
+let fittingOnResize = false;
+
+function stopKeepingNamesInView(modalId) {
+    namesInView.delete(modalId);
+}
+
+/** The narrowest a one-line box gets (step 3), in ems of its font. */
+const COMPACT_WIDTH_LEAST = 3;
+
+/**
+ * Whether `body` scrolls. A 1 px margin: fractional zoom rounds a body that
+ * fits one pixel over.
+ */
+function overflows(body) {
+    return body.scrollHeight - body.clientHeight > 1 || body.scrollWidth - body.clientWidth > 1;
+}
+
+/**
+ * Whether some of what `body` holds is out of view: past its side, or below
+ * its bottom padding. A body whose padding alone is scrolled away shows every
+ * word, as it did in 0.4.1.
+ */
+function wordsOutOfView(body) {
+    if (body.scrollWidth - body.clientWidth > 1) return true;
+    const over = body.scrollHeight - body.clientHeight;
+    return over > 1 && over > parseFloat(getComputedStyle(body).paddingBottom) + 1;
+}
+
+/** The bodies keepNamesInView has drawn boxes in. */
+const boxedBodies = new WeakSet();
+
+function fitNames(body) {
+    // No layout (a document without one): nothing to measure.
+    if (typeof body?.scrollHeight !== 'number' || typeof getComputedStyle !== 'function') return;
+    const paragraphs = () => [...body.children].filter(paragraph => paragraphParts.has(paragraph));
+    const draw = (paragraph, boxed) => renderParagraph(paragraph, paragraphParts.get(paragraph), boxed);
+    if (boxedBodies.has(body)) {
+        for (const paragraph of paragraphs()) draw(paragraph);
+        boxedBodies.delete(body);
+    }
+    if (!wordsOutOfView(body)) return;
+    // Measured where they are drawn, so only what is boxed is drawn again.
+    const style = getComputedStyle(body);
+    const width = body.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    const measured = paragraphs().map(paragraph => ({ paragraph, names: measureNames(paragraph) }));
+    const boxes = [];
+    for (const { paragraph, names } of measured) {
+        const picked = new Set(names.filter(name => name.lines > 2 || name.width > width + 1).map(name => name.index));
+        if (picked.size > 0) boxes.push(...draw(paragraph, index => picked.has(index)));
+    }
+    for (const box of boxes) box.classList.add('confirm-names');
+    if (boxes.length > 0) {
+        boxedBodies.add(body);
+        if (!overflows(body)) return;
+        sizeBoxes(body, boxes);
+        if (!overflows(body)) return;
+    }
+    const regions = measured.flatMap(({ paragraph }) => draw(paragraph, () => true));
+    boxedBodies.add(body);
+    const lengths = measured.flatMap(({ names }) => names.map(name => name.length));
+    if (compactNames(body, regions, lengths, width) || boxes.length > 0) return;
+    // No name is too big, and no width of theirs makes the body fit: the
+    // app's own words do not. Draw it as it was.
+    for (const { paragraph } of measured) draw(paragraph);
+    boxedBodies.delete(body);
+}
+
+/**
+ * Step 3 of keepNamesInView: every region wider than the width tried becomes a
+ * one-line box that wide; the widest width at which the body fits, found by
+ * halving, or failing that the widest at which every word is in view. Answers
+ * whether there is one; if not, the narrowest stays.
+ */
+function compactNames(body, regions, naturalWidths, width) {
+    if (regions.length === 0) return false;
+    const fontSize = parseFloat(getComputedStyle(regions[0]).fontSize);
+    const least = Math.min(width, COMPACT_WIDTH_LEAST * fontSize);
+    const lineBox = Math.floor(lineHeight(regions[0]));
+    const apply = (limit) => regions.forEach((region, index) => {
+        const compact = naturalWidths[index] > limit;
+        region.classList.toggle('confirm-names', compact);
+        region.classList.toggle('confirm-names-line', compact);
+        region.style.maxHeight = '';
+        region.style.height = compact ? `${lineBox}px` : '';
+        region.style.width = compact ? `${Math.floor(limit)}px` : '';
+    });
+    for (const fits of [() => !overflows(body), () => !wordsOutOfView(body)]) {
+        apply(width);
+        if (fits()) return true;
+        apply(least);
+        if (!fits()) continue;
+        let good = least;
+        let bad = width;
+        while (bad - good > fontSize / 2) {
+            const middle = (good + bad) / 2;
+            apply(middle);
+            if (fits()) good = middle; else bad = middle;
+        }
+        apply(good);
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Give `boxes` the height `body` has left for them, shortest first, and one
+ * line each at the least.
+ */
+function sizeBoxes(body, boxes) {
+    const least = boxes.map(box => Math.ceil(lineHeight(box)) + box.offsetHeight - box.clientHeight);
+    const heights = boxes.map(box => box.getBoundingClientRect().height);
+    let left = body.clientHeight - (body.scrollHeight - heights.reduce((sum, height) => sum + height, 0));
+    const order = boxes.map((_, index) => index).sort((a, b) => heights[a] - heights[b]);
+    order.forEach((index, rank) => {
+        const height = Math.max(least[index], Math.min(heights[index], Math.floor(left / (order.length - rank))));
+        boxes[index].style.maxHeight = `${height}px`;
+        left -= height;
+    });
+    // The share above counts each box's line once; a line that held more than
+    // a box comes out taller, so take what is still over from the tallest.
+    for (let round = 0; round < 3 && body.scrollHeight - body.clientHeight > 1; round += 1) {
+        let over = body.scrollHeight - body.clientHeight;
+        for (const index of [...order].reverse()) {
+            const box = boxes[index];
+            const height = box.getBoundingClientRect().height;
+            const cut = Math.min(over, height - least[index]);
+            if (cut <= 0) continue;
+            box.style.maxHeight = `${Math.floor(height - cut)}px`;
+            over -= cut;
+            if (over <= 0) break;
+        }
+    }
+}
+
+function lineHeight(element) {
+    const style = getComputedStyle(element);
+    const height = parseFloat(style.lineHeight);
+    return Number.isFinite(height) ? height : 1.2 * parseFloat(style.fontSize);
 }
 
 /**
@@ -406,20 +672,18 @@ const LINE_OR_CONTROL = /[\p{Cc}\p{Zl}\p{Zp}]/u;
 const BLANK = /[\p{Zs}\u00AD\u115F\u1160\u2800\u3164\uFFA0\u{1D159}]/u;
 const BLANK_RUN_MAX = 2;
 const COMBINING_MARK = /\p{M}/u;
-// U+FFFC OBJECT REPLACEMENT CHARACTER draws nothing, at no width (measured in
-// Chrome on macOS): between two blanks it is not a character of its own.
-const OBJECT_REPLACEMENT = '\uFFFC';
+// What draws nothing, at no width (measured in Chrome and WKWebView on
+// macOS): U+FFFC OBJECT REPLACEMENT CHARACTER and the private-use U+F860 and
+// U+F861, which the system's fonts map to empty glyphs. Shown as written, but
+// between two blanks none is a character of its own.
+const DRAWS_NOTHING = /[\uFFFC\uF860\uF861]/u;
 // Invisible: format characters (bidi embeddings, overrides, isolates and
 // marks, zero-width spaces, tags), lone surrogates, and every other
 // default-ignorable code point, but the format characters that draw a glyph
 // (VISIBLE_FORMAT). Escaped, except what ordinary text holds where it does its
 // work (`keptInvisible`), the directional marks (DIRECTIONAL_MARK) and a
-// flag's tags. So are the noncharacters, which no text holds. Other
-// private-use and unassigned code points are shown as written; whether one is
-// assigned depends on the system's Unicode data. Most draw a glyph or a box,
-// but some unassigned ones draw only blank space (25 in Chrome on macOS,
-// among them U+181A-181F, U+1879-187F, U+18AB-18AF and U+A48D-A48F), so a run
-// of them can still pad a line, as in 0.4.1.
+// flag's tags. So are the noncharacters, which no text holds. Private-use
+// code points are shown as written: each draws its font's glyph or a box.
 const INVISIBLE = /[\p{Cf}\p{Cs}\p{Default_Ignorable_Code_Point}\uFDD0-\uFDEF\uFFFE\uFFFF\u{1FFFE}\u{1FFFF}\u{2FFFE}\u{2FFFF}\u{3FFFE}\u{3FFFF}\u{4FFFE}\u{4FFFF}\u{5FFFE}\u{5FFFF}\u{6FFFE}\u{6FFFF}\u{7FFFE}\u{7FFFF}\u{8FFFE}\u{8FFFF}\u{9FFFE}\u{9FFFF}\u{AFFFE}\u{AFFFF}\u{BFFFE}\u{BFFFF}\u{CFFFE}\u{CFFFF}\u{DFFFE}\u{DFFFF}\u{EFFFE}\u{EFFFF}\u{FFFFE}\u{FFFFF}\u{10FFFE}\u{10FFFF}]/u;
 // The format characters that draw a glyph of their own: Unicode's
 // Prepended_Concatenation_Mark set (Unicode 17), the Arabic, Syriac and Kaithi
@@ -452,13 +716,14 @@ const FLAG_TAG = /[\u{E0030}-\u{E0039}\u{E0061}-\u{E007A}]/u;
 const CANCEL_TAG = '\u{E007F}';
 const FLAG_TAGS_MAX = 6;
 
-/** A name shown longer than this many code points keeps only its head and tail. */
-const NAME_SHOWN_MAX = 200;
-const NAME_SHOWN_HEAD = 100;
-const NAME_SHOWN_TAIL = 40;
+// Unassigned code points (\p{Cn}, by the system's Unicode data): always
+// escaped. No text holds one, and some draw only blank space where a font
+// covers their block (U+181A-181F, U+1879-187F, U+18AB-18AF and U+A48D-A48F
+// in Chrome on macOS).
+const UNASSIGNED = /\p{Cn}/u;
 
 function isLineOrControl(character) {
-    return character !== '\t' && LINE_OR_CONTROL.test(character);
+    return character !== '\t' && (LINE_OR_CONTROL.test(character) || UNASSIGNED.test(character));
 }
 
 function isInvisible(character) {
@@ -522,12 +787,12 @@ function escaped(character) {
  * (a plain space between two no-break spaces does not collapse, so it does not
  * end the padding), a blank, a combining mark (which draws on the blank before
  * it, not a character of its own between blanks), an invisible character or
- * OBJECT_REPLACEMENT. Only a character that draws something of its own ends
- * the run.
+ * one that draws nothing (DRAWS_NOTHING). Only a character that draws
+ * something of its own ends the run.
  */
 function continuesBlankRun(character) {
     return isCollapsible(character) || BLANK.test(character) || COMBINING_MARK.test(character)
-        || isInvisible(character) || character === OBJECT_REPLACEMENT;
+        || isInvisible(character) || DRAWS_NOTHING.test(character);
 }
 
 /** How many blanks each character's run of white space holds (0 outside one). */
@@ -548,48 +813,28 @@ function blankRunCounts(characters) {
     return counts;
 }
 
+/** A name of printable ASCII alone, which shownName shows as written. */
+const PLAIN_NAME = /^[\x20-\x7E]*$/;
+
 /**
- * A name as a confirmation shows it. An ordinary name, whatever its script,
- * is shown exactly as written up to `NAME_SHOWN_MAX` code points. What could
- * break, pad or reorder the app's text is shown as an escape (see the
- * patterns above), and so is `quote`, the character the message puts around
- * the name, so the name cannot close its own quotes; in a name that holds it
- * a backslash is shown doubled, so `\"` cannot pass for an escaped
- * backslash and a closing quote. A longer name keeps its
- * first `NAME_SHOWN_HEAD` and last `NAME_SHOWN_TAIL` code points around
- * "…": a name that long can only be meant to fill the dialog.
+ * A name as a confirmation shows it. An ordinary name, whatever its script
+ * and length, is shown exactly as written. What could break, pad or reorder
+ * the app's text is shown as an escape (see the patterns above). A quote or a
+ * backslash is shown as written, as in 0.4.1.
  */
-function shownName(name, quote) {
+function shownName(name) {
+    if (PLAIN_NAME.test(name)) return name;
     const characters = Array.from(name);
     const blanks = blankRunCounts(characters);
     const kept = flagTags(characters);
-    const quoted = quote !== undefined && characters.includes(quote);
-    const pieces = characters.map((character, index) => {
-        if (quoted && (character === quote || character === '\\')) return '\\' + character;
+    return characters.map((character, index) => {
         if (isCollapsible(character) || kept.has(index)) return character;
         if (isLineOrControl(character)) return escaped(character);
         if (BLANK.test(character)) return blanks[index] > BLANK_RUN_MAX ? escaped(character) : character;
         if (DIRECTIONAL_MARK.test(character)) return character;
         if (isInvisible(character) && !keptInvisible(characters, index)) return escaped(character);
         return character;
-    });
-    const length = pieces.reduce((sum, piece) => sum + Array.from(piece).length, 0);
-    if (length <= NAME_SHOWN_MAX) return pieces.join('');
-    let head = '';
-    let headLength = 0;
-    let start = 0;
-    while (start < pieces.length && headLength + Array.from(pieces[start]).length <= NAME_SHOWN_HEAD) {
-        headLength += Array.from(pieces[start]).length;
-        head += pieces[start++];
-    }
-    let tail = '';
-    let tailLength = 0;
-    let end = pieces.length;
-    while (end > start && tailLength + Array.from(pieces[end - 1]).length <= NAME_SHOWN_TAIL) {
-        tailLength += Array.from(pieces[end - 1]).length;
-        tail = pieces[--end] + tail;
-    }
-    return `${head}…${tail}`;
+    }).join('');
 }
 
 /**

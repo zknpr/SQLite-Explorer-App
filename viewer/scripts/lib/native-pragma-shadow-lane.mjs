@@ -32,9 +32,8 @@ const within = (promise, label) => Promise.race([
 ]);
 
 const HOST_CASES = [
-    // The finding's exploit: constant answers made a console CREATE TABLE and a
-    // header pragma read as no change, so the sidecar committed them to the
-    // file at once, with no Save and no unsaved mark.
+    // Counter tables and views that answer a constant: a console CREATE TABLE and
+    // a header pragma must still read as changes and stay pending until Save.
     ['console-writes-stay-unsaved-beside-constant-counter-tables',
         'CREATE TABLE pragma_schema_version (schema_version); INSERT INTO pragma_schema_version VALUES (424242); ' +
         'CREATE VIEW pragma_user_version (user_version) AS SELECT 777; ' +
@@ -51,10 +50,9 @@ const HOST_CASES = [
                 && header.mutated === true && afterHeader.unsaved === true && afterHeader.onDisk === 0
                 && saved.unsaved === false && saved.table === 1 && saved.header === 7, JSON.stringify(outcome)];
         }],
-    // The finding's stall: an endless view of a counter's name (read before
-    // every console run, and as the schema cookie before every edit), and of
-    // a name only the column probe's stamp reads, which a console write inside
-    // the session transaction meets with its deadline lifted.
+    // An endless view of a counter's name (read before every console run, and as
+    // the schema cookie before every edit), and of a name only the column probe's
+    // stamp reads: none of them may run.
     ...['pragma_schema_version', 'pragma_query_only', 'pragma_full_column_names'].map((name) => [
         'an-endless-view-named-' + name,
         `CREATE VIEW ${name} (${name.slice('pragma_'.length)}) AS ${ENDLESS};`,
@@ -138,8 +136,8 @@ export async function runPragmaShadowCase(binary, scratch, note) {
     let checks = await runHostCases(binary, scratch, note);
     // The console's rows of a UTF-16 file are read the usual way: the
     // runtime's line writer reads a UTF-8 database only, and is told the
-    // encoding by a read of pragma_encoding. A table of that name saying
-    // UTF-8 had it write lines the frame could not carry.
+    // encoding by a read of SQLite's own pragma_encoding, never of a table of
+    // that name.
     const lines = await withSession(binary, scratch, 'utf16-console-rows', (file) => {
         file.exec("PRAGMA encoding = 'UTF-16le'; " + SEED.replace("'a'", "'h\u00e9llo'") +
             "CREATE TABLE pragma_encoding (encoding); INSERT INTO pragma_encoding VALUES ('UTF-8');");

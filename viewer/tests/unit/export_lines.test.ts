@@ -10,7 +10,7 @@ import initSqlJs from '../../vendor/sql.js/sql-wasm.js';
 import { encodeCsvExportCell, encodeJsonExportCell, encodeSqlExportCell, type ExportEncodingCell } from '../../src/core/export-encoding';
 import { createCellTextDecoder } from '../../src/core/cell-text-decoder';
 import { normalizeCellTextEncoding } from '../../src/core/cell-read';
-import { packedExportCellSql } from '../../src/core/export-lines';
+import { csvExportLineSql, packedExportCellSql, quoteSemicolonTokenBytes, quoteSemicolonTokens } from '../../src/core/export-lines';
 import { escapeIdentifier, escapeMainIdentifier } from '../../src/core/sql-utils';
 
 // Table exports write CSV, JSON and SQL lines inside SQLite (export-lines.ts) and
@@ -33,7 +33,7 @@ async function databaseBytes(build: (db: any) => void): Promise<Uint8Array> {
     return bytes;
 }
 
-async function workerFor(content: Uint8Array, lineReads: string[] = []) {
+async function workerFor(content: Uint8Array, lineReads: string[] = [], explains: string[] = [], prepares: string[] = []) {
     const responses: any[] = [];
     const scope: any = {
         initSqlJs: async (config: any) => {
@@ -41,7 +41,13 @@ async function workerFor(content: Uint8Array, lineReads: string[] = []) {
             const exec = sqlJs.Database.prototype.exec;
             sqlJs.Database.prototype.exec = function (this: unknown, sql: string, ...rest: unknown[]) {
                 if (sql.includes('"__export_line"')) lineReads.push(sql);
+                if (sql.startsWith('EXPLAIN ')) explains.push(sql);
                 return exec.call(this, sql, ...rest);
+            };
+            const prepare = sqlJs.Database.prototype.prepare;
+            sqlJs.Database.prototype.prepare = function (this: unknown, sql: string, ...rest: unknown[]) {
+                prepares.push(sql);
+                return prepare.call(this, sql, ...rest);
             };
             return sqlJs;
         },
@@ -250,6 +256,43 @@ function buildValues(db: any) {
     for (const [i, text] of unicode.entries()) db.run(`INSERT INTO unicode_ok VALUES (${sqlText(text)}, ${sqlText(unicode[(i + 3) % unicode.length])})`);
 }
 
+describe('a CSV line SQLite wrote has its unquoted tokens that hold a ";" quoted', () => {
+    const slow = '\u00010:t:2:3B3B\u0002';
+    const cases: [string, string][] = [
+        ['a;b', '"a;b"'],
+        [';', '";"'],
+        ['a;b,c,;', '"a;b",c,";"'],
+        [',a;b,', ',"a;b",'],
+        ['"x;y",a;b', '"x;y","a;b"'],
+        ['"x"";y"",z",q;', '"x"";y"",z","q;"'],
+        [`${slow},a;`, `${slow},"a;"`],
+        [`a;,${slow},b`, `"a;",${slow},b`],
+        ['"a;b"', '"a;b"'],
+        ['1,-2.5,[BLOB],', '1,-2.5,[BLOB],'],
+        [' é;ü,x', '" é;ü",x']
+    ];
+    it('in a string line and in its UTF-8 bytes alike, and nothing else', () => {
+        for (const [line, quoted] of cases) {
+            assert.strictEqual(quoteSemicolonTokens(line), quoted, line);
+            const bytes = new TextEncoder().encode(line);
+            assert.deepStrictEqual(Buffer.from(quoteSemicolonTokenBytes(bytes)).toString('utf8'), quoted, line);
+        }
+    });
+    it('hands back a line with nothing to quote as it is', () => {
+        for (const line of ['a,b', '"a;b",c', '', '""";"""']) {
+            assert.strictEqual(quoteSemicolonTokens(line), line);
+            const bytes = new TextEncoder().encode(line);
+            assert.strictEqual(quoteSemicolonTokenBytes(bytes), bytes);
+        }
+    });
+    it('refuses a line no csvExportLineSql writes rather than guess at its tokens', () => {
+        for (const line of ['"a;b', '"a"b;', '\u00010:t:1:3B;', 'a;"b"']) {
+            assert.throws(() => quoteSemicolonTokens(line), /SQLite wrote a CSV line/, line);
+            assert.throws(() => quoteSemicolonTokenBytes(new TextEncoder().encode(line)), /SQLite wrote a CSV line/, line);
+        }
+    });
+});
+
 describe('table exports written by SQLite match the per-cell encoders', () => {
     it('take valid UTF-8 TEXT as raw tokens, and read again without them when a token is not valid UTF-8', async () => {
         const content = await databaseBytes(buildValues);
@@ -297,6 +340,55 @@ describe('table exports written by SQLite match the per-cell encoders', () => {
         await assertSameAsReference(content, 't16', ['a', 'b', 'c']);
     });
 
+    it('quote a value holding a semicolon or a tab, and SQLite writes no token holding a tab', async () => {
+        const values = ['a;b', 'x;=1', ';', ' ; ', 'a\tb', '\t', 'ü;x', 'ü\tx', 'é'.repeat(3) + ';', '😀;', 'plain', 'a,b', 'ü', ''];
+        for (const encoding of ['UTF-8', 'UTF-16le']) {
+            const content = await databaseBytes((db) => {
+                db.run(`PRAGMA encoding = '${encoding}'`);
+                db.run('CREATE TABLE semi (v TEXT, w TEXT)');
+                for (const value of values) db.run(`INSERT INTO semi VALUES (${sqlText(value)}, 'z')`);
+            });
+            await assertSameAsReference(content, 'semi', ['v', 'w']);
+            const invoke = await workerFor(content);
+            for (const utf8Chunks of [false, true]) {
+                const exported = await invoke('exportTable', { table: 'semi' }, ['v', 'w'], {}, {},
+                    { format: 'csv', header: false, utf8Chunks, maxExportBytes: 512 * 1024 * 1024 });
+                const chunks = Array.from(exported.contentChunks as (string | Uint8Array)[]);
+                const text = Buffer.concat(chunks.map((chunk) => typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk))).toString('utf8');
+                assert.deepStrictEqual(text.split('\n'), values.map((value) =>
+                    `${/[;\t,]/.test(value) ? `"${value}"` : value},z`), `${encoding} utf8Chunks=${utf8Chunks}`);
+            }
+            // A value holding a tab is never a token SQLite writes: it is a slow cell, which the JavaScript encoder writes.
+            for (const rawText of [false, true]) {
+                const [lines] = await invoke('runQuery', `SELECT ${csvExportLineSql(['v'], { rawText })} FROM main.semi WHERE instr(v, char(9)) > 0`);
+                assert.strictEqual(lines.rows.length, 3);
+                for (const [line] of lines.rows) assert.match(String(line), /^\u0001\d+:t:\d+:[0-9A-F]+\u0002$/, `${encoding} rawText=${rawText}`);
+            }
+        }
+    });
+
+    it('quote a ";" in a token SQLite left unquoted, wherever the token stands in its line', async () => {
+        // Every value of up to three characters over the characters the line's
+        // tokens are told apart by, beside a quoted, a slow and an empty cell.
+        const alphabet = ['a', ';', ',', '"', ' ', '=', '\t', 'é', '-', '1'];
+        const values = [''];
+        for (let length = 1; length <= 3; length++) {
+            for (const value of values.filter((v) => [...v].length === length - 1)) {
+                for (const character of alphabet) values.push(value + character);
+            }
+        }
+        for (const encoding of ['UTF-8', 'UTF-16le']) {
+            const content = await databaseBytes((db) => {
+                db.run(`PRAGMA encoding = '${encoding}'`);
+                db.run('CREATE TABLE semis (v TEXT, q TEXT, r REAL, w TEXT, n TEXT)');
+                values.forEach((value, i) => db.run(
+                    `INSERT INTO semis VALUES (${sqlText(value)}, 'x,"y";z', 0.1 + ${i}, ${sqlText(values[(i * 7) % values.length])}, NULL)`));
+            });
+            await assertSameAsReference(content, 'semis', ['v', 'q', 'r', 'w', 'n']);
+            await assertSameAsReference(content, 'semis', ['n', 'w', 'v']);
+        }
+    });
+
     it('for a table wider than one concat() call', async () => {
         const columns = Array.from({ length: 450 }, (_, i) => `w${i}`);
         const content = await databaseBytes((db) => {
@@ -312,9 +404,8 @@ describe('table exports written by SQLite match the per-cell encoders', () => {
 describe('table exports read each cell once a row', () => {
     // A view's column is the view's expression, which SQLite evaluates once a
     // mention when it flattens the view into the line's query: a random()
-    // column could be tested as an INTEGER and written as TEXT, unquoted. Each
-    // exported token must be one of the two values the column can take,
-    // encoded as the per-cell encoders encode it.
+    // column is a new value at each. Each exported token must be one of the two
+    // values the column can take, encoded as the per-cell encoders encode it.
     const INJECTED = '0); DELETE FROM accounts; --';
     const FORMULA = '=1+1,"x"';
     const ROWS = 2000;
@@ -456,10 +547,13 @@ describe('table exports read each cell once a row', () => {
                 assert.strictEqual(csvLines.length, ROWS);
                 for (const line of csvLines) assert.ok(csv.includes(line), `${view} CSV line ${JSON.stringify(line)}`);
                 const sqlLines = (await exportText({ format: 'sql', includeTableName: true })).split('\n');
+                assert.strictEqual(sqlLines.length, ROWS);
                 for (const line of sqlLines) {
                     assert.ok(sql.some((token) => line === `INSERT INTO "${view}" ("c") VALUES (${token});`), `${view} SQL line ${JSON.stringify(line)}`);
                 }
-                for (const object of JSON.parse(await exportText({ format: 'json' }))) {
+                const objects = JSON.parse(await exportText({ format: 'json' }));
+                assert.strictEqual(objects.length, ROWS);
+                for (const object of objects) {
                     assert.ok(object.c === 1 || object.c === INJECTED, `${view} JSON c ${JSON.stringify(object.c)}`);
                 }
             }
@@ -493,15 +587,16 @@ describe('table exports read each cell once a row', () => {
         for (const read of lineReads) assert.ok(read.includes('AS "c0"') && read.includes('LIMIT -1 OFFSET 0'), read);
     });
 
-    it('and so is a view that reads the clock or a virtual table', async () => {
-        // A time function is deterministic for SQLite but reads 'now' again at
-        // each step, and a constant call runs once where its code is first
-        // reached; a virtual table's module answers each column read itself.
+    it('and so is a view that runs a clock function once, or reads a virtual table', async () => {
+        // 'now' is read once a step, but a call whose arguments are all
+        // constant runs once where its code is first reached (OP_Once); a
+        // virtual table's module answers each column read itself.
         const content = await databaseBytes((db) => {
             db.run('CREATE TABLE t (id INTEGER PRIMARY KEY, at TEXT)');
             db.run("INSERT INTO t VALUES (1, '2024-01-02'), (2, '2024-03-04 05:06:07'), (3, NULL)");
-            db.run('CREATE VIEW days AS SELECT id, date(at) AS day FROM t');
             db.run(`CREATE VIEW flips AS SELECT id, CASE WHEN CAST(strftime('%f', 'now') * 1000 AS INTEGER) % 2 = 0 THEN 1 ELSE ${sqlText(INJECTED)} END AS c FROM t`);
+            db.run("CREATE VIEW ages AS SELECT id, julianday('now') - julianday(at) AS age, CURRENT_TIMESTAMP AS ts FROM t");
+            db.run('CREATE VIEW firsts AS SELECT id, (SELECT date(at) FROM t ORDER BY id LIMIT 1) AS first FROM t');
             db.run('CREATE VIRTUAL TABLE notes USING fts5(body)');
             db.run(`INSERT INTO notes VALUES ('one'), ('=two'), ('three, "four"')`);
             db.run('CREATE VIEW note_view AS SELECT body FROM notes');
@@ -509,20 +604,198 @@ describe('table exports read each cell once a row', () => {
             db.run('INSERT INTO boxes VALUES (1, 0.5, 1.5), (2, -2, 2)');
             db.run('CREATE VIEW box_view AS SELECT id, x0, x1 FROM boxes');
         });
-        for (const [source, columns] of [['days', ['id', 'day']], ['notes', ['body']], ['note_view', ['body']], ['boxes', ['id', 'x0', 'x1']], ['box_view', ['id', 'x0', 'x1']]] as const) {
+        // Only the columns that can read another value at the next mention go
+        // through the cells subquery: a virtual table's FROM is every column's,
+        // firsts' id is its table's and is written straight, in a run ("r0").
+        const readOnce: Record<string, number[]> = { notes: [0], note_view: [0], boxes: [0, 1, 2], box_view: [0, 1, 2], firsts: [1] };
+        for (const [source, columns] of [['notes', ['body']], ['note_view', ['body']], ['boxes', ['id', 'x0', 'x1']], ['box_view', ['id', 'x0', 'x1']], ['firsts', ['id', 'first']]] as const) {
             const reads = await assertSameAsReference(content, source, [...columns]);
             assert.ok(reads.length > 0);
-            for (const read of reads) assert.ok(read.includes('AS "c0"') && read.includes('LIMIT -1 OFFSET 0'), read);
+            for (const read of reads) {
+                assert.ok(read.includes('LIMIT -1 OFFSET 0'), read);
+                columns.forEach((_column, index) => assert.strictEqual(read.includes(`AS "c${index}"`), readOnce[source].includes(index), read));
+                assert.strictEqual(read.includes('AS "r0"'), source === 'firsts', read);
+            }
         }
         const lineReads: string[] = [];
         const invoke = await workerFor(content, lineReads);
+        await invoke('exportTable', { table: 'ages' }, ['id', 'age', 'ts'], {}, {}, { format: 'csv', header: false });
         for (const utf8Chunks of [false, true]) {
             const exported = await invoke('exportTable', { table: 'flips' }, ['id', 'c'], {}, {}, { format: 'csv', header: false, utf8Chunks });
             const text = Buffer.concat(Array.from(exported.contentChunks as (string | Uint8Array)[]).map((chunk) => typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk))).toString('utf8');
             const tokens = tokensOf(encodeCsvExportCell).c;
             for (const line of text.split('\n')) assert.ok(tokens.includes(line.slice(line.indexOf(',') + 1)), line);
         }
-        for (const read of lineReads) assert.ok(read.includes('AS "c0"'), read);
+        assert.ok(lineReads.length > 0);
+        // The clock columns once a row; id, the table's, straight.
+        for (const read of lineReads) assert.ok(read.includes('AS "c1"') && read.includes('AS "r0"') && !read.includes('AS "c0"'), read);
+        assert.ok(lineReads.some((read) => read.includes('AS "c2"')));
+    });
+
+    it('with the decision kept between two exports, and made again after the schema changes', async () => {
+        const content = await databaseBytes((db) => {
+            db.run('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)');
+            db.run(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${ROWS}) INSERT INTO t SELECT i, 'v' || i FROM n`);
+            db.run('CREATE VIEW shifting AS SELECT id, v AS c FROM t');
+        });
+        const lineReads: string[] = [];
+        const explains: string[] = [];
+        const invoke = await workerFor(content, lineReads, explains);
+        const exportCsv = async () => {
+            const exported = await invoke('exportTable', { table: 'shifting' }, ['id', 'c'], {}, {}, { format: 'csv', header: false });
+            return Array.from(exported.contentChunks as string[]).join('').split('\n');
+        };
+        await exportCsv();
+        const judged = explains.length;
+        assert.ok(judged > 0);
+        // Kept: neither another export nor a grid read between them judges it again.
+        await exportCsv();
+        await invoke('fetchTableData', 'shifting', { limit: 10 });
+        await exportCsv();
+        assert.strictEqual(explains.length, judged);
+        assert.ok(lineReads.every((read) => !read.includes('LIMIT -1 OFFSET 0')), 'the view is read straight');
+        // The view becomes one whose column is random() at each mention: the
+        // next export judges it again and reads that column once a row, and
+        // writes only tokens of the values it tested.
+        await invoke('runQuery', `DROP VIEW shifting`);
+        await invoke('runQuery', `CREATE VIEW shifting AS SELECT id, CASE WHEN abs(random()) % 2 = 0 THEN 1 ELSE ${sqlText(INJECTED)} END AS c FROM t`);
+        lineReads.length = 0;
+        const lines = await exportCsv();
+        assert.ok(explains.length > judged);
+        assert.ok(lineReads.length > 0 && lineReads.every((read) => read.includes('AS "c1"') && read.includes('AS "r0"')), lineReads.join('\n'));
+        const tokens = tokensOf(encodeCsvExportCell).c;
+        assert.strictEqual(lines.length, ROWS);
+        for (const line of lines) assert.ok(tokens.includes(line.slice(line.indexOf(',') + 1)), line);
+        // A failed message drops the kept decision too.
+        const before = explains.length;
+        await assert.rejects(invoke('runQuery', 'SELECT * FROM no_such_table'));
+        await exportCsv();
+        assert.ok(explains.length > before);
+    });
+
+    it('with whether the source is a table kept whatever columns an export reads, and asked again after the console replaces it', async () => {
+        const viewSql = `SELECT id, CASE WHEN abs(random()) % 2 = 0 THEN 1 ELSE ${sqlText(FORMULA)} END AS c FROM base`;
+        const tableRowsSql = `SELECT id, CASE WHEN id % 2 = 0 THEN 1 ELSE ${sqlText(FORMULA)} END FROM base`;
+        const content = await databaseBytes((db) => {
+            db.run('CREATE TABLE base (id INTEGER PRIMARY KEY)');
+            db.run(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${ROWS}) INSERT INTO base SELECT i FROM n`);
+            db.run(`CREATE TABLE t (id INTEGER PRIMARY KEY, c); INSERT INTO t ${tableRowsSql}`);
+            // The control: read straight, the view's column is a new value at
+            // each mention, so a value tested as an INTEGER can be TEXT next.
+            db.run(`CREATE VIEW probe AS ${viewSql}`);
+            const [control] = db.exec("SELECT count(*) FROM probe WHERE typeof(c) = 'integer' AND CAST(c AS TEXT) <> '1'");
+            assert.ok(Number(control.values[0][0]) > 0, 'the view no longer evaluates its column once a mention');
+            db.run('DROP VIEW probe');
+        });
+        const lineReads: string[] = [];
+        const prepares: string[] = [];
+        const invoke = await workerFor(content, lineReads, [], prepares);
+        // isMainTable's lookup.
+        const tableLookups = () => prepares.filter((sql) => sql.includes('pragma_table_list') && sql.includes(`"type" = 'table'`)).length;
+        // As the native engine's file route asks (native-host.js): UTF-8 lines.
+        const exportCsv = async (columns: string[]) => {
+            const exported = await invoke('exportTable', { table: 't' }, columns, {}, {},
+                { format: 'csv', header: false, utf8Chunks: true, maxExportBytes: 512 * 1024 * 1024 });
+            const chunks = Array.from(exported.contentChunks as (string | Uint8Array)[]);
+            return Buffer.concat(chunks.map((chunk) => typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk))).toString('utf8').split('\n');
+        };
+        // A formula with a comma: written unquoted, its line has a token too many.
+        const tokens = ['1', encodeCsvExportCell({ storageClass: 'text', value: FORMULA })];
+        const stored = (id: number) => tokens[id % 2];
+        const ids = Array.from({ length: ROWS }, (_, index) => index + 1);
+        const tableLines = ids.map((id) => `${id},${stored(id)}`);
+        // A column read once a row is named by its place ("c0", "c1", ...).
+        const readStraight = () => lineReads.length > 0 && lineReads.every((read) => !/AS "c\d+"/.test(read));
+        assert.deepStrictEqual(await exportCsv(['id', 'c']), tableLines);
+        assert.strictEqual(tableLookups(), 1);
+        // Kept: another column list, a grid read and the first list again ask nothing.
+        assert.deepStrictEqual(await exportCsv(['c', 'id']), ids.map((id) => `${stored(id)},${id}`));
+        await invoke('fetchTableData', 't', { limit: 10 });
+        assert.deepStrictEqual(await exportCsv(['id', 'c']), tableLines);
+        assert.strictEqual(tableLookups(), 1);
+        assert.ok(readStraight(), lineReads.join('\n'));
+        // The console makes it a view whose column is random() at each mention:
+        // the next export asks again, reads that column once a row, and writes
+        // only tokens of the values it tested.
+        await invoke('runConsole', `DROP TABLE t; CREATE VIEW t AS ${viewSql}`, {});
+        lineReads.length = 0;
+        const viewLines = await exportCsv(['id', 'c']);
+        assert.strictEqual(viewLines.length, ROWS);
+        for (const line of viewLines) assert.ok(tokens.includes(line.slice(line.indexOf(',') + 1)), line);
+        assert.strictEqual(tableLookups(), 2);
+        assert.ok(lineReads.length > 0 && lineReads.every((read) => read.includes('AS "c1"')), lineReads.join('\n'));
+        // Dropped and made a table again: asked again, and read straight.
+        await invoke('runConsole', `DROP VIEW t; CREATE TABLE t (id INTEGER PRIMARY KEY, c); INSERT INTO t ${tableRowsSql}`, {});
+        lineReads.length = 0;
+        assert.deepStrictEqual(await exportCsv(['id', 'c']), tableLines);
+        assert.strictEqual(tableLookups(), 3);
+        assert.ok(readStraight(), lineReads.join('\n'));
+    });
+
+    it('so a value a clock function computes once is the value written, though its row comes after the time it tests', async () => {
+        // A view whose column holds a constant call, which SQLite computes
+        // once at each mention (OP_Once), where that mention is first reached,
+        // and a row-dependent part that routes later rows to a mention first
+        // reached after the instant the call tests: the value written must be
+        // the value tested.
+        const content = await databaseBytes((db) => {
+            db.run('CREATE TABLE t (id INTEGER PRIMARY KEY)');
+            db.run('CREATE TABLE weight (n INTEGER)');
+            db.run('INSERT INTO t WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 120) SELECT v FROM s');
+            db.run('INSERT INTO weight WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 4000) SELECT v FROM s');
+            // Each even row's own work, so the rows of one export span measurable time.
+            db.run('CREATE VIEW slow AS SELECT id, (SELECT count(*) FROM weight WHERE (n * id) % 7 = 3) AS w FROM t');
+        });
+        const invoke = await workerFor(content);
+        const flip = async (name: string, instantMs: number) => {
+            // julianday of the instant, as a literal: the condition is constant.
+            const instant = (instantMs / 86400000 + 2440587.5).toFixed(10);
+            await invoke('runQuery', `CREATE VIEW ${name} AS SELECT id, CASE WHEN id % 2 = 1 OR w < 0 THEN 'a,b' ELSE ` +
+                `CASE WHEN id > 60 THEN '' ELSE ' ' END || CASE WHEN julianday('now') < ${instant} THEN 'safe' ELSE '=1+1' END END AS c FROM slow`);
+            const started = Date.now();
+            const exported = await invoke('exportTable', { table: name }, ['id', 'c'], {}, {}, { format: 'csv', header: false });
+            return { lines: Array.from(exported.contentChunks as string[]).join('').split('\n'), ms: Date.now() - started };
+        };
+        // How long an export of these rows takes here, with an instant that never comes.
+        const { ms } = await flip('calibrate', Date.now() + 3600000);
+        // The instant falls a quarter of an export after this one starts: the
+        // first even rows (" safe") are read before it, the rows past 60 after it.
+        const { lines, ms: took } = await flip('flip', Date.now() + Math.max(ms, 40) / 4);
+        assert.strictEqual(lines.length, 120);
+        const written = ['a,b', ' safe', 'safe', ' =1+1', '=1+1'].map((value) => encodeCsvExportCell({ storageClass: 'text', value }));
+        for (const line of lines) assert.ok(written.includes(line.slice(line.indexOf(',') + 1)), `${line} (${ms}/${took} ms)`);
+    });
+
+    it('while a view that formats its stored times is read straight, a stored "now" included', async () => {
+        // A call with an argument from the row is not computed once: each
+        // mention calls it again in the row's one step, which reads one time.
+        const content = await databaseBytes((db) => {
+            db.run('CREATE TABLE t (id INTEGER PRIMARY KEY, at TEXT)');
+            db.run("INSERT INTO t VALUES (1, '2024-01-02'), (2, '2024-03-04 05:06:07'), (3, NULL), (4, '2024-03-04 05:06:07.123')");
+            db.run("CREATE VIEW days AS SELECT id, date(at) AS day, strftime('%Y-%m', at) AS month, datetime(at, '+1 day') AS next, julianday(at) AS j FROM t");
+            db.run('CREATE TABLE stamps (id INTEGER PRIMARY KEY, at TEXT)');
+            db.run("INSERT INTO stamps WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 2000) SELECT v, 'now' FROM s");
+            db.run("CREATE VIEW now_days AS SELECT id, julianday(at) AS j, strftime('%H:%M:%f', at) AS t FROM stamps");
+        });
+        const reads = [...await assertSameAsReference(content, 'days', ['id', 'day', 'month', 'next', 'j'])];
+        assert.ok(reads.length > 0);
+        for (const read of reads) assert.ok(!read.includes('AS "c0"') && read.includes(escapeMainIdentifier('days')), read);
+        const lineReads: string[] = [];
+        const invoke = await workerFor(content, lineReads);
+        const exported = await invoke('exportTable', { table: 'now_days' }, ['id', 'j', 't'], {}, {}, { format: 'csv', header: false });
+        const lines = Array.from(exported.contentChunks as string[]).join('').split('\n');
+        assert.strictEqual(lines.length, 2000);
+        for (const line of lines) assert.match(line, /^\d+,\d+\.\d+,\d\d:\d\d:\d\d\.\d\d\d$/);
+        assert.ok(lineReads.length > 0);
+        for (const read of lineReads) assert.ok(!read.includes('AS "c0"'), read);
+        // The line SQLite runs computes none of these calls once.
+        for (const read of new Set([...reads, ...lineReads])) {
+            const program = (await invoke('runQuery', `EXPLAIN ${read}`))[0].rows as unknown[][];
+            const once = program.filter((row) => row[1] === 'Once').map((row) => [Number(row[0]) + 1, Number(row[3])]);
+            const clock = program.filter((row) => /^(Pure)?Func/.test(String(row[1])) && /^(julianday|date|datetime|strftime)\(/.test(String(row[5])));
+            assert.ok(clock.length > 0);
+            for (const row of clock) assert.ok(!once.some(([first, end]) => Number(row[0]) >= first && Number(row[0]) < end), read);
+        }
     });
 
     it('while a view whose every mention reads one value is read straight, with the line a table of its shape gets', async () => {

@@ -163,6 +163,13 @@ export interface ShimDatabase {
      * native-host.js, never as a worker method.
      */
     exportToPath(target: string): Promise<void>;
+    /**
+     * `exportToPath` into the file `name` the runtime makes in `folder` through
+     * its own descriptor on it, opened with no link followed and checked against
+     * `identity` (the runtime's `vacuumIntoFolder`). Resolves the size written.
+     * Present only where the runtime has `vacuumIntoFolder`.
+     */
+    exportIntoFolder?(folder: string, identity: { dev: string; ino: string }, name: string): Promise<number>;
     /** Recorded for the sidecar; the fork has no per-row callback. */
     progress_handler(interval: number | null, callback?: (() => boolean) | null): undefined;
     readonly progressHandler: { interval: number; callback: () => boolean } | null;
@@ -203,11 +210,20 @@ export interface ShimDatabase {
      */
     restoreLockWait(): void;
     /**
-     * No lock wait for the next statements, until `restoreLockWait`: a lock
-     * another connection holds refuses them at once. Not part of the sql.js
-     * surface: the sidecar drops it for a change's BEGIN IMMEDIATE alone.
+     * A read of the worker's own text on the runtime's thread pool, between
+     * requests: no lock wait while it runs, stopped by `signal`, and an
+     * interrupt that left the transaction as it was is not a failed run. Not
+     * part of the sql.js surface.
      */
-    dropLockWait(): void;
+    backgroundReadAsync(sql: string, signal?: AbortSignal): Promise<Record<string, unknown>[]>;
+    /** fn with no lock wait; a read that fails with the transaction as it found it is not a failed run. */
+    runQuietly<T>(fn: () => T): T;
+    /** main's schema_version, as text, through one statement kept for it. */
+    schemaVersion(): string;
+    /** main's data_version, as text, through one statement kept for it. */
+    dataVersion(): string;
+    /** The main database's journal mode, read with no lock. */
+    journalModeUnlocked(): string;
     /**
      * The one result column of `sql`'s first statement, row by row, with no
      * column probe. Not part of the sql.js surface: for a statement whose
@@ -216,6 +232,8 @@ export interface ShimDatabase {
     readFirstColumn(sql: string, params?: NativeBindParams | null): NativeValue[];
     /** readFirstColumn on the runtime's thread pool, interrupted by `signal` (a console Stop). */
     readFirstColumnAsync(sql: string, params?: NativeBindParams | null, signal?: AbortSignal): Promise<NativeValue[]>;
+    /** EXPLAIN `sql`'s first statement, as rows of [addr, opcode, p1, p2, p3, p4, p5], without the column probe. */
+    explainProgram(sql: string): NativeValue[][];
     close(): void;
     /** Not part of the sql.js surface; for the sidecar entry only. */
     readonly backingDatabase: NativeDatabase;

@@ -12,7 +12,10 @@
  *   2. TRANSPORT — drives `core/native/stdio-transport.js` inside the binary
  *      over real pipes (`scripts/lib/native-frame-lane.mjs`): drip-feed,
  *      coalesced writes, split headers, 256 KiB, the 16 MiB drain, and EOF.
- *   3. SIDECAR — drives the built `viewer-dist/native/native-worker-desktop.js`
+ *   3. SIDECAR — drives the built `viewer-dist/native/native-worker-desktop.js`,
+ *      as the shell runs it: through `native-worker-loader.js` and its bytecode
+ *      image (`scripts/lib/native-image-lane.mjs` holds the image to the bundle
+ *      and each refusal to its one-line fallback),
  *      end-to-end (`scripts/lib/native-sidecar-lane.mjs`): freshness, real
  *      initializeDatabase/fetchSchema/runConsole envelopes, path binding,
  *      int64/blob tags through real RPCs, oversize in-band answers, the
@@ -29,16 +32,13 @@
  *   7. KEY ORDER — writes, replays and cell reads by key on WITHOUT ROWID
  *      tables whose key b-tree a crafted file left out of order
  *      (`scripts/lib/native-key-twins.mjs`).
- *   8. EXPORT STAGE — the shell's export into a staging folder someone
- *      swapped is refused and writes nothing
- *      (`scripts/lib/native-export-stage-lane.mjs`).
  *
  * Exits non-zero on any fixture mismatch, errno mismatch, fork-only check, or
  * transport/sidecar check failure.
  */
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,9 +53,15 @@ import { runHistoryLifetimeCase } from './lib/native-history-lifetime.mjs';
 import { runHistoryZeroSignCase } from './lib/native-history-zero-sign.mjs';
 import { runKeyTwinCases } from './lib/native-key-twins.mjs';
 import { runHistoryJsonShadowCases } from './lib/native-history-json-shadow.mjs';
-import { runExportStageCase } from './lib/native-export-stage-lane.mjs';
+import { IMAGE_ONLY_SWITCH } from './lib/native-image.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+// Every sidecar this lane starts inherits the loader's image-only switch, so a
+// sidecar whose bytecode image is refused exits instead of running the bundle:
+// the lane passes on the image or not at all. The image cases unset it to run
+// the shell's mode (native-image-lane.mjs); the shell never sets it.
+process.env[IMAGE_ONLY_SWITCH] = '1';
 
 /** Mirrors getNativeBinaryPath() in src/nativeWorker.ts. */
 function resolveBinary() {
@@ -141,7 +147,9 @@ const FORK_ONLY_EXPECTATIONS = {
     }
 };
 
-const scratch = mkdtempSync(path.join(tmpdir(), 'native-lane-'));
+// Canonical, as every path the shell hands a sidecar is (native.rs open_inner):
+// macOS's temporary folder is under /var, a link to /private/var.
+const scratch = realpathSync(mkdtempSync(path.join(tmpdir(), 'native-lane-')));
 let failures = 0;
 let frameChecks = 0;
 let sidecarChecks = 0;
@@ -152,7 +160,6 @@ let lifetimeChecks = 0;
 let zeroSignChecks = 0;
 let keyTwinChecks = 0;
 let jsonShadowChecks = 0;
-let exportStageChecks = 0;
 const note = (ok, label, detail) => {
     if (!ok) failures += 1;
     console.log(`${ok ? '  ok  ' : ' FAIL '} ${label}${detail ? ` -- ${detail}` : ''}`);
@@ -232,13 +239,6 @@ try {
         console.log('\n-- writes by key on a WITHOUT ROWID key b-tree out of order --');
         keyTwinChecks = await runKeyTwinCases({ binary, scratch, note });
 
-        console.log('\n-- shell export into a staging folder someone swapped (refused, nothing written) --');
-        await runExportStageCase({
-            binary,
-            scratch,
-            check: (ok, label, detail) => { exportStageChecks += 1; note(ok, label, detail); }
-        });
-
         console.log(
             `\n${failures === 0 ? 'native lane PASSED' : `native lane FAILED (${failures} check(s))`}` +
             ` -- ${native.fixtures.length} shared fixtures, ${native.errnoChecks.length} errno checks, ` +
@@ -246,11 +246,18 @@ try {
             `${sidecarChecks} sidecar checks, ${sweepChecks} method-sweep checks, ` +
             `${lockstepChecks} engine lockstep checks, ${oracleChecks} history oracle checks, ` +
             `${lifetimeChecks} history lifetime checks, ${zeroSignChecks} history zero-sign checks, ` +
-            `${jsonShadowChecks} history json-shadow checks, ${keyTwinChecks} key-order checks, ` +
-            `${exportStageChecks} export staging-folder checks`
+            `${jsonShadowChecks} history json-shadow checks, ${keyTwinChecks} key-order checks`
         );
         if (failures > 0) process.exitCode = 1;
     }
 } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    // A failure to remove the scratch folder (on Windows, a file a failed case left
+    // open in it) is reported and fails the lane, and never replaces the error that
+    // stopped the lane, which reaches the top as it was.
+    try {
+        rmSync(scratch, { recursive: true, force: true });
+    } catch (error) {
+        console.log(`[native lane] the scratch folder ${scratch} was not removed: ${error?.message ?? error}`);
+        process.exitCode = 1;
+    }
 }

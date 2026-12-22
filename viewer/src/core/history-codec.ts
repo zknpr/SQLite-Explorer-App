@@ -14,7 +14,9 @@
  *   escape to its 3-byte form; TEXT that looks like JSON stays TEXT) |
  *   TEXT_BYTES 7, hex of database-encoded bytes | BLOB 8, hex.
  * -0 travels as its own tag: what it stores is the engine's to decide
- * (WebAssembly binds it as INTEGER 0, the native engine as REAL -0.0).
+ * (WebAssembly binds it as INTEGER 0, the native engine as REAL -0.0; in a
+ * column of INTEGER, NUMERIC or REAL affinity both store 0: engine-history.js
+ * editCells).
  * NaN is NULL, as SQLite stores a NaN bind.
  *
  * The checks that refuse a request before it is sent are the ones worker.js

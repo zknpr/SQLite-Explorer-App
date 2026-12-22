@@ -1311,6 +1311,35 @@ const SWEEP = [
         const noTable = await s.invoke('exportTable', [{}, [], null, null, { format: 'csv' }]);
         check(failed(noTable, /No table specified/),
             'sweep/exportTable/error-missing-table-is-refused', detail(noTable));
+    }],
+
+    ['startKeyOrderRead', async ({ s, check }) => {
+        // The page's word that a WITHOUT ROWID grid it shows is about to be
+        // edited: true for such a table, false for any other, and no
+        // transaction left open (a BEGIN after it goes through).
+        await s.invoke('runQuery', ['CREATE TABLE sweep_keys (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID']);
+        await s.invoke('runQuery', ["INSERT INTO sweep_keys VALUES ('a', 'one'), ('b', 'two')"]);
+        await s.invoke('fetchTableData', ['sweep_keys', { columns: ['rowid', 'k', 'v'], limit: 10, offset: 0 }]);
+        const shown = await s.invoke('startKeyOrderRead', ['sweep_keys']);
+        const rowid = await s.invoke('startKeyOrderRead', ['people']);
+        const absent = await s.invoke('startKeyOrderRead', ['definitely_absent']);
+        const begin = await s.invoke('runQuery', ['BEGIN']);
+        const commit = await s.invoke('runQuery', ['COMMIT']);
+        check(body(shown).success === true && body(shown).data === true
+            && body(rowid).success === true && body(rowid).data === false
+            && body(absent).success === true && body(absent).data === false
+            && body(begin).success === true && body(commit).success === true,
+            'sweep/startKeyOrderRead/happy-arms-a-shown-key-and-opens-nothing',
+            `${detail(shown)} ${detail(rowid)} ${detail(absent)} ${detail(begin)}`);
+
+        const refusal = /startKeyOrderRead takes one table name of 1 to 1024 UTF-16 units/;
+        const two = await s.invoke('startKeyOrderRead', ['sweep_keys', 'people']);
+        const notAName = await s.invoke('startKeyOrderRead', [7]);
+        const empty = await s.invoke('startKeyOrderRead', ['']);
+        const tooLong = await s.invoke('startKeyOrderRead', ['k'.repeat(1025)]);
+        check(failed(two, refusal) && failed(notAName, refusal) && failed(empty, refusal) && failed(tooLong, refusal),
+            'sweep/startKeyOrderRead/error-anything-but-one-bounded-name-is-refused',
+            `${detail(two)} ${detail(tooLong)}`);
     }]
 ];
 

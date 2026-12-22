@@ -12,6 +12,14 @@
  *
  * The manifest records the target and every file's sha256.
  *
+ * The sidecar's bytecode image and its loader (native/native-worker-desktop.bytecode,
+ * native/native-worker-loader.js) are derived here from the staged bundle, by
+ * every mode that stages one (--from included, which never copies them in), with
+ * the HOST's pinned tjs, checked against its pin first
+ * (viewer/scripts/lib/native-image.mjs). One image serves every target, so
+ * --check on any host requires the bytes this machine compiled: a host whose
+ * pinned runtime is missing, unpinned or cannot run fails the build.
+ *
  * A build is all or nothing: everything is written into a staging folder
  * beside --out and checked there (the shell's method and transfer pins,
  * the hashes), and only then does the staging folder take --out's place. A
@@ -27,6 +35,7 @@ import { constants as osConstants } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildViewerInto } from '../viewer/scripts/build.mjs';
+import { SIDECAR_IMAGE, SIDECAR_LOADER, pinnedHostRuntime, stageNativeImage } from '../viewer/scripts/lib/native-image.mjs';
 
 // web/ is embedded as the app's pages; native/ ships beside them as resources.
 const FILES = [
@@ -115,13 +124,34 @@ const target = valueOf('--target', has('--check') && fs.existsSync(path.join(out
   : `${cpu}-${os}`);
 if (!Object.hasOwn(platforms, target)) fail(`unsupported native target: ${target}`);
 const [binary, library] = platforms[target];
-const OUTPUTS = [...FILES, 'native/native-worker-desktop.js', `native/${library}`, `native/${binary}`];
+// What the viewer build (or --from) stages, then what this script derives from
+// the staged bundle (deriveNativeImage): both are outputs, in the manifest.
+const STAGED = [...FILES, 'native/native-worker-desktop.js', `native/${library}`, `native/${binary}`];
+const OUTPUTS = [...STAGED, `native/${SIDECAR_IMAGE}`, `native/${SIDECAR_LOADER}`];
+
+// The sidecar's bytecode image and loader, compiled from dir's staged bundle by
+// the host's pinned runtime. Never skipped: no runtime, a runtime off its pin or
+// a failed compile fails the build.
+function deriveNativeImage(dir) {
+  let runtime;
+  try {
+    runtime = pinnedHostRuntime();
+  } catch (error) {
+    fail(`cannot compile the sidecar's bytecode image: ${error.message}`);
+  }
+  try {
+    stageNativeImage(path.join(dir, 'native'), runtime.file);
+  } catch (error) {
+    fail(`cannot compile the sidecar's bytecode image with ${runtime.file}: ${error.message}`);
+  }
+}
 
 if (has('--check')) {
   // Builds into a scratch folder beside outDir and compares; replaces nothing.
   const scratch = path.join(parentDir, `${leftoverPrefix}${randomUUID()}`);
   stageDir = scratch;
   await buildViewerInto(scratch, target);
+  deriveNativeImage(scratch);
   const committed = fs.existsSync(path.join(outDir, 'manifest.json'))
     ? JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf8')) : { files: {} };
   const stale = [];
@@ -201,7 +231,7 @@ try {
 await checkpoint();
 
 if (from) {
-  for (const file of OUTPUTS) {
+  for (const file of STAGED) {
     const source = path.join(path.resolve(from), file);
     const dest = path.join(stageDir, file);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -220,17 +250,6 @@ if (from) {
   }
 }
 await checkpoint();
-const files = {};
-for (const file of OUTPUTS) files[file] = sha256(fs.readFileSync(path.join(stageDir, file)));
-const unexpected = [];
-(function walk(dir, prefix) {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-    if (entry.isDirectory()) walk(path.join(dir, entry.name), rel);
-    else if (!OUTPUTS.includes(rel)) unexpected.push(rel);
-  }
-})(stageDir, '');
-if (unexpected.length) fail(`the build wrote files the manifest does not cover: ${unexpected.join(', ')}`);
 
 // Drift pin for the shell's layer-3 method audit. The Rust gate forwards
 // only methods listed in KNOWN_METHODS (src-tauri/src/native.rs); esbuild
@@ -743,6 +762,22 @@ function assertNativeTransfersAudited(workerMethods) {
   );
 }
 assertNativeTransfersAudited(assertNativeMethodsAudited());
+
+// The bytecode image is compiled from the bundle the pins above admitted, then
+// every output is hashed, the derived ones with the rest.
+deriveNativeImage(stageDir);
+await checkpoint();
+const files = {};
+for (const file of OUTPUTS) files[file] = sha256(fs.readFileSync(path.join(stageDir, file)));
+const unexpected = [];
+(function walk(dir, prefix) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) walk(path.join(dir, entry.name), rel);
+    else if (!OUTPUTS.includes(rel)) unexpected.push(rel);
+  }
+})(stageDir, '');
+if (unexpected.length) fail(`the build wrote files the manifest does not cover: ${unexpected.join(', ')}`);
 
 fs.writeFileSync(path.join(stageDir, 'manifest.json'), JSON.stringify({
   source: 'viewer/ in this repository (npm run build:viewer)',

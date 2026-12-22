@@ -37,8 +37,8 @@ export function shape(node: FakeElement): Shape {
  * joiner at a word's end in the old Malayalam chillu and the Devanagari half
  * form, the byte order mark a CSV file's first header carries, a zero width
  * space between Khmer or Thai words, a left-to-right mark), two blanks in a
- * run and tabs, and the longest a name may be before the dialog shortens it
- * (200 code points). None holds a double quote: see QUOTE_NAMES.
+ * run and tabs, and long names (200 code points and past it, each shown whole
+ * as 0.4.1 showed it). None holds a double quote: see QUOTE_NAMES.
  */
 export const ORDINARY_NAMES: readonly string[] = [
     'notes', 'order items', '  padded  ', 'a\\b', "it's", 'a-b_c.d', '(x) [y] {z}', '100%', '#1',
@@ -53,13 +53,13 @@ export const ORDINARY_NAMES: readonly string[] = [
     '\u09B0\u200D\u09CD\u09AF\u09BE\u09AC', '\u0D9A\u0DCA\u200D', '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}', '\u2764\uFE0F\u200D\u{1F525}',
     '\u{1F3F4}\u200D\u2620\uFE0F', '\u{1F9D1}\u{1F3FD}\u200D\u{1F4BB}', '\uFEFFid', 'abc\u200E', 'a\u034Fb',
     '\u1797\u17B6\u179F\u17B6\u200B\u1781\u17D2\u1798\u17C2\u179A', '\u0E20\u0E32\u0E29\u0E32\u200B\u0E44\u0E17\u0E22', '\u182C\u1820\u1837\u180E\u1820',
-    'a\t\tb', 'a\t\t\tb', 'a\u00A0\u00A0b', 'Total\u00A0\u00A0(EUR)', '\u9867\u5BA2\u3000\u3000\u540D\u524D', '\u6C0F\u3000\u3000\u540D'
+    'a\t\tb', 'a\t\t\tb', 'a\u00A0\u00A0b', 'Total\u00A0\u00A0(EUR)', '\u9867\u5BA2\u3000\u3000\u540D\u524D', '\u6C0F\u3000\u3000\u540D',
+    'x'.repeat(201), 'word '.repeat(60).trim(), '\u540D\u524D'.repeat(150), 'customer_order_line_item_'.repeat(12)
 ];
 
 /**
- * Ordinary names that hold a double quote. Where the dialog puts the name in
- * double quotes, the quote (and then a backslash) is shown escaped, so the
- * name cannot close them; everywhere else it reads as 0.4.1 showed it.
+ * Ordinary names that hold a double quote, shown as 0.4.1 showed them: the
+ * quote as written, inside the dialog's own double quotes too.
  */
 export const QUOTE_NAMES: readonly string[] = ['say "hi"', 'a"b\\c', '12" pipe'];
 
@@ -97,16 +97,11 @@ export const CONFIRMATION_SITES = [
 ] as const;
 export type ConfirmationSite = typeof CONFIRMATION_SITES[number];
 
-/** The sites that never put the name in double quotes. */
-export const UNQUOTED_SITES: readonly ConfirmationSite[] = [
-    'drop-column', 'drop-column-index-list', 'stop-native', 'stop-wasm', 'delete-columns'
-];
-
 /**
- * Nineteen index names of 38 characters: with any name of NAME_SHOWN_MAX or
- * fewer, a list of 20 names that stays within LISTED_CHARACTERS_MAX.
+ * Forty-nine index names of 38 characters: with the name, a list of 50 names
+ * and more than 1,900 characters, which 0.4.1 showed whole.
  */
-const LONG_INDEX_LIST = Array.from({ length: 19 }, (_, index) => `idx_order_line_items_on_product_id_${String(index).padStart(3, '0')}`);
+const LONG_INDEX_LIST = Array.from({ length: 49 }, (_, index) => `idx_order_line_items_on_product_id_${String(index).padStart(3, '0')}`);
 
 /** A file whose host reads as an open, edited database, for the Refresh question. */
 async function editedDatabase(modules: ConfirmModules, name: string): Promise<{ refreshFromDisk(): Promise<unknown> }> {

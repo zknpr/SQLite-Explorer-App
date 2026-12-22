@@ -5,15 +5,16 @@
  * narrowed over duplicates by writable_schema, a covering index that lacks a
  * row). SQLite finds a key there by more than one search (the statement's
  * WHERE, then the write's own reseek), and they can land on different rows:
- * an edit of 'A' overwrote 'a', a key move of 'B' deleted 'b'. Every write by
- * key, every replay and every cell read by key must refuse and leave the file
- * as it was; on sound tables the same calls land exactly as they did, a key
- * named in another case of a NOCASE key included.
+ * every write by key, every replay and every cell read by key must refuse and
+ * leave the file as it was; on sound tables the same calls land exactly as
+ * they did, a key named in another case of a NOCASE key included.
  *
  * Shared by key_twin_writes.test.ts (WebAssembly) and the native lane
  * (scripts/lib/native-key-twins.mjs). A case: schema SQL (run on a seed
  * connection, then the file is opened), and run(t), which throws an Error
- * naming the first expectation that failed.
+ * naming the first expectation that failed. A case marked outside needs
+ * another connection to the file (codec.outside), which only the native lane
+ * has: a WebAssembly database is a copy no other connection reaches.
  */
 export const REFUSAL = /row not in PRIMARY KEY order/;
 
@@ -78,11 +79,9 @@ refuse('a key out of order with no twin ([B, a] under NOCASE)', folded([['B', 'u
 // alone, with its exact bytes, whether it is an equality on the whole key
 // (which stops at its first match) or a range from 'M' to 'M' (which stops at
 // 'N', already past 'M' under NOCASE); but the write's own search of the tree
-// lands on 'm' first. The engine's edit, an UPDATE … FROM whose WHERE names
-// 'M' by its exact bytes, overwrote 'm', and a key move of 'M' (an UPDATE of
-// the key, even a plain one naming 'M' by its bytes) moved 'm' instead (both
-// engines, SQLite 3.54.1). A plain one-row UPDATE of another column, which
-// writes where its WHERE stopped, wrote 'M'.
+// lands on 'm' first (both engines, SQLite 3.54.1). So no edit or key move may
+// rest on such a lookup. A plain one-row UPDATE of another column writes where
+// its WHERE stopped.
 const SEEK_CLEAN = folded([['M', 'upper M'], ['N', 'upper N'], ['m', 'lower m'], ['n', 'lower n'], ['o', 'lower o']]);
 refuse('an edit of a key whose own lookup finds it alone ([M, N, m, n, o], M)', SEEK_CLEAN, 'folded',
   (t) => t.edit('folded', [{ rowId: t.id(A, ['M']), column: 'v', value: 'edited' }]));
@@ -171,6 +170,119 @@ KEY_TWIN_CASES.push({
   act: (t) => t.edit('folded', [{ rowId: t.id(A, ['A']), column: 'v', value: 'edited' }])
 });
 
+// The key order read between requests (worker.js startKeyOrderBackground):
+// the engine reads the key order of a table a page showed once it is idle, in
+// a session that holds work (or, natively, in WAL mode with none open). A
+// sound table's edit gives the session its work; a page of the table, then
+// idle time; what the read found out of order is never kept.
+const SIDE = "; CREATE TABLE side (k TEXT, v TEXT, PRIMARY KEY (k)) WITHOUT ROWID; INSERT INTO side VALUES ('s', 'side')";
+const IDLE_MS = 400;
+/** A page of table, then long enough idle for the engine to read its key order (worker.js KEY_ORDER_IDLE_MS is 100). */
+const shownAndIdle = async (t, table, columns) => {
+  await t.page(table, columns);
+  await new Promise((resolve) => setTimeout(resolve, IDLE_MS));
+};
+KEY_TWIN_CASES.push({
+  name: 'an edit after the key order of the twins was read between requests',
+  schema: TWIN3 + SIDE,
+  table: 'folded',
+  refuses: true,
+  async prepare(t) {
+    await t.edit('side', [{ rowId: t.id(K, ['s']), column: 'v', value: 'work' }]);
+    await shownAndIdle(t, 'folded', ['a', 'v']);
+  },
+  act: (t) => t.edit('folded', [{ rowId: t.id(A, ['A']), column: 'v', value: 'edited' }])
+});
+
+// The key order an edit read is kept across console statements that cannot
+// change it (worker.js consoleStatementKeepsKeyOrder) and dropped by those
+// that can. Each case: a console savepoint takes the twin away with writes of
+// rows alone, an edit reads the table in order, and the console statement the
+// case names brings the twin back.
+const REPAIRED = "SAVEPOINT repair; DELETE FROM folded; INSERT INTO folded VALUES ('A', 'upper A'), ('b', 'lower b')";
+/** A console run, failing the case when it did not end as expected (error: whether it should fail). */
+const consoleRun = async (t, sql, error = false) => {
+  const answer = await t.invoke('runConsole', sql, {});
+  t.expect(Boolean(answer.error) === error, 'the console run ' + JSON.stringify(sql) + ' answered ' + JSON.stringify(answer.error ?? 'no error'));
+  return answer;
+};
+
+/** background: the key order of the repaired table is read between requests (SIDE) rather than by an edit. */
+const twinBroughtBack = (name, extra, bringBack, error, background = false) => KEY_TWIN_CASES.push({
+  name: background ? name.replace('a verified edit', 'a read between requests') : name,
+  schema: TWIN3 + extra + (background ? SIDE : ''),
+  table: 'folded',
+  refuses: true,
+  async prepare(t) {
+    await consoleRun(t, REPAIRED);
+    if (background) await shownAndIdle(t, 'folded', ['a', 'v']);
+    else await t.edit('folded', [{ rowId: t.id(A, ['A']), column: 'v', value: 'while repaired' }]);
+    await consoleRun(t, bringBack, error);
+    t.expect(Number(await t.scalar('SELECT count(*) FROM folded')) === 3, 'the twin did not come back');
+  },
+  act: (t) => t.edit('folded', [{ rowId: t.id(A, ['A']), column: 'v', value: 'edited' }])
+});
+for (const background of [false, true]) {
+  twinBroughtBack('an edit after a console ROLLBACK TO brought back a twin a verified edit did not see', '', 'ROLLBACK TO repair; RELEASE repair', false, background);
+  twinBroughtBack('an edit after a console ROLLBACK brought back a twin a verified edit did not see', '', 'ROLLBACK', false, background);
+  twinBroughtBack('an edit after an INSERT OR ROLLBACK conflict brought back a twin a verified edit did not see', '',
+    "INSERT OR ROLLBACK INTO folded VALUES ('B', 'upper B'), ('b', 'again')", true, background);
+  twinBroughtBack('an edit after a schema ON CONFLICT ROLLBACK brought back a twin a verified edit did not see',
+    '; CREATE TABLE rb (x UNIQUE ON CONFLICT ROLLBACK); INSERT INTO rb VALUES (1)', 'INSERT INTO rb VALUES (1)', true, background);
+  twinBroughtBack("an edit after a trigger's RAISE(ROLLBACK) brought back a twin a verified edit did not see",
+    "; CREATE TABLE rr (x); CREATE TRIGGER rr_r BEFORE INSERT ON rr BEGIN SELECT RAISE(ROLLBACK, 'no'); END",
+    'INSERT INTO rr VALUES (1)', true, background);
+}
+
+// A relabel: the key read in order under BINARY, then declared NOCASE over
+// 'A' and 'a'. With schema_version moved, the connection compares the key as
+// NOCASE and the edit must read the key order again; without, it keeps
+// comparing it as BINARY (pragma_index_xinfo says so), and the edit lands on
+// 'A' alone, as a write on a sound key does.
+const RELABELED = FOLDED_BINARY + "; INSERT INTO folded VALUES ('A', 'upper A'), ('a', 'lower a'), ('b', 'lower b')";
+const keyCollation = (t) => t.scalar("SELECT coll FROM pragma_index_xinfo('sqlite_autoindex_folded_1') WHERE key = 1");
+/** Runs sql on another connection to the file, with this one's session committed around it (native only). */
+const fromOutside = async (t, sql) => {
+  await consoleRun(t, 'COMMIT');
+  t.outside(sql);
+  await consoleRun(t, 'BEGIN');
+};
+/** background: the key order read in order between requests (SIDE) rather than by an edit. */
+const relabelCase = (name, outside, bump, background = false) => KEY_TWIN_CASES.push({
+  name: background ? name.replace('an edit after', 'an edit after a read between requests, then') : name,
+  schema: RELABELED + (background ? SIDE : ''),
+  table: 'folded',
+  refuses: bump,
+  outside,
+  async prepare(t) {
+    if (background) {
+      await t.edit('side', [{ rowId: t.id(K, ['s']), column: 'v', value: 'work' }]);
+      await shownAndIdle(t, 'folded', ['a', 'v']);
+    } else {
+      await t.edit('folded', [{ rowId: t.id(A, ['A']), column: 'v', value: 'read in order' }]);
+    }
+    const version = Number(await t.scalar('PRAGMA schema_version'));
+    const sql = relabel('folded', FOLDED_NOCASE) + (bump ? ' PRAGMA schema_version = ' + (version + 1) + ';' : '');
+    if (outside) await fromOutside(t, sql);
+    else await consoleRun(t, sql);
+    const collation = await keyCollation(t);
+    t.expect(collation === (bump ? 'NOCASE' : 'BINARY'), 'the connection compares the key as ' + collation);
+  },
+  async act(t) {
+    const answer = await t.edit('folded', [{ rowId: t.id(A, ['A']), column: 'v', value: 'edited' }]);
+    if (bump) return answer;
+    const rows = await t.rows('SELECT a, v FROM folded ORDER BY CAST(a AS BLOB)');
+    t.expect(JSON.stringify(rows) === JSON.stringify([['A', 'edited'], ['a', 'lower a'], ['b', 'lower b']]), 'the edit left ' + JSON.stringify(rows));
+    return answer;
+  }
+});
+for (const background of [false, true]) {
+  relabelCase('an edit after this connection relabeled the key and moved schema_version', false, true, background);
+  relabelCase('an edit after this connection relabeled the key and left schema_version: BINARY still, the edit lands on A alone', false, false, background);
+  relabelCase('an edit after another connection relabeled the key and moved schema_version', true, true, background);
+  relabelCase('an edit after another connection relabeled the key and left schema_version: BINARY still, the edit lands on A alone', true, false, background);
+}
+
 // Sound tables: every call lands as it did.
 const SOUND = 'CREATE TABLE s (a TEXT, v TEXT, doc TEXT, PRIMARY KEY (a COLLATE NOCASE)) WITHOUT ROWID; ' +
   "INSERT INTO s VALUES ('Alpha', 'first', " + q(BIG_DOC) + "), ('beta', 'second', " + q(JSON.stringify({ n: 2 })) + ')';
@@ -229,14 +341,66 @@ KEY_TWIN_CASES.push({
   }
 });
 
+// The key-order read names each key column through its table where it orders
+// the rows: a key column named as one of the read's own aliases (c0, C1) is
+// still the column, so a table out of order under such a key refuses, and a
+// sound one edits.
+const ALIASED_BINARY = 'CREATE TABLE aliased (C1 INTEGER, c0 TEXT, v TEXT, PRIMARY KEY (C1 DESC, c0)) WITHOUT ROWID';
+const ALIASED_NOCASE = 'CREATE TABLE aliased (C1 INTEGER, c0 TEXT, v TEXT, PRIMARY KEY (C1 DESC, c0 COLLATE NOCASE)) WITHOUT ROWID';
+const ALIASED = [{ identifier: 'C1', declaredType: 'INTEGER', position: 1 }, { identifier: 'c0', declaredType: 'TEXT', position: 2 }];
+const ALONE_BINARY = 'CREATE TABLE alone (c0 TEXT, v TEXT, PRIMARY KEY (c0)) WITHOUT ROWID';
+const ALONE_NOCASE = 'CREATE TABLE alone (c0 TEXT, v TEXT, PRIMARY KEY (c0 COLLATE NOCASE)) WITHOUT ROWID';
+// [B, a, c] holds no two keys NOCASE finds equal: only the walk of the key
+// b-tree itself sees it out of order, which a read that sorted would not.
+refuse('an edit by a key whose column is named c0 ([B, a, c], c)',
+  ALONE_BINARY + "; INSERT INTO alone VALUES ('B', 'upper B'), ('a', 'lower a'), ('c', 'lower c'); " + relabel('alone', ALONE_NOCASE), 'alone',
+  (t) => t.edit('alone', [{ rowId: t.id(key('c0'), ['c']), column: 'v', value: 'edited' }]));
+refuse('an edit by a key whose columns are named C1 and c0 ([1 A, 1 a, 1 b], 1 b)',
+  ALIASED_BINARY + "; INSERT INTO aliased VALUES (1, 'A', 'upper A'), (1, 'a', 'lower a'), (1, 'b', 'lower b'); " + relabel('aliased', ALIASED_NOCASE), 'aliased',
+  (t) => t.edit('aliased', [{ rowId: t.id(ALIASED, [1n, 'b']), column: 'v', value: 'edited' }]));
+KEY_TWIN_CASES.push({
+  name: 'a sound key whose columns are named C1 and c0: every row edits',
+  schema: ALIASED_NOCASE + "; INSERT INTO aliased VALUES (2, 'b', 'one'), (1, 'A', 'two'), (1, 'b', 'three'), (0, 'a', 'four')",
+  table: 'aliased',
+  refuses: false,
+  async act(t) {
+    const keys = [[2n, 'b'], [1n, 'A'], [1n, 'b'], [0n, 'a']];
+    await t.edit('aliased', keys.map((k, i) => ({ rowId: t.id(ALIASED, k), column: 'v', value: 'edited ' + i })));
+    const edited = Number(await t.scalar("SELECT count(*) FROM aliased WHERE v LIKE 'edited %'"));
+    t.expect(edited === keys.length, edited + ' of ' + keys.length + ' rows edited');
+  }
+});
+
+// PRAGMA reverse_unordered_selects (a console statement) reverses a SELECT
+// with no ORDER BY: the read of a key b-tree's order walks the key's own
+// index in the key's order whatever it says, and a sound table stays
+// editable, whether an edit reads it or the engine read it between requests.
+for (const background of [false, true]) {
+  KEY_TWIN_CASES.push({
+    name: 'a sound NOCASE key under PRAGMA reverse_unordered_selects = ON: an edit by key lands' +
+      (background ? ', after the engine read the table between requests' : ''),
+    schema: SOUND + SIDE,
+    table: 's',
+    refuses: false,
+    async act(t) {
+      await consoleRun(t, 'PRAGMA reverse_unordered_selects = ON');
+      if (background) {
+        await t.edit('side', [{ rowId: t.id(K, ['s']), column: 'v', value: 'work' }]);
+        await shownAndIdle(t, 's', ['a', 'v']);
+      }
+      await t.edit('s', [{ rowId: t.id(S, ['Alpha']), column: 'v', value: 'edited' }]);
+      t.expect(await t.scalar("SELECT v FROM s WHERE a = 'Alpha'") === 'edited', 'the edit of Alpha did not land');
+    }
+  });
+}
+
 /**
  * Pages read through a covering index a crafted file points at another
  * table's rows: acl_role's root page is a donor's index, so a page of acl
  * sorted by role, which SQLite reads from that index, lists the donor's rows
  * (PRAGMA integrity_check: "wrong # of entries in index acl_role"). A row it
  * lists under a key the table holds only in another spelling ('admin' over
- * 'ADMIN', the key COLLATE NOCASE) named 'ADMIN' when edited; such a row, and
- * one whose key the table does not hold at all, must come back read-only and
+ * 'ADMIN', the key COLLATE NOCASE), and one whose key the table does not hold at all, must come back read-only and
  * refuse every edit; every row of a sound page stays editable.
  */
 export const UNHELD = /does not hold its primary key as shown/;
@@ -255,8 +419,18 @@ const label = (v) => (typeof v === 'bigint' ? String(v) : v instanceof Uint8Arra
  * refuse an edit and a cell read by their ids, the table unchanged, and the
  * others all take one batch edit of editColumn by theirs.
  */
-const pageCase = (name, schema, table, columns, orderBy, shown, unheld, editColumn) => KEY_TWIN_CASES.push({
-  name, schema, table, refuses: false,
+const pageCase = (name, schema, table, columns, orderBy, shown, unheld, editColumn) => [false, true].forEach((background) => KEY_TWIN_CASES.push({
+  // background: the table's key order and indexes read between requests first
+  // (worker.js startKeyOrderBackground), in a session that holds work (SIDE);
+  // what that read finds sound spares the page its check, and nothing else.
+  name: background ? name + ', after the engine read the table between requests' : name,
+  schema: background ? schema + SIDE : schema,
+  table, refuses: false,
+  async prepare(t) {
+    if (!background) return;
+    await t.edit('side', [{ rowId: t.id(K, ['s']), column: 'v', value: 'work' }]);
+    await shownAndIdle(t, table, columns);
+  },
   async act(t) {
     const page = await t.page(table, columns, orderBy);
     const listed = page.rows.map((row) => label(row[1]));
@@ -285,13 +459,44 @@ const pageCase = (name, schema, table, columns, orderBy, shown, unheld, editColu
       t.expect(edited === held.length, edited + ' of the ' + held.length + ' editable rows took the edit');
     }
   }
-});
+}));
 pageCase('a page read through a crafted index: a key the table holds in another spelling is read-only',
   phantom([['ADMIN', 'superuser'], ['admin', 'user']], [['ADMIN', 'superuser']]), 'acl', ['name', 'role'], 'role',
   ['ADMIN', 'admin'], ['admin'], 'role');
 pageCase('a page read through a crafted index: a key the table does not hold is read-only',
   phantom([['ADMIN', 'superuser'], ['ghost', 'user']], [['ADMIN', 'superuser']]), 'acl', ['name', 'role'], 'role',
   ['ADMIN', 'ghost'], ['ghost'], 'role');
+// The same through a UNIQUE constraint's own index (sqlite_autoindex_acl_1,
+// the first of acl's constraints), which SQLite reads for a page sorted by
+// role as it reads a CREATE INDEX.
+const uniquePhantom = (donorRows, aclRows) =>
+  'CREATE TABLE donor (name TEXT, role TEXT UNIQUE, PRIMARY KEY (name)) WITHOUT ROWID; INSERT INTO donor VALUES ' +
+  donorRows.map(([n, r]) => '(' + q(n) + ', ' + q(r) + ')').join(', ') +
+  '; CREATE TABLE acl (name TEXT, role TEXT UNIQUE, PRIMARY KEY (name COLLATE NOCASE)) WITHOUT ROWID; INSERT INTO acl VALUES ' +
+  aclRows.map(([n, r]) => '(' + q(n) + ', ' + q(r) + ')').join(', ') + '; PRAGMA writable_schema = ON; ' +
+  "UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'sqlite_autoindex_donor_1') WHERE name = 'sqlite_autoindex_acl_1'; " +
+  "DELETE FROM sqlite_schema WHERE tbl_name = 'donor'; PRAGMA writable_schema = OFF;";
+pageCase('a page read through a crafted UNIQUE constraint index: a key the table holds in another spelling is read-only',
+  uniquePhantom([['ADMIN', 'superuser'], ['admin', 'user']], [['ADMIN', 'superuser']]), 'acl', ['name', 'role'], 'role',
+  ['ADMIN', 'admin'], ['admin'], 'role');
+// The same with a typeless key: the index lists a number of the other
+// storage class than the table holds (REAL 1.0 over INTEGER 1, and the
+// reverse), which an edit by key, comparing numbers by value, finds.
+const numericPhantom = (donorKey, aclKey) =>
+  'CREATE TABLE donor (k, role TEXT, PRIMARY KEY (k)) WITHOUT ROWID; INSERT INTO donor VALUES (' + donorKey + ", 'user'); " +
+  'CREATE INDEX donor_role ON donor (role); CREATE TABLE acl (k, role TEXT, PRIMARY KEY (k)) WITHOUT ROWID; ' +
+  'INSERT INTO acl VALUES (' + aclKey + ", 'superuser'); CREATE INDEX acl_role ON acl (role); PRAGMA writable_schema = ON; " +
+  "UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'donor_role') WHERE name = 'acl_role'; " +
+  "DELETE FROM sqlite_schema WHERE tbl_name = 'donor'; PRAGMA writable_schema = OFF;";
+pageCase('a page read through a crafted index: REAL 1.0 listed over the table\'s INTEGER 1 is read-only',
+  numericPhantom('1.0', '1'), 'acl', ['k', 'role'], 'role', ['1'], ['1'], 'role');
+pageCase('a page read through a crafted index: INTEGER 1 listed over the table\'s REAL 1.0 is read-only',
+  numericPhantom('1', '1.0'), 'acl', ['k', 'role'], 'role', ['1'], ['1'], 'role');
+pageCase('a page read through a crafted index: REAL 5.0 listed over the table\'s INTEGER 5 is read-only',
+  numericPhantom('5.0', '5'), 'acl', ['k', 'role'], 'role', ['5'], ['5'], 'role');
+pageCase('a sound typeless key of INTEGERs and integral REALs read through a covering index: every row editable',
+  "CREATE TABLE k (a, v TEXT, PRIMARY KEY (a)) WITHOUT ROWID; INSERT INTO k VALUES (1, 'a'), (2.0, 'b'), (5, 'c'), (-0.0, 'd'), (1e15, 'f'), (9007199254740992, 'g'), (-3.0, 'h'), (7, 'i'); CREATE INDEX k_v ON k (v);",
+  'k', ['a', 'v'], 'v', null, [], 'v');
 pageCase('a sound NOCASE key read through its covering index: every row editable',
   ACL + "; INSERT INTO acl VALUES ('ADMIN', 'superuser'), ('bob', 'user'), ('Carol', 'guest'), ('dave', 'admin'); CREATE INDEX acl_role ON acl (role);",
   'acl', ['name', 'role'], 'role', ['dave', 'Carol', 'ADMIN', 'bob'], [], 'role');
@@ -324,11 +529,23 @@ pageCase('a sound key read in its own order: every row editable',
  * Run one case through `invoke(method, ...payload)`, which answers the
  * method's data or throws with the worker's message, over a file seeded with
  * the case's schema. codec: history-codec.ts encodeCellEdits and encodeRowIds,
- * row-identity.ts encodePrimaryKeyRecordId.
+ * row-identity.ts encodePrimaryKeyRecordId; intent: before every write by key
+ * and every cell read by key, a page of its table and the page's word that it
+ * is about to be edited (worker.js startKeyOrderRead), as the grid sends them,
+ * so that the key order is read between requests and the write joins that
+ * read or finds what it read kept: every case must end exactly as without.
  */
 export async function runKeyTwinCase(invoke, kase, codec) {
   const expect = (condition, message) => { if (!condition) throw new Error(kase.name + ': ' + message); };
-  const rows = async (sql) => ((await invoke('runQuery', sql))[0]?.rows ?? []).map((row) => Array.from(row, (v) => (typeof v === 'bigint' ? String(v) : v)));
+  // Read through the console, whose reads keep the key order a write read
+  // (worker.js consoleStatementKeepsKeyOrder): runQuery is not a console run,
+  // and the worker drops the key order after one, so a read that way before
+  // the act would make every case read the key order afresh.
+  const rows = async (sql) => {
+    const answer = await invoke('runConsole', sql, {});
+    if (answer.error) throw new Error(kase.name + ': ' + sql.slice(0, 80) + ': ' + answer.error);
+    return (answer.results.at(-1)?.rows ?? []).map((row) => Array.from(row, (v) => (typeof v === 'bigint' ? String(v) : v)));
+  };
   // Every row exactly (quote() keeps the storage class: 1 and 1.0 differ), in
   // an order no collation decides.
   const names = (await rows("SELECT name FROM pragma.pragma_table_info('" + kase.table + "')")).map((row) => row[0]);
@@ -336,15 +553,41 @@ export async function runKeyTwinCase(invoke, kase, codec) {
   const snapshot = async () => JSON.stringify((await rows('SELECT ' + names.map((name) =>
     "CASE typeof(" + cell(name) + ") WHEN 'blob' THEN 'blob ' || length(" + cell(name) + ") ELSE quote(" + cell(name) + ') END').join(" || ' | ' || ") +
     ' FROM ' + cell(kase.table))).map((row) => row[0]).sort());
+  /** codec.intent: a page of table, then the page's word that it is about to be edited. */
+  const tell = async (table) => {
+    if (codec.intent !== true) return;
+    await invoke('fetchTableData', table, { columns: ['rowid'], limit: 1, offset: 0 });
+    await invoke('startKeyOrderRead', table);
+    // The page's next message comes in a later task (on WebAssembly a slice
+    // of the read runs first, which reads one of these small tables whole).
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  };
+  const KEYED = new Set(['updateCell', 'replaceOversizedCell']);
   const t = {
-    invoke,
+    invoke: async (method, ...payload) => {
+      if (KEYED.has(method)) await tell(payload[0]);
+      else if (method === 'getCellMetadata') await tell(payload[0]?.table);
+      else if (method === 'undoHistoryEntry' || method === 'redoHistoryEntry') await tell(kase.table);
+      return invoke(method, ...payload);
+    },
     expect,
+    /** Another connection's statements on the file (codec.outside; native only). */
+    outside: (sql) => {
+      if (typeof codec.outside !== 'function') throw new Error(kase.name + ': no other connection on this engine');
+      codec.outside(sql);
+    },
     rows,
     snapshot,
     scalar: async (sql) => (await rows(sql))[0]?.[0],
     id: (columns, values) => codec.encodePrimaryKeyRecordId(columns, values),
-    edit: (table, updates) => invoke('updateCellBatch', table, codec.encodeCellEdits(table, updates), null, null, null, null, null),
-    del: (table, ids) => invoke('deleteRows', table, codec.encodeRowIds(ids), null),
+    edit: async (table, updates) => {
+      await tell(table);
+      return invoke('updateCellBatch', table, codec.encodeCellEdits(table, updates), null, null, null, null, null);
+    },
+    del: async (table, ids) => {
+      await tell(table);
+      return invoke('deleteRows', table, codec.encodeRowIds(ids), null);
+    },
     /** A grid page with its record ids first, as the page asks for one. */
     page: (table, columns, orderBy) => invoke('fetchTableData', table, {
       columns: ['rowid', ...columns], limit: 100, offset: 0, ...(orderBy ? { orderBy, orderDir: 'ASC' } : {})

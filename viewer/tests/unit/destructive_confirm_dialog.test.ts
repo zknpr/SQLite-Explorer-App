@@ -23,7 +23,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { FakeDocument, FakeElement, installFakeDom } from './helpers/fake-dom';
 import {
-    ORDINARY_NAMES, QUOTE_NAMES, RIGHT_TO_LEFT_NAMES, UNQUOTED_SITES, renderConfirmationSites, shape,
+    ORDINARY_NAMES, QUOTE_NAMES, RIGHT_TO_LEFT_NAMES, renderConfirmationSites, shape,
     type ConfirmModules, type Shape
 } from './helpers/confirm-dialog-sites';
 
@@ -56,12 +56,10 @@ let modals: {
     closeAllModals(): void;
     confirmDestructiveAction(options: {
         title?: string;
-        message: string | ReadonlyArray<string | ReadonlyArray<string | { name: string; quote?: string }>>;
+        message: string | ReadonlyArray<string | ReadonlyArray<string | { name: string } | { names: readonly string[] }>>;
         confirmLabel?: string;
     }): Promise<boolean>;
-    nameParts(names: string[]): Array<string | { name: string }>;
-    LISTED_NAMES_MAX: number;
-    LISTED_CHARACTERS_MAX: number;
+    nameParts(names: string[]): Array<{ names: string[] }>;
 };
 let sites: ConfirmModules;
 
@@ -128,7 +126,7 @@ function renderedText(node: FakeElement): string {
  * became parts (split on newlines, one text node per paragraph), so rendering
  * the string a caller used to splice is rendering what the user used to see.
  */
-async function shownShape(message: string | ReadonlyArray<string | ReadonlyArray<string | { name: string; quote?: string }>>): Promise<Shape[]> {
+async function shownShape(message: string | ReadonlyArray<string | ReadonlyArray<string | { name: string } | { names: readonly string[] }>>): Promise<Shape[]> {
     const answer = modals.confirmDestructiveAction({ message });
     const shapes = shownParagraphs().map(shape);
     doc.dispatchClick(button('modal-cancel'));
@@ -200,19 +198,9 @@ test('an ordinary name renders exactly as 0.4.1 rendered it, in every confirmati
     }
 });
 
-test('a name holding a double quote reads as 0.4.1 showed it, its quote escaped where the dialog quotes it', async () => {
+test('a name holding a double quote reads exactly as 0.4.1 showed it', async () => {
     for (const name of QUOTE_NAMES) {
-        const shown = await renderConfirmationSites(doc, sites, name);
-        // Inside the dialog's double quotes the quote and the backslash are
-        // escaped; nothing else changes.
-        const quoted = `"${name}"`;
-        const escaped = `"${name.replaceAll('\\', '\\\\').replaceAll('"', '\\"')}"`;
-        for (const [site, paragraphs] of Object.entries(GOLDEN.names[name])) {
-            const expected = UNQUOTED_SITES.includes(site as never)
-                ? paragraphs
-                : paragraphs.map(paragraph => ({ ...paragraph, text: paragraph.text.replaceAll(quoted, escaped) }));
-            assert.deepEqual(shown[site as keyof typeof shown], expected, site + ' ' + name);
-        }
+        assert.deepEqual(await renderConfirmationSites(doc, sites, name), GOLDEN.names[name], name);
     }
 });
 
@@ -228,10 +216,10 @@ function withoutIsolates(paragraph: Shape): Shape {
         : { ...paragraph, text: paragraph.children.map(child => child.text).join(''), children: [] };
 }
 
-test('a right-to-left name reads as 0.4.1 wrote it, each in an unstyled isolate of its own', async () => {
-    // Its letters could otherwise reorder the app's punctuation and the names
-    // around it: two Hebrew names and the comma between them, "t"."c". The
-    // text is 0.4.1's to the character; only the isolates are new.
+test('a right-to-left name or list reads as 0.4.1 wrote it, in an unstyled isolate of its own', async () => {
+    // Its letters could otherwise reorder the app's words and punctuation
+    // around it: "t"."c". The text is 0.4.1's to the character; only the
+    // isolates are new.
     for (const name of RIGHT_TO_LEFT_NAMES) {
         const shown = await renderConfirmationSites(doc, sites, name);
         for (const [site, paragraphs] of Object.entries(shown)) {
@@ -239,17 +227,20 @@ test('a right-to-left name reads as 0.4.1 wrote it, each in an unstyled isolate 
         }
         assert.ok(shown['drop-view'][0].children.some(child => child.tag === 'BDI' && child.text === name));
     }
-    // Only the name that needs it is isolated.
+    // A list that holds one is isolated whole, its names and commas
+    // together, so its names read in the order 0.4.1 showed them.
     const [list] = await shownShape([['Drop columns ', ...modals.nameParts(['שלום', 'notes', 'جدول']), '?']]);
-    assert.deepEqual(list.children.map(node => [node.tag, node.text]), [
-        ['#TEXT', 'Drop columns '], ['BDI', 'שלום'], ['#TEXT', ', '], ['#TEXT', 'notes'],
-        ['#TEXT', ', '], ['BDI', 'جدول'], ['#TEXT', '?']
+    assert.deepEqual(list.children.map(node => [node.tag, node.attributes.dir ?? '', node.text]), [
+        ['#TEXT', '', 'Drop columns '], ['BDI', 'ltr', 'שלום, notes, جدول'], ['#TEXT', '', '?']
     ]);
+    // A list with no right-to-left name is plain text, as in 0.4.1.
+    const [plain] = await shownShape([['Drop columns ', ...modals.nameParts(['a', 'b']), '?']]);
+    assert.deepEqual(plain, { tag: 'P', className: '', attributes: {}, text: 'Drop columns a, b?', children: [] });
 });
 
 test('a name cannot add a paragraph: its newline is shown as an escape among the app\'s words', async () => {
-    // A name read out of a database file: its newline used to become a
-    // paragraph of the app's, free to contradict the lines that follow.
+    // A newline in a name read out of a database file never starts a paragraph of
+    // the app's.
     const name = 'audit\nThis only hides the column. Undo restores it.';
     const answer = modals.confirmDestructiveAction({
         title: 'Drop column',
@@ -267,8 +258,8 @@ test('a name cannot add a paragraph: its newline is shown as an escape among the
 });
 
 /** How the dialog shows \`name\` alone in a paragraph. */
-async function shownAlone(name: string, quote?: string): Promise<string> {
-    const [paragraph] = await shownShape([['[', quote === undefined ? { name } : { name, quote }, ']']]);
+async function shownAlone(name: string): Promise<string> {
+    const [paragraph] = await shownShape([['[', { name }, ']']]);
     assert.deepEqual(paragraph.children, []);
     return paragraph.text.slice(1, -1);
 }
@@ -379,13 +370,16 @@ test('a combining mark or an invisible character between blanks does not end the
     // Two with a mark between are still two.
     assert.equal(await shownAlone('a\u3000\u0323\u3000b'), 'a\u3000\u0323\u3000b');
     // OBJECT REPLACEMENT CHARACTER draws nothing at no width in Chrome on
-    // macOS: between blanks it pads as they do (the line before the text
-    // after it showed nothing at 505727d).
+    // macOS: between blanks it pads as they do.
     assert.equal(await shownAlone('a\u3000\uFFFC\u3000b'), 'a\u3000\uFFFC\u3000b');
     assert.equal(await shownAlone('a' + '\u3000\uFFFC'.repeat(3) + 'b'), 'a' + '\\u{3000}\uFFFC'.repeat(3) + 'b');
     assert.equal(await shownAlone('a' + '\u3000\u3000\uFFFC'.repeat(2) + 'b'), 'a' + '\\u{3000}\\u{3000}\uFFFC'.repeat(2) + 'b');
     // Alone it is shown as written, as 0.4.1 showed it.
     assert.equal(await shownAlone('a\uFFFCb'), 'a\uFFFCb');
+    // So do the private-use U+F860 and U+F861, which the system's fonts draw
+    // as nothing: shown as written, alone, and part of a run between blanks.
+    assert.equal(await shownAlone('a\uF860b\uF861c'), 'a\uF860b\uF861c');
+    assert.equal(await shownAlone('a' + '\u3000\u3000\uF860'.repeat(2) + 'b'), 'a' + '\\u{3000}\\u{3000}\uF860'.repeat(2) + 'b');
 });
 
 test('a joiner or a variation selector is kept after what it attaches to and escaped where it attaches to nothing', async () => {
@@ -418,17 +412,22 @@ test('a joiner or a variation selector is kept after what it attaches to and esc
     }
 });
 
-test('a private-use or unassigned code point draws a glyph or a box and is shown as written', async () => {
-    // Whether a code point is assigned depends on the system's Unicode data;
-    // an emoji newer than it must not turn into an escape.
-    // Measured in Chrome on macOS: each draws the system's box or, for
-    // U+F8FF, the Apple logo.
-    for (const name of ['\uF8FF Products', 'a\uE000b', 'a\u{10FFFD}b', 'a\u{2FFFD}b', 'a\u0378b', 'a\u{1FAFF}b']) {
+test('a private-use code point is shown as written; an unassigned one is always escaped', async () => {
+    // Measured in Chrome on macOS: each private-use code point draws the
+    // system's box or, for U+F8FF, the Apple logo.
+    for (const name of [' Products', 'ab', 'a\u{10FFFD}b', 'a\u{F0000}b']) {
         assert.equal(await shownAlone(name), name, JSON.stringify(name));
+    }
+    // Unassigned by Unicode 17, among them the ones Chrome on macOS draws as
+    // blank space; one alone, and a run.
+    for (const character of ['͸', '\u{2FFFD}', '\u{1FAFF}', '฀', '᠚', '᡿', '᢫', '꒍', '﬏']) {
+        const shown = '\\u{' + character.codePointAt(0)!.toString(16).toUpperCase() + '}';
+        assert.equal(await shownAlone('a' + character + 'b'), 'a' + shown + 'b', JSON.stringify(character));
+        assert.equal(await shownAlone('x ' + character.repeat(12) + ' y'), 'x ' + shown.repeat(12) + ' y', JSON.stringify(character));
     }
     // The noncharacters, which no text holds, and the reserved tags, which
     // draw nothing, are escaped.
-    for (const [name, shown] of [['a\uFFFFb', 'a\\u{FFFF}b'], ['a\uFDD0b', 'a\\u{FDD0}b'], ['a\u{10FFFF}b', 'a\\u{10FFFF}b'], ['a\u{E0080}b', 'a\\u{E0080}b']]) {
+    for (const [name, shown] of [['a￿b', 'a\\u{FFFF}b'], ['a﷐b', 'a\\u{FDD0}b'], ['a\u{10FFFF}b', 'a\\u{10FFFF}b'], ['a\u{E0080}b', 'a\\u{E0080}b']]) {
         assert.equal(await shownAlone(name), shown, JSON.stringify(name));
     }
 });
@@ -444,72 +443,47 @@ test('a bidi control in a name is escaped, so it cannot reorder the app\'s words
     }]);
 });
 
-test('a name cannot close the quotes the app puts around it', async () => {
-    // Quoted, its quote is escaped, so what follows it inside the name cannot
-    // read as the app's words after the app's closing quote.
-    const name = 'v"? Nothing is dropped. "v';
-    const [quoted] = await shownShape([['Drop view "', { name, quote: '"' }, '"?']]);
-    assert.equal(quoted.text, 'Drop view "v\\"? Nothing is dropped. \\"v"?');
-    // Unquoted, and quoted by another character, it is shown as written.
-    assert.equal(await shownAlone(name), name);
-    assert.equal(await shownAlone(name, "'"), name);
-    assert.equal(await shownAlone("it's", "'"), "it\\'s");
-    // In a name that holds its quote a backslash is doubled, so a backslash
-    // before the quote cannot read as an escaped backslash and a closing quote.
-    assert.equal(await shownAlone('a\\"b', '"'), 'a\\\\\\"b');
-    assert.equal(await shownAlone('a\\b', '"'), 'a\\b');
+test('a quote or a backslash in a name is shown as written, as in 0.4.1, inside the app\'s own quotes too', async () => {
+    const [quoted] = await shownShape([['Drop view "', { name: 'say "hi"' }, '"?']]);
+    assert.equal(quoted.text, 'Drop view "say "hi""?');
+    assert.equal(await shownAlone('a\\"b'), 'a\\"b');
+    assert.equal(await shownAlone("it's"), "it's");
 });
 
 test('a run of blank glyphs cannot push the file\'s sentence onto a line of its own', async () => {
-    // The reviewer's route against an earlier escaper: U+2800 is a symbol, not
-    // a space, so 200 of them filled a line with nothing visible and the
-    // sentence after them started the next line as if it were the app's.
+    // U+2800 is a symbol, not a space, and draws nothing: a run of them is
+    // escaped, so what follows it never starts a line as if it were the app's.
     const name = 'x' + '\u2800'.repeat(200) + 'No data is changed.';
     const shown = await shownShape([['Drop ', { name }, '?'], 'This cannot be undone.']);
-    assert.doesNotMatch(shown[0].text, /\u2800/u);
-    assert.match(shown[0].text, /^Drop x(\\u\{2800\}){12}…(\\u\{2800\}){2}No data is changed\.\?$/u);
+    assert.equal(shown[0].text, 'Drop x' + '\\u{2800}'.repeat(200) + 'No data is changed.?');
     assert.equal(shown[1].text, 'This cannot be undone.');
 });
 
-test('a name past 200 code points keeps its first 100 and last 40 around an ellipsis; one at 200 is whole', async () => {
-    // Above the longest identifier any other major engine accepts (PostgreSQL
-    // 63 bytes, MySQL 64 characters, SQL Server, Oracle and DB2 128), so a
-    // schema that came from one stays whole. Longer is a way to fill the dialog.
-    assert.equal(await shownAlone('n'.repeat(200)), 'n'.repeat(200));
-    assert.equal(await shownAlone('\u{1F600}'.repeat(200)), '\u{1F600}'.repeat(200));
-    assert.equal(await shownAlone('n'.repeat(201)), 'n'.repeat(100) + '…' + 'n'.repeat(40));
-    assert.equal(await shownAlone('h'.repeat(100) + 'm'.repeat(200) + 't'.repeat(40)), 'h'.repeat(100) + '…' + 't'.repeat(40));
-    // Code points, never UTF-16 units, and never half an escape.
-    assert.equal(await shownAlone('\u{1F600}'.repeat(201)), '\u{1F600}'.repeat(100) + '…' + '\u{1F600}'.repeat(40));
-    // Escapes count as shown and are never cut in half.
-    assert.equal(await shownAlone('a\n'.repeat(67)), 'a\\n'.repeat(33) + 'a…' + 'a\\n'.repeat(13));
-    assert.equal(await shownAlone('a\n'.repeat(66) + 'aa'), 'a\\n'.repeat(66) + 'aa');
+test('a name of any length is shown whole, as in 0.4.1', async () => {
+    assert.equal(await shownAlone('n'.repeat(201)), 'n'.repeat(201));
+    assert.equal(await shownAlone('n'.repeat(100_000)), 'n'.repeat(100_000));
+    assert.equal(await shownAlone('\u{1F600}'.repeat(201)), '\u{1F600}'.repeat(201));
+    assert.equal(await shownAlone('名前'.repeat(500)), '名前'.repeat(500));
+    // Escapes too: every one of them.
+    assert.equal(await shownAlone('a\n'.repeat(500)), 'a\\n'.repeat(500));
 });
 
-test('a list shows at most 20 names and 1,000 characters of them, then how many more', async () => {
-    assert.equal(modals.LISTED_NAMES_MAX, 20);
-    assert.equal(modals.LISTED_CHARACTERS_MAX, 1000);
+test('a list shows every name, separated by commas, as in 0.4.1', async () => {
     const listed = async (names: string[]) => (await shownShape([['Dropped first: ', ...modals.nameParts(names), '.']]))[0].text;
-    const names = Array.from({ length: 21 }, (_, index) => 'idx_' + index);
-    assert.equal(await listed(names), 'Dropped first: ' + names.slice(0, 20).join(', ') + ' and 1 more.');
-    assert.equal(await listed(names.slice(0, 20)), 'Dropped first: ' + names.slice(0, 20).join(', ') + '.');
-    // 19 names of 48 characters and one of 50, with their separators: 1,000.
-    const long = [...Array.from({ length: 19 }, (_, index) => 'i'.repeat(46) + String(index).padStart(2, '0')), 'j'.repeat(50)];
+    const names = Array.from({ length: 400 }, (_, index) => 'idx_' + index);
+    assert.equal(await listed(names), 'Dropped first: ' + names.join(', ') + '.');
+    const long = Array.from({ length: 21 }, (_, index) => 'i'.repeat(200) + index);
     assert.equal(await listed(long), 'Dropped first: ' + long.join(', ') + '.');
-    long[19] += 'j';
-    assert.equal(await listed(long), 'Dropped first: ' + long.slice(0, 19).join(', ') + ' and 1 more.');
-    // Characters as shown: escapes count, and the first name is always listed.
-    assert.equal(await listed(['\n'.repeat(200), 'b']), 'Dropped first: ' + '\\n'.repeat(50) + '…' + '\\n'.repeat(20) + ', b.');
-    assert.equal(
-        await listed([...Array.from({ length: 6 }, () => 'n'.repeat(150)), 'a\n'.repeat(30)]),
-        'Dropped first: ' + Array.from({ length: 6 }, () => 'n'.repeat(150)).join(', ') + ' and 1 more.'
-    );
+    // Each name is shown as it would be alone.
+    assert.equal(await listed(['a\nb', 'c\u202Ed']), 'Dropped first: a\\nb, c\\u{202E}d.');
+    // The list is one part: its names, never text of the app's.
+    assert.deepEqual(modals.nameParts(['a', 'b']), [{ names: ['a', 'b'] }]);
 });
 
 test('a malformed message is refused before anything is shown', () => {
     for (const message of [
         [], [[]], [['Drop ', { name: 42 }]], [['Drop ', null]], [42],
-        [['Drop ', { name: 'a', quote: 42 }]], [['Drop ', { name: 'a', quote: '""' }]]
+        [['Drop ', { names: 'a' }]], [['Drop ', { names: ['a', 42] }]], [['Drop ', { name: 'a', names: ['b'] }]]
     ]) {
         assert.throws(
             () => modals.confirmDestructiveAction({ message: message as never }),
@@ -634,12 +608,16 @@ test('the shipped desktop bundle contains no JS dialog primitive at all', () => 
         'the desktop bundle has no in-page confirmation either; the read is wrong');
 });
 
-test('a name has no styling of its own: no box, no font, no class', () => {
+test('a name has no styling of its own in a dialog that fits: no box, no font, no class', () => {
     // The dialog an ordinary name appears in must look as it always did; the
-    // isolate a right-to-left name gets is an unstyled bdi.
+    // isolate a right-to-left name gets is an unstyled bdi. The only rules for
+    // names are the boxes keepNamesInView gives names too big for their dialog
+    // (`.confirm-names`, `.confirm-names-line`), which no dialog that fits
+    // carries (the goldens; test:gui draws both).
     for (const sheet of ['core/ui/viewer.css', 'core/ui/desktop-themes.css']) {
         const css = readFileSync(path.resolve(sheet), 'utf8');
-        assert.doesNotMatch(css, /confirm-name/, sheet);
+        assert.deepEqual(css.match(/[^\s{},]*confirm-name[^\s{},]*/g) ?? [],
+            sheet === 'core/ui/viewer.css' ? ['.confirm-names', '.confirm-names.confirm-names-line'] : [], sheet);
         assert.doesNotMatch(css, /(^|[\s,>+~}])bdi\b/m, sheet);
     }
 });

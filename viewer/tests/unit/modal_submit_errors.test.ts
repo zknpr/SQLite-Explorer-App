@@ -478,13 +478,11 @@ describe('the delete confirmation names the columns as every destructive confirm
         assert.deepStrictEqual(shown.children, []);
     });
 
-    it('isolates a right-to-left column name so it cannot reorder the question', async () => {
+    it('isolates a list with a right-to-left column name whole, apart from the question', async () => {
         const shown = await deleteText(['עמודה', 'value']);
         assert.deepStrictEqual(shown.children.map((child: any) => [child.tagName, child.dir ?? '', child.textContent]), [
             ['#TEXT', '', 'Are you sure you want to delete 2 columns ('],
-            ['BDI', 'ltr', 'עמודה'],
-            ['#TEXT', '', ', '],
-            ['#TEXT', '', 'value'],
+            ['BDI', 'ltr', 'עמודה, value'],
             ['#TEXT', '', ')? This will permanently remove the columns and all their data.']
         ]);
     });

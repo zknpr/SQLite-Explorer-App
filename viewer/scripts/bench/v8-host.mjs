@@ -156,7 +156,8 @@ function spawnSidecar(boundPath) {
   // The pin the shell would hand it (native.rs FileIdentity::sidecar_argument).
   const { dev, ino } = statSync(boundPath, { bigint: true });
   const identity = `--identity=${BigInt.asIntN(64, dev)}:${ino}`;
-  const child = spawn(path.join(dir, 'tjs'), ['run', 'native-worker-desktop.js', '--path-utf8=' + encodeURIComponent(boundPath), 'rw', identity], { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'] });
+  // The loader, as the shell runs it: the bundle's bytecode image, or the bundle after one stderr line.
+  const child = spawn(path.join(dir, 'tjs'), ['run', 'native-worker-loader.js', '--path-utf8=' + encodeURIComponent(boundPath), 'rw', identity], { cwd: dir, stdio: ['pipe', 'pipe', 'pipe'] });
   const pending = new Map();
   // Chunks are kept as they come and joined once a frame is whole: joining
   // on every chunk copied a 4 MB answer about 70 times over, which the rpc

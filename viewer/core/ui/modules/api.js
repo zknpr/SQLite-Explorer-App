@@ -340,6 +340,8 @@ export const backendApi = {
     addColumn: (table, column, type, defaultValue) => sendRpcRequest('addColumn', [table, column, type, defaultValue]),
     fetchTableData: (table, options) => sendRpcRequest('fetchTableData', [table, options]),
     fetchTableCount: (table, options) => sendRpcRequest('fetchTableCount', [table, options]),
+    // Desktop-only (edit-intent.js): nothing to tell this host.
+    noteEditIntent: () => Promise.resolve(false),
     fetchSchema: () => sendRpcRequest('fetchSchema', []),
     getTableInfo: (table) => sendRpcRequest('getTableInfo', [table]),
     getPragmas: () => sendRpcRequest('getPragmas', []),

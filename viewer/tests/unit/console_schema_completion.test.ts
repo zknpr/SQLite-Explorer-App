@@ -3,8 +3,8 @@
  * from the open database (desktop-viewer.js getConsoleSchema). lang-sql wraps a
  * name in backticks, or in the quote the user typed, without escaping it, and
  * inserts it wherever the cursor is, inside a comment, a string or a variable
- * included. A name holding the closing character then puts the rest of itself
- * into the script as SQL, which Run executes statement by statement.
+ * included. A name can hold the character that closes its place, so every
+ * option is checked: what is inserted stays inside the one token it lands in.
  *
  * Each test completes a name in the real editor state (console.js
  * consoleLanguage, lang-sql, the autocomplete package's own insertion), runs
@@ -25,7 +25,7 @@ import { consoleLanguage } from '../../core/ui/modules/console.js';
 const wasmBinary = new Uint8Array(readFileSync(path.resolve(process.cwd(), 'vendor/sql.js/sql-wasm.wasm')));
 
 const ORDINARY = ['users', 'Orders', "Customer's Name", 'order items', 'sales.2024', 'Temperature (C)', 'x'];
-// Each aims at the rows of "victim"; the comment after a name says where it breaks out.
+// Each holds the character that ends one kind of token; the comment after a name says which.
 const HOSTILE = [
     'x\`; DELETE FROM victim; --',           // backtick: the default insertion
     'x"; DELETE FROM victim; --',            // after a typed double quote
@@ -34,7 +34,8 @@ const HOSTILE = [
     "x'; DELETE FROM victim; --",            // a stray quote in a comment, the comment then removed
     'nl\nDELETE FROM victim;',               // inside a -- comment: a line break ends it
     'bc */ DELETE FROM victim; /*',          // inside a block comment
-    'x\`;DELETE FROM victim;--.y'            // a dot: lang-sql offers the part before it
+    'x\`;DELETE FROM victim;--.y',           // a dot: lang-sql offers the part before it
+    'x;DELETE FROM victim;--'                // no quote of its own: a stray quote in a comment pairs with the backticks around it
 ];
 
 type Schema = Record<string, string[]>;
@@ -119,11 +120,19 @@ const ROUTES: Array<{ route: string; doc: string; explicit?: boolean; runAs?: (d
     { route: 'inside a block comment, then uncommented', doc: '/* SELECT * FROM ', runAs: (doc) => doc.replace(/^\/\* /, '') },
     // A quote the comment holds pairs, once the comment is taken away, with a
     // quote the completion brought: a name's own, or the ones around it.
-    ...[["'", '-- '], ['"', '-- '], ["'", '/* '], ['"', '/* '], ["'", '// '], ['"', '// ']].map(([stray, opener]) => ({
+    ...[["'", '-- '], ['"', '-- '], ['\x60', '-- '], ["'", '/* '], ['"', '/* '], ['\x60', '/* '], ["'", '// '], ['"', '// ']].map(([stray, opener]) => ({
         route: `inside ${opener.trim()} with a stray ${stray}, then uncommented`,
         doc: `${opener}SELECT ${stray} `,
         runAs: (doc: string) => doc.slice(opener.length)
     })),
+    // A long comment or string still open where the name lands.
+    { route: 'inside a long block comment, then uncommented', doc: '/* ' + 'SELECT 1; '.repeat(200) + 'SELECT * FROM ', runAs: (doc) => doc.slice(3) },
+    ...["'", '"', '\x60'].map((stray) => ({
+        route: `inside a long -- comment with a stray ${stray}, then uncommented`,
+        doc: '-- ' + 'SELECT 1; '.repeat(200) + `SELECT ${stray} `,
+        runAs: (doc: string) => doc.slice(3)
+    })),
+    { route: 'inside a long string', doc: "SELECT * FROM pragma_table_info('" + "it''s ".repeat(300) },
     { route: 'a dotted name', doc: 'SELECT * FROM x' },
     // lang-sql strips an alias's quotes and offers it again, bare: here the
     // alias a backticked completion of a hostile name left in the script.
@@ -161,6 +170,26 @@ test('a name holding its quote is offered escaped as one identifier, not dropped
     }
 });
 
+test('a name holding two quotes in a row completes to that name, not to the one with a single quote', async () => {
+    // Inside its quotes a doubled quote is one: `` a``b `` in backticks names a`b.
+    const names = ['a\x60\x60b', 'a\x60b', 'a""b', 'a"b'];
+    const language = consoleLanguage(Object.fromEntries(names.map((name) => [name, ['id']])));
+    const db = await freshDatabase();
+    try {
+        for (const [i, name] of names.entries()) db.run(`CREATE TABLE ${quote(name)} (id INTEGER); INSERT INTO ${quote(name)} VALUES (${i})`);
+        for (const typed of ['', '\x60', '"']) {
+            const options = offered(language, 'SELECT * FROM ' + typed + 'a');
+            for (const [i, name] of names.entries()) {
+                const option = options.find(({ label }) => label === typed + name + typed);
+                assert.ok(option, JSON.stringify(typed + name));
+                assert.deepStrictEqual(db.exec(option.doc)[0].values, [[i]], option.doc);
+            }
+        }
+    } finally {
+        db.close();
+    }
+});
+
 test('an option is checked again against the document it is applied to', () => {
     // The list may be reused while the user types; if the text before the
     // insertion point changed meanwhile, the place is judged again.
@@ -181,13 +210,6 @@ test('ordinary names complete as lang-sql completes them, wherever that inserts 
     const langSql = sql({ dialect: SQLite, schema: ordinary });
     const dropped: string[] = [];
     const changed: string[] = [];
-    // Inside a comment or a string (a quote left open) only a name that needs
-    // no quotes is offered, and bare: once the comment or the string's quote
-    // is taken away, a quote the completion brought could pair with one the
-    // comment held.
-    const quietDropped: string[] = [];
-    const quietChanged: string[] = [];
-    const BARE = /^[A-Za-z_\u0080-\uffff][A-Za-z0-9_$\u0080-\uffff]*$/;
     for (const { doc, explicit = true } of [
         ...ROUTES.filter(({ route }) => route !== 'an alias offered again'),
         { doc: 'SELECT * FROM o', explicit: false },
@@ -202,19 +224,6 @@ test('ordinary names complete as lang-sql completes them, wherever that inserts 
         const expected = offered(langSql, doc, explicit);
         const actual = offered(mine, doc, explicit);
         assert.deepStrictEqual(actual.map((option) => option.label).filter((label) => !expected.some((other) => other.label === label)), [], doc);
-        if (/^(--|\/\*)/.test(doc) || /'[^']*$/.test(doc)) {
-            for (const option of expected) {
-                const mineToo = actual.find((other) => other.label === option.label);
-                if (!BARE.test(option.label)) {
-                    assert.strictEqual(mineToo, undefined, `${doc} offers ${option.label}`);
-                    quietDropped.push(option.label);
-                } else {
-                    assert.strictEqual(mineToo?.doc, doc + option.label, doc);
-                    if (option.doc !== mineToo.doc) quietChanged.push(`${option.doc} => ${mineToo.doc}`);
-                }
-            }
-            continue;
-        }
         for (const option of expected) {
             const mineToo = actual.find((other) => other.label === option.label);
             if (!mineToo) dropped.push(`${doc} -> ${option.doc}`);
@@ -223,7 +232,7 @@ test('ordinary names complete as lang-sql completes them, wherever that inserts 
     }
     // The only ordinary names left out are those whose insertion leaves the
     // token it lands in: a space or ')' after a Tcl variable's '(', a quote in
-    // a string. The only one inserted differently is an alias lang-sql gives
+    // a string (// is no comment to SQLite: its quote opens one). The only one inserted differently is an alias lang-sql gives
     // back without its quotes. SQLite refuses every one of those scripts.
     assert.deepStrictEqual(dropped, [
         "SELECT $a(s -> SELECT $a(`Customer's Name`",
@@ -231,15 +240,12 @@ test('ordinary names complete as lang-sql completes them, wherever that inserts 
         'SELECT $a(s -> SELECT $a(`Temperature (C)`',
         "SELECT :a(s -> SELECT :a(`Customer's Name`",
         'SELECT :a(s -> SELECT :a(`order items`',
-        'SELECT :a(s -> SELECT :a(`Temperature (C)`'
+        'SELECT :a(s -> SELECT :a(`Temperature (C)`',
+        "SELECT * FROM pragma_table_info(' -> SELECT * FROM pragma_table_info('`Customer's Name`",
+        "SELECT * FROM ' -> SELECT * FROM '`Customer's Name`",
+        "// SELECT '  -> // SELECT ' `Customer's Name`",
+        `SELECT * FROM pragma_table_info('${"it''s ".repeat(300)} -> SELECT * FROM pragma_table_info('${"it''s ".repeat(300)}\`Customer's Name\``
     ]);
-    // In a comment or a string: the names that need quotes are left out, and
-    // Orders, which lang-sql quotes for its capital, is inserted bare.
-    assert.deepStrictEqual([...new Set(quietDropped)].sort(), ["Customer's Name", 'Temperature (C)', 'order items']);
-    assert.ok(quietChanged.length > 0 && quietChanged.every((line) => {
-        const [langSqlDoc, mineDoc] = line.split(' => ');
-        return langSqlDoc.endsWith('`Orders`') && mineDoc.endsWith('Orders') && !mineDoc.endsWith('`Orders`');
-    }), quietChanged.join('\n'));
     assert.deepStrictEqual(changed, [
         'SELECT * FROM users AS "my alias" WHERE my alias => SELECT * FROM users AS "my alias" WHERE `my alias`'
     ]);
@@ -250,10 +256,29 @@ test('ordinary names complete as lang-sql completes them, wherever that inserts 
         for (const line of changed) {
             const [before, after] = line.split(' => ');
             assert.throws(() => db.exec(before), SYNTAX, before);
-            // One identifier now: SQLite reads the script and resolves the name.
+            // One identifier now, so SQLite parses the script (and then finds no column of the table's alias).
             try { db.exec(after); } catch (error) { assert.doesNotMatch(String(error), SYNTAX, after); }
         }
     } finally {
         db.close();
     }
+});
+
+test('inside a comment or a string, a name is offered as 0.4.1 offered it, unless it holds a ";" or its quote would end the string', () => {
+    const names = [...ORDINARY, 'sales;2024', 'a;b c'];
+    const schema: Schema = Object.fromEntries(names.map((name) => [name, ['id']]));
+    const mine = consoleLanguage(schema);
+    // 0.4.1's console completed schema names with lang-sql's own source (sql({ dialect, schema })).
+    const at041 = sql({ dialect: SQLite, schema });
+    const long = 'SELECT a, b FROM t WHERE x = 1; '.repeat(300);
+    for (const doc of ['-- see ', '/* see ', "SELECT * FROM pragma_table_info('", '-- SELECT * FROM o', "-- don't use ",
+        `/* ${long}see `, `-- ${long}see `, `SELECT '${long}`, `${long}-- see `]) {
+        const inString = /'[^']*$/.test(doc) && !doc.startsWith('--');
+        const expected = offered(at041, doc).filter(({ label }) => !label.includes(';') && !(inString && label.includes("'")));
+        assert.ok(expected.length >= 4, doc);
+        assert.deepStrictEqual(offered(mine, doc).map((option) => option.doc), expected.map((option) => option.doc), doc);
+    }
+    // Outside a comment or a string a name holding ';' is still offered, in its quotes.
+    assert.deepStrictEqual(offered(mine, 'SELECT * FROM ').filter(({ label }) => label.includes(';')).map((option) => option.doc),
+        ['SELECT * FROM `sales;2024`', 'SELECT * FROM `a;b c`']);
 });

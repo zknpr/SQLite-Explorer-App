@@ -51,16 +51,19 @@ import {
     ANSWER_NONE,
     ANSWER_STOPPED,
     CONSOLE_STOP_WORDS,
+    PENDING_WORDS,
+    PENDING_WORD_CHANNEL,
+    PENDING_WORD_LENGTH,
     PROBE_WORDS,
     SHARED_WORDS_PROBE,
     STOP_FORCE,
     STOP_IF_SAFE,
     WORD_ANSWER,
     WORD_REQUEST,
-    allocateSharedWords
+    allocateSharedWords,
+    countPendingMessage
 } from '../../../src/core/console-stop.ts';
 import { FILE_IMAGE_CHANNEL } from '../../../src/core/file-image.ts';
-import { CHANGE_SESSION_BEGIN } from '../../../src/core/session-transaction.ts';
 import { findTablesWithMissingModules, WASM_ONLY_VIRTUAL_TABLE_MODULES } from '../../../src/core/virtual-table-modules.ts';
 import { MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES } from '../../../src/core/webview-transport.ts';
 // A plain grid page reaches the page as columns, which become its rows here.
@@ -664,7 +667,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         entry.sharedWords = sharing;
         entry.worker.onmessage = (event) => {
             if (sharing.state === 'pending' || event.data?.channel === SHARED_WORDS_PROBE) {
-                if (settleSharedWordsCheck(sharing, event.data)) return;
+                if (settleSharedWordsCheck(sharing, event.data)) {
+                    handOverPendingWord(worker, sharing);
+                    return;
+                }
             }
             if (event.data?.channel === FILE_IMAGE_CHANNEL) {
                 entry.fileImageAnswer?.(event.data);
@@ -846,7 +852,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             const timer = setTimeout(() => resolve(null), KEPT_IMAGE_TAKE_MS);
             entry.fileImageAnswer = (data) => { clearTimeout(timer); resolve(data); };
             try {
-                entry.worker.postMessage({ channel: FILE_IMAGE_CHANNEL, op: 'take' });
+                postToWorker(entry.worker, entry.sharedWords, { channel: FILE_IMAGE_CHANNEL, op: 'take' });
             } catch {
                 clearTimeout(timer);
                 resolve(null);
@@ -867,7 +873,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         if (!entry.imageBytes) return;
         releaseImage(entry);
         try {
-            entry.worker?.postMessage({ channel: FILE_IMAGE_CHANNEL, op: 'drop' });
+            if (entry.worker) postToWorker(entry.worker, entry.sharedWords, { channel: FILE_IMAGE_CHANNEL, op: 'drop' });
         } catch (error) {
             console.warn('Dropping the kept file image failed:', error);
         }
@@ -898,9 +904,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // without it never starts one.
         if (!prepareSpareWorker) return;
         if (spareWorker?.failed) {
-            const { worker } = spareWorker;
+            const { worker, sharing } = spareWorker;
             spareWorker = null;
             try { worker.terminate(); } catch { /* already gone */ }
+            releasePendingWord(sharing);
         }
         let wanted = false;
         for (const candidate of databases.values()) {
@@ -911,7 +918,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             const worker = createWorker();
             const spare = { worker, sharing: probeSharedWords(worker), failed: false };
             worker.onmessage = (event) => {
-                if (spare.sharing.state === 'pending' || event.data?.channel === SHARED_WORDS_PROBE) settleSharedWordsCheck(spare.sharing, event.data);
+                if ((spare.sharing.state === 'pending' || event.data?.channel === SHARED_WORDS_PROBE)
+                    && settleSharedWordsCheck(spare.sharing, event.data)) handOverPendingWord(worker, spare.sharing);
             };
             worker.onerror = () => {
                 spare.failed = true;
@@ -919,13 +927,14 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             };
             spareWorker = spare;
         } else if (!wanted && spareWorker !== null) {
-            const { worker } = spareWorker;
+            const { worker, sharing } = spareWorker;
             spareWorker = null;
             try {
                 worker.terminate();
             } catch (error) {
                 console.warn('Worker terminate failed:', error);
             }
+            releasePendingWord(sharing);
         }
     }
 
@@ -936,6 +945,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         spareWorker = null;
         if (spare.failed) {
             try { spare.worker.terminate(); } catch { /* already gone */ }
+            releasePendingWord(spare.sharing);
             return false;
         }
         bootWorkerFor(entry, { worker: spare.worker, sharing: spare.sharing });
@@ -1101,10 +1111,14 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                             // failure handling (the txn reconcile probe
                             // included) sees a retired entry rather than
                             // racing another envelope at the dead sidecar.
+                            // Not for initializeDatabase, as below: a reload
+                            // falls back to WebAssembly on this same entry.
                             const changed = new DatabaseFileChangedError({ cause: failure });
-                            entry.retirement = retireEntry(entry, changed).catch(retireError => {
-                                console.warn('Retiring a replaced database failed:', retireError);
-                            });
+                            if (method !== 'initializeDatabase') {
+                                entry.retirement = retireEntry(entry, changed).catch(retireError => {
+                                    console.warn('Retiring a replaced database failed:', retireError);
+                                });
+                            }
                             rejectPending(messageId, changed);
                             return;
                         }
@@ -1148,11 +1162,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
         return new Promise((resolve, reject) => {
             register(resolve, reject);
-            if (transfer?.length) {
-                entry.worker.postMessage(message, transfer);
-            } else {
-                entry.worker.postMessage(message);
-            }
+            postToWorker(entry.worker, entry.sharedWords, message, transfer);
         });
     }
 
@@ -1228,12 +1238,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     // ground truth from the bundled binary: nested BEGIN, txn-less
     // COMMIT/ROLLBACK and even missing tables ALL answer "SQL logic error"
     // (errno 1). Matching that generic string is sound ONLY because the SQL
-    // tested here is a fixed literal, 'BEGIN' or the change's BEGIN
-    // (src/core/session-transaction.ts), whose sole errno-1 failure mode is
-    // the transaction-nesting refusal (the sidecar answers the change's BEGIN
-    // inside a transaction with 0.4.1's: native-host.js
-    // answerChangeSessionBegin). Never reuse this pattern for any other
-    // statement's errors.
+    // tested here is the fixed literal 'BEGIN', whose sole errno-1 failure
+    // mode is the transaction-nesting refusal. Never reuse this pattern for
+    // any other statement's errors.
     const BEGIN_ALREADY_IN_TXN = /within a transaction|SQL logic error/i;
 
     /**
@@ -1264,7 +1271,6 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return false;
     }
 
-    /** The console's session BEGIN: deferred, so a bracketed run that only reads takes no write lock. */
     async function ensureSessionTxn(entry) {
         if (entry.engine !== 'native' || entry.nativeTxnOpen) return;
         try {
@@ -1278,26 +1284,25 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     /**
-     * The session BEGIN for a change (a grid change, an undo or redo, the
-     * barrier lane): IMMEDIATE, so what the change reads before its first
-     * write (the key-order scan a write by key makes first) and the write are
-     * one write transaction, which another program's commit cannot leave
-     * behind (src/core/session-transaction.ts). Sent once, as 0.4.1 sent its
-     * BEGIN: the sidecar answers it in that one frame, beginning DEFERRED
-     * there when SQLite refuses IMMEDIATE for its lock (native-host.js
-     * answerChangeSessionBegin), so no call issued meanwhile runs between the
-     * two. A transaction already open is adopted, as ensureSessionTxn adopts
-     * one; any other failure propagates as 0.4.1's BEGIN's did. Native only,
-     * as ensureSessionTxn: the WebAssembly engine has no session BEGIN.
+     * The error for a COMMIT that failed and left no transaction open, with the
+     * grid reloaded from the file. SQLite answers one result code (an I/O error)
+     * both when it rolled the changes back and when it had written them and only
+     * its journal, removed or moved by another program, could not be deleted: the
+     * message claims neither.
      */
-    async function beginSessionForChange(entry) {
-        if (entry.engine !== 'native' || entry.nativeTxnOpen) return;
+    async function commitEndedTransaction(entry, cause) {
+        let next = 'The table now shows what the file holds: check it before you go on.';
         try {
-            await callWorker(entry, 'runQuery', [CHANGE_SESSION_BEGIN]);
-        } catch (error) {
-            if (!BEGIN_ALREADY_IN_TXN.test(error?.message ?? '')) throw error;
+            await refreshUi(entry);
+        } catch (uiError) {
+            console.warn('UI refresh after a failed COMMIT failed:', uiError);
+            next = 'Use Refresh From Disk to see what the file holds.';
         }
-        entry.nativeTxnOpen = true;
+        const ended = new Error(
+            `Committing the changes failed (${cause?.message ?? cause}). They may or may not be in the database file. ${next}`
+        );
+        ended.cause = cause;
+        return ended;
     }
 
     /** @param {'COMMIT' | 'ROLLBACK'} statement */
@@ -1320,23 +1325,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             if (!/no transaction is active/i.test(error?.message ?? '')) {
                 if (await probeTxnOpen(entry)) throw error;
                 if (statement === 'COMMIT') {
-                    // Auto-rollback: the engine DISCARDED the session's
-                    // pending changes while failing the save. Reporting
-                    // success here (checkpoint, clean title) would silently
-                    // lose them — the save must fail loudly, and the grid
-                    // must stop showing values that no longer exist.
+                    // The engine ended the transaction while failing the
+                    // save, most often by rolling the pending changes back.
+                    // Reporting success here (checkpoint, clean title) could
+                    // silently lose them — the save must fail loudly, and
+                    // the grid must show what the file holds.
                     entry.nativeTxnOpen = false;   // nothing left to commit against
-                    try {
-                        await refreshUi(entry);
-                    } catch (uiError) {
-                        console.warn('Post-auto-rollback UI refresh failed:', uiError);
-                    }
-                    const rolledBack = new Error(
-                        'COMMIT failed and SQLite rolled the transaction back — '
-                        + `the pending changes were discarded, not saved (${error?.message ?? error})`
-                    );
-                    rolledBack.cause = error;
-                    throw rolledBack;
+                    throw await commitEndedTransaction(entry, error);
                 }
                 // ROLLBACK: the discard intent was fulfilled by the engine's
                 // own rollback — tolerate and fall through.
@@ -1515,7 +1510,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * The shared memory the WebAssembly engine's console runs stop through,
      * allocated once, for the first worker (the scratch database's, booted
      * before any open): a run's CONSOLE_STOP_WORDS words, then PROBE_WORDS
-     * words for the checks of probeSharedWords. In WKWebView the
+     * words for the checks of probeSharedWords, then PENDING_WORDS times
+     * PENDING_WORD_LENGTH words, for each worker's count of messages waiting
+     * (postToWorker). In WKWebView the
      * SharedArrayBuffer global is absent, so they are a page of shared
      * WebAssembly memory, which costs about 1 ms each time one is created
      * (measured in the app: 1.32 ms against 0.26 ms a console COUNT(*)). null
@@ -1525,7 +1522,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     let consoleStopWords = null;
     function sharedWords() {
         if (hostSharedWords === undefined) {
-            hostSharedWords = allocateSharedWords(CONSOLE_STOP_WORDS + PROBE_WORDS);
+            hostSharedWords = allocateSharedWords(CONSOLE_STOP_WORDS + PROBE_WORDS + PENDING_WORDS * PENDING_WORD_LENGTH);
             if (hostSharedWords !== null) consoleStopWords = hostSharedWords.subarray(0, CONSOLE_STOP_WORDS);
         }
         return hostSharedWords;
@@ -1585,6 +1582,73 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
         if (check.state === 'pending') check.state = 'unanswered';
         return false;
+    }
+
+    /**
+     * The words of hostSharedWords a worker's count of messages waiting can
+     * take (PENDING_WORD_CHANNEL): never handed out yet, then given back by a
+     * terminated worker (releasePendingWord), oldest first, so a terminated
+     * worker's last count lands in a word no other worker holds yet.
+     */
+    let pendingWordsHandedOut = 0;
+    const pendingWordsFree = [];
+
+    /**
+     * Once `check` finds `worker`'s memory shared: hands the worker its
+     * count of messages waiting, PENDING_WORD_LENGTH words of hostSharedWords
+     * at 0, on its own channel. From then on postToWorker counts every message posted to it.
+     * None when the words have run out or the post throws; the worker then
+     * steps its reads between messages in shorter slices.
+     */
+    function handOverPendingWord(worker, check) {
+        if (check.state !== 'shared' || check.pendingWord !== undefined) return;
+        check.pendingWord = null;
+        const slot = pendingWordsHandedOut < PENDING_WORDS
+            ? CONSOLE_STOP_WORDS + PROBE_WORDS + PENDING_WORD_LENGTH * pendingWordsHandedOut++
+            : pendingWordsFree.shift();
+        if (slot === undefined) return;
+        const word = hostSharedWords.subarray(slot, slot + PENDING_WORD_LENGTH);
+        for (let i = 0; i < PENDING_WORD_LENGTH; i++) Atomics.store(word, i, 0);
+        try {
+            worker.postMessage({ channel: PENDING_WORD_CHANNEL, word });
+        } catch (error) {
+            pendingWordsFree.push(slot);
+            console.warn('Handing a worker its pending-message word failed:', error);
+            return;
+        }
+        check.pendingWord = slot;
+        check.pendingWordView = word;
+    }
+
+    /** Gives back the word `check`'s worker held (handOverPendingWord), once that worker is terminated. */
+    function releasePendingWord(check) {
+        const slot = check?.pendingWord;
+        if (typeof slot !== 'number') return;
+        check.pendingWord = null;
+        check.pendingWordView = null;
+        pendingWordsFree.push(slot);
+    }
+
+    /**
+     * Posts `message` to `worker`, counted on its pending word when it holds
+     * one (`check`, its handOverPendingWord; countPendingMessage, which also
+     * counts a message that joins the worker's key-order read): before the
+     * post, so the worker reads it as soon as the message is on its way, and
+     * taken back if the post throws.
+     */
+    function postToWorker(worker, check, message, transfer = null) {
+        const word = typeof check?.pendingWord === 'number' ? check.pendingWordView : null;
+        const uncount = word ? countPendingMessage(word, message) : null;
+        try {
+            if (transfer?.length) {
+                worker.postMessage(message, transfer);
+            } else {
+                worker.postMessage(message);
+            }
+        } catch (error) {
+            uncount?.();
+            throw error;
+        }
     }
 
     /** Why a run on a worker whose check did not find shared memory cannot be stopped: true on every OS. */
@@ -1702,25 +1766,14 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * its frame: endSessionTxn's two outcomes, judged from the state the
      * sidecar read right after the COMMIT instead of a probe of its own. Kept
      * open (`session.open`, the flag already says so) is the retryable
-     * failure; closed is SQLite's auto-rollback, which discarded whatever the
-     * session held. Returns the error to throw.
+     * failure; closed is commitEndedTransaction's. Returns the error to throw.
      */
     async function consoleCommitFailure(entry, session) {
         const failure = new Error(typeof session.commitError?.message === 'string' ? session.commitError.message : 'COMMIT failed');
         if (typeof session.commitError?.code === 'string') failure.code = session.commitError.code;
         if (Number.isSafeInteger(session.commitError?.errno)) failure.errno = session.commitError.errno;
         if (session.open) return failure;
-        try {
-            await refreshUi(entry);
-        } catch (uiError) {
-            console.warn('Post-auto-rollback UI refresh failed:', uiError);
-        }
-        const rolledBack = new Error(
-            'COMMIT failed and SQLite rolled the transaction back — '
-            + `the pending changes were discarded, not saved (${failure.message})`
-        );
-        rolledBack.cause = failure;
-        return rolledBack;
+        return commitEndedTransaction(entry, failure);
     }
 
     /**
@@ -1962,7 +2015,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     async function invokeMutation(entry, method, args, callOptions, readAnswer) {
-        await beginSessionForChange(entry);
+        await ensureSessionTxn(entry);
         const answer = await callMutationGuarded(entry, method, args, callOptions);
         const result = readAnswer ? readAnswer(answer) : answer;
         if (result && typeof result === 'object' && result.cancelled === true) return result;
@@ -2116,7 +2169,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // The file's own name is a `{name}` part (modals.js
             // confirmDestructiveAction), never text spliced into the app's.
             message: [
-                ['"', { name: entry.currentName, quote: '"' }, '" has unsaved changes.'],
+                ['"', { name: entry.currentName }, '" has unsaved changes.'],
                 'Refreshing from disk discards them. Refresh without saving?'
             ],
             confirmLabel: 'Discard and refresh'
@@ -2474,6 +2527,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         } catch (error) {
             console.warn('Worker terminate failed:', error);
         }
+        releasePendingWord(entry.sharedWords);
     }
 
     /** Removes an entry from the registry and tears its engine down. */
@@ -2679,8 +2733,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const tables = check.tables.map(({ table, module }) => `${table} (${module})`).join(', ');
         let journalMode;
         try {
-            // SQLite's pragma schema: a file's own table of the name answered
-            // for it, and a WAL file read as one the WebAssembly engine could take.
+            // SQLite's pragma schema: by its bare name, a file's own table of
+            // that name would answer for it.
             journalMode = (await readRows('SELECT journal_mode FROM pragma.pragma_journal_mode'))?.[0]?.[0];
         } catch (error) {
             console.warn(`"${name}" stays on the native engine (its journal mode could not be read: ${messageOf(error)}); these tables cannot be read there: ${tables}`);
@@ -3369,7 +3423,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // failure means the replay never executed — put the history entry
             // back so tracker and database stay in step.
             try {
-                await beginSessionForChange(entry);
+                await ensureSessionTxn(entry);
             } catch (error) {
                 entry.tracker.stepForward();
                 throw error;
@@ -3405,7 +3459,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // recorded, so "nothing to redo" is the only refusal here.
             if (!entryToRedo) return { performed: false, reason: 'empty' };
             try {
-                await beginSessionForChange(entry);
+                await ensureSessionTxn(entry);
             } catch (error) {
                 entry.tracker.stepBack();
                 throw error;
@@ -3551,6 +3605,25 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
          * back to an in-page file input, which could not enforce the 64 MiB
          * cap before reading.
          */
+        /**
+         * A grid copy's ticket, asked for at its key press before any of its
+         * work (bridge.copyTicket; clipboard.js requestCopyTicket): the
+         * number the shell issued, or null. The bridge is called before any
+         * await, so the request leaves while the copy is made.
+         */
+        copyTicket() {
+            if (typeof bridge.copyTicket !== 'function') return Promise.resolve(null);
+            return bridge.copyTicket().then(number => (Number.isSafeInteger(number) && number > 0 ? number : null));
+        },
+        /**
+         * A grid copy that needs the text mark, whose text the page wrote and
+         * whose HTML the shell adds (bridge.writeCopy; clipboard.js
+         * shellCopyBody), with its ticket's number: true once the shell took
+         * it, false where it did not.
+         */
+        async writeCopy(body, ticket) {
+            return typeof bridge.writeCopy === 'function' && (await bridge.writeCopy(body, ticket)) === true;
+        },
         async pickImportSource() {
             if (typeof bridge.pickImportSource !== 'function') {
                 throw new Error(
@@ -3600,6 +3673,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     // ---- public host API ----------------------------------------------------
 
     const host = {
+        /** Whether the shell adds a grid copy's HTML (globalMethods.copyTicket, writeCopy). */
+        writesCopies: typeof bridge.copyTicket === 'function' && typeof bridge.writeCopy === 'function',
         async start() {
             settings = { ...DEFAULT_SETTINGS, ...(await bridge.loadSettings()) };
             // VS Code seeds the webview's initial cell-edit behavior through the
@@ -3862,7 +3937,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     }
                 }
                 if (method !== 'setPragma') {
-                    await beginSessionForChange(entry);
+                    await ensureSessionTxn(entry);
                 }
                 // Guarded like every mutation: an abort-class failure here
                 // (DDL is still a write) discards the session txn underneath

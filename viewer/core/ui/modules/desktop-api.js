@@ -243,12 +243,11 @@ export const backendApi = {
             return index.identifier;
         });
         // Every name here comes out of the database file, so each is a
-        // `{name}` part, never text spliced into the app's: a newline in it
-        // would start a paragraph of the app's (modals.js
-        // confirmDestructiveAction). nameParts lists at most LISTED_NAMES_MAX
-        // of them and counts the rest.
+        // `{name}` part, and each list a `{names}` part (nameParts), never
+        // text spliced into the app's: a newline in it would start a
+        // paragraph of the app's (modals.js confirmDestructiveAction).
         const paragraphs = [
-            [`Drop ${columns.length === 1 ? 'column' : 'columns'} `, ...nameParts(columns), ' from "', { name: table, quote: '"' }, '"?']
+            [`Drop ${columns.length === 1 ? 'column' : 'columns'} `, ...nameParts(columns), ' from "', { name: table }, '"?']
         ];
         if (indexNames.length > 0) {
             paragraphs.push([
@@ -298,7 +297,7 @@ export const backendApi = {
                 const approved = await confirmDestructiveAction({
                     title: 'Drop INSTEAD OF triggers',
                     message: [[
-                        'Editing view "', { name: view, quote: '"' }, '" without preserving triggers will permanently drop '
+                        'Editing view "', { name: view }, '" without preserving triggers will permanently drop '
                         + 'these INSTEAD OF triggers: ', ...nameParts(triggerNames), '. Continue?'
                     ]],
                     confirmLabel: 'Edit view'
@@ -321,9 +320,9 @@ export const backendApi = {
         const triggerSnapshot = current.triggers ?? [];
         const triggerNames = triggerSnapshot.map(trigger => trigger.identifier);
         const message = triggerNames.length > 0
-            ? [['Drop view "', { name: view, quote: '"' }, '"? This will permanently drop its INSTEAD OF triggers: ',
+            ? [['Drop view "', { name: view }, '"? This will permanently drop its INSTEAD OF triggers: ',
                 ...nameParts(triggerNames), '.']]
-            : [['Drop view "', { name: view, quote: '"' }, '"?']];
+            : [['Drop view "', { name: view }, '"?']];
         const approved = await confirmDestructiveAction({
             title: 'Drop view',
             message,
@@ -341,6 +340,9 @@ export const backendApi = {
     addColumn: (table, column, type, defaultValue) => sendRpcRequest('addColumn', [table, column, type, defaultValue]),
     fetchTableData: (table, options) => sendRpcRequest('fetchTableData', [table, options]),
     fetchTableCount: (table, options) => sendRpcRequest('fetchTableCount', [table, options]),
+    // The page's word that a WITHOUT ROWID grid is about to be edited
+    // (edit-intent.js): the engine starts the read of its key order.
+    noteEditIntent: (table) => sendRpcRequest('startKeyOrderRead', [table]),
     fetchSchema: () => sendRpcRequest('fetchSchema', []),
     // Desktop-only (the SQL console). The host special-cases this method for
     // the undo barrier before forwarding it to the worker; the default
@@ -349,6 +351,16 @@ export const backendApi = {
     // The console's Stop (desktop-host.js stopConsoleRun): never a worker
     // call, so it is not held behind the run it stops.
     stopConsoleRun: (force) => sendRpcRequest('stopConsoleRun', [force === true]),
+    // A grid copy whose HTML the shell adds: its ticket, asked for at the copy's
+    // key press (desktop-host.js copyTicket), and its body with the ticket's
+    // number (writeCopy). Absent where the bridge offers neither, so the page
+    // builds nothing for them there.
+    get copyTicket() {
+        return host?.writesCopies === true ? () => sendRpcRequest('copyTicket', []) : undefined;
+    },
+    get writeCopy() {
+        return host?.writesCopies === true ? (body, ticket) => sendRpcRequest('writeCopy', [body, ticket]) : undefined;
+    },
     consoleStopAvailability: () => sendRpcRequest('consoleStopAvailability', []),
     getTableInfo: (table) => sendRpcRequest('getTableInfo', [table]),
     getImportTarget: (table) => sendRpcRequest('getImportTarget', [table]),

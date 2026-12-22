@@ -104,7 +104,7 @@ export interface CreateConsoleOptions {
         request(force: boolean): Promise<{ outcome: string; engine?: string; databaseName?: string; edits?: number }>;
         confirm(dialog: {
             title: string;
-            message: string | ReadonlyArray<string | ReadonlyArray<string | { name: string; quote?: string }>>;
+            message: string | ReadonlyArray<string | ReadonlyArray<string | { name: string } | { names: readonly string[] }>>;
             confirmLabel: string;
             cancelLabel: string;
         }): Promise<boolean>;

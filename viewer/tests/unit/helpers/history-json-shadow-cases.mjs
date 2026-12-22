@@ -1,11 +1,9 @@
 /**
  * Engine history in a file that names its own objects json_each and
  * jsonb_each. The history's SQL expands the page's ids and edit lists with
- * SQLite's json_each and jsonb_each; called by bare name, a table of the file
- * stood in for them: a plain table failed every drop, edit and delete, and an
- * FTS4 table (WebAssembly; its hidden column takes the call's argument as a
- * MATCH) answered nothing, so historyEntriesHeld said no entry was held and
- * dropHistoryEntries dropped nothing while it reported each id dropped. The
+ * SQLite's json_each and jsonb_each. A bare name reaches a table of the file
+ * first (an FTS4 one, WebAssembly's alone, even takes the call's argument, as a
+ * MATCH in its hidden column), so the
  * calls name the pragma schema (pragma.json_each), where only SQLite's own
  * eponymous tables live, so every operation here works as it does in a file
  * without those names.

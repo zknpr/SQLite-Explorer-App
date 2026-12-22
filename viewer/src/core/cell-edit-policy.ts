@@ -172,9 +172,9 @@ export function formatOversizedCellReplacementWarning(
   table: string,
   column: string,
   metadata: OversizedCellMetadata
-): Array<string | { name: string; quote?: string }> {
+): Array<string | { name: string }> {
   return [
-    'Replace oversized cell "', { name: table, quote: '"' }, '"."', { name: column, quote: '"' }, '"? ' +
+    'Replace oversized cell "', { name: table }, '"."', { name: column }, '"? ' +
     `Current storage class: ${metadata.storageClass.toUpperCase()}. ` +
     `Exact size: ${metadata.byteLength.toLocaleString()} bytes. ` +
     'This edit cannot be undone. Undo will not cross this edit, and existing redo history will be discarded.'

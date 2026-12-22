@@ -9,6 +9,8 @@ import {
     ANSWER_CONFIRM,
     ANSWER_STOPPED,
     CONSOLE_STOP_WORDS,
+    PENDING_WORD_CHANNEL,
+    STATEMENT_NONE,
     STATEMENT_READ,
     STATEMENT_WRITE_DISCARDS,
     STOP_FORCE,
@@ -54,6 +56,8 @@ parentPort.on('message', (data) => { globalThis.onmessage?.({ data }); });
 vm.runInThisContext(fs.readFileSync(workerData.bundle, 'utf8'), { filename: 'worker.js' });
 `;
 const threads = new Set<NodeWorker>();
+/** The stop words the last posted console run carries (null: none); undefined before a host's first run. */
+let runWords: Int32Array | null | undefined;
 /**
  * `through` stands for what the page's postMessage does with a message: it
  * may throw, as a refused clone does, hand on a changed message, or return
@@ -67,6 +71,8 @@ function threadWorker(through: (message: any) => any = (message) => message, sen
         onerror: null,
         postMessage(message: unknown, transfer?: Transferable[]) {
             sent.push(message);
+            const content = (message as any)?.content;
+            if (content?.targetMethod === 'runConsole') runWords = content.payload.find(isSharedInt32Array) ?? null;
             const delivered = through(message);
             if (delivered !== null) thread.postMessage(delivered, transfer as any);
         },
@@ -100,6 +106,7 @@ const OPEN_PATHS: OpenPath[] = ['adopted', 'started-during-read', 'spare'];
 
 async function hostOverThread(createWorker: () => any = threadWorker, openPath: OpenPath = 'adopted') {
     const image = await seedImage();
+    runWords = undefined;
     let workers = 0;
     const counting = () => { workers++; return createWorker(); };
     const refreshes = { count: 0 };
@@ -138,9 +145,15 @@ async function hostOverThread(createWorker: () => any = threadWorker, openPath: 
     return { host, scalar, values, edit, consoleRun, refreshes, saved };
 }
 
-/** Waits until the worker has published `statementClass` for the run's statement: it is stepping it. */
+/**
+ * Waits until the worker has published the class of a statement of the run
+ * (WORD_STATEMENT): it is about to step it, or is, however long the thread took
+ * to get there. A run that carries no words is given time alone.
+ */
 async function stepping(host: any) {
     for (let i = 0; i < 200 && host.consoleRunState().running !== true; i++) await sleep(5);
+    const waiting = () => runWords === undefined || (runWords !== null && Atomics.load(runWords, WORD_STATEMENT) === STATEMENT_NONE);
+    for (let i = 0; i < 4000 && waiting(); i++) await sleep(5);
     await sleep(60);
 }
 
@@ -298,12 +311,12 @@ describe('console stop on the WebAssembly engine', () => {
         const match = /^(?:Stopped before statement (\d+)|statement (\d+): Stopped)$/.exec(run.error);
         assert.ok(match, run.error);
         const next = Number(match[1] ?? match[2]);
-        assert.ok(next > 1 && next <= 20000, run.error);
+        assert.ok(next >= 1 && next <= 20000, run.error);
         // Outside a transaction each statement commits as it ends; an
         // interrupted one undoes only itself.
         assert.equal(await scalar('SELECT count(*) FROM big'), next - 1);
         assert.deepEqual([run.stopped, run.rolledBack], [true, false]);
-        assert.equal(await scalar('SELECT max(i) FROM big'), next - 1);
+        assert.equal(await scalar('SELECT coalesce(max(i), 0) FROM big'), next - 1);
     });
 
     it('a stop after its run ended reaches nothing, and the next run is not stopped', async () => {
@@ -456,6 +469,33 @@ describe('the WebAssembly Stop is offered only where shared memory reaches the w
         assert.deepEqual([next.error, next.results[0].rows], [undefined, [[1]]]);
     });
 
+    for (const openPath of OPEN_PATHS) it(`each worker that shares memory is handed one pending word, and takes every message counted on it off as it arrives (${openPath} worker)`, async () => {
+        (globalThis as any).crossOriginIsolated = false;
+        const sent: any[][] = [];
+        const { values, edit, consoleRun } = await hostOverThread(() => {
+            const mine: any[] = [];
+            sent.push(mine);
+            return threadWorker(undefined, mine);
+        }, openPath);
+        await edit('x', 'y');
+        assert.equal(await values(), 'x,y');
+        assert.deepEqual((await consoleRun('SELECT 2')).results[0].rows, [[2]]);
+        const handOver = (messages: any[]) => messages.findIndex(message => message?.channel === PENDING_WORD_CHANNEL);
+        // A spare started last may not have answered its check yet.
+        for (let i = 0; i < 200 && sent.some(messages => handOver(messages) === -1); i++) await sleep(5);
+        let countedSends = 0;
+        for (const [index, messages] of sent.entries()) {
+            const at = handOver(messages);
+            assert.notEqual(at, -1, 'no word handed to worker ' + index);
+            assert.equal(messages.filter(message => message?.channel === PENDING_WORD_CHANNEL).length, 1, 'words handed to worker ' + index);
+            countedSends += messages.length - at - 1;
+            const word: Int32Array = messages[at].word;
+            for (let i = 0; i < 200 && Atomics.load(word, 0) !== 0; i++) await sleep(5);
+            assert.equal(Atomics.load(word, 0), 0, "worker " + index + "'s count");
+        }
+        assert.ok(countedSends > 3, countedSends + ' messages sent after a word');
+    });
+
     for (const [arm, { through, reason }] of Object.entries(NOT_SHARED)) for (const openPath of OPEN_PATHS) {
         it(`${arm}: the console still reads, writes and saves, and Stop is disabled with its reason (${openPath} worker)`, async () => {
             // Whatever the page reports: a page that says it is cross-origin
@@ -481,6 +521,7 @@ describe('the WebAssembly Stop is offered only where shared memory reaches the w
             assert.deepEqual(file.exec('SELECT group_concat(v) FROM (SELECT v FROM t ORDER BY id)')[0].values, [['a,b,c']]);
             file.close();
             assert.deepEqual(runsCarryingWords(sent), [], 'no run carried words the worker was not shown to share');
+            assert.equal(sent.some(message => message?.channel === PENDING_WORD_CHANNEL), false, 'a pending word went to a worker not shown to share');
 
             const availability = await host.invoke('consoleStopAvailability', []);
             assert.equal(availability.stoppable, false);

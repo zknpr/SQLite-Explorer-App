@@ -24,7 +24,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {
     MAX_FRAME_BYTES,
@@ -34,6 +34,7 @@ import {
 } from '../../core/native/frame-codec.js';
 import { isPackedPagePayload, parsePackedPagePayload } from '../../core/native/packed-page-frame.js';
 import { buildDesktopNativeWorkerSource } from '../build.mjs';
+import { NATIVE_RUNTIME_SQLITE } from './native-runtime-sqlite.mjs';
 import { runLargeValueCase } from './native-large-value-lane.mjs';
 import { runConsoleRollbackCase } from './native-console-rollback-lane.mjs';
 import { runSessionLockCase } from './native-session-lock-lane.mjs';
@@ -44,10 +45,26 @@ import { runConsoleInFrameCase } from './native-console-frame-lane.mjs';
 import { runConsoleLinesCase } from './native-console-lines-lane.mjs';
 import { runProbeAnswerCase } from './native-probe-answer-lane.mjs';
 import { runPragmaShadowCase } from './native-pragma-shadow-lane.mjs';
+import { runOpenedFileRouteCase } from './native-opened-file-route-lane.mjs';
+import { IMAGE_ONLY_SWITCH, SIDECAR_LOADER } from './native-image.mjs';
+import { runImageCases } from './native-image-lane.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 // The bundle this app ships: the viewer build's output, committed in viewer-dist/.
 export const BUNDLE_PATH = path.join(REPO_ROOT, '..', 'viewer-dist', 'native', 'native-worker-desktop.js');
+// What the shell runs (native.rs SIDECAR_SCRIPT): the loader, which evaluates the
+// bundle's bytecode image beside it.
+export const LOADER_PATH = path.join(path.dirname(BUNDLE_PATH), SIDECAR_LOADER);
+
+/**
+ * A sidecar's environment in this lane: `env` with the loader's image-only
+ * switch set, so a refused bytecode image ends the sidecar instead of running
+ * the bundle. Every lane sidecar runs the image, then, or fails; the shell's
+ * spawn environment never carries the switch (native.rs SPAWN_ENV_ALLOWLIST).
+ */
+export function imageOnlyEnv(env = process.env) {
+    return { ...env, [IMAGE_ONLY_SWITCH]: '1' };
+}
 
 /**
  * The pin the shell hands a sidecar with its path (native.rs
@@ -65,23 +82,24 @@ export function pinnedIdentityOf(dbPath) {
     }
 }
 
-/** A bound sidecar's argv after the script, as native.rs spawn_sidecar builds it. */
-export function boundArguments(dbPath, mode) {
-    return [`--path-utf8=${encodeURIComponent(dbPath)}`, mode, `--identity=${pinnedIdentityOf(dbPath)}`];
+/**
+ * The folder the shell finds the file in and pins with it on Unix (native.rs
+ * FolderPin, `--folder=<dev>:<ino>`), as `pinnedIdentityOf` spells a pin; null on
+ * Windows, where the shell pins none.
+ */
+export function pinnedFolderOf(dbPath) {
+    if (process.platform === 'win32') return null;
+    const stat = fs.statSync(path.dirname(dbPath), { bigint: true });
+    return `${BigInt.asIntN(64, stat.dev)}:${stat.ino}`;
 }
 
-/**
- * A staging folder's identity as the shell sends it in an export frame
- * (native.rs `ExportStage`): device and inode as decimal strings, owner and
- * mode as numbers, as its descriptor reports them. `null` on Windows, where
- * the shell pins no staging folder.
- */
-export const NO_STAGE = Symbol('no stage');
-
-export function stageFactsOf(dir) {
-    if (process.platform === 'win32') return null;
-    const st = fs.lstatSync(dir, { bigint: true });
-    return { dev: String(st.dev), ino: String(st.ino) };
+/** A bound sidecar's argv after the script, as native.rs spawn_sidecar builds it. */
+export function boundArguments(dbPath, mode) {
+    const folder = pinnedFolderOf(dbPath);
+    return [
+        `--path-utf8=${encodeURIComponent(dbPath)}`, mode, `--identity=${pinnedIdentityOf(dbPath)}`,
+        ...(folder === null ? [] : [`--folder=${folder}`])
+    ];
 }
 
 /**
@@ -141,13 +159,20 @@ function createFixture(dbPath) {
  * real binary through the same real pipes rather than reimplementing — and so
  * a change to the spawn contract cannot silently apply to only one of them.
  */
-export function startSidecar(binary, dbPath, mode, { runtimeOptions = [], script = path.basename(BUNDLE_PATH), scriptArgs = null } = {}) {
+export function startSidecar(binary, dbPath, mode, {
+    runtimeOptions = [], script = SIDECAR_LOADER, scriptArgs = null, env = null, imageOnly = true, cwd = path.dirname(BUNDLE_PATH)
+} = {}) {
     // runtimeOptions go before the subcommand, where tjs reads its own flags (--memory-limit N).
-    // scriptArgs in place of the bound path, mode and pin: ['--unbound'] for a
-    // sidecar the shell starts before it knows its database.
+    // script: the loader, as the shell runs it, unless a case runs a variant of
+    // the bundle. scriptArgs in place of the bound path, mode and pin:
+    // ['--unbound'] for a sidecar the shell starts before it knows its database.
+    // env: the process's whole environment, in place of the lane's; with
+    // imageOnly (the default) the image-only switch is added to it.
+    const childEnv = imageOnly ? imageOnlyEnv(env ?? process.env) : env;
     const child = spawn(binary, [...runtimeOptions, 'run', script, ...(scriptArgs ?? boundArguments(dbPath, mode))], {
-        cwd: path.dirname(BUNDLE_PATH),
-        stdio: ['pipe', 'pipe', 'pipe']
+        cwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        ...(childEnv === null ? {} : { env: childEnv })
     });
 
     const pending = new Map();
@@ -255,16 +280,22 @@ export function startSidecar(binary, dbPath, mode, { runtimeOptions = [], script
          * the Rust shell will construct (native-host.js pins the contract) —
          * and resolve with the full `{channel:'shell'}` export-result envelope.
          * `args` is omitted from the content when undefined (exportDatabase
-         * takes none; the field is required only for exportTable). `stage` is the
-         * temp file's folder as the shell describes it (`stageFactsOf`), taken
-         * from that folder now unless given; `NO_STAGE` leaves it out.
+         * takes none; the field is required only for exportTable).
          */
-        shellExport(method, tempPath, args = undefined, timeoutMs = 30000, stage = stageFactsOf(path.dirname(tempPath))) {
+        shellExport(method, tempPath, args = undefined, timeoutMs = 30000) {
             const id = `shell_${++messageId}`;
             const content = { kind: 'export', messageId: id, method, tempPath };
-            if (stage !== NO_STAGE) content.stage = stage;
             if (args !== undefined) content.args = args;
             return awaitReply(id, { channel: 'shell', content }, `shell-export ${method}`, timeoutMs);
+        },
+        /**
+         * The shell's held export request (native.rs HeldExport): `held` in
+         * place of `tempPath`; `extra` adds fields a malformed request carries.
+         */
+        shellExportHeld(method, held, extra = {}, timeoutMs = 30000) {
+            const id = `shell_${++messageId}`;
+            const content = { kind: 'export', messageId: id, method, held, ...extra };
+            return awaitReply(id, { channel: 'shell', content }, `shell-export-held ${method}`, timeoutMs);
         },
         /**
          * Write several prepared envelopes (rpc or shell, each carrying its own
@@ -309,7 +340,7 @@ const RUNAWAY_SQL =
     'SELECT max(x) AS m FROM c';
 
 /**
- * PRAGMA pragma_list of the pinned runtime (SQLite 3.54.1, the fork's build
+ * PRAGMA pragma_list of the pinned runtime (SQLite 3.55.0, the fork's build
  * flags), each entry reviewed for what it touches. Only temp_store_directory,
  * data_store_directory and lock_proxy_file take a path or a filename, and the
  * runtime's authorizer refuses all three; every other entry takes nothing, a
@@ -349,7 +380,7 @@ const PATH_PRAGMAS = ['temp_store_directory', 'data_store_directory', 'lock_prox
  * shim never sees. Prints one JSON line.
  */
 const RUNTIME_AUTHORIZER_PROBE = `import { Database } from 'tjs:sqlite';
-const [ dir, spellingsJson ] = tjs.args.slice(3);
+const [ dir, spellingsJson, copiesJson ] = tjs.args.slice(3);
 const db = new Database(dir + '/direct.sqlite', { create: true });
 db.exec('CREATE TABLE t(v); INSERT INTO t VALUES (1);');
 const outcome = sql => {
@@ -361,13 +392,24 @@ const outcome = sql => {
     }
 };
 const refusals = JSON.parse(spellingsJson).map(sql => ({ sql, ...outcome(sql) }));
+// VACUUM INTO attaches its destination while it runs, not while it compiles.
+db.exec('CREATE TEMP TABLE scratch(v); INSERT INTO scratch VALUES (1);');
+const copies = JSON.parse(copiesJson).map(sql => {
+    try {
+        db.exec(sql);
+        return { sql, accepted: true };
+    } catch (error) {
+        return { sql, errno: error.errno, message: error.message };
+    }
+});
 const control = db.prepare('PRAGMA user_version').all();
 const read = db.prepare('SELECT count(*) AS n FROM t').all();
 const pragmaList = db.prepare('PRAGMA pragma_list').all().map(row => row.name);
+const version = db.prepare('SELECT sqlite_version() AS v').all()[0].v;
 db.close();
 const files = [];
 for await (const entry of await tjs.readDir(dir)) files.push(entry.name);
-console.log(JSON.stringify({ refusals, control, read, pragmaList, files: files.sort() }));
+console.log(JSON.stringify({ refusals, copies, control, read, pragmaList, version, files: files.sort() }));
 `;
 
 /**
@@ -391,7 +433,12 @@ function runRuntimeAuthorizerCase({ binary, scratch, check }) {
         `EXPLAIN QUERY PLAN PRAGMA [${name}] = '${missing}'`,
         `/* a */ PRAGMA /* b */ main /* c */ . /* d */ \`${name}\` = '${target}'`
     ]);
-    const run = spawnSync(binary, ['run', script, dir, JSON.stringify(spellings)], { encoding: 'utf8', timeout: 30000 });
+    // SQLite 3.55 copies the temporary database for VACUUM temp INTO, which
+    // earlier releases ignored: every INTO form now attaches its destination,
+    // and the authorizer refuses that file as it refuses any ATTACH.
+    const copies = ['VACUUM INTO', 'VACUUM main INTO', 'VACUUM temp INTO']
+        .map((head, index) => `${head} '${path.join(dir, `vacuum-copy-${index}.sqlite`).replace(/'/g, "''")}'`);
+    const run = spawnSync(binary, ['run', script, dir, JSON.stringify(spellings), JSON.stringify(copies)], { encoding: 'utf8', timeout: 30000 });
     let result = null;
     try {
         result = JSON.parse(run.stdout);
@@ -405,6 +452,10 @@ function runRuntimeAuthorizerCase({ binary, scratch, check }) {
         accepted.length === 0
             ? `${result.refusals.length} spellings refused with SQLITE_AUTH`
             : JSON.stringify(accepted.slice(0, 4)));
+    const copied = result.copies.filter((r) => r.errno !== 23);
+    check(result.copies.length === copies.length && copied.length === 0,
+        'runtime/vacuum-into-refused-without-the-shim',
+        copied.length === 0 ? `${result.copies.length} forms refused with SQLITE_AUTH` : JSON.stringify(copied));
     check(JSON.stringify(result.files) === JSON.stringify(['direct.sqlite']),
         'runtime/path-pragmas-touched-nothing', JSON.stringify(result.files));
     check(JSON.stringify(result.control) === JSON.stringify([{ user_version: 0 }])
@@ -415,6 +466,11 @@ function runRuntimeAuthorizerCase({ binary, scratch, check }) {
     const removed = expected.filter((name) => !result.pragmaList.includes(name));
     check(added.length === 0 && removed.length === 0,
         'runtime/pragma-list-is-reviewed', `added ${JSON.stringify(added)}, removed ${JSON.stringify(removed)}`);
+    // The sanitizer lane compiles the runtime helpers against this release
+    // (scripts/lib/native-runtime-sqlite.mjs); a runtime with another SQLite
+    // fails here until that pin, and the reviews it stands for, move with it.
+    check(result.version === NATIVE_RUNTIME_SQLITE.version,
+        'runtime/sqlite-is-the-release-the-sanitizer-lane-tests', `${result.version}, pinned ${NATIVE_RUNTIME_SQLITE.version}`);
 }
 
 /**
@@ -426,6 +482,12 @@ export async function runSidecarLane({ binary, scratch, note }) {
     const check = (ok, label, detail) => { note(ok, label, detail); checks += 1; };
 
     runRuntimeAuthorizerCase({ binary, scratch, check });
+    // The sidecar checks every open from the runtime's answer for the file SQLite
+    // opened (opened-file.js openNamedFile) and has no other check: a runtime
+    // without it fails every open (the build refuses one: build.mjs
+    // assertRuntimeNamesOpenedFile).
+    const namesFile = runtimeNamesOpenedFile(binary);
+    check(namesFile, 'sidecar/runtime/names-the-file-sqlite-opened', namesFile ? '' : 'this runtime has no tjs:sqlite Database#mainFileIdentity');
 
     // 0. The committed artifact is fresh against the build script's own
     //    bundler config (single source of truth — the import above).
@@ -433,6 +495,9 @@ export async function runSidecarLane({ binary, scratch, note }) {
     const rebuilt = await buildDesktopNativeWorkerSource();
     check(committed === rebuilt, 'sidecar/committed-bundle-is-fresh',
         committed === rebuilt ? '' : 'viewer-dist/native/native-worker-desktop.js is stale; run npm run build:viewer');
+    // The bytecode image every other case runs: this runtime's compile of that
+    // bundle, its loader, and each refusal falling back with one line.
+    checks += await runImageCases(binary, scratch, note);
 
     const dbPath = path.join(scratch, 'sidecar-fixture.sqlite');
     createFixture(dbPath);
@@ -1004,8 +1069,9 @@ export async function runSidecarLane({ binary, scratch, note }) {
     {
         const neverOpened = path.join(scratch, 'must-not-open.sqlite');
         fs.rmSync(neverOpened, { force: true });
-        const usage = spawn(binary, ['run', BUNDLE_PATH, neverOpened, 'bogus'], {
-            stdio: ['ignore', 'ignore', 'pipe']
+        const usage = spawn(binary, ['run', LOADER_PATH, neverOpened, 'bogus'], {
+            stdio: ['ignore', 'ignore', 'pipe'],
+            env: imageOnlyEnv()
         });
         let usageStderr = '';
         usage.stderr.on('data', (chunk) => { usageStderr += chunk; });
@@ -1047,6 +1113,9 @@ export async function runSidecarLane({ binary, scratch, note }) {
     checks += await runReadOnlyModuleCheckCase(binary, scratch, note);
     checks += await runUnboundSidecarCase(binary, scratch, note);
     checks += await runOpenedFileCase(binary, scratch, note);
+    checks += await runOpenedFileRouteCase(binary, scratch, note);
+    checks += await runJournalFolderCase(binary, scratch, note);
+    checks += await runJournalFolderLockCase(binary, scratch, note);
     checks += await runSuperJournalCase(binary, scratch, note);
     checks += await runReadOnlyConsoleCase(binary, scratch, note);
     checks += await runFramePageCase(binary, scratch, note);
@@ -1163,8 +1232,8 @@ export async function runUnboundSidecarCase(binary, scratch, note) {
     fs.rmSync(dbPath, { force: true });
     createFixture(dbPath);
     const before = fs.readFileSync(dbPath);
-    const bind = (target, mode = 'rw', identity = pinnedIdentityOf(target)) =>
-        Buffer.from(encodeFrame({ channel: 'shell', content: { kind: 'bind', path: target, mode, identity } }));
+    const bind = (target, mode = 'rw', identity = pinnedIdentityOf(target), folder = pinnedFolderOf(target)) =>
+        Buffer.from(encodeFrame({ channel: 'shell', content: { kind: 'bind', path: target, mode, identity, folder } }));
     const show = (reply) => String(JSON.stringify(reply?.content ?? reply)).slice(0, 300);
 
     const bound = startSidecar(binary, dbPath, 'rw', { scriptArgs: ['--unbound'] });
@@ -1219,13 +1288,17 @@ export async function runUnboundSidecarCase(binary, scratch, note) {
         ['a-second-bind', ['--unbound'], () => [bind(dbPath), bind(dbPath)]],
         ['an-empty-path', ['--unbound'], () => [bind('')]],
         ['an-unknown-mode', ['--unbound'], () => [bind(dbPath, 'rwx')]],
-        ['a-bind-without-the-pin', ['--unbound'], () => [bind(dbPath, 'rw', null)]],
+        ['a-bind-without-the-pin', ['--unbound'], () => [Buffer.from(encodeFrame({ channel: 'shell', content: { kind: 'bind', path: dbPath, mode: 'rw', folder: pinnedFolderOf(dbPath) } }))]],
+        ['a-bind-with-a-null-pin', ['--unbound'], () => [bind(dbPath, 'rw', null)]],
         ['a-bind-with-a-malformed-pin', ['--unbound'], () => [bind(dbPath, 'rw', '1:2:3')]],
+        ['a-bind-with-a-malformed-folder', ['--unbound'], () => [bind(dbPath, 'rw', pinnedIdentityOf(dbPath), '1:x')]],
         ['a-bind-to-a-sidecar-its-argv-bound', null, () => [bind(dbPath)]],
         // The argv's pin is as required as the bind's: a path and mode alone,
         // or a malformed pin, end the process before it opens anything.
         ['an-argv-without-the-pin', [`--path-utf8=${encodeURIComponent(dbPath)}`, 'rw'], () => []],
-        ['an-argv-with-a-malformed-pin', [`--path-utf8=${encodeURIComponent(dbPath)}`, 'rw', '--identity=x'], () => []]
+        ['an-argv-with-a-malformed-pin', [`--path-utf8=${encodeURIComponent(dbPath)}`, 'rw', '--identity=x'], () => []],
+        ['an-argv-with-a-malformed-folder', [`--path-utf8=${encodeURIComponent(dbPath)}`, 'rw', `--identity=${pinnedIdentityOf(dbPath)}`, '--folder=x'], () => []],
+        ['an-argv-with-something-else-after-the-pin', [`--path-utf8=${encodeURIComponent(dbPath)}`, 'rw', `--identity=${pinnedIdentityOf(dbPath)}`, '--identity=1:2'], () => []]
     ];
     for (const [label, scriptArgs, frames] of arms) {
         const session = startSidecar(binary, dbPath, 'rw', scriptArgs ? { scriptArgs } : {});
@@ -1242,22 +1315,27 @@ export async function runUnboundSidecarCase(binary, scratch, note) {
 
 /**
  * The sidecar's own open must reach the file the shell checked and pinned
- * (native-host.js assertOpenedPinnedFile, opened-file.js; F13). The shell's
- * check (native.rs admit_file) follows no link; between it and the sidecar's
- * open by name, a link swapped in for the file or for a folder on its path, or
- * the pinned file hard-linked as another database's -wal behind such a link,
- * must not bind the session to another file, and a link to nothing must not
- * have the open create a file at its target. The pin is taken before the swap,
- * as the shell takes it; each swap is put back after the open, as a racing
- * attacker would. Unix only: on Windows the shell holds the pinned file open
+ * (opened-file.js openNamedFile). The shell's
+ * check (native.rs admit_file) follows no link; whatever the name, or a folder
+ * on its path, leads to when the sidecar opens it, the session is bound to the
+ * pinned file or refused, its journals stay beside the name it was handed, and
+ * the open creates no file. The pin is taken before each arm's change, as the
+ * shell takes it, and the change is put back after the open. Unix only: on
+ * Windows the shell holds the pinned file open
  * instead (native.rs admit_file), and links there need a privilege.
  */
 export async function runOpenedFileCase(binary, scratch, note) {
     if (process.platform === 'win32') return 0;
+    // A runtime that pins the folder, or holds it by its identity name, keeps the
+    // name inside it as given, and SQLite opens it without following a link
+    // there (os_unix.c opens every file O_NOFOLLOW): such a link fails the open in
+    // SQLite's own words.
+    const pinsFolders = runtimePinsFolders(binary);
     let checks = 0;
     const check = (ok, label, detail) => { note(ok, label, detail); checks++; };
     const show = (reply) => String(JSON.stringify(reply?.content ?? reply)).slice(0, 300);
     const root = fs.realpathSync(fs.mkdtempSync(path.join(scratch, 'opened-file-')));
+    const keepsNames = pinsFolders || (runtimeHoldsFoldersByIdentity(binary) && namesFoldersByIdentity(root));
     const makeDb = (target, value, wal = false) => {
         const db = new DatabaseSync(target);
         db.exec(`${wal ? 'PRAGMA journal_mode = WAL;' : ''}CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('${value}');`);
@@ -1293,6 +1371,16 @@ export async function runOpenedFileCase(binary, scratch, note) {
                 swapBack: () => { fs.unlinkSync(picked); fs.renameSync(`${picked}.away`, picked); }
             };
         }],
+        // The name leads to a second name of the pinned file in another folder: the
+        // journals must stay beside the name the open was handed (native-host.js
+        // assertOpenedAtItsName).
+        ['a-link-to-a-second-name', ({ picked, otherFolder }) => {
+            const second = path.join(otherFolder, 'x.db');
+            return {
+                swapIn: () => { fs.linkSync(picked, second); fs.renameSync(picked, `${picked}.away`); fs.symlinkSync(second, picked); },
+                swapBack: () => { fs.unlinkSync(picked); fs.renameSync(`${picked}.away`, picked); fs.unlinkSync(second); }
+            };
+        }],
         ['a-link-to-nothing', ({ picked, other }) => ({
             swapIn: () => { fs.renameSync(picked, `${picked}.away`); fs.symlinkSync(other, picked); },
             swapBack: () => { fs.unlinkSync(picked); fs.renameSync(`${picked}.away`, picked); },
@@ -1321,17 +1409,24 @@ export async function runOpenedFileCase(binary, scratch, note) {
             // The shell's pin, taken before the swap.
             const session = startSidecar(binary, picked, mode);
             const control = label.startsWith('no-swap');
+            // Where the system names a folder by its identity (macOS, volfs), the
+            // sidecar opens the database through the folder the shell pinned, which a
+            // link swapped in at the folder's name does not move.
+            const throughItsFolder = label === 'a-folder-link' && sidecarOpensThroughFolderIdentity(binary, folder);
             try {
                 swapIn();
                 const init = await session.invoke('initializeDatabase', ['x.db', { path: picked, readOnlyMode: mode === 'ro', queryTimeout: 30000 }]);
                 swapBack();
                 const rows = await session.invoke('executeReadQuery', ['SELECT v FROM t']);
-                if (control) {
+                if (control || throughItsFolder) {
                     check(init.content?.success === true && rows.content?.data?.rows?.[0]?.[0] === 'PICKED',
-                        `sidecar/opened-file/${label}-${mode}-opens-the-picked-file`, show({ init: init.content, rows: rows.content }));
+                        `sidecar/opened-file/${label}-${mode}-opens-the-picked-file${throughItsFolder ? '-through-its-folder' : ''}`,
+                        show({ init: init.content, rows: rows.content }));
                 } else {
+                    const refusal = init.content?.errorMessage ?? '';
                     check(init.content?.success === false
-                        && (label === 'a-link-to-nothing' || /^ERR_NATIVE_FILE_CHANGED: /.test(init.content?.errorMessage ?? ''))
+                        && (label === 'a-link-to-nothing' || /^ERR_NATIVE_FILE_CHANGED: /.test(refusal)
+                            || (keepsNames && /^unable to open database file/.test(refusal)))
                         && rows.content?.success === false,
                         `sidecar/opened-file/${label}-${mode}-is-refused`, show({ init: init.content, rows: rows.content }));
                 }
@@ -1341,7 +1436,7 @@ export async function runOpenedFileCase(binary, scratch, note) {
             } finally {
                 if (session.exitCode === null) session.child.kill('SIGKILL');
             }
-            check(Buffer.compare(fs.readFileSync(picked), before) === 0 || control,
+            check(Buffer.compare(fs.readFileSync(picked), before) === 0 || control || throughItsFolder,
                 `sidecar/opened-file/${label}-${mode}-left-the-picked-file-as-it-was`);
         }
     }
@@ -1349,7 +1444,7 @@ export async function runOpenedFileCase(binary, scratch, note) {
     // Many sidecars opening at once, none of them swapped: every one opens. Under
     // this load macOS answers a `stat` of /dev/fd/N with EBADF for a descriptor
     // that is open, which the check once counted as absent: it refused 7 of 10,000
-    // ordinary opens, measured (opened-file.js now asks the descriptor itself).
+    // ordinary opens, measured (opened-file.js now asks the runtime).
     const seed = path.join(root, 'concurrent-seed.db');
     makeDb(seed, 'SEED');
     const refused = [];
@@ -1377,9 +1472,304 @@ export async function runOpenedFileCase(binary, scratch, note) {
 }
 
 /**
- * F3, pinned: a journal beside the database whose super-journal record names a file
+ * Whether the sidecar pins a database's folder with the runtime `binary`
+ * (tjs:sqlite pinFolder; never on macOS, which names the folder by its identity
+ * instead, nor on Windows, where the shell hands the sidecar no folder,
+ * pinnedFolderOf, and the runtime's pinFolder throws): the sidecar then reaches
+ * the bound path and its journals through the folder's descriptor and keeps the
+ * bound path as the name (native-host.js databaseOpenPath). A link at the file's
+ * own name then fails the open itself.
+ */
+const pinsFoldersByBinary = new Map();
+export function runtimePinsFolders(binary) {
+    // The sidecar does not use the pin on macOS (native-host.js pinFolder), and has
+    // no folder to pin on Windows (pinnedFolderOf).
+    if (process.platform === 'darwin' || process.platform === 'win32') return false;
+    if (!pinsFoldersByBinary.has(binary)) {
+        const probe = spawnSync(binary, ['eval', "import('tjs:sqlite').then((m) => console.log(typeof m.pinFolder))"], { encoding: 'utf8' });
+        pinsFoldersByBinary.set(binary, probe.status === 0 && probe.stdout.trim() === 'function');
+    }
+    return pinsFoldersByBinary.get(binary);
+}
+
+const namesByBinary = new Map();
+/** Whether the runtime `binary` names a connection's main file (tjs:sqlite Database#mainFileIdentity). */
+export function runtimeNamesOpenedFile(binary) {
+    if (!namesByBinary.has(binary)) {
+        const probe = spawnSync(binary, ['eval', "import('tjs:sqlite').then((m) => console.log(typeof m.Database.prototype.mainFileIdentity))"], { encoding: 'utf8' });
+        namesByBinary.set(binary, probe.status === 0 && probe.stdout.trim() === 'function');
+    }
+    return namesByBinary.get(binary);
+}
+
+const flushMapByBinary = new Map();
+/** Whether the runtime `binary` has a folder flush map (tjs:sqlite mapFolderFlush). */
+export function runtimeMapsFolderFlushes(binary) {
+    if (!flushMapByBinary.has(binary)) {
+        const probe = spawnSync(binary, ['eval', "import('tjs:sqlite').then((m) => console.log(typeof m.mapFolderFlush))"], { encoding: 'utf8' });
+        flushMapByBinary.set(binary, probe.status === 0 && probe.stdout.trim() === 'function');
+    }
+    return flushMapByBinary.get(binary);
+}
+
+const identityHoldByBinary = new Map();
+/**
+ * Whether the sidecar, on the runtime `binary`, can hold a database's folder by
+ * its identity name (tjs:sqlite pinFolderByIdentity; native-host.js uses it on
+ * macOS only).
+ */
+export function runtimeHoldsFoldersByIdentity(binary) {
+    if (process.platform !== 'darwin') return false;
+    if (!identityHoldByBinary.has(binary)) {
+        const probe = spawnSync(binary, ['eval', "import('tjs:sqlite').then((m) => console.log(typeof m.pinFolderByIdentity))"], { encoding: 'utf8' });
+        identityHoldByBinary.set(binary, probe.status === 0 && probe.stdout.trim() === 'function');
+    }
+    return identityHoldByBinary.get(binary);
+}
+
+/**
+ * Whether the sidecar, on the runtime `binary`, reaches a database in `folder`
+ * and its journals through the folder's identity name (native-host.js
+ * databaseOpenPath): where the system names it so, with a runtime that holds the
+ * folder by that name (pinFolderByIdentity) or has mapFolderFlush. Otherwise it
+ * opens the bound path.
+ */
+export function sidecarOpensThroughFolderIdentity(binary, folder) {
+    return namesFoldersByIdentity(folder) && (runtimeHoldsFoldersByIdentity(binary) || runtimeMapsFolderFlushes(binary));
+}
+
+/**
+ * The name SQLite keeps for a database the sidecar opens at `dbPath` (PRAGMA
+ * database_list, and the journal names it derives from it): the database inside
+ * its folder's identity name where the sidecar opens it by that name (a runtime
+ * with mapFolderFlush and no pinFolderByIdentity, on a folder the system names
+ * by its identity), else `dbPath` (a runtime that holds the folder keeps the
+ * bound path as the name).
+ */
+export function sidecarDatabaseName(binary, dbPath) {
+    const folder = path.dirname(dbPath);
+    if (!sidecarOpensThroughFolderIdentity(binary, folder) || runtimeHoldsFoldersByIdentity(binary)) return dbPath;
+    const stat = fs.statSync(folder, { bigint: true });
+    return `/.vol/${BigInt.asIntN(64, stat.dev)}/${stat.ino}/${path.basename(dbPath)}`;
+}
+
+/** Whether the system names `folder` by its identity (macOS volfs: APFS and HFS+). */
+export function namesFoldersByIdentity(folder) {
+    if (process.platform !== 'darwin') return false;
+    const stat = fs.statSync(folder, { bigint: true });
+    try {
+        return fs.statSync(`/.vol/${BigInt.asIntN(64, stat.dev)}/${stat.ino}`, { bigint: true }).ino === stat.ino;
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * The database's journals stay in the folder the shell pinned. SQLite opens a
+ * database's -wal, -shm and -journal by name whenever it needs them: a rollback
+ * database looks for a -wal at the start of every read, a write transaction creates
+ * its -journal, a WAL database makes its -wal and -shm at the open. The sidecar reaches
+ * the database through its folder's identity where the system can and the runtime
+ * holds the folder by that name or has mapFolderFlush (native-host.js
+ * databaseOpenPath, macOS volfs; sidecarOpensThroughFolderIdentity), so the folder on the bound path
+ * renamed and replaced by a link to another folder (holding another database of the
+ * same name, in WAL mode, held open with frames not yet checkpointed) sends neither a
+ * read nor a journal there, whether it happens after the open or between the shell's
+ * pin and the open. The control is a connection that opens the bound path by name in
+ * this process, which the same swap takes to the other folder's rows. Where the
+ * runtime pins the folder (runtimePinsFolders) on a system that does not name
+ * folders by identity, the sidecar opens the folder by its path and checks it, so a
+ * swap before the open refuses the open instead. Neither route: nothing to run
+ * (Windows among them, where the swap cannot happen: NTFS refuses to rename a
+ * folder that holds the open database).
+ */
+export async function runJournalFolderCase(binary, scratch, note) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(scratch, 'journal-folder-')));
+    const byIdentity = sidecarOpensThroughFolderIdentity(binary, root);
+    if (!byIdentity && !runtimePinsFolders(binary)) return 0;
+    let checks = 0;
+    const check = (ok, label, detail) => { note(ok, label, detail); checks++; };
+    const show = (reply) => String(JSON.stringify(reply?.content ?? reply)).slice(0, 300);
+    const valuesOf = (reply) => (reply.content?.data?.rows ?? []).map((row) => row[0]).join('|');
+    for (const when of ['after-the-open', 'before-the-open']) {
+        const dir = path.join(root, when);
+        const folder = path.join(dir, 'picked');
+        const away = `${folder}.away`;
+        const otherFolder = path.join(dir, 'other');
+        fs.mkdirSync(folder, { recursive: true });
+        fs.mkdirSync(otherFolder);
+        const picked = path.join(folder, 'x.db');
+        const seed = new DatabaseSync(picked);
+        // After the open, a rollback database: its next read looks for a -wal by name.
+        // Before it, a WAL database: the open makes its -wal and -shm by name.
+        seed.exec(`PRAGMA journal_mode = ${when === 'after-the-open' ? 'DELETE' : 'WAL'}; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('PICKED');`);
+        seed.close();
+        for (const log of ['-wal', '-shm']) fs.rmSync(`${picked}${log}`, { force: true });
+        // Another program's WAL database of the same name, its last commit still in
+        // the -wal, held open so nothing checkpoints it.
+        const other = new DatabaseSync(path.join(otherFolder, 'x.db'));
+        let otherOpen = true;
+        const closeOther = () => {
+            if (otherOpen) {
+                otherOpen = false;
+                other.close();
+            }
+        };
+        other.exec(`PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (v TEXT);
+            INSERT INTO t VALUES ('OTHER-CHECKPOINTED'); PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES ('OTHER-UNCHECKPOINTED');`);
+        const otherFiles = fs.readdirSync(otherFolder).sort().join(',');
+        const session = startSidecar(binary, picked, 'rw');
+        const swap = () => { fs.renameSync(folder, away); fs.symlinkSync(otherFolder, folder); };
+        const swapBack = () => { fs.unlinkSync(folder); fs.renameSync(away, folder); };
+        let swapped = false;
+        try {
+            if (when === 'before-the-open') {
+                swap();
+                swapped = true;
+            }
+            const init = await session.invoke('initializeDatabase', ['x.db', { path: picked, readOnlyMode: false, queryTimeout: 30000 }]);
+            if (when === 'before-the-open' && !byIdentity) {
+                check(init.content?.success === false && /^ERR_NATIVE_FILE_CHANGED: /.test(init.content?.errorMessage ?? ''),
+                    'sidecar/journal-folder/before-the-open-a-folder-swapped-in-is-refused', show(init));
+                swapBack();
+                swapped = false;
+                session.endStdin();
+                await session.untilExit();
+                closeOther();
+                continue;
+            }
+            const read = await session.invoke('executeReadQuery', ['SELECT v FROM t']);
+            check(init.content?.success === true && valuesOf(read) === 'PICKED', `sidecar/journal-folder/${when}-opens-the-picked-file`,
+                show({ init: init.content, read: read.content }));
+            if (when === 'after-the-open') {
+                swap();
+                swapped = true;
+                // The control: a connection that names the database by its path reads
+                // the other folder's rows through the same swap.
+                const byPath = new DatabaseSync(picked, { readOnly: true });
+                const seen = byPath.prepare('SELECT group_concat(v, \'|\') AS v FROM t').get().v;
+                byPath.close();
+                check(/OTHER-UNCHECKPOINTED/.test(seen), 'sidecar/journal-folder/control-a-connection-by-path-follows-the-swap', seen);
+                const during = await session.invoke('executeReadQuery', ['SELECT v FROM t']);
+                check(valuesOf(during) === 'PICKED', 'sidecar/journal-folder/after-the-open-a-read-stays-in-its-folder', show(during));
+            } else {
+                check(fs.existsSync(path.join(away, 'x.db-wal')) && fs.existsSync(path.join(away, 'x.db-shm')),
+                    'sidecar/journal-folder/before-the-open-the-wal-and-shm-are-made-in-its-folder', fs.readdirSync(away).join(','));
+            }
+            const begin = await session.invoke('runQuery', ['BEGIN']);
+            const write = await session.invoke('runQuery', ["INSERT INTO t VALUES ('DURING')"]);
+            const journal = when === 'after-the-open' ? 'x.db-journal' : 'x.db-wal';
+            check(begin.content?.success === true && write.content?.success === true && fs.existsSync(path.join(away, journal)),
+                `sidecar/journal-folder/${when}-a-write-journals-in-its-folder`,
+                show({ begin: begin.content, write: write.content, here: fs.readdirSync(away) }));
+            const commit = await session.invoke('runQuery', ['COMMIT']);
+            check(commit.content?.success === true, `sidecar/journal-folder/${when}-commits`, show(commit));
+            check(fs.readdirSync(otherFolder).sort().join(',') === otherFiles, `sidecar/journal-folder/${when}-the-other-folder-gains-nothing`,
+                fs.readdirSync(otherFolder).join(','));
+            swapBack();
+            swapped = false;
+            session.endStdin();
+            check(await session.untilExit() === 0, `sidecar/journal-folder/${when}-clean-shutdown`, session.stderr.slice(0, 300));
+        } catch (error) {
+            // A failure leaves no connection open in the scratch folder: on Windows an
+            // open file would keep the lane from removing it.
+            closeOther();
+            throw error;
+        } finally {
+            if (session.exitCode === null) session.child.kill('SIGKILL');
+            if (swapped) swapBack();
+        }
+        const otherRows = other.prepare('SELECT group_concat(v, \'|\') AS v FROM t').get().v;
+        closeOther();
+        check(otherRows === 'OTHER-CHECKPOINTED|OTHER-UNCHECKPOINTED', `sidecar/journal-folder/${when}-left-the-other-database-as-it-was`, otherRows);
+        const after = new DatabaseSync(picked, { readOnly: true });
+        const rows = after.prepare('SELECT group_concat(v, \'|\') AS v FROM t').get().v;
+        after.close();
+        check(rows === 'PICKED|DURING', `sidecar/journal-folder/${when}-the-write-reached-the-picked-file`, rows);
+    }
+    return checks;
+}
+
+/**
+ * SQLite's locking between the sidecar and another program that opens the same
+ * database by its path, where the sidecar names it through its folder's identity
+ * (runJournalFolderCase): both lock the same file and its -shm, so each one's write
+ * lock keeps the other from writing, a rollback reader keeps the sidecar's commit
+ * waiting, a WAL reader does not, each sees the other's commits, and a checkpoint and
+ * an integrity check pass. Run on every route: elsewhere the two name the database alike.
+ */
+export async function runJournalFolderLockCase(binary, scratch, note) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(scratch, 'journal-folder-locks-')));
+    let checks = 0;
+    const check = (ok, label, detail) => { note(ok, label, detail); checks++; };
+    const show = (reply) => String(JSON.stringify(reply?.content ?? reply)).slice(0, 300);
+    const valuesOf = (reply) => (reply.content?.data?.rows ?? []).map((row) => row[0]).join('|');
+    const refusedForItsLock = (reply) => reply.content?.success === false && /locked|busy/i.test(JSON.stringify(reply.content));
+    for (const journal of ['delete', 'wal']) {
+        const label = `sidecar/journal-folder-locks/${journal}`;
+        const dir = path.join(root, journal);
+        fs.mkdirSync(dir);
+        const picked = path.join(dir, 'x.db');
+        const seed = new DatabaseSync(picked);
+        seed.exec(`PRAGMA journal_mode = ${journal}; CREATE TABLE t (v TEXT);`);
+        seed.close();
+        const session = startSidecar(binary, picked, 'rw');
+        const other = new DatabaseSync(picked, { timeout: 0 });
+        const otherRows = () => other.prepare('SELECT group_concat(v, \'|\') AS v FROM t').get().v ?? '';
+        try {
+            const init = await session.invoke('initializeDatabase', ['x.db', { path: picked, readOnlyMode: false, queryTimeout: 30000 }]);
+            check(init.content?.success === true, `${label}-opens`, show(init));
+            const run = (sql) => session.invoke('runQuery', [sql]);
+            const read = async () => valuesOf(await session.invoke('executeReadQuery', ['SELECT v FROM t ORDER BY rowid']));
+
+            await run('BEGIN IMMEDIATE');
+            await run("INSERT INTO t VALUES ('s1')");
+            let blocked = null;
+            try { other.exec("INSERT INTO t VALUES ('o1')"); } catch (error) { blocked = error; }
+            check(/locked|busy/i.test(String(blocked?.message)), `${label}-its-write-lock-keeps-the-other-from-writing`, String(blocked?.message));
+            const commit = await run('COMMIT');
+            check(commit.content?.success === true && otherRows() === 's1', `${label}-the-other-sees-its-commit`, show(commit));
+
+            other.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES ('o2');");
+            const refused = await run("INSERT INTO t VALUES ('s2')");
+            check(refusedForItsLock(refused), `${label}-the-others-write-lock-keeps-it-from-writing`, show(refused));
+            other.exec('COMMIT');
+            check(await read() === 's1|o2', `${label}-it-sees-the-others-commit`);
+
+            other.exec('BEGIN');
+            other.prepare('SELECT count(*) FROM t').get();
+            await run('BEGIN');
+            await run("INSERT INTO t VALUES ('s3')");
+            const underReader = await run('COMMIT');
+            if (journal === 'delete') {
+                check(refusedForItsLock(underReader), `${label}-a-reader-keeps-its-commit-waiting`, show(underReader));
+                other.exec('COMMIT');
+                const again = await run('COMMIT');
+                check(again.content?.success === true, `${label}-commits-once-the-reader-is-done`, show(again));
+            } else {
+                check(underReader.content?.success === true && otherRows() === 's1|o2',
+                    `${label}-a-reader-keeps-its-snapshot-and-the-commit-goes-through`, show(underReader));
+                other.exec('COMMIT');
+                const checkpoint = await run('PRAGMA wal_checkpoint(TRUNCATE)');
+                check(checkpoint.content?.success === true && JSON.stringify(checkpoint.content?.data).includes('[0,0,0]'),
+                    `${label}-checkpoints`, show(checkpoint));
+            }
+            check(otherRows() === 's1|o2|s3', `${label}-the-other-sees-every-commit`, otherRows());
+            check(other.prepare('PRAGMA integrity_check').get().integrity_check === 'ok', `${label}-integrity`);
+            session.endStdin();
+            check(await session.untilExit() === 0, `${label}-clean-shutdown`, session.stderr.slice(0, 300));
+        } finally {
+            if (session.exitCode === null) session.child.kill('SIGKILL');
+            other.close();
+        }
+    }
+    return checks;
+}
+
+/**
+ * A journal beside the database whose super-journal record names a file
  * outside the database's folder must not get that file deleted when the sidecar opens
- * and reads the database. SQLite 3.54.1 deletes a super-journal only when its name has
+ * and reads the database. SQLite 3.55.0 deletes a super-journal only when its name has
  * the shape SQLite gives one and it lists this journal (pager.c, pagerIsSuperJrnlName
  * and the journal's own name among its contents); the control is such a super-journal,
  * which it does delete, so the record is read. Hot: a journal the open plays back (the
@@ -1427,31 +1817,57 @@ export async function runSuperJournalCase(binary, scratch, note) {
     const arms = [
         ['an-outside-file', (dir) => ({ target: path.join(dir, 'outside', 'known_hosts'), contents: 'secret\n' }), true],
         ['a-super-journal-name-not-listing-this-journal', (dir) => ({ target: path.join(dir, 'outside', SUPER_NAME), contents: 'user data\n' }), true],
-        ['control-a-super-journal-listing-this-journal', (dir, journal) => ({ target: path.join(dir, 'outside', SUPER_NAME), contents: `${journal}\0` }), false]
+        ['control-a-super-journal-listing-this-journal', (dir, journal) => ({ target: path.join(dir, 'outside', SUPER_NAME), contents: `${journal}\0` }), false],
+        // Another program's super-journal names the journal by the database's path.
+        // Where the sidecar names the journal under its folder's identity, SQLite does
+        // not take that entry as this journal's and leaves the super-journal (the
+        // playback is the same); elsewhere the two names are one.
+        ['a-super-journal-listing-this-journal-by-its-path', (dir, journal, byPath) => ({ target: path.join(dir, 'outside', SUPER_NAME), contents: `${byPath}\0` }), null]
     ];
+    // The journal as SQLite names it: under its folder's identity where the sidecar
+    // opens the database by that name (native-host.js databaseOpenPath; a runtime
+    // that pins or holds the folder keeps the bound path: sidecarDatabaseName),
+    // which is the name a super-journal must list for SQLite to take it as this
+    // journal's.
+    const journalName = (dbPath) => `${runtimePinsFolders(binary) ? dbPath : sidecarDatabaseName(binary, dbPath)}-journal`;
     for (const kind of ['hot', 'cold']) {
-        for (const [label, arrange, kept] of arms) {
+        for (const [label, arrange, keptIfNamed] of arms) {
             const dir = path.join(root, `${kind}-${label}`);
             const fixture = makeDb(path.join(dir, 'db'));
             const journal = `${fixture.dbPath}-journal`;
-            const { target, contents } = arrange(dir, journal);
+            const { target, contents } = arrange(dir, journalName(fixture.dbPath), journal);
+            const kept = keptIfNamed ?? (journalName(fixture.dbPath) !== journal);
             fs.mkdirSync(path.dirname(target), { recursive: true });
             fs.writeFileSync(target, contents);
             fs.writeFileSync(journal, kind === 'hot' ? hotJournal(fixture, target) : coldJournal(target));
-            const session = startSidecar(binary, fixture.dbPath, 'rw');
-            let init;
-            let rows;
-            try {
-                init = await session.invoke('initializeDatabase', ['report.db', { path: fixture.dbPath, readOnlyMode: false, queryTimeout: 30000 }]);
-                rows = await session.invoke('executeReadQuery', ['SELECT v FROM t']);
-                session.endStdin();
-                await session.untilExit();
-            } finally {
-                if (session.exitCode === null) session.child.kill('SIGKILL');
-            }
-            const value = rows?.content?.data?.rows?.[0]?.[0];
-            const detail = JSON.stringify({ init: init?.content?.success, value, exists: fs.existsSync(target) });
-            check(init?.content?.success === true && value === (kind === 'hot' ? 'ORIGINAL' : 'CURRENT_'),
+            const open = async () => {
+                const session = startSidecar(binary, fixture.dbPath, 'rw');
+                try {
+                    const init = await session.invoke('initializeDatabase', ['report.db', { path: fixture.dbPath, readOnlyMode: false, queryTimeout: 30000 }]);
+                    const rows = await session.invoke('executeReadQuery', ['SELECT v FROM t']);
+                    session.endStdin();
+                    await session.untilExit();
+                    return { init, value: rows?.content?.data?.rows?.[0]?.[0] };
+                } finally {
+                    if (session.exitCode === null) session.child.kill('SIGKILL');
+                }
+            };
+            const { init, value } = await open();
+            const expected = kind === 'hot' ? 'ORIGINAL' : 'CURRENT_';
+            // Windows: SQLite looks up each name a super-journal lists before it decides
+            // (pager.c pager_delsuper), and its Windows VFS answers a name the system will
+            // not take ("user data\n" here: ERROR_INVALID_NAME) as an I/O error, where a
+            // Unix lookup answers that nothing has the name (os_win.c winAccess). The hot
+            // journal is played back before that, so the open that finds it answers
+            // "disk I/O error" once, the row reads as it was before the journal's write,
+            // the file is kept and the next open succeeds; the 0.4.1 runtime does the same.
+            const refusedOnce = process.platform === 'win32' && kind === 'hot' && label === 'a-super-journal-name-not-listing-this-journal';
+            const again = refusedOnce ? await open() : null;
+            const detail = JSON.stringify({ init: init?.content?.success, ...(refusedOnce ? { error: init?.content?.errorMessage, again: again.init?.content?.success, valueAgain: again.value } : {}),
+                value, exists: fs.existsSync(target) });
+            check(value === expected && (refusedOnce
+                ? init?.content?.success === false && /disk I\/O error/.test(init?.content?.errorMessage ?? '') && again.init?.content?.success === true && again.value === expected
+                : init?.content?.success === true),
                 `sidecar/super-journal/${kind}-${label}-opens`, detail);
             check(fs.existsSync(target) === kept,
                 `sidecar/super-journal/${kind}-${label}-${kept ? 'is-kept' : 'is-deleted'}`, detail);
@@ -2787,7 +3203,7 @@ export async function runSameChunkOrderCase(binary, scratch, note) {
         const [inserted, exported] = await session.sendTogether([
             { channel: 'rpc', content: { kind: 'invoke', messageId: 'lane_mixed_insert', targetMethod: 'runQuery', payload: ["INSERT INTO t VALUES (4, 'four')"] } },
             { channel: 'shell', content: { kind: 'export', messageId: 'shell_mixed_export', method: 'exportTable', tempPath: csvTemp,
-                stage: stageFactsOf(path.dirname(csvTemp)), args: [{ table: 't' }, [], null, null, { format: 'csv', header: false, maxExportBytes: 1024 * 1024 }] } }
+                args: [{ table: 't' }, [], null, null, { format: 'csv', header: false, maxExportBytes: 1024 * 1024 }] } }
         ]);
         const csv = fs.existsSync(csvTemp) ? fs.readFileSync(csvTemp, 'utf8') : '';
         check(inserted.content?.success === true && exported.content?.success === true && csv.includes('4,four'),
@@ -3130,33 +3546,33 @@ export async function runTransferMemoryCase(binary, scratch, note) {
 
     // ---- out of memory, named, and the session goes on -----------------
     {
-        // 120 MiB: from 104 to 128 MiB the two requests below exhaust the heap
-        // in small allocations, the kind QuickJS reports by throwing null (at
-        // 132 the request's parse ends the process instead, with the
-        // uncatchable InternalError a large failed allocation raises: one
-        // reason no limit ships). The delete after them meets that large
-        // failure at single limits inside the range, which move with the
-        // sidecar's own allocations: 108 MiB before the shim kept its
-        // column-probe answers, 112 after; 104 and 116 to 124 answered in
-        // both.
+        // 120 MiB: run from the bytecode image, every check below passes from
+        // 96 (the lowest tried) to 127 MiB. The dense request exhausts the heap
+        // in small allocations there, the kind QuickJS reports by throwing null;
+        // at 128 and 132 its parse ends the process instead, with the
+        // uncatchable InternalError a large failed allocation raises (one
+        // reason no limit ships). These edges move with the sidecar's own
+        // allocations: run as source, the parse ended it at 132 alone, and the
+        // delete met that large failure at 108 or 112 MiB.
         const dbPath = seedTable('oom', 200000);
-        // By absolute path, as the shell starts it on macOS and Linux: every
-        // frame of a backtrace names it.
+        // By absolute path, as the shell starts it on macOS and Linux.
         const session = startSidecar(binary, dbPath, 'rw', {
-            runtimeOptions: ['--memory-limit', String(120 * 1024 * 1024)], script: BUNDLE_PATH
+            runtimeOptions: ['--memory-limit', String(120 * 1024 * 1024)], script: LOADER_PATH
         });
         try {
             if (await open(session, dbPath, 'oom/opens-under-a-memory-limit')) {
-                // Error markers decode without the backtrace a new Error records
-                // (2.2 KB each, in no text the count reads): 100,000 of them
-                // fit under the limit, and the worker answers for itself: an
-                // Error is not a row of column values, so nothing is written.
-                const errors = '["missing",[' + Array(100000).fill('{"__type":"Error","error":{"message":""}}').join(',') + '],{}]';
+                // Error markers decode without the backtrace a new Error records,
+                // which is in no text the count reads. A frame names the bundle,
+                // by its bare file name from the image and by its absolute path
+                // from source, so from the image a backtrace is shorter and
+                // 100,000 markers fit with theirs. 150,000 fit without them and
+                // not with them, by either name, and the worker answers for
+                // itself: more rows than an import takes, so nothing is written.
+                const errors = '["missing",[' + Array(150000).fill('{"__type":"Error","error":{"message":""}}').join(',') + '],{}]';
                 const errorsPushed = await pushAll(session, 'req_errors', errors);
                 const errorsDecoded = errorsPushed.index === null ? await invokeAssembled(session, 'importRows', 'req_errors', errors) : errorsPushed.reply;
                 check(errorsDecoded?.content?.success === false
-                    && /^Import row 1 must be an object of column values/.test(errorsDecoded.content?.errorMessage ?? '')
-                    && !/ERR_NATIVE_OUT_OF_MEMORY/.test(errorsDecoded.content?.errorMessage ?? '')
+                    && /^Import supports at most 100,?000 rows$/.test(errorsDecoded.content?.errorMessage ?? '')
                     && await scalar(session, 'SELECT count(*) FROM t') === 200000,
                     label('error-markers-decode-without-their-backtraces'), show(errorsDecoded));
                 // A request the structure budget admits, larger than the limit once parsed.
@@ -3171,9 +3587,12 @@ export async function runTransferMemoryCase(binary, scratch, note) {
                 // Every history stays in the engine now, in SQLite's memory
                 // rather than this heap, and no shipped write's answer runs
                 // out at this limit (a moved key's, the one large answer left,
-                // fits; below 104 MiB the runtime ends on the large allocation
-                // instead, the uncatchable case above). The import fits and its
-                // undo takes back exactly those rows.
+                // fits; run as source, below 104 MiB the runtime ended on the
+                // large allocation instead, the uncatchable case above). The
+                // import fits and its undo takes back exactly those rows. The
+                // rows' images do not fit in this heap, from the image either:
+                // 0.4.0, which kept them there, runs out here in this import and
+                // in the delete below.
                 const imported = await session.invoke('importRows', ['t',
                     Array.from({ length: 100000 }, (_, index) => ({ a: -index, b: 'y'.repeat(20) })), {}], 300000);
                 const importUndone = imported.content?.success === true
@@ -3802,13 +4221,14 @@ async function runWalWatchdogCase(binary, scratch, note) {
     const intermediarySource = `
         const { spawn } = require('node:child_process');
         const child = spawn(${JSON.stringify(binary)},
-            ['run', ${JSON.stringify(BUNDLE_PATH)}, ...${JSON.stringify(boundArguments(dbPath, 'rw'))}],
+            ['run', ${JSON.stringify(LOADER_PATH)}, ...${JSON.stringify(boundArguments(dbPath, 'rw'))}],
             { stdio: [3, 4, 'inherit'], detached: ${SIDECAR_OUTSIDE_NODE_JOB} });
         console.log(String(child.pid));
         setInterval(() => {}, 1000);
     `;
     const intermediary = spawn(process.execPath, ['-e', intermediarySource], {
-        stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe']
+        stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+        env: imageOnlyEnv()
     });
     const replies = new Map();
     const reader = createFrameReader(
@@ -4422,6 +4842,101 @@ async function runShellExportCase(binary, scratch, note) {
             'sidecar/shell-export-table-failure-creates-no-file',
             `${JSON.stringify(noTable?.content ?? noTable)} created=${fs.existsSync(failTemp)}`);
 
+        // The held route (native.rs HeldExport): the runtime writes the export in
+        // a folder through its own descriptor on it (vacuumIntoFolder) under the
+        // shell's name, or, where it has no such call, answers
+        // ERR_EXPORT_FOLDER_UNSUPPORTED before it makes anything. The label says
+        // which ran: the runtime this lane drives decides.
+        const heldFolder = fs.realpathSync(fs.mkdtempSync(path.join(scratch, 'held-')));
+        const heldStat = fs.statSync(heldFolder, { bigint: true });
+        const heldTarget = {
+            folder: heldFolder,
+            dev: BigInt.asIntN(64, heldStat.dev).toString(),
+            ino: heldStat.ino.toString(),
+            name: `.sqlite-export-${randomBytes(16).toString('hex')}`
+        };
+        // Sent while a console statement runs on the thread pool, in one burst: the
+        // runtime's first vacuumIntoFolder writes SQLite's system-call table with no
+        // lock, so the export must not run until that statement has ended.
+        const answered = [];
+        const sentAt = Date.now();
+        const answeredAt = {};
+        const poolRun = session.invoke('runConsole', [
+            'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000000) SELECT count(*) AS c FROM n'
+        ], 120000);
+        const heldRun = session.shellExportHeld('exportDatabase', heldTarget, {}, 120000);
+        const note = (what) => [
+            (reply) => { answered.push(what); answeredAt[what] = Date.now() - sentAt; return reply; },
+            (error) => { answered.push(what); answeredAt[what] = Date.now() - sentAt; return { laneError: String(error?.message ?? error) }; }
+        ];
+        const [poolReply, held] = await Promise.all([poolRun.then(...note('console')), heldRun.then(...note('export'))]);
+        // The statement must run long enough on the pool for an export that did not
+        // wait to be answered first.
+        const poolMs = poolReply?.content?.data?.durationMs;
+        check(poolReply?.content?.success === true && typeof poolMs === 'number' && poolMs >= 20
+            && answered.join(',') === 'console,export',
+            'sidecar/shell-export-held-waits-for-a-pool-statement',
+            `order=${answered.join(',')} statement ${poolMs} ms; answered at ${JSON.stringify(answeredAt)} ms; export=${JSON.stringify(held?.content ?? held).slice(0, 160)}`);
+        const heldMade = fs.readdirSync(heldFolder);
+        // Which branch applies is asked of the runtime itself, never read from the reply.
+        const probeScript = path.join(scratch, 'held-capability.js');
+        fs.writeFileSync(probeScript, "import { Database } from 'tjs:sqlite';\nconsole.log(typeof Database.prototype.vacuumIntoFolder);\n");
+        const capability = spawnSync(binary, ['run', probeScript], { encoding: 'utf8', timeout: 30000 }).stdout?.trim();
+        check(capability === 'function' || capability === 'undefined', 'sidecar/shell-export-held-runtime-capability-read', `typeof vacuumIntoFolder: ${capability}`);
+        const heldRefused = held?.content?.kind === 'export-result' && held.content.success === false
+            && held.content.error?.code === 'ERR_EXPORT_FOLDER_REFUSED' && heldMade.length === 0;
+        if (process.platform === 'win32') {
+            // The shell sends no held export on Windows, and the sidecar takes none: the
+            // folder is not a path it names (and the runtime refuses the call by design).
+            check(held?.content?.kind === 'export-result' && held.content.success === false && heldMade.length === 0,
+                'sidecar/shell-export-held-refused-on-windows',
+                `reply=${JSON.stringify(held?.content ?? held)} made=${heldMade.join(',')}`);
+        } else if (capability === 'function' && process.platform !== 'darwin' && held?.content?.success !== true) {
+            // On Linux where openat2 is missing (before 5.6) or refused by a filter the
+            // runtime refuses before it makes anything: the answer the shell stages on.
+            // macOS, where the app sends it, must write.
+            check(heldRefused,
+                `sidecar/shell-export-held-refused-makes-nothing (runtime has vacuumIntoFolder, ${process.platform})`,
+                `reply=${JSON.stringify(held?.content ?? held)} made=${heldMade.join(',')}`);
+        } else if (capability === 'function') {
+            const heldPath = path.join(heldFolder, heldTarget.name);
+            const heldSize = fs.existsSync(heldPath) ? fs.statSync(heldPath).size : -1;
+            const heldHead = heldSize > 16 ? fs.readFileSync(heldPath).subarray(0, 16).toString('latin1') : '';
+            check(held?.content?.success === true && held.content.bytesWritten === heldSize
+                && heldMade.join(',') === heldTarget.name
+                && heldHead === 'SQLite format 3\0',
+                'sidecar/shell-export-held-written-in-the-folder (runtime has vacuumIntoFolder)',
+                `reply=${JSON.stringify(held?.content ?? held)} size=${heldSize} made=${heldMade.join(',')}`);
+            fs.rmSync(heldPath, { force: true });
+        } else {
+            check(held?.content?.kind === 'export-result'
+                && held.content.success === false
+                && held.content.error?.code === 'ERR_EXPORT_FOLDER_UNSUPPORTED'
+                && heldMade.length === 0,
+                'sidecar/shell-export-held-unsupported-makes-nothing (runtime has no vacuumIntoFolder)',
+                `reply=${JSON.stringify(held?.content ?? held)} made=${heldMade.join(',')}`);
+        }
+        // A held request the shell never builds is refused, with nothing made and
+        // no answer the shell would take as "stage it instead".
+        const malformedHeld = [
+            ['exportDatabase', { ...heldTarget, name: 'export' }, {}],
+            ['exportDatabase', { ...heldTarget, folder: 'relative' }, {}],
+            ['exportDatabase', { ...heldTarget, dev: 1.5 }, {}],
+            ['exportDatabase', heldTarget, { tempPath: path.join(heldFolder, 'export') }],
+            ['exportTable', heldTarget, { args: [{ table: 'big' }] }]
+        ];
+        for (const [method, target, extra] of malformedHeld) {
+            const reply = await session.shellExportHeld(method, target, extra, 60000)
+                .catch((error) => ({ laneError: String(error?.message ?? error) }));
+            check(reply?.content?.kind === 'export-result'
+                && reply.content.success === false
+                && !String(reply.content.error?.code ?? '').startsWith('ERR_EXPORT_FOLDER')
+                && fs.readdirSync(heldFolder).length === 0,
+                `sidecar/shell-export-held-malformed-refused ${JSON.stringify({ method, extra: Object.keys(extra) })}`,
+                JSON.stringify(reply?.content ?? reply));
+        }
+        fs.rmSync(heldFolder, { recursive: true, force: true });
+
         // SECURITY: the webview surface did not widen — exportToPath is not a
         // worker method the rpc channel can reach.
         const viaRpc = await session.invoke('exportToPath', ['/tmp/shell-export-pwn.sqlite']);
@@ -4476,13 +4991,14 @@ async function runWatchdogCase(binary, dbPath, note) {
     const intermediarySource = `
         const { spawn } = require('node:child_process');
         const child = spawn(${JSON.stringify(binary)},
-            ['run', ${JSON.stringify(BUNDLE_PATH)}, ${JSON.stringify(dbPath)}, 'rw', ${JSON.stringify(`--identity=${pinnedIdentityOf(dbPath)}`)}],
+            ['run', ${JSON.stringify(LOADER_PATH)}, ${JSON.stringify(dbPath)}, 'rw', ${JSON.stringify(`--identity=${pinnedIdentityOf(dbPath)}`)}],
             { stdio: [3, 'ignore', 'inherit'], detached: ${SIDECAR_OUTSIDE_NODE_JOB} });
         console.log(String(child.pid));
         setInterval(() => {}, 1000); // stay alive until killed
     `;
     const intermediary = spawn(process.execPath, ['-e', intermediarySource], {
-        stdio: ['ignore', 'pipe', 'pipe', 'pipe']
+        stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
+        env: imageOnlyEnv()
     });
 
     let stderr = '';

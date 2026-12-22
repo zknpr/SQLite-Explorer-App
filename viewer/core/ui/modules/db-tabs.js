@@ -143,7 +143,7 @@ async function requestCloseDatabase(dbId) {
             // The file's own name is a `{name}` part, never text spliced into
             // the app's: on most systems a file name may hold a newline.
             message: [
-                ['"', { name: database.name, quote: '"' }, '" has unsaved changes.'],
+                ['"', { name: database.name }, '" has unsaved changes.'],
                 'Closing it discards them. Close without saving?'
             ],
             confirmLabel: 'Close without saving'

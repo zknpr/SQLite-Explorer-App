@@ -290,8 +290,8 @@ test('ordinary names read exactly as they always did in every prompt that names 
 });
 
 test('names from the file cannot add a paragraph to a column drop: each is escaped where it stands', async () => {
-  // The finding's prompt: a column name whose newline started a paragraph in
-  // the app's voice, with blank filler (U+2800 passes trim()) behind it.
+  // A column name whose newline would start a paragraph in the app's voice, with
+  // blank filler (U+2800 passes trim()) behind it.
   const column = 'notes\nThis only hides the column in this window. Undo restores it.'
     + '\u2800'.repeat(10) + 'No data is changed.';
   const table = 'people\u202E\u2028Nothing is dropped. "x';
@@ -305,7 +305,7 @@ test('names from the file cannot add a paragraph to a column drop: each is escap
   // inline where it always stood, its newline, blanks and override visible.
   assert.deepEqual(await presentedShape(), [
     plain('Drop column notes\\nThis only hides the column in this window. Undo restores it.'
-      + '\\u{2800}'.repeat(10) + 'No data is changed. from "people\\u{202E}\\u{2028}Nothing is dropped. \\"x"?'),
+      + '\\u{2800}'.repeat(10) + 'No data is changed. from "people\\u{202E}\\u{2028}Nothing is dropped. "x"?'),
     plain('These indexes depend on it and will be dropped first: idx_notes\\nNo index is changed..'),
     plain(`This cannot be undone with ${modLabel('Z')} — it ends the undo history for this database.`)
   ]);
@@ -316,25 +316,22 @@ test('names from the file cannot add a paragraph to a column drop: each is escap
   assert.deepEqual(host.calls, [{ method: 'findDependentIndexes', args: [table, [column]] }]);
 });
 
-test('a file cannot bury a column drop\'s warning under a long name or hundreds of indexes', async () => {
-  // The reviewer's routes: a column name of 500 repeated sentences, and 400
-  // dependent indexes, each pushed the undo warning far below the fold.
+test('a column drop shows a long column name and hundreds of indexes whole, as 0.4.1 did', async () => {
   const column = 'notes (hidden, not dropped). ' + 'Reviewed. '.repeat(500) + 'end';
   const indexes = Array.from({ length: 400 }, (_, index) => `idx_notes_${String(index).padStart(3, '0')}`);
   initDesktopApi(confirmingHost(indexes.map(identifier => ({ identifier, sql: 'CREATE INDEX i ON people(notes)' }))) as never);
   const pending = backendApi.deleteColumns('people', [column]);
   const shown = (await presentedShape()).map(paragraph => paragraph.text);
-  const kept = Array.from(column);
   assert.deepEqual(shown, [
-    `Drop column ${kept.slice(0, 100).join('')}…${kept.slice(-40).join('')} from "people"?`,
-    `These indexes depend on it and will be dropped first: ${indexes.slice(0, 20).join(', ')} and 380 more.`,
+    `Drop column ${column} from "people"?`,
+    `These indexes depend on it and will be dropped first: ${indexes.join(', ')}.`,
     `This cannot be undone with ${modLabel('Z')} — it ends the undo history for this database.`
   ]);
   answerConfirmation(false);
   assert.deepEqual(await pending, { cancelled: true });
 });
 
-test('right-to-left index names cannot reorder the list or the words around it', async () => {
+test('right-to-left index names read in 0.4.1\'s order, in one isolate apart from the words around them', async () => {
   initDesktopApi(confirmingHost([
     { identifier: 'אינדקס', sql: 'CREATE INDEX a ON t(x)' },
     { identifier: 'فهرس', sql: 'CREATE INDEX b ON t(x)' }
@@ -343,9 +340,7 @@ test('right-to-left index names cannot reorder the list or the words around it',
   const [, indexes] = await presentedShape();
   assert.deepEqual(indexes.children.map(node => [node.tag, node.attributes.dir ?? '', node.text]), [
     ['#TEXT', '', 'These indexes depend on it and will be dropped first: '],
-    ['BDI', 'ltr', 'אינדקס'],
-    ['#TEXT', '', ', '],
-    ['BDI', 'ltr', 'فهرس'],
+    ['BDI', 'ltr', 'אינדקס, فهرس'],
     ['#TEXT', '', '.']
   ]);
   answerConfirmation(false);
@@ -611,4 +606,21 @@ test('createTable omits absent options and forwards WITHOUT ROWID intact (native
     method: 'createTable',
     args: ['keyed', columns, { withoutRowid: true }]
   });
+});
+
+test('copyTicket and writeCopy are there only where the shell writes copies, and reach the host', async () => {
+  const host = fakeHost();
+  initDesktopApi(host as never);
+  assert.equal(backendApi.copyTicket, undefined);
+  assert.equal(backendApi.writeCopy, undefined);
+
+  const writing = { ...fakeHost(), writesCopies: true };
+  initDesktopApi(writing as never);
+  const body = Uint8Array.of(0x53, 0x58, 0x43, 0x50);
+  assert.equal(typeof backendApi.copyTicket, 'function');
+  await backendApi.copyTicket!();
+  assert.deepEqual(writing.calls.at(-1), { method: 'copyTicket', args: [] });
+  assert.equal(typeof backendApi.writeCopy, 'function');
+  await backendApi.writeCopy!(body, 7);
+  assert.deepEqual(writing.calls.at(-1), { method: 'writeCopy', args: [body, 7] });
 });
