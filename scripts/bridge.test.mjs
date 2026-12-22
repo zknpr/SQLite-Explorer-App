@@ -127,3 +127,45 @@ test('nativeRpc hands back the answer native_rpc sends as bytes, as its text', a
     assert.deepEqual(calls, [{ command: 'native_rpc', dbId: 'db-1', envelope: '{"x":1}' }]);
   }
 });
+
+test('copyTicket and writeCopy are offered on every platform', () => {
+  for (const [platform, offered] of [['MacIntel', true], ['Linux x86_64', true], ['Linux aarch64', true], ['Win32', true]]) {
+    const window = { __TAURI__: { core: { invoke: async () => assert.fail('no call') } }, addEventListener() {} };
+    runInNewContext(source, { window, navigator: { platform }, console });
+    assert.equal(typeof window.__SQLITE_DESKTOP__.copyTicket === 'function', offered, platform);
+    assert.equal(typeof window.__SQLITE_DESKTOP__.writeCopy === 'function', offered, platform);
+  }
+});
+
+test('copyTicket asks the shell with nothing, at once, and resolves only a positive whole number', async () => {
+  for (const [answer, expected] of [[7, 7], [1, 1], [null, null], [0, null], [-3, null], [1.5, null], ['7', null], [Number.MAX_SAFE_INTEGER + 2, null], [undefined, null]]) {
+    const calls = [];
+    const window = { __TAURI__: { core: { invoke: async (...args) => { calls.push(args); return answer; } } }, addEventListener() {} };
+    runInNewContext(source, { window, navigator: { platform: 'MacIntel' }, console });
+    const ticket = window.__SQLITE_DESKTOP__.copyTicket();
+    assert.deepEqual(calls, [['copy_ticket']], 'sent before the call returns, with no arguments');
+    assert.equal(await ticket, expected, String(answer));
+  }
+});
+
+test('writeCopy hands the shell the copy body as the request body, the ticket in its header, and resolves true only for true', async () => {
+  for (const [answer, expected] of [[true, true], [false, false], ['true', false], [1, false], [null, false], [undefined, false]]) {
+    const calls = [];
+    const window = { __TAURI__: { core: { invoke: async (...args) => { calls.push(args); return answer; } } }, addEventListener() {} };
+    runInNewContext(source, { window, navigator: { platform: 'MacIntel' }, console });
+    const body = new Uint8Array([0x53, 0x58, 0x43, 0x50, 1, 0, 0, 0]);
+    assert.equal(await window.__SQLITE_DESKTOP__.writeCopy(body, 41), expected, String(answer));
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].length, 3);
+    assert.equal(calls[0][0], 'write_copy');
+    assert.equal(calls[0][1], body, 'the bytes as they are, not copied or wrapped');
+    assert.equal(JSON.stringify(calls[0][2]), JSON.stringify({ headers: { 'x-copy-ticket': '41' } }), 'the ticket, and nothing else');
+  }
+});
+
+test('a copy the shell refuses rejects writeCopy with its sentence', async () => {
+  const refusal = 'ERR_COPY_REFUSED: the copy was not written: its window does not have focus';
+  const window = { __TAURI__: { core: { invoke: async () => { throw refusal; } } }, addEventListener() {} };
+  runInNewContext(source, { window, navigator: { platform: 'MacIntel' }, console });
+  await assert.rejects(window.__SQLITE_DESKTOP__.writeCopy(new Uint8Array(1)), error => error === refusal);
+});

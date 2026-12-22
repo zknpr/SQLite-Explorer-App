@@ -16,9 +16,12 @@
  *   item (service sqlite-explorer-updater, account release). It reaches the
  *   signer through its environment, never a command line, and is never printed.
  *
- * Refuses a release that is not a draft, a package that does not match the
- * draft's SHA256SUMS, and a signature its own check (verifyMinisign) does not
- * accept for the version being released. Publishing the draft stays manual.
+ * Needs the GitHub CLI (gh), logged in. Signs nothing unless every package has the
+ * build attestation the release workflow makes, for this tag and the commit checked
+ * out here (requireAttestation). Also refuses a release that is not a draft, a package
+ * that does not match the draft's SHA256SUMS, and a signature its own check
+ * (verifyMinisign) does not accept for the version being released. Publishing the
+ * draft stays manual.
  */
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -120,7 +123,48 @@ export function signerCommand(root = repoRoot) {
 }
 
 function gh(args, options = {}) {
-  return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], ...options });
+  try {
+    return execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], ...options });
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      throw new Error('the GitHub CLI (gh) is not installed: install it from https://cli.github.com, run gh auth login, then run this again');
+    }
+    // gh's status for a command that needs a login (gh help exit-codes).
+    if (error.status === 4) throw new Error('gh is not logged in to GitHub: run gh auth login, then run this again');
+    throw error;
+  }
+}
+
+/** The commit checked out here, which the packages must be built from. */
+function checkedOutCommit() {
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit']
+    }).trim();
+  } catch {
+    throw new Error('git could not name the commit checked out here: run this from a git checkout of the release');
+  }
+}
+
+/**
+ * Requires that the release workflow, run in this repository for `tag` on `commit`,
+ * attested `file` (release.yml attests all it drafts). The draft's own SHA256SUMS
+ * shows only that the download is whole. gh prints its reason for a refusal; the count
+ * is read too, because gh before 2.67.0 could exit 0 with no attestation found.
+ */
+function requireAttestation(file, tag, commit) {
+  let found = 0;
+  try {
+    found = Number(gh(['attestation', 'verify', file, '--repo', REPOSITORY,
+      '--signer-workflow', `${REPOSITORY}/.github/workflows/release.yml`,
+      '--source-ref', `refs/tags/${tag}`, '--source-digest', commit, '--format', 'json', '--jq', 'length']));
+  } catch (error) {
+    // No exit status: gh itself is missing or logged out, which its message says.
+    if (error.status === undefined) throw error;
+  }
+  if (!(found > 0)) {
+    throw new Error(`gh did not confirm that the release workflow built ${path.basename(file)} for ${tag} from ${commit}, the commit checked out here. Nothing was signed. Check out the commit ${tag} was pushed on and run this again; if gh finds no attestation there either, delete the draft and run the release workflow again`);
+  }
 }
 
 function keyPassword() {
@@ -166,6 +210,9 @@ function main(argv) {
       const actual = createHash('sha256').update(fs.readFileSync(path.join(work, asset))).digest('hex');
       if (sums.get(asset) !== actual) throw new Error(`${asset} does not match the draft's SHA256SUMS`);
     }
+    const commit = checkedOutCommit();
+    for (const asset of assets) requireAttestation(path.join(work, asset), tag, commit);
+    console.log(`sign-update: the release workflow built all ${assets.length} packages from ${commit}`);
 
     /** @type {NodeJS.ProcessEnv} */
     const env = { ...process.env, TAURI_SIGNING_PRIVATE_KEY_PASSWORD: keyPassword() };

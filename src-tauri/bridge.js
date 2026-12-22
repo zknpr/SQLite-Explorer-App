@@ -227,6 +227,31 @@
     // {success:false} on dialog cancel or {success:true, savedAs}. argsJson is
     // the worker's positional exportTable argument array as a JSON string.
     nativeExportDatabase: (dbId) => invoke('native_export_database', { dbId }),
-    nativeExportTable: (dbId, argsJson) => invoke('native_export_table', { dbId, argsJson })
+    nativeExportTable: (dbId, argsJson) => invoke('native_export_table', { dbId, argsJson }),
+    // At a grid copy's key press, before any of the copy's work: the shell
+    // checks that this window has focus and that a key or a mouse button was
+    // pressed or released within the last second, and issues the window a
+    // ticket, which the copy's writeCopy redeems (once, within 30 s), so the
+    // copy's own work does not count against the input. Resolves the ticket's
+    // number, or null where the shell has no clipboard route; rejects when the
+    // shell refuses (no focus, no recent input, or the input already had one).
+    async copyTicket() {
+      const number = await invoke('copy_ticket');
+      return Number.isSafeInteger(number) && number > 0 ? number : null;
+    },
+    // A grid copy that needs a spreadsheet's text mark, whose text the page has
+    // written: the shell adds an HTML table to what that write put on the
+    // clipboard, so WebKit's markup sanitizer never runs over the page's
+    // own HTML. `bytes` is the copy body (src-tauri/src/clipboard.rs: the cells'
+    // lengths, their marks and the text); the shell builds the HTML from it.
+    // `ticket` is the number copyTicket resolved for this copy.
+    // Resolves true once the shell has taken the copy (it adds the HTML while the
+    // clipboard still holds the page's write, which the answer does not wait
+    // for) and false when it has not (the page then writes the copy itself);
+    // rejects when the shell refuses the copy (not the window's ticket, or one
+    // used or expired; the window has no focus; or a malformed body).
+    async writeCopy(bytes, ticket) {
+      return (await invoke('write_copy', bytes, { headers: { 'x-copy-ticket': String(ticket) } })) === true;
+    }
   };
 })();

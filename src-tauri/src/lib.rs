@@ -17,7 +17,18 @@ use tauri_plugin_dialog::DialogExt;
 #[cfg(unix)]
 mod folder;
 mod native;
+/// A grid copy's HTML table, added by the shell beside the text the page
+/// wrote (`write_copy`); see the module's comment.
+mod clipboard;
 mod updater;
+// The root side of a Linux update. The update helper
+// (src/bin/sqlite-explorer-install-update.rs) compiles this file itself and runs
+// it; the app uses the parts both sides share, so the rest is dead code here.
+#[allow(dead_code)]
+mod update_root;
+// How build.rs reads the update key it hands the helper; compiled here for its tests.
+#[cfg(test)]
+mod update_key;
 #[cfg(target_os = "linux")]
 mod linux_session;
 #[cfg(windows)]
@@ -28,6 +39,8 @@ mod shell_keys;
 mod gtk_dialog;
 #[cfg(any(windows, test))]
 mod windows_file_info;
+#[cfg(windows)]
+mod windows_security;
 #[cfg(windows)]
 mod windows_session;
 /// The in-app IPC and operation bench; see the module's comment. Measurement
@@ -47,6 +60,14 @@ mod terminate;
 /// hold, the WASM route (`read_database_bytes`) takes a provisional one, and
 /// the page's own push (`set_unsaved_state`) installs each window's set.
 pub use native::OpenFiles;
+
+/// Whether a copy's window has focus as the copy gate reads it on Windows
+/// (`clipboard.rs`), for `tests/windows_focus.rs`.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn copy_window_focused(window: &tauri::Window) -> tauri::Result<bool> {
+    clipboard::window_focused(window)
+}
 
 /// Paths the user picked via a dialog this session. The webview can only ever
 /// read/write these exact paths — DB content is untrusted input, so a
@@ -91,12 +112,9 @@ impl SessionAllowlist {
 /// A link the path went through when it was picked is followed wherever it points now,
 /// as it always was: a "current" link a script moves on, a folder alias. A component
 /// that was a real folder, or the file itself, and is a link now was swapped in since,
-/// and is not followed (`picked_location`, `open_unlinked`, `native::admit_file`):
-/// another account that can rename entries in a folder on the path (a shared or
-/// network folder, /Users/Shared, /tmp) could otherwise swap that folder, or the file,
-/// for a link to another of the user's files after the pick, and have it read, edited
-/// and saved under the picked name (CLAUDE.md, F13 and the symlink half of the F3
-/// cluster). A rename that puts a real file in place (an atomic save) is not a link,
+/// and is not followed (`picked_location`, `open_unlinked`, `native::admit_file`): the
+/// picked name does not come to mean another file through it (docs/internals/files.md).
+/// A rename that puts a real file in place (an atomic save) is not a link,
 /// and is read as before. `file` is the file the path reached then: one put in its
 /// place since with more than one name is another file's second name, and is refused
 /// (`native::assert_not_relinked`).
@@ -398,6 +416,13 @@ fn navigation_pin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .on_webview_ready(|_webview| {
             #[cfg(windows)]
             install_request_pin(&_webview);
+            // The presses and releases a copy's gate reads (clipboard.rs).
+            #[cfg(target_os = "linux")]
+            clipboard::track_input(&_webview);
+            // The WebView2 browser process whose window owns the clipboard after
+            // a page's copy (clipboard.rs).
+            #[cfg(windows)]
+            clipboard::track_browser(&_webview);
         })
         .on_navigation(|webview, url| {
             let mut allowed = vec![served_origin()];
@@ -619,7 +644,7 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// pre-planted. This exists so an attacker cannot park a file on one predictable
 /// name and turn every future save into a permanent failure (a save-DoS on a
 /// database the user cannot then persist). A non-crypto source is therefore fine.
-fn temp_path_for(target: &Path) -> PathBuf {
+pub(crate) fn temp_path_for(target: &Path) -> PathBuf {
     let dir = target.parent().unwrap_or_else(|| Path::new("."));
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("db");
     let nanos = SystemTime::now()
@@ -638,6 +663,15 @@ fn temp_path_for(target: &Path) -> PathBuf {
 
 /// Atomic write: exclusive temp file in the same directory, then rename over the target.
 pub fn write_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_published(target, bytes).map(|_| ())
+}
+
+/// The file an atomic write put in place, by device and inode, where the platform's write
+/// says (Unix): its folder can be moved while it writes, and the path then names another.
+type Published = Option<(u64, u128)>;
+
+/// `write_atomically`, answering which file it put in place (`record_written`).
+fn write_published(target: &Path, bytes: &[u8]) -> Result<Published, String> {
     write_atomically_to(target, &temp_path_for(target), bytes)
 }
 
@@ -669,9 +703,8 @@ fn write_hook(step: WriteStep, tmp: &Path) {
 }
 
 /// Runs `body` with `hook` called at each `WriteStep` of the atomic writes it makes on
-/// this thread. The tests that act inside a write rename and link entries, so they
-/// are Unix ones.
-#[cfg(all(test, unix))]
+/// this thread.
+#[cfg(test)]
 pub(crate) fn with_write_hook<R>(hook: impl FnMut(WriteStep, &Path) + 'static, body: impl FnOnce() -> R) -> R {
     WRITE_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
     let out = body();
@@ -686,7 +719,7 @@ pub(crate) fn with_write_hook<R>(hook: impl FnMut(WriteStep, &Path) + 'static, b
 /// relative to that descriptor (`folder.rs`): someone who can rename the folder, or an
 /// entry in it, cannot send a later step through a link swapped in after the open.
 #[cfg(unix)]
-fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<Published, String> {
     let dir = target.parent().ok_or("target has no parent directory")?;
     let name = target.file_name().ok_or("target has no file name")?;
     let tmp_name = tmp
@@ -707,11 +740,12 @@ fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), St
     // O_CREAT|O_EXCL|O_NOFOLLOW fails with EEXIST if *anything* already exists at the
     // temp name, a dangling or redirected symlink included: that is what stops someone
     // with write access to this folder from planting a symlink and redirecting the
-    // write onto another file. Over an existing file the temp file gives no one but
-    // its owner more than that file gives them (`Prior::creation_mode`) until it takes
-    // that file's mode, so no one the finished file would keep out can open it while
-    // the bytes go in and keep reading through that handle afterwards; a new file
-    // starts at the umask's mode, which is the mode it keeps.
+    // write onto another file. Over an existing file the temp file is the owner's alone
+    // (0600, `Prior::creation_mode`) until it takes that file's group, access list and
+    // mode, so no one the finished file would keep out can open it while the bytes go
+    // in and keep reading through that handle afterwards; a new file starts at the
+    // umask's mode, with the group and access entries its folder gives a new file,
+    // which it keeps.
     let mode = prior.as_ref().map_or(0o666, folder::Prior::creation_mode);
     let mut file = folder
         .create_file(tmp_name, mode)
@@ -730,38 +764,43 @@ fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), St
     file.write_all(bytes).map_err(|e| cleanup(&file, e.to_string()))?;
     #[cfg(test)]
     write_hook(WriteStep::Written, tmp);
-    // A fresh temp file gets its mode from the umask (or `creation_mode` above), so
-    // without this an overwrite would silently widen (or narrow) access to an existing
-    // database. It goes on through the temp file's own descriptor, never by name. The
-    // replaced file is let go here, before the rename: on NFS a file held open while
-    // it is renamed over stays behind as a `.nfs` file until it is closed.
-    if let Some(prior) = prior {
-        prior.give_mode_to(&folder, name, &file);
-    }
     // Flush before the rename: otherwise a crash can leave the renamed file in place
     // but empty, which looks like a successful save of an empty database.
     file.sync_all().map_err(|e| cleanup(&file, e.to_string()))?;
+    // A fresh temp file gets its mode from `creation_mode` above and its group and access
+    // entries from the folder, so without this an overwrite would silently widen (or
+    // narrow) access to an existing database. They go on through the temp file's own
+    // descriptor, never by name, after the sync as 0.4.1 set the mode (see
+    // `native::ExportStage::rename_into_place`). The replaced file is let go here, before
+    // the rename: on NFS a file held open while it is renamed over stays behind as a
+    // `.nfs` file until it is closed.
+    if let Some(prior) = prior {
+        prior.give_attributes_to(&folder, name, &file);
+    }
     let made = folder::identity(&file)
         .map_err(|e| cleanup(&file, format!("could not examine temp file {}: {e}", tmp.display())))?;
     folder.rename(tmp_name, made, &folder, name).map_err(|e| cleanup(&file, e.to_string()))?;
     // Best effort: flush the folder so the rename itself survives a crash.
     let _ = folder.sync();
-    Ok(())
+    #[allow(clippy::unnecessary_cast)] // the fields' widths differ by system
+    Ok(Some((made.0 as u64, made.1 as u128)))
 }
 
 /// The atomic write itself, with the temp path injected so tests can plant a file
 /// at the exact path we are about to use.
 #[cfg(not(unix))]
-fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<Published, String> {
     let dir = target.parent().ok_or("target has no parent directory")?;
     #[cfg(test)]
     write_hook(WriteStep::Resolved, tmp);
     // `create_new` is CREATE_NEW, which fails if *anything* already exists at `tmp` —
     // including a symlink or a junction. This is what stops an attacker with write
     // access to this directory from planting a link and redirecting the write onto an
-    // arbitrary file. `fs::write` would have followed it.
-    let mut file = File::create_new(tmp)
-        .map_err(|e| format!("could not create temp file {}: {e}", tmp.display()))?;
+    // arbitrary file. `fs::write` would have followed it. Over an existing file the temp
+    // file names this user alone until it takes that file's access list, so no one the
+    // finished file keeps out can open it while the bytes go in.
+    let over_a_file = fs::metadata(target).is_ok();
+    let (mut file, private) = create_temp_file(tmp, over_a_file.then_some(target))?;
     // Past this point the temp file is ours, so every failure has to remove it.
     let cleanup = |e: String| -> String {
         let _ = fs::remove_file(tmp);
@@ -770,15 +809,17 @@ fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), St
     file.write_all(bytes).map_err(|e| cleanup(e.to_string()))?;
     #[cfg(test)]
     write_hook(WriteStep::Written, tmp);
-    // Without this an overwrite would silently drop the target's read-only attribute.
-    // Through the open handle, never by name: a link swapped in at `tmp` must not take
-    // the attribute onto another file.
-    if let Ok(meta) = fs::metadata(target) {
-        let _ = file.set_permissions(meta.permissions());
-    }
     // Flush before the rename: otherwise a crash can leave the renamed file in place
     // but empty, which looks like a successful save of an empty database.
     file.sync_all().map_err(|e| cleanup(e.to_string()))?;
+    // Without this an overwrite would silently drop the target's read-only attribute
+    // and access list. Both go through the open handle, never by name: a link swapped
+    // in at `tmp` must not take them onto another file. After the sync, as 0.4.1 set
+    // them.
+    if let Ok(meta) = fs::metadata(target) {
+        keep_access_list_of(target, &file, private).map_err(cleanup)?;
+        let _ = file.set_permissions(meta.permissions());
+    }
     drop(file);
     fs::rename(tmp, target).map_err(|e| cleanup(e.to_string()))?;
     // Best effort: fsync the directory so the rename itself survives a crash. Not
@@ -787,19 +828,147 @@ fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<(), St
     if let Ok(dir_handle) = File::open(dir) {
         let _ = dir_handle.sync_all();
     }
+    Ok(None)
+}
+
+/// Windows: makes the temp file of a write, exclusively, and says whether it is this
+/// user's alone and can be given an access list. Over an existing file (`replaced`) it is
+/// (`windows_security::create_new_private`), until it takes that file's list. A network
+/// share that grants Change but not Full Control refuses any open that asks to set
+/// permissions (WRITE_DAC), which that takes: there it is made as any new file is, with the
+/// list its folder gives it, and only over a file whose own list is of that kind
+/// (`own_list_refusal`).
+#[cfg(windows)]
+fn create_temp_file(tmp: &Path, replaced: Option<&Path>) -> Result<(File, bool), String> {
+    let plain = || File::create_new(tmp);
+    match replaced {
+        Some(replaced) => {
+            private_where_allowed(tmp, windows_security::create_new_private(tmp), || assert_no_list_of_its_own(replaced), plain)
+        }
+        None => plain().map(|file| (file, false)).map_err(|e| cannot_create_temp(tmp, e)),
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn create_temp_file(tmp: &Path, _replaced: Option<&Path>) -> Result<(File, bool), String> {
+    File::create_new(tmp).map(|file| (file, false)).map_err(|e| cannot_create_temp(tmp, e))
+}
+
+#[cfg(any(not(unix), test))]
+fn cannot_create_temp(tmp: &Path, e: std::io::Error) -> String {
+    format!("could not create temp file {}: {e}", tmp.display())
+}
+
+/// The temp file at `tmp` as `private` made it, or where the system refused that access,
+/// and `may_be_plain` allows it, as `plain` makes it; and whether it is the private one.
+#[cfg(any(windows, test))]
+fn private_where_allowed(
+    tmp: &Path,
+    private: std::io::Result<File>,
+    may_be_plain: impl FnOnce() -> Result<(), String>,
+    plain: impl FnOnce() -> std::io::Result<File>,
+) -> Result<(File, bool), String> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    match private {
+        Ok(file) => return Ok((file, true)),
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => may_be_plain()?,
+        Err(e) => return Err(cannot_create_temp(tmp, e)),
+    }
+    plain().map(|file| (file, false)).map_err(|e| cannot_create_temp(tmp, e))
+}
+
+/// Whether a file made in its folder as any new file is gets the kind of access list this
+/// one has: not `protected` from what its folder hands down, and every entry `inherited`.
+/// Not a list with no entries, which lets no one in. No list at all (`None`) lets everyone
+/// in, so there is nothing for a new file's to keep.
+#[cfg(any(windows, test))]
+fn folder_gives_its_list(protected: bool, inherited: Option<&[bool]>) -> bool {
+    inherited.is_none_or(|entries| !protected && !entries.is_empty() && entries.iter().all(|&inherited| inherited))
+}
+
+/// An access list as `folder_gives_its_list` judges it (`windows_security::Dacl::inheritance`).
+#[cfg(any(windows, test))]
+type Inheritance = (bool, Option<Vec<bool>>);
+
+/// Why the file `name`, whose access list was read as `list` (`None`: nothing is there),
+/// must not be replaced where the new file can be given no list: the new one would let in
+/// people the replaced file's own list keeps out.
+#[cfg(any(windows, test))]
+fn own_list_refusal(name: &str, list: std::io::Result<Option<Inheritance>>) -> Option<String> {
+    let why = match list {
+        Ok(None) => return None,
+        Ok(Some((protected, inherited))) if folder_gives_its_list(protected, inherited.as_deref()) => return None,
+        Ok(Some(_)) => format!("\"{name}\" has its own access permissions, and this location does not let SQLite Explorer keep them"),
+        Err(e) => format!(
+            "SQLite Explorer could not read the access permissions of \"{name}\" ({e}), and this location does not let it keep them"
+        ),
+    };
+    Some(format!("{why}, so the file was not replaced. Save or export under a new name instead."))
+}
+
+#[cfg(windows)]
+fn assert_no_list_of_its_own(replaced: &Path) -> Result<(), String> {
+    let list = windows_security::Dacl::of(replaced).and_then(|dacl| dacl.map(|dacl| dacl.inheritance()).transpose());
+    let name = replaced.file_name().unwrap_or_default().to_string_lossy();
+    own_list_refusal(&name, list).map_or(Ok(()), Err)
+}
+
+/// Windows: gives the temp file open as `to` the access list of the file at `replaced`, if
+/// one is there. One that can be given no list (not `private`: `create_temp_file`) keeps
+/// its folder's, and the write is refused if the file there has a list of its own by now.
+#[cfg(windows)]
+fn keep_access_list_of(replaced: &Path, to: &File, private: bool) -> Result<(), String> {
+    if !private {
+        return assert_no_list_of_its_own(replaced);
+    }
+    give_access_list_of(replaced, to);
     Ok(())
 }
 
-/// Atomic MOVE of an already-written file into place: the file-shaped sibling of
-/// `write_atomically`, for content that is already on disk and must not round-trip
-/// through shell memory (the native export route stages it in a shell-owned temp
-/// directory NEXT TO `dest`, so this rename stays on one filesystem and is atomic).
-/// Same guarantees as the byte path: data flushed before the rename, an existing
-/// dest's read-only attribute preserved, a link at dest's final component REPLACED —
-/// never followed — and a best-effort directory flush after. Unix publishes through
-/// the staging folder's descriptor instead (`native::ExportStage::publish`).
+#[cfg(all(not(unix), not(windows)))]
+fn keep_access_list_of(_replaced: &Path, _to: &File, _private: bool) -> Result<(), String> {
+    Ok(())
+}
+
+/// Windows: gives the file open as `to`, made this user's alone, the access list of the
+/// file at `from`, which it replaces. A list that cannot be read or given is logged, and
+/// `to` keeps the one it was made with.
+#[cfg(windows)]
+fn give_access_list_of(from: &Path, to: &File) {
+    match windows_security::Dacl::of(from) {
+        Ok(Some(dacl)) => {
+            if let Err(e) = dacl.give_to(to) {
+                eprintln!("[write] could not give the new file the access list of the file it replaces: {e}");
+            }
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("[write] could not read the access list of the file the new one replaces: {e}"),
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn give_access_list_of(_from: &Path, _to: &File) {}
+
+/// Puts a staged export at dest (Windows): the file-shaped sibling of
+/// `write_atomically`, for content already on disk that must not round-trip through
+/// shell memory (`native::ExportStage` stages it in a folder of this user's own, which
+/// no other account can open, so the staged file is opened and renamed by its path
+/// there). Through one handle, held from the open to the rename, the staged file is
+/// given the access list a file made in dest's folder gets (`new_file`, read when the
+/// export began), or over an existing file that file's access list and read-only
+/// attribute, and flushed; then it is renamed over dest, a link at dest's final
+/// component REPLACED, never followed, and the folder flushed (best effort). On another
+/// volume (`other_volume`, or a rename refused as one) it is copied into a file made in
+/// dest's folder exclusively instead (`copy_into_place`), with nothing given to or
+/// flushed of the staged file. Unix publishes through the folders' descriptors
+/// (`native::ExportStage::publish`).
 #[cfg(not(unix))]
-pub(crate) fn move_atomically(source: &Path, dest: &Path) -> Result<(), String> {
+pub(crate) fn publish_export(
+    source: &Path,
+    dest: &Path,
+    new_file: Option<&NewFileList>,
+    other_volume: bool,
+) -> Result<(), String> {
     // The source must be the regular file whose write was just reported — refuse
     // symlinks and non-files, which also turns "success reply but no file" into a
     // clear error.
@@ -811,24 +980,41 @@ pub(crate) fn move_atomically(source: &Path, dest: &Path) -> Result<(), String> 
             source.display()
         ));
     }
-    // Flush the data before the rename — same rationale as `write_atomically`: a
-    // crash right after the rename must not surface a torn file at dest.
-    // FlushFileBuffers requires a writable handle on Windows.
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(source)
-        .map_err(|e| format!("could not open {} to sync it: {e}", source.display()))?;
-    // Preserve an existing dest's attributes, exactly as `write_atomically` does for
-    // its temp file, through the open handle rather than by name.
-    if let Ok(dest_meta) = fs::metadata(dest) {
-        let _ = file.set_permissions(dest_meta.permissions());
+    let file = open_staged(source).map_err(|e| format!("could not open {} to sync it: {e}", source.display()))?;
+    let over_a_file = fs::metadata(dest).is_ok();
+    let moved = !other_volume && {
+        if over_a_file {
+            give_access_list_of(dest, &file);
+        } else {
+            give_what_its_folder_gives(new_file, &file);
+        }
+        // Preserve an existing dest's attributes, exactly as `write_atomically` does for
+        // its temp file, through the open handle rather than by name.
+        let dest_permissions = fs::metadata(dest).ok().map(|meta| meta.permissions());
+        if let Some(permissions) = &dest_permissions {
+            let _ = file.set_permissions(permissions.clone());
+        }
+        // Flush the data before the rename — same rationale as `write_atomically`: a
+        // crash right after the rename must not surface a torn file at dest.
+        file.sync_all().map_err(|e| format!("could not sync {}: {e}", source.display()))?;
+        match fs::rename(source, dest) {
+            Ok(()) => true,
+            Err(e) if e.raw_os_error() == Some(NOT_SAME_DEVICE) => {
+                // The staged file stays in its folder, which is emptied by name.
+                if let Some(mut permissions) = dest_permissions.filter(|permissions| permissions.readonly()) {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    permissions.set_readonly(false);
+                    let _ = file.set_permissions(permissions);
+                }
+                false
+            }
+            Err(e) => return Err(format!("could not move the file into {}: {e}", dest.display())),
+        }
+    };
+    if !moved {
+        copy_into_place(&file, dest, over_a_file)?;
     }
-    file.sync_all()
-        .map_err(|e| format!("could not sync {}: {e}", source.display()))?;
     drop(file);
-    fs::rename(source, dest)
-        .map_err(|e| format!("could not move the file into {}: {e}", dest.display()))?;
     if let Some(dir) = dest.parent() {
         if let Ok(dir_handle) = File::open(dir) {
             let _ = dir_handle.sync_all();
@@ -836,6 +1022,69 @@ pub(crate) fn move_atomically(source: &Path, dest: &Path) -> Result<(), String> 
     }
     Ok(())
 }
+
+/// Copies the staged export open as `from` into a file made exclusively in dest's
+/// folder (over an existing file, this user's alone until it takes that file's access
+/// list), gives it an existing dest's attributes through its handle, flushes it and
+/// renames it over dest.
+#[cfg(not(unix))]
+fn copy_into_place(mut from: &File, dest: &Path, over_a_file: bool) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    let tmp = temp_path_for(dest);
+    let cleanup = |e: String| -> String {
+        let _ = fs::remove_file(&tmp);
+        e
+    };
+    let (mut file, private) = create_temp_file(&tmp, over_a_file.then_some(dest))?;
+    from.seek(SeekFrom::Start(0))
+        .and_then(|_| std::io::copy(&mut from, &mut file))
+        .map_err(|e| cleanup(format!("could not copy the export into {}: {e}", tmp.display())))?;
+    if let Ok(dest_meta) = fs::metadata(dest) {
+        keep_access_list_of(dest, &file, private).map_err(cleanup)?;
+        let _ = file.set_permissions(dest_meta.permissions());
+    }
+    file.sync_all().map_err(|e| cleanup(format!("could not sync {}: {e}", tmp.display())))?;
+    drop(file);
+    fs::rename(&tmp, dest).map_err(|e| cleanup(format!("could not move the file into {}: {e}", dest.display())))
+}
+
+/// `ERROR_NOT_SAME_DEVICE`: a move to another volume.
+#[cfg(not(unix))]
+const NOT_SAME_DEVICE: i32 = 17;
+
+#[cfg(windows)]
+fn open_staged(path: &Path) -> std::io::Result<File> {
+    windows_security::open_staged(path)
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn open_staged(path: &Path) -> std::io::Result<File> {
+    fs::OpenOptions::new().read(true).write(true).open(path)
+}
+
+/// What a file made in dest's folder gets there, read when the export began
+/// (`native::ExportStage`): Windows' access list.
+#[cfg(windows)]
+pub(crate) type NewFileList = windows_security::Dacl;
+
+#[cfg(all(not(unix), not(windows)))]
+pub(crate) struct NewFileList;
+
+/// Windows: gives the file open as `file`, moved in from the staging folder, the access
+/// list a file made in its new folder gets, in place of the list it brought along.
+/// Logged when that cannot be done: it keeps the list it brought, which names this user
+/// alone.
+#[cfg(windows)]
+fn give_what_its_folder_gives(list: Option<&NewFileList>, file: &File) {
+    match list.map(|list| list.give_to(file)) {
+        Some(Ok(())) => {}
+        Some(Err(e)) => eprintln!("[write] could not give the export the access list its folder gives a new file: {e}"),
+        None => eprintln!("[write] the access list dest's folder gives a new file was not read; the export keeps its own"),
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
+fn give_what_its_folder_gives(_list: Option<&NewFileList>, _file: &File) {}
 
 /// Runs one command's BLOCKING body on tokio's blocking pool and awaits it.
 ///
@@ -845,7 +1094,7 @@ pub(crate) fn move_atomically(source: &Path, dest: &Path) -> Result<(), String> 
 ///
 /// - the MAIN thread (a plain sync `#[tauri::command]` under `tauri://`).
 ///   Freezes every window and the menu bar, and deadlocks outright against a
-///   blocking dialog, which is the F8 bug.
+///   blocking dialog.
 /// - a WORKER of tauri's shared multi-thread tokio runtime, which is what
 ///   `#[tauri::command(async)]` on a sync body actually gives you. The pool is
 ///   `available_parallelism()` deep — 12 here, fewer than the 16 sidecars ONE
@@ -885,9 +1134,9 @@ where
 ///   for the life of the process. With it, the open returns immediately for
 ///   every file type.
 /// - `fstat` on the OPEN DESCRIPTOR, not a `stat` on the path. The type check
-///   then describes exactly the object being read, so the F3-class swap
-///   (attacker replaces the picked file between the check and the open)
-///   cannot turn a checked regular file into a FIFO afterwards.
+///   then describes exactly the object being read, so a picked file replaced
+///   between the check and the open cannot turn a checked regular file into a
+///   FIFO afterwards.
 ///
 /// `O_NONBLOCK` is deliberately NOT `O_NOFOLLOW`: a user who picked a symlink
 /// to a database in the dialog must still be able to read it. A link swapped in
@@ -916,15 +1165,15 @@ fn regular_read_options() -> fs::OpenOptions {
 /// way to it: `Ok(None)` when one does. So the descriptor is the file at that canonical
 /// location now, whatever was swapped in since the location was worked out.
 ///
-/// - macOS: `O_NOFOLLOW_ANY` (macOS 11), the kernel refusing a link at any component.
-///   A kernel older than that answers EINVAL for the flag; there the read opens as it
-///   did before (no native engine runs there: the pinned runtime needs macOS 15).
-/// - Linux: `openat2` with `RESOLVE_NO_SYMLINKS` (Linux 5.6, `open_no_symlinks`). Where
-///   the kernel, or a seccomp filter, has no `openat2`, `O_NOFOLLOW` still refuses a link
-///   at the file itself, and a folder link is followed as before. Not the path the kernel
-///   gives for the descriptor: a case-insensitive volume (vfat, exFAT, CIFS) can spell it
-///   as another lookup cached it, which would refuse an ordinary file.
-/// - Other Unix: `O_NOFOLLOW` alone, a link at the file itself refused.
+/// - macOS 11 and later: `O_NOFOLLOW_ANY`, the kernel refusing a link at any component.
+///   An older kernel answers EINVAL for the flag (no native engine runs there: the pinned
+///   runtime needs macOS 15).
+/// - Linux 5.6 and later: `openat2` with `RESOLVE_NO_SYMLINKS` (`open_no_symlinks`).
+///   Without it (an older kernel, a seccomp filter) `O_NOFOLLOW` refuses a link at the
+///   file itself. Not the path the kernel gives for the descriptor: a case-insensitive
+///   volume (vfat, exFAT, CIFS) can spell it as another lookup cached it, which would
+///   refuse an ordinary file.
+/// - Other Unix: `O_NOFOLLOW`, a link at the file itself refused.
 /// - Windows: the path the volume gives for the handle (GetFinalPathNameByHandleW, the
 ///   call `fs::canonicalize` makes) must be `path` but for case (`reached_at`); a
 ///   junction or link on the way, the file's own included, would have changed it.
@@ -973,7 +1222,7 @@ pub(crate) fn open_unlinked(path: &Path) -> std::io::Result<Option<File>> {
 /// `open(path, flags)` with no symbolic link followed anywhere on `path`: `openat2`
 /// with `RESOLVE_NO_SYMLINKS` (Linux 5.6). `Ok(None)` when a link stands on the way
 /// (ELOOP). ENOSYS or EPERM: no `openat2` here (an older kernel, a seccomp filter);
-/// the callers then open as they did before.
+/// the callers then open without it.
 #[cfg(target_os = "linux")]
 pub(crate) fn open_no_symlinks(path: &Path, flags: libc::c_int) -> std::io::Result<Option<File>> {
     use std::os::fd::FromRawFd;
@@ -1037,34 +1286,36 @@ fn read_regular_file(path: &Path) -> Result<Vec<u8>, String> {
 /// by `read_database_bytes` (from the descriptor it read) and by the Save As adoption,
 /// compared by `save_database` immediately before the write, re-recorded after it. Same
 /// rule as the VS Code host's WASM save guard (atomicDatabaseWrite.ts `FileFingerprint`),
-/// its exception included: the change time also moves on a change to the metadata alone
-/// (an extended attribute: LaunchServices writes `com.apple.lastuseddate#PS` on each open
-/// it delivers, so Finder or `open` handing the app a file it already holds; a permission;
-/// a Windows attribute bit), so a generation that differs in it alone is still the recorded
-/// one when the file holds the bytes the record's digest was taken of (`ContentDigest`,
-/// `unchanged_but_change_time`).
-/// Residual on every volume: a rewrite that keeps the size and lands within one tick of the
-/// clock the volume stamps times with, after the recorded generation (about 1 ms measured on
-/// a Linux guest; APFS stamps nanoseconds), leaves the generation exact and is not seen; the
-/// VS Code host's fingerprint has the same blind spot.
-/// Residual on FAT32 and exFAT (Windows): the volume keeps no change time (it reads 0);
-/// it records the last write to 2 seconds on FAT32 and to 10 ms on exFAT; and its file
-/// index belongs to a folder entry, which a file created after a delete can take over
-/// (`windows_file_info::identity_from`). So a rewrite that keeps the size within that
-/// resolution of the recorded generation, or a delete and re-create of the same size
-/// that lands in the freed entry within it, is not seen there.
+/// its exception included and widened: the times also move with no change to the bytes, the
+/// change time on a change to the metadata alone (an extended attribute: LaunchServices
+/// writes `com.apple.lastuseddate#PS` on each open it delivers, so Finder or `open` handing
+/// the app a file it already holds; a permission; a Windows attribute bit), and both on a
+/// CIFS mount up to a second after a save, when the client closes the saved file. So a
+/// generation that differs in its times alone is still the recorded one when the file holds
+/// the bytes the record's digest was taken of (`ContentDigest`, `holds_recorded_bytes`).
+/// The bytes are compared as well where the generation is equal but its volume keeps
+/// whole-second write times (FAT32: every 2 seconds) and the record was taken so soon after
+/// the write that another could have been given the same time (`tick_open_at`).
+/// The generation tells rewrites of the same size apart to one tick of the clock the volume
+/// stamps times with (about 1 ms measured on a Linux guest, 10 ms on exFAT; APFS stamps
+/// nanoseconds), as the VS Code host's fingerprint does.
+///
 /// One of a window's generation records (`WindowState::generations`): the generation,
 /// and, when a read made it, the path as the page spelled it for that read. A Save, or
 /// a Save As that adopts the path, records the generation it wrote with no spelling:
 /// the bytes it describes are the ones the page sent, not ones a read handed it.
-/// Each record also carries the digest of the bytes its generation describes
-/// (`ContentDigest`), for a change to the change time alone; none where the read could
-/// not show the bytes are that generation's.
+/// Each record also carries the digest of the bytes the page holds for it
+/// (`ContentDigest`), which the file's are compared with when its generation alone does
+/// not answer; none where a write left a file of another size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GenerationRecord {
     generation: WasmGeneration,
     read_as: Option<String>,
     digest: Option<ContentDigest>,
+    /// Whether another write could still be given this generation's write time when it was
+    /// taken (`WasmGeneration::tick_open_at`), or the file at the path was not the one the
+    /// save published (`record_written`): an equal generation is then no proof.
+    tick_open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1114,17 +1365,37 @@ impl WasmGeneration {
         Ok((file, generation))
     }
 
-    /// Equal in everything a write to the bytes changes: all but the change time.
-    fn same_but_change_time(&self, other: &Self) -> bool {
-        (self.dev, self.ino, self.len, self.mtime) == (other.dev, other.ino, other.len, other.mtime)
+    /// The same file at the same size, whatever its times.
+    fn same_but_times(&self, other: &Self) -> bool {
+        (self.dev, self.ino, self.len) == (other.dev, other.ino, other.len)
+    }
+
+    /// Whether a write after `taken`, the moment before this generation was read, could be
+    /// given the same write time: its time has no part below a second, as on a volume that
+    /// keeps whole seconds or two (FAT32), and is not `COARSE_TICK` seconds old. A volume
+    /// with finer times gives a file such a time only where a program set it (an archive's
+    /// files), and hardly ever to one it has just written.
+    fn tick_open_at(&self, taken: SystemTime) -> bool {
+        #[cfg(unix)]
+        let (written, below_a_second) = self.mtime;
+        // 100 ns units since 1601.
+        #[cfg(windows)]
+        let (written, below_a_second) = (self.mtime.0.div_euclid(10_000_000) - 11_644_473_600, self.mtime.0.rem_euclid(10_000_000));
+        let taken = taken.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs() as i64);
+        below_a_second == 0 && taken < written.saturating_add(COARSE_TICK)
     }
 }
+
+/// How old a whole-second write time must be before no later write can be given it, in
+/// seconds: FAT32's two, and the rest for a file server whose clock is behind this
+/// computer's.
+const COARSE_TICK: i64 = 10;
 
 /// A content digest's piece, and the most threads one digest takes.
 const DIGEST_PIECE: usize = 1 << 20;
 const DIGEST_THREADS: usize = 8;
 
-/// The SHA-256 of the bytes a generation record describes, for a change to the change time
+/// The SHA-256 of the bytes a generation record describes, for a change to the times
 /// alone: the VS Code host's `contentSha256` (atomicDatabaseWrite.ts
 /// `captureDatabaseFileGeneration`), taken as it takes it, of the very bytes the read handed
 /// the page or the save wrote, never of the file afterwards (a change to the metadata, or a
@@ -1170,8 +1441,26 @@ fn digest_of_pieces(len: u64, digests: &[[u8; 32]]) -> ContentDigest {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many files this thread has read for their digest, each a whole read.
+    static FILES_DIGESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: called after each of them.
+    static AFTER_DIGEST: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// `content_digest` of the file behind `file`, read from its start a piece at a time.
 fn file_digest(file: &File) -> std::io::Result<ContentDigest> {
+    let digest = read_digest(file);
+    #[cfg(test)]
+    {
+        FILES_DIGESTED.with(|files| files.set(files.get() + 1));
+        AFTER_DIGEST.with(|after| after.borrow_mut().iter_mut().for_each(|after| after()));
+    }
+    digest
+}
+
+fn read_digest(file: &File) -> std::io::Result<ContentDigest> {
     use std::io::{Read, Seek, SeekFrom};
     let mut reader = file;
     reader.seek(SeekFrom::Start(0))?;
@@ -1555,70 +1844,111 @@ fn answer_on(
     rfd_dialog()
 }
 
-/// A record of `generation` with no digest of its bytes: a change to its change time
-/// alone refuses.
+/// A record of `generation` with no digest of its bytes: a change to its times alone
+/// refuses.
 #[cfg(test)]
 fn record_generation(state: &WindowState, path: &Path, generation: Option<WasmGeneration>) {
-    record(state, path, generation.map(|generation| GenerationRecord { generation, read_as: None, digest: None }));
+    record(
+        state,
+        path,
+        generation.map(|generation| GenerationRecord { generation, read_as: None, digest: None, tick_open: false }),
+    );
 }
 
 /// Records what this window's own write left at `path` (a Save, a Save As that adopts
 /// it): the generation there now, with no spelling, and the digest of the bytes it wrote.
 /// Keyed by the canonical path, like every other per-file registry here; a file the stat
 /// cannot describe, or a path that cannot be resolved any more (raced by a delete),
-/// drops the record, and the next in-place save then fails closed.
-fn record_written(state: &WindowState, path: &Path, written: &[u8]) {
+/// drops the record, and the next in-place save then fails closed. A file other than the
+/// one the write `published` (the folder moved while it wrote, and another took its path;
+/// or a volume that gives a file a new number) counts only while it holds those bytes.
+fn record_written(state: &WindowState, path: &Path, written: &[u8], published: Published) {
+    let taken = SystemTime::now();
     let entry = WasmGeneration::of_path(path).ok().map(|generation| GenerationRecord {
         generation,
         read_as: None,
         digest: (generation.len == written.len() as u64).then(|| content_digest(written)),
+        tick_open: generation.tick_open_at(taken) || published.is_some_and(|file| file != (generation.dev, generation.ino)),
     });
     record(state, path, entry);
 }
 
 /// Records what this window's WebAssembly read of `path` took: its generation, the path
 /// exactly as the page asked for it (`requested`), which `database_unchanged` answers
-/// for and nothing else does, and the digest of the bytes it handed the page.
-fn record_read(state: &WindowState, path: &Path, requested: &str, generation: WasmGeneration, digest: Option<ContentDigest>) {
-    record(state, path, Some(GenerationRecord { generation, read_as: Some(requested.to_string()), digest }));
+/// for and nothing else does, and the digest of the bytes it handed the page. `taken` is
+/// from before the generation was read.
+fn record_read(state: &WindowState, path: &Path, requested: &str, generation: WasmGeneration, taken: SystemTime, bytes: &[u8]) {
+    record(
+        state,
+        path,
+        Some(GenerationRecord {
+            generation,
+            read_as: Some(requested.to_string()),
+            digest: Some(content_digest(bytes)),
+            tick_open: generation.tick_open_at(taken),
+        }),
+    );
 }
 
+/// Whether the file at `canonical`, whose generation is `current`, is still what
+/// `recorded` describes: at the recorded generation, unless another write could have been
+/// given it too (`GenerationRecord::tick_open`), or else by its bytes
+/// (`holds_recorded_bytes`). A volume with times finer than a second reads no bytes for a
+/// file nothing touched.
+fn still_recorded(state: &WindowState, canonical: &Path, recorded: &GenerationRecord, current: &WasmGeneration) -> bool {
+    (*current == recorded.generation && !recorded.tick_open) || holds_recorded_bytes(state, canonical, recorded)
+}
+
+/// How often `holds_recorded_bytes` reads a file whose times move while it is read.
+const RECORDED_BYTES_READS: usize = 4;
+
 /// The VS Code host's rule for a change time that moved alone
-/// (atomicDatabaseWrite.ts `assertDatabaseFileGenerationCurrent`): the file at
-/// `canonical` is still `recorded`'s when everything a write changes is as recorded and
-/// its bytes hash to the record's digest, through one descriptor whose generation held
-/// around the hash and which the path still names after it. The record then takes the
-/// generation the file has now, so the next check is the exact comparison; only the
-/// record that was checked, and `false` if it was replaced meanwhile. Called with the
-/// record lock released: the hash reads the whole file.
-fn unchanged_but_change_time(state: &WindowState, canonical: &Path, recorded: &GenerationRecord) -> bool {
+/// (atomicDatabaseWrite.ts `assertDatabaseFileGenerationCurrent`), here for either time:
+/// the file at `canonical` is still `recorded`'s when it is the same file, at the same
+/// size, and its bytes hash to the record's digest, through one descriptor whose generation
+/// held around the hash and which the path still names after it. Writing over it then loses
+/// nothing: it holds what the page read or saved. Times that moved while it was read (a
+/// CIFS client closing the file a save wrote) are read again, at most
+/// `RECORDED_BYTES_READS` times in all. The record then takes the generation the file has
+/// now, so the next check is the exact comparison; only the record that was checked, and
+/// `false` if it was replaced meanwhile. Called with the record lock released: the hash
+/// reads the whole file.
+fn holds_recorded_bytes(state: &WindowState, canonical: &Path, recorded: &GenerationRecord) -> bool {
     let Some(expected) = recorded.digest else {
         return false;
     };
-    let Ok((file, now)) = WasmGeneration::opened(canonical) else {
-        return false;
-    };
-    if now == recorded.generation || !now.same_but_change_time(&recorded.generation) {
-        return false;
-    }
-    let actual = match file_digest(&file) {
-        Ok(actual) => actual,
-        Err(e) => {
-            eprintln!("cannot check the contents of {}: {e}", canonical.display());
+    for _ in 0..RECORDED_BYTES_READS {
+        let taken = SystemTime::now();
+        let Ok((file, now)) = WasmGeneration::opened(canonical) else {
+            return false;
+        };
+        if !now.same_but_times(&recorded.generation) {
             return false;
         }
-    };
-    if actual != expected || !still_generation(&file, &now) || WasmGeneration::of_path(canonical).ok() != Some(now) {
-        return false;
-    }
-    let mut generations = state.generations.lock().unwrap();
-    match generations.get_mut(canonical) {
-        Some(entry) if entry == recorded => {
-            entry.generation = now;
-            true
+        let actual = match file_digest(&file) {
+            Ok(actual) => actual,
+            Err(e) => {
+                eprintln!("cannot check the contents of {}: {e}", canonical.display());
+                return false;
+            }
+        };
+        if actual != expected {
+            return false;
         }
-        _ => false,
+        if !still_generation(&file, &now) || WasmGeneration::of_path(canonical).ok() != Some(now) {
+            continue;
+        }
+        let mut generations = state.generations.lock().unwrap();
+        return match generations.get_mut(canonical) {
+            Some(entry) if entry == recorded => {
+                entry.generation = now;
+                entry.tick_open = now.tick_open_at(taken);
+                true
+            }
+            _ => false,
+        };
     }
+    false
 }
 
 fn record(state: &WindowState, path: &Path, entry: Option<GenerationRecord>) {
@@ -1642,10 +1972,9 @@ fn record(state: &WindowState, path: &Path, entry: Option<GenerationRecord>) {
 }
 
 /// The stale-image guard of an in-place WASM save: refuses unless the file at `path` is
-/// exactly the generation this window last read or wrote there, or that generation with only
-/// its change time moved and still the same bytes (`unchanged_but_change_time`). Runs in the same blocking
-/// body as the write that follows it, so check and rename share one turn; the remaining
-/// race between them is the deferred F3 residue, not something this adds.
+/// exactly the generation this window last read or wrote there, or the same file with only
+/// its times moved and still the same bytes (`still_recorded`). Runs in the same blocking
+/// body as the write that follows it, so check and rename share one turn.
 fn assert_generation_current(state: &WindowState, path: &Path) -> Result<(), String> {
     // A file gone from its name has changed; one whose location the volume will not
     // give is not known to have, and is said as that.
@@ -1680,7 +2009,7 @@ fn assert_generation_current(state: &WindowState, path: &Path) -> Result<(), Str
         );
     };
     let current = WasmGeneration::of_path(&canonical).map_err(|_| file_changed_error())?;
-    if current != recorded.generation && !unchanged_but_change_time(state, &canonical, &recorded) {
+    if !still_recorded(state, &canonical, &recorded, &current) {
         return Err(file_changed_error());
     }
     Ok(())
@@ -1754,6 +2083,12 @@ fn read_import_snapshot(mut file: File, path: &Path, meta: fs::Metadata, cap: u6
 // handed straight to the blocking pool.
 #[tauri::command]
 async fn pick_database(app: AppHandle, window: tauri::Window) -> Result<Option<PickedFile>, String> {
+    // The window's spare starts while the dialog is up (`expect_open`). Its state is
+    // looked up, never made: a window already gone gets none.
+    let state = app.state::<Windows>().states.lock().unwrap().get(window.label()).cloned();
+    if let Some(state) = state {
+        expect_open(&app, state);
+    }
     crate::blocking(move || {
         let Some(path) = file_dialog(&app, &window)
             .add_filter("SQLite Database", &DB_EXTENSIONS)
@@ -2332,7 +2667,7 @@ async fn read_database_bytes(
     // Everything here — both gates included — goes to the blocking pool: the
     // cross-window guard resolves the path (`realpath`) and the read itself
     // is unbounded, and neither belongs on the main thread or on one of
-    // tauri's shared runtime workers (BUG-1/BUG-2).
+    // tauri's shared runtime workers.
     let bytes = crate::blocking(move || {
         read_database(&app.state::<SessionAllowlist>(), &app.state::<OpenFiles>(), &state, &label, &path, max_bytes)
     })
@@ -2342,7 +2677,7 @@ async fn read_database_bytes(
 
 /// The WASM lane's in-place save. Besides the allowlist, the write is refused
 /// (`ERR_FILE_CHANGED`) unless the file is still the generation this window last read or
-/// wrote there, or differs from it in its change time alone with the same bytes — see
+/// wrote there, or differs from it in its times alone with the same bytes — see
 /// `WasmGeneration`. The native lane never comes here: its saves are the
 /// sidecar's own COMMIT, guarded by the identity pin in native.rs.
 #[tauri::command]
@@ -2375,11 +2710,11 @@ async fn save_database(
         if let Some(refusal) = snapshot_refusal(&path) {
             return Err(refusal);
         }
-        write_atomically(&path, &bytes)?;
+        let published = write_published(&path, &bytes)?;
         // The rename made a new inode at the path: what is there NOW is what this
         // window's image describes. An unverifiable post-write stat drops the record, so
         // the next save fails closed rather than trusting a stale one.
-        record_written(&state, &path, &bytes);
+        record_written(&state, &path, &bytes, published);
         Ok(())
     })
     .await
@@ -2442,12 +2777,12 @@ async fn save_file_as(
                 return Err(refusal);
             }
         }
-        write_atomically(&path, &bytes)?;
+        let published = write_published(&path, &bytes)?;
         if adopt {
             app.state::<SessionAllowlist>().add_picked(path.clone());
             // The adopted file is now this database's home: every later ⌘S is an in-place
             // `save_database`, whose stale-image guard needs the generation just written.
-            record_written(&state, &path, &bytes);
+            record_written(&state, &path, &bytes, published);
         }
         Ok(Some(path.to_string_lossy().into_owned()))
     })
@@ -2545,12 +2880,12 @@ fn read_database(
     max_bytes: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     let path = PathBuf::from(requested);
+    let taken = SystemTime::now();
     let (file, generation) = admit_database_read(allowlist, files, window, &path, max_bytes)?;
     let bytes = read_opened_bounded(&file, &generation, max_bytes)?;
-    // The bytes are that generation's only if the descriptor still has it after the read
-    // (the VS Code host checks the same before it trusts its hash).
-    let digest = still_generation(&file, &generation).then(|| content_digest(&bytes));
-    record_read(state, &path, requested, generation, digest);
+    // A generation that moved during the read is not the file's any more, so the next check
+    // compares the file with these bytes, whatever of a write they hold.
+    record_read(state, &path, requested, generation, taken, &bytes);
     Ok(bytes)
 }
 
@@ -2561,8 +2896,8 @@ fn read_database(
 /// keeps by the spelling it read), no record at all (this window never read it, or it
 /// is a new window: the record dies with `WindowState`), or a generation that moved
 /// (another program, another window's save) is `false`, and the page reads the file; a
-/// generation whose change time alone moved is still the read's when the file holds the
-/// bytes the read handed the page (`unchanged_but_change_time`).
+/// generation whose times alone moved is still the read's when the file holds the bytes
+/// the read handed the page (`still_recorded`).
 fn database_still_read(
     allowlist: &SessionAllowlist,
     files: &OpenFiles,
@@ -2579,7 +2914,7 @@ fn database_still_read(
     let recorded = state.generations.lock().unwrap().get(&canonical).cloned();
     Ok(recorded.is_some_and(|entry| {
         entry.read_as.as_deref() == Some(requested)
-            && (entry.generation == current || unchanged_but_change_time(state, &canonical, &entry))
+            && still_recorded(state, &canonical, &entry, &current)
     }))
 }
 
@@ -3290,6 +3625,8 @@ fn close_all_sidecars(app: &AppHandle) {
 }
 
 fn finish_app_exit(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    clipboard::remove_input_monitor();
     close_all_sidecars(app);
 
     #[cfg(windows)]
@@ -4010,6 +4347,9 @@ fn deliver_opens(app: &AppHandle, target: &str, paths: &[PathBuf]) {
 fn open_into_window(app: &AppHandle, target: &str, path: PathBuf) {
     let state = window_state(&app.state::<Windows>(), target);
     let admitted = admit_open(&mut state.pending_open.lock().unwrap(), path);
+    if !matches!(admitted, OpenAdmission::Refused(_)) {
+        expect_open(app, Arc::clone(&state));
+    }
     match admitted {
         OpenAdmission::Deliver(path) => deliver_open(app, target, path),
         OpenAdmission::Parked => {}
@@ -4206,10 +4546,25 @@ fn drop_into_window(app: &AppHandle, target: &str, dropped: &[PathBuf]) {
         return;
     }
     let state = window_state(&app.state::<Windows>(), target);
+    expect_open(app, Arc::clone(&state));
     let admitted = admit_drop(&mut state.pending_open.lock().unwrap(), paths);
     if let Some(paths) = admitted {
         deliver_drop(app, target, paths);
     }
+}
+
+/// An open is likely in `state`'s window: its Open dialog is up (`pick_database`),
+/// or a path the OS delivered (`open_into_window`) or dropped (`drop_into_window`)
+/// is on its way to its page, delivered or parked. The window's spare sidecar starts
+/// now, on a thread of its own, so the first native open binds it rather than start
+/// the runtime (`native::replenish_spare`: none without the native engine, at most
+/// one per window and one start at a time, however often this runs). Never at a
+/// window's creation, so a window that opens nothing keeps no sidecar. It holds no
+/// database and the page cannot reach it; a page that calls `pick_database` gains
+/// that window's one spare process and nothing else.
+fn expect_open(app: &AppHandle, state: Arc<WindowState>) {
+    let app = app.clone();
+    std::thread::spawn(move || native::replenish_spare(&app, &state.sidecars));
 }
 
 /// How many OS opens may sit parked at once, across however many `Opened` events they
@@ -4391,7 +4746,9 @@ fn app_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static
         native::native_stop_console,
         native::native_close,
         native::native_export_database,
-        native::native_export_table
+        native::native_export_table,
+        clipboard::copy_ticket,
+        clipboard::write_copy
     ]
 }
 
@@ -4411,12 +4768,19 @@ pub(crate) const JSC_SHARED_ARRAY_BUFFER: &str = "JSC_useSharedArrayBuffer";
 /// is left as it is. First in `run`: `set_var` is sound only while no other
 /// thread reads the environment. No child the shell starts itself inherits it:
 /// a sidecar's environment is `SPAWN_ENV_ALLOWLIST`, and `install_with_dpkg`
-/// removes it. What it gives a page is in CLAUDE.md, "Cross-origin isolation".
+/// removes it. What it gives a page is in docs/internals/page-and-shell.md, "Cross-origin isolation".
 #[cfg(target_os = "linux")]
 fn share_memory_with_web_workers() {
     if std::env::var_os(JSC_SHARED_ARRAY_BUFFER).is_none() {
         std::env::set_var(JSC_SHARED_ARRAY_BUFFER, "1");
     }
+}
+
+/// The app's context. `generate_context!` embeds the assets and the
+/// configuration, so it is expanded here once, for `run` and for the test that
+/// holds the update helper's key to the configuration's.
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
 }
 
 pub fn run() {
@@ -4608,7 +4972,7 @@ pub fn run() {
     // front of the app's.
     #[cfg(feature = "qa-ipc-bench")]
     let builder = builder.append_invoke_initialization_script(bench.page_script());
-    let context = tauri::generate_context!();
+    let context = app_context();
     #[cfg(feature = "qa-ipc-bench")]
     let context = qa_ipc_bench::prepare_context(context, &bench);
     #[cfg(feature = "qa-ipc-bench")]
@@ -4625,6 +4989,13 @@ pub fn run() {
             if let Err(e) = linux_session::install(app.handle()) {
                 eprintln!("could not install Linux session-end guard: {e}");
             }
+            // Where native exports are staged, and the leftovers of an app that ended
+            // mid-export removed, on its own thread so the start does not wait for it.
+            let cache = app.path().app_cache_dir().map_err(|e| eprintln!("no cache folder for exports: {e}")).ok();
+            let staging = Arc::new(native::StagingRoot::for_app(cache, &app.config().identifier));
+            app.manage(Arc::clone(&staging));
+            native::set_app_staging_root(&staging);
+            std::thread::spawn(move || staging.sweep_at_start());
             // Recents have to be in managed state before the first `build_menu` call
             // below: it reads `RecentsStore` directly to build the Open Recent submenu,
             // and this is the only point before that call where they can be loaded.
@@ -4801,6 +5172,12 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if let Err(e) = terminate::install(app.handle()) {
                 eprintln!("OS-initiated quits will not ask about unsaved changes: {e}");
+            }
+            // The presses and releases a copy's gate reads (clipboard.rs). Without
+            // them no copy gets the shell's HTML: the page writes each copy itself.
+            #[cfg(target_os = "macos")]
+            if let Err(e) = clipboard::install_input_monitor() {
+                eprintln!("copies will not get the shell's HTML: {e}");
             }
             #[cfg(any(windows, target_os = "linux"))]
             {
@@ -5031,17 +5408,18 @@ mod tests {
         let save_as = &save_as[..save_as.find("fn urlencoding_decode").expect("decoder follows")];
         let code: String = save_as.lines().map(|line| line.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
         let asked = code.find("if let Some(refusal) = adoption_refusal(&path) {").expect("asked, in code");
-        let written = code.find("write_atomically(&path, &bytes)?;").expect("written, in code");
+        let written = code.find("write_published(&path, &bytes)?;").expect("written, in code");
         assert!(asked < written, "the adoption is checked before the write");
     }
 
     /// Every file the shell publishes by rename is synced before the rename and its
     /// folder after: a Save As or a WASM save through write_atomically, a native export
-    /// through ExportStage::publish (Unix) or move_atomically. The native sidecar no
-    /// longer syncs its export file itself (native-host.js writeChunksToPath), so this
-    /// sync is the export's only one: without it a crash after the rename could leave a
-    /// torn or empty file. On macOS File::sync_all is fcntl(F_FULLFSYNC). Read from the
-    /// code with comments removed, as a crash cannot be staged in a unit test.
+    /// through ExportStage::publish (Unix: a file made in dest's folder, or on Linux the
+    /// staged file renamed in) or publish_export. The native sidecar does not sync its
+    /// export file itself (native-host.js writeChunksToPath), so this sync is the
+    /// export's only one: without it a crash after the rename could leave a torn or empty
+    /// file. On macOS File::sync_all is fcntl(F_FULLFSYNC). Read from the code with
+    /// comments removed, as a crash cannot be staged in a unit test.
     #[test]
     fn the_shell_syncs_what_it_renames_into_place() {
         let strip = |source: &'static str| {
@@ -5058,21 +5436,26 @@ mod tests {
         for (name, code, sync, rename, folder_sync) in [
             ("unix write_atomically_to", body(&lib, "fn write_atomically_to(", 1), "file.sync_all()", "folder.rename(", "folder.sync()"),
             ("write_atomically_to", body(&lib, "fn write_atomically_to(", 2), "file.sync_all()", "fs::rename(tmp, target)", "dir_handle.sync_all()"),
-            ("move_atomically", body(&lib, "fn move_atomically(", 1), "file.sync_all()", "fs::rename(source, dest)", "dir_handle.sync_all()"),
-            ("ExportStage::publish", body(&native, "pub(crate) fn publish(", 1), ".sync_all()", ".rename(export_name", "self.folder.sync()"),
+            ("publish_export", body(&lib, "fn publish_export(", 1), "file.sync_all()", "fs::rename(source, dest)", "dir_handle.sync_all()"),
+            ("ExportStage::place_in_dest_folder", body(&native, "fn place_in_dest_folder(", 1), "file.sync_all()", "self.folder.rename(", "self.folder.sync()"),
+            ("ExportStage::rename_into_place", body(&native, "fn rename_into_place(", 1), "export.sync_all()", "self.stage.rename(", "self.folder.sync()"),
         ] {
             let synced = code.find(sync).unwrap_or_else(|| panic!("{name} syncs the file"));
             let renamed = code.find(rename).unwrap_or_else(|| panic!("{name} renames"));
             let folder = code.find(folder_sync).unwrap_or_else(|| panic!("{name} syncs the folder"));
             assert!(synced < renamed && renamed < folder, "{name}: file sync, rename, folder sync, in that order");
             assert!(
-                code.contains(".map_err(") && code[synced..renamed].contains('?'),
+                code[synced..renamed].contains('?') || code[synced..renamed].contains("return "),
                 "{name}: a failed file sync fails the write before the rename"
             );
         }
+        // Its copy to another volume syncs before its rename; publish_export flushes the folder.
+        let copy = body(&lib, "fn copy_into_place(", 1);
+        let (synced, renamed) = (copy.find("file.sync_all()").expect("copy syncs"), copy.find("fs::rename(&tmp, dest)").expect("copy renames"));
+        assert!(synced < renamed && copy[synced..renamed].contains('?'), "copy_into_place: a failed file sync fails it before the rename");
         let export = native.split("pub(crate) fn export_to_dest(").nth(1).expect("export_to_dest");
         let export = &export[..export.find("\n}\n").expect("end of export_to_dest")];
-        assert!(export.contains("stage.publish(bytes_written, made)"), "a native export is published by its stage");
+        assert!(export.contains("stage.publish(bytes_written)"), "a native export is published by its stage");
         assert!(!export.contains("fs::rename("), "a native export is renamed by its stage alone");
         // The folder is flushed with the call the path-based code made on it
         // (File::sync_all: F_FULLFSYNC on Apple), never a bare fsync.
@@ -5085,7 +5468,32 @@ mod tests {
         assert!(sync.contains("File::from(self.fd.try_clone()?).sync_all()"), "Folder::sync flushes with File::sync_all");
         assert!(!folder_rs.contains("libc::fsync"), "no bare fsync stands in for File::sync_all");
         let windows_publish = body(&native, "pub(crate) fn publish(", 2);
-        assert!(windows_publish.contains("crate::move_atomically(&self.target, &self.dest)"), "elsewhere through move_atomically");
+        assert!(windows_publish.contains("crate::publish_export(&self.target, &self.dest, self.new_file.as_ref(), self.other_volume)"), "elsewhere through publish_export");
+    }
+
+    /// A save gives its temp file the replaced file's attributes (Unix: group, access list
+    /// and mode; elsewhere: access list and read-only attribute) after its file sync and
+    /// before the rename, as 0.4.1 set the mode after the sync (what the other order cost
+    /// an export is in `native::ExportStage::rename_into_place`). Read from the code with
+    /// comments removed.
+    #[test]
+    fn a_save_takes_its_attributes_after_its_file_sync() {
+        let source = include_str!("lib.rs");
+        let live = &source[..source.find("#[cfg(test)]\nmod tests").expect("tests module")];
+        let live: String = live.lines().map(|line| line.split("//").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+        for (nth, changes, rename) in [
+            (1, &["give_attributes_to("][..], "folder.rename("),
+            (2, &["keep_access_list_of(", "set_permissions("][..], "fs::rename(tmp, target)"),
+        ] {
+            let rest = live.split("fn write_atomically_to(").nth(nth).expect("write_atomically_to");
+            let code = &rest[..rest.find("\n}\n").expect("end of fn")];
+            let synced = code.find("file.sync_all()").expect("syncs the file");
+            let renamed = code.find(rename).expect("renames");
+            for change in changes {
+                let at = code.find(change).unwrap_or_else(|| panic!("write_atomically_to #{nth}: {change}"));
+                assert!(synced < at && at < renamed, "write_atomically_to #{nth}: {change} after the file sync and before the rename");
+            }
+        }
     }
 
     /// A link whose target is gone: a Save As over it writes a new file in place of the
@@ -5579,7 +5987,7 @@ mod tests {
         let save = &save[..save.find("async fn save_file_as").expect("save_file_as follows")];
         let guard = save.find("assert_generation_current").expect("the stale-image guard");
         let checked = save.find("snapshot_refusal").expect("the save checks for a log");
-        let write = save.find("write_atomically").expect("the write");
+        let write = save.find("write_published(").expect("the write");
         assert!(guard < checked && checked < write, "order: generation, log, write");
     }
 
@@ -5757,7 +6165,7 @@ mod tests {
         assert_eq!(urlencoding_decode("plain").unwrap(), "plain");
     }
 
-    /// F1: the write must fail closed when someone has planted a symlink at the exact
+    /// The write must fail closed when someone has planted a symlink at the exact
     /// temp path we are about to use, and must not touch what that symlink points at.
     #[cfg(unix)]
     #[test]
@@ -5790,7 +6198,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// F4: overwriting a 0600 database must not widen it to the umask default.
+    /// Overwriting a 0600 database must not widen it to the umask default.
     #[cfg(unix)]
     #[test]
     fn atomic_write_preserves_target_permissions() {
@@ -5837,7 +6245,364 @@ mod tests {
         fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
-    /// F1: the temp name is swapped for a link to another of the user's files after the
+    /// Over an existing file the temp file is this user's alone (0600) while the bytes
+    /// go in, whatever the file it replaces gives others, so no one can open it then and
+    /// keep reading through that handle; it takes the file's mode before the rename.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_over_a_file_is_this_users_alone_while_the_bytes_go_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("save-private-temp");
+        let target = dir.join("shared.db");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let seen = std::sync::Arc::new(Mutex::new(None));
+        let saw = std::sync::Arc::clone(&seen);
+        let outcome = with_write_hook(
+            move |step, tmp| {
+                if step == WriteStep::Written {
+                    *saw.lock().unwrap() = Some(mode_of(tmp));
+                }
+            },
+            || write_atomically(&target, b"new"),
+        );
+        let (mode, content) = (mode_of(&target), fs::read(&target).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert_eq!(*seen.lock().unwrap(), Some(0o600), "the temp file was open to others while the bytes went in");
+        assert_eq!((mode, content), (0o644, b"new".to_vec()));
+    }
+
+    /// A group this user is in other than `not`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn another_group_of_mine(not: u32) -> u32 {
+        let out = std::process::Command::new("id").arg("-G").output().unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split_whitespace()
+            .filter_map(|g| g.parse().ok())
+            .find(|g| *g != not)
+            .expect("this user is in a second group")
+    }
+
+    /// A save over a file keeps that file's group, here one this user is in that the
+    /// folder does not give a new file (macOS gives a new file its folder's group, Linux
+    /// this user's own).
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_save_keeps_the_group_of_the_file_it_replaces() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = scratch_dir("save-keeps-group");
+        let target = dir.join("shared.db");
+        fs::write(&target, b"old").unwrap();
+        let group = another_group_of_mine(fs::metadata(&dir).unwrap().gid());
+        assert!(std::process::Command::new("chgrp").arg(group.to_string()).arg(&target).status().unwrap().success());
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o660)).unwrap();
+        let outcome = write_atomically(&target, b"new");
+        let meta = fs::metadata(&target).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert_eq!(meta.gid(), group, "the save did not keep the file's group");
+        assert_eq!(meta.mode() & 0o7777, 0o660);
+    }
+
+    /// A group this user may not give a file stays the one the folder gave the new
+    /// file, and the mode then gives that group nothing: the save never widens access to
+    /// a group the replaced file did not name.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_save_whose_group_cannot_be_taken_gives_the_new_group_nothing() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // A file whose group this user is not in: made where the folder gives one. The
+        // user's own temporary folder has the user's group, /private/tmp has wheel.
+        let member = String::from_utf8(std::process::Command::new("id").arg("-G").output().unwrap().stdout).unwrap();
+        let not_mine = |folder: &PathBuf| {
+            let group = fs::metadata(folder).unwrap().gid().to_string();
+            !member.split_whitespace().any(|g| g == group)
+        };
+        let dir = [std::env::temp_dir(), PathBuf::from("/private/tmp")]
+            .into_iter()
+            .find(not_mine)
+            .expect("a temporary folder whose group this user is not in")
+            .join(format!("sqx-test-{}-save-foreign-group", std::process::id()));
+        let folder = dir.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let mine = another_group_of_mine(u32::MAX);
+        let foreign = fs::metadata(&dir).unwrap().gid();
+        let target = folder.join("shared.db");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().gid(), foreign);
+        assert!(std::process::Command::new("chgrp").arg(mine.to_string()).arg(&folder).status().unwrap().success());
+        let outcome = write_atomically(&target, b"new");
+        let meta = fs::metadata(&target).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert_eq!(meta.gid(), mine, "the folder's group");
+        assert_eq!(meta.mode() & 0o7777, 0o604, "the new group was given the replaced file's group rights");
+    }
+
+    /// A save over a file keeps that file's own access list (macOS extended ACL).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_save_keeps_the_access_list_of_the_file_it_replaces() {
+        let dir = scratch_dir("save-keeps-acl");
+        let target = dir.join("shared.db");
+        fs::write(&target, b"old").unwrap();
+        assert!(std::process::Command::new("chmod").arg("+a").arg("user:nobody allow read").arg(&target).status().unwrap().success());
+        let outcome = write_atomically(&target, b"new");
+        let listing = String::from_utf8(std::process::Command::new("ls").arg("-le").arg(&target).output().unwrap().stdout).unwrap();
+        let _ = std::process::Command::new("chmod").arg("-N").arg(&target).status();
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert!(listing.contains("user:nobody allow read"), "the save dropped the file's access list:\n{listing}");
+    }
+
+    /// Linux: a save over a file keeps its POSIX access list (`system.posix_acl_access`),
+    /// written here as setfacl would write `u::rw-,u:65534:r--,g::r--,m::r--,o::---`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_save_keeps_the_posix_access_list_of_the_file_it_replaces() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = scratch_dir("save-keeps-posix-acl");
+        let target = dir.join("shared.db");
+        fs::write(&target, b"old").unwrap();
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [(0x01u16, 6u16, u32::MAX), (0x02, 4, 65534), (0x04, 4, u32::MAX), (0x10, 4, u32::MAX), (0x20, 0, u32::MAX)] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        let path = std::ffi::CString::new(target.as_os_str().as_bytes()).unwrap();
+        let name = c"system.posix_acl_access";
+        // SAFETY: both strings are NUL-terminated and `acl` is live for the call.
+        let set = unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), acl.as_ptr().cast(), acl.len(), 0) };
+        assert_eq!(set, 0, "setting the access list: {}", std::io::Error::last_os_error());
+        let outcome = write_atomically(&target, b"new");
+        let mut read = vec![0u8; 256];
+        // SAFETY: as above; `read` is writable for its length.
+        let len = unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), read.as_mut_ptr().cast(), read.len()) };
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert!(len > 0, "the save dropped the file's access list");
+        assert_eq!(&read[..len as usize], &acl[..]);
+    }
+
+    /// The control for the tests above: an ordinary file (its folder's group, no access list) is saved
+    /// over with the same mode and group and no access list, as before.
+    #[cfg(unix)]
+    #[test]
+    fn an_ordinary_save_keeps_its_mode_and_group_and_has_no_access_list() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = scratch_dir("save-ordinary");
+        let target = dir.join("plain.db");
+        fs::write(&target, b"old").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = fs::metadata(&target).unwrap();
+        let outcome = write_atomically(&target, b"new");
+        let after = fs::metadata(&target).unwrap();
+        // The access list as the system shows it: `ls -le`'s entry lines on macOS, the
+        // `system.posix_acl_access` attribute on Linux.
+        #[cfg(target_os = "macos")]
+        let listing = String::from_utf8(std::process::Command::new("ls").arg("-le").arg(&target).output().unwrap().stdout)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        #[cfg(target_os = "linux")]
+        let listing = {
+            use std::os::unix::ffi::OsStrExt;
+            let path = std::ffi::CString::new(target.as_os_str().as_bytes()).unwrap();
+            // SAFETY: both strings are NUL-terminated; a null buffer asks for the size.
+            let len = unsafe { libc::getxattr(path.as_ptr(), c"system.posix_acl_access".as_ptr(), std::ptr::null_mut(), 0) };
+            if len >= 0 { format!("system.posix_acl_access, {len} bytes") } else { String::new() }
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let listing = String::new();
+        let content = fs::read(&target).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert_eq!(content, b"new");
+        assert_eq!((after.mode() & 0o7777, after.gid(), after.uid()), (0o644, before.gid(), before.uid()));
+        assert!(listing.is_empty(), "the save gave the file an access list:\n{listing}");
+    }
+
+
+    /// The security descriptor of `path` as SDDL, read by PowerShell (`Get-Acl`); its DACL
+    /// alone, from `D:` on.
+    #[cfg(windows)]
+    fn dacl_of(path: &Path) -> String {
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(format!("(Get-Acl -LiteralPath '{}').Sddl", path.display()))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let sddl = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        sddl[sddl.find("D:").expect("a DACL")..].to_string()
+    }
+
+    #[cfg(windows)]
+    fn icacls(path: &Path, args: &[&str]) {
+        let out = std::process::Command::new("icacls").arg(path).args(args).output().unwrap();
+        assert!(out.status.success(), "icacls {args:?}: {}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    /// This process's user's SID, as `whoami /user` prints it.
+    #[cfg(windows)]
+    fn my_sid() -> String {
+        let out = std::process::Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        line.rsplit(',').next().unwrap().trim_matches('"').to_string()
+    }
+
+    /// This user's SID as an SDDL string writes it: a well-known one by its alias (SYSTEM
+    /// is `SY`).
+    #[cfg(windows)]
+    fn my_sddl_sid() -> String {
+        let script = format!("(New-Object System.Security.AccessControl.RawSecurityDescriptor 'O:{}').GetSddlForm('Owner')", my_sid());
+        let out = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().trim_start_matches("O:").to_string()
+    }
+
+    /// Windows: over an existing file the temp file's list names this user alone,
+    /// protected from inheritance, while the bytes go in; the saved file then has the
+    /// replaced file's list, an entry of its own (Everyone: read) included.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_save_over_a_file_is_this_users_alone_then_takes_its_access_list() {
+        let dir = scratch_dir("win-save-dacl");
+        let target = dir.join("shared.db");
+        fs::write(&target, b"old").unwrap();
+        icacls(&target, &["/grant", "*S-1-1-0:(R)"]);
+        let before = dacl_of(&target);
+        let seen = std::sync::Arc::new(Mutex::new(String::new()));
+        let saw = std::sync::Arc::clone(&seen);
+        let outcome = with_write_hook(
+            move |step, tmp| {
+                if step == WriteStep::Written {
+                    *saw.lock().unwrap() = dacl_of(tmp);
+                }
+            },
+            || write_atomically(&target, b"new"),
+        );
+        let after = dacl_of(&target);
+        let content = fs::read(&target).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert_eq!(content, b"new");
+        let while_written = seen.lock().unwrap().clone();
+        assert_eq!(while_written, format!("D:P(A;;FA;;;{})", my_sddl_sid()), "the temp file's list while the bytes went in");
+        assert!(before.contains("(A;;FR;;;WD)"), "{before}");
+        assert_eq!(after, before, "the save did not keep the file's access list");
+    }
+
+    /// Windows: a save over a file whose own path is within MAX_PATH (260 characters) but
+    /// whose temp file's is past it lands, with that file's access list.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_save_lands_where_its_temp_path_passes_max_path() {
+        let dir = scratch_dir("win-save-long");
+        let folder = dir.join("f".repeat(250 - "\\shared.db".len() - 1 - dir.as_os_str().len()));
+        fs::create_dir(&folder).unwrap();
+        let target = folder.join("shared.db");
+        fs::write(&target, b"old").unwrap();
+        icacls(&target, &["/grant", "*S-1-1-0:(R)"]);
+        let before = dacl_of(&target);
+        let temp_path = temp_path_for(&target).as_os_str().len();
+        let outcome = write_atomically(&target, b"new");
+        let (after, content) = (dacl_of(&target), fs::read(&target).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert!(target.as_os_str().len() < 260 && temp_path >= 260, "{} and {temp_path} characters", target.as_os_str().len());
+        assert_eq!(content, b"new");
+        assert_eq!(after, before);
+    }
+
+    /// Windows: a list protected from inheritance stays protected and the same.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_save_keeps_a_protected_access_list_as_it_was() {
+        let dir = scratch_dir("win-save-protected");
+        let target = dir.join("private.db");
+        fs::write(&target, b"old").unwrap();
+        let me = format!("*{}:(F)", my_sid());
+        icacls(&target, &["/inheritance:r", "/grant:r", &me, "/grant", "*S-1-1-0:(R)"]);
+        let before = dacl_of(&target);
+        let outcome = write_atomically(&target, b"new");
+        let after = dacl_of(&target);
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        assert!(before.starts_with("D:P"), "{before}");
+        assert_eq!(after, before);
+    }
+
+    /// Windows: the temp name is swapped for a hard link to another of the user's
+    /// files after the bytes are written. The replaced file's read-only attribute and
+    /// access list go onto the temp file the write made, through its handle, never by
+    /// name onto the file the link names.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_temp_swapped_for_a_link_cannot_redirect_the_attribute_copy() {
+        let dir = scratch_dir("win-swap-temp");
+        let victim = dir.join("victim");
+        fs::write(&victim, b"private").unwrap();
+        let victim_before = dacl_of(&victim);
+        let target = dir.join("shared.db");
+        fs::write(&target, b"old").unwrap();
+        icacls(&target, &["/grant", "*S-1-1-0:(R)"]);
+        let mut read_only = fs::metadata(&target).unwrap().permissions();
+        read_only.set_readonly(true);
+        fs::set_permissions(&target, read_only).unwrap();
+        let (moved, linked) = (dir.join("moved-temp"), victim.clone());
+        let outcome = with_write_hook(
+            move |step, tmp| {
+                if step == WriteStep::Written {
+                    fs::rename(tmp, &moved).unwrap();
+                    fs::hard_link(&linked, tmp).unwrap();
+                }
+            },
+            || write_atomically(&target, b"new"),
+        );
+        let victim_read_only = fs::metadata(&victim).unwrap().permissions().readonly();
+        let victim_after = dacl_of(&victim);
+        for entry in fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+            let mut writable = fs::metadata(entry.path()).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            writable.set_readonly(false);
+            let _ = fs::set_permissions(entry.path(), writable);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        let _ = outcome;
+        assert!(!victim_read_only, "the read-only attribute went onto the linked file");
+        assert_eq!(victim_after, victim_before, "the access list went onto the linked file");
+    }
+
+    /// The control on Windows: a file with only what its folder gives it is saved
+    /// over with exactly that list, as before.
+    #[cfg(windows)]
+    #[test]
+    fn an_ordinary_windows_save_keeps_the_access_list_its_folder_gives() {
+        let dir = scratch_dir("win-save-ordinary");
+        let target = dir.join("plain.db");
+        fs::write(&target, b"old").unwrap();
+        let before = dacl_of(&target);
+        let outcome = write_atomically(&target, b"new");
+        let after = dacl_of(&target);
+        let fresh = dir.join("fresh.db");
+        let made = write_atomically(&fresh, b"fresh");
+        let control = dir.join("control.db");
+        fs::write(&control, b"x").unwrap();
+        let (fresh_dacl, control_dacl) = (dacl_of(&fresh), dacl_of(&control));
+        fs::remove_dir_all(&dir).unwrap();
+        outcome.unwrap();
+        made.unwrap();
+        assert_eq!(after, before);
+        assert_eq!(fresh_dacl, control_dacl, "a new file's list differs from what its folder gives");
+    }
+
+    /// The temp name is swapped for a link to another of the user's files after the
     /// bytes are written. The target's mode must go onto the temp file the write made,
     /// never through that name onto the file the link points at.
     #[cfg(unix)]
@@ -5869,7 +6634,7 @@ mod tests {
         assert_eq!(content, b"private");
     }
 
-    /// F1: the mode comes from the file the save replaces, as it is when the save ends,
+    /// The mode comes from the file the save replaces, as it is when the save ends,
     /// never from a file someone put at the target's name while the bytes were written.
     #[cfg(unix)]
     #[test]
@@ -5898,7 +6663,7 @@ mod tests {
         assert_eq!(mode, 0o600, "the planted file's mode was copied");
     }
 
-    /// F1: with nothing at the target when the save began, the new file gets a new
+    /// With nothing at the target when the save began, the new file gets a new
     /// file's mode, whatever appears at that name while the bytes are written.
     #[cfg(unix)]
     #[test]
@@ -5926,7 +6691,7 @@ mod tests {
         assert_eq!(mode, expected, "the planted file's mode was copied onto a new file");
     }
 
-    /// F9: while the bytes of a save over an existing file are written, the temp file is
+    /// While the bytes of a save over an existing file are written, the temp file is
     /// its owner's alone; it takes the target's mode only afterwards.
     #[cfg(unix)]
     #[test]
@@ -5978,9 +6743,9 @@ mod tests {
         assert_eq!(mode, 0o600);
     }
 
-    /// The parent-folder route: someone who can rename the folder a save goes to swaps
-    /// it for a link to another folder after the save has settled on it. The save
-    /// must land in the folder it settled on, and nothing may appear in the other one.
+    /// The folder a save goes to is swapped for a link to another folder after the save has
+    /// settled on it. The save must land in the folder it settled on, and nothing may appear
+    /// in the other one.
     #[cfg(unix)]
     #[test]
     fn a_save_lands_in_the_folder_it_settled_on_when_the_path_is_swapped() {
@@ -6054,18 +6819,118 @@ mod tests {
         assert_eq!(leftovers, 0);
     }
 
-    /// The non-Unix publish of a native export (Unix publishes through the staging
-    /// folder's descriptor: `native::ExportStage::publish`, tested there).
+    /// Windows: where the file a write starts in may not be made private (a share that lets
+    /// this user change files but not their permissions), it is made as any new file is, if
+    /// the file it replaces allows that; any other failure, and a refusal of the plain file
+    /// too, stays one. What a share answers is only seen on Windows.
+    #[test]
+    fn a_temp_file_that_may_not_be_made_private_is_made_as_any_new_file_where_allowed() {
+        let dir = scratch_dir("private-where-allowed");
+        let denied = || Err(std::io::Error::from_raw_os_error(5)); // ERROR_ACCESS_DENIED
+        let path = dir.join("plain");
+        let (mut file, private) = private_where_allowed(&path, denied(), || Ok(()), || File::create_new(&path)).unwrap();
+        assert!(!private);
+        file.write_all(b"x").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"x");
+        let refused = private_where_allowed(&path, denied(), || Err("its own list".into()), || panic!("made all the same"));
+        assert_eq!(refused.unwrap_err(), "its own list", "a file with a list of its own");
+        let refused = private_where_allowed(&path, denied(), || Ok(()), denied).unwrap_err();
+        assert!(refused.starts_with("could not create temp file "), "a folder that takes no file: {refused}");
+        let exists = Err(std::io::Error::from_raw_os_error(80)); // ERROR_FILE_EXISTS
+        let refused = private_where_allowed(&path, exists, || panic!("asked"), || panic!("made again")).unwrap_err();
+        assert!(refused.contains("os error 80"), "something at the name: {refused}");
+        let made = File::create_new(dir.join("private"));
+        let (_, private) = private_where_allowed(&path, made, || panic!("asked"), || panic!("made again")).unwrap();
+        assert!(private);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where a replacement can be given no access list, only a file whose list is all its
+    /// folder's is replaced: not one with an entry of its own, one protected from its
+    /// folder's, one that lets no one in, or one whose list cannot be read.
+    #[test]
+    fn a_file_with_an_access_list_of_its_own_is_not_replaced_by_one_without() {
+        for (protected, inherited, allowed) in [
+            (false, Some(&[true, true, true][..]), true),
+            (false, Some(&[true]), true),
+            (false, None, true), // no list at all: everyone is let in already
+            (false, Some(&[true, false, true]), false),
+            (false, Some(&[false]), false),
+            (true, Some(&[true, true]), false),
+            (true, Some(&[false]), false),
+            (false, Some(&[]), false),
+            (true, Some(&[]), false),
+        ] {
+            assert_eq!(folder_gives_its_list(protected, inherited), allowed, "protected {protected}, inherited {inherited:?}");
+        }
+        assert_eq!(own_list_refusal("r.csv", Ok(None)), None, "nothing is there");
+        assert_eq!(own_list_refusal("r.csv", Ok(Some((false, Some(vec![true]))))), None);
+        assert_eq!(
+            own_list_refusal("r.csv", Ok(Some((true, Some(vec![false]))))).as_deref(),
+            Some(
+                "\"r.csv\" has its own access permissions, and this location does not let SQLite Explorer keep them, \
+                 so the file was not replaced. Save or export under a new name instead."
+            )
+        );
+        let unread = own_list_refusal("r.csv", Err(std::io::Error::from_raw_os_error(5))).expect("refused");
+        assert!(unread.starts_with("SQLite Explorer could not read the access permissions of \"r.csv\" ("), "{unread}");
+        assert!(unread.ends_with(", so the file was not replaced. Save or export under a new name instead."), "{unread}");
+    }
+
+    /// Windows: the lists the rule above judges, read from files: one with only what its
+    /// folder gives it, one given an entry of its own, one protected from its folder's; and
+    /// no file at all.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_file_with_an_access_list_of_its_own_is_told_from_an_ordinary_one() {
+        let dir = scratch_dir("win-own-list");
+        icacls(&dir, &["/grant", &format!("*{}:(OI)(CI)(F)", my_sid())]);
+        let (ordinary, own, protected) = (dir.join("ordinary.db"), dir.join("own.db"), dir.join("protected.db"));
+        for path in [&ordinary, &own, &protected] {
+            fs::write(path, b"x").unwrap();
+        }
+        icacls(&own, &["/grant", "*S-1-1-0:(R)"]);
+        icacls(&protected, &["/inheritance:r", "/grant:r", &format!("*{}:(F)", my_sid())]);
+        let judged = [&ordinary, &own, &protected, &dir.join("gone.db")].map(|path| assert_no_list_of_its_own(path).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(judged, [true, false, false, true]);
+    }
+
+    /// The non-Unix publish of a native export (Unix publishes through the folders'
+    /// descriptors: `native::ExportStage::publish`, tested there).
     #[cfg(not(unix))]
     #[test]
-    fn atomic_move_creates_a_missing_dest() {
+    fn publishing_an_export_creates_a_missing_dest() {
         let dir = scratch_dir("move-create");
         let source = dir.join("staged");
         fs::write(&source, b"fresh").unwrap();
         let dest = dir.join("new-file.csv");
-        move_atomically(&source, &dest).unwrap();
+        publish_export(&source, &dest, None, false).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"fresh");
         assert!(!source.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An export staged on another volume than dest's folder is copied there, over a
+    /// file too, and the staged file is left for its folder's removal; on the same volume
+    /// (above) it is moved.
+    #[cfg(windows)]
+    #[test]
+    fn an_export_staged_on_another_volume_is_copied_into_place() {
+        let dir = scratch_dir("copy-other-volume");
+        let source = dir.join("staged");
+        fs::write(&source, b"copied").unwrap();
+        let dest = dir.join("new-file.db");
+        publish_export(&source, &dest, None, true).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"copied");
+        assert_eq!(fs::read(&source).unwrap(), b"copied", "the staged file is copied, not moved");
+        let over = dir.join("over.db");
+        fs::write(&over, b"old").unwrap();
+        publish_export(&source, &over, None, true).unwrap();
+        assert_eq!(fs::read(&over).unwrap(), b"copied");
+        assert_eq!(fs::read(&source).unwrap(), b"copied", "the staged file is copied, not moved");
+        let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(leftovers.len(), 3, "no temp file stays: {leftovers:?}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -6081,7 +6946,7 @@ mod tests {
         assert_eq!(urlencoding_decode("a%2Fb").unwrap(), "a/b");
     }
 
-    /// F6: every unusable settings file shape has to come back as defaults.
+    /// Every unusable settings file shape has to come back as defaults.
     #[test]
     fn settings_parsing_falls_back_to_defaults() {
         // Invalid UTF-8 — the case that used to propagate an error to the boot path.
@@ -6221,7 +7086,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// BUG-5. The Open Recent ids used to be INDICES into `RecentsStore`, and
+    /// The Open Recent ids used to be INDICES into `RecentsStore`, and
     /// the click handler indexed the live store. Every mutation site rebuilds
     /// the menu synchronously on the main thread — except `pick_database`,
     /// which runs on the blocking pool: it bumps the MRU there and only then
@@ -6287,7 +7152,7 @@ mod tests {
         );
         assert!(
             !arm.contains("RecentsStore>().0.lock().unwrap().get("),
-            "the click must not index the live store — that is BUG-5 itself"
+            "the click must not index the live store"
         );
         assert!(
             !arm.contains("parse()"),
@@ -7053,6 +7918,7 @@ mod tests {
         // Every process the shell starts itself, and what each is given.
         let native = live(include_str!("native.rs"));
         let updater = live(include_str!("updater.rs"));
+        let update_root = live(include_str!("update_root.rs"));
         let mut spawns = Vec::new();
         let mut scanned = Vec::new();
         for (name, code) in [
@@ -7060,13 +7926,20 @@ mod tests {
             ("lib.rs", lib.clone()),
             ("native.rs", native.clone()),
             ("updater.rs", updater.clone()),
+            ("update_root.rs", update_root.clone()),
+            ("update_key.rs", live(include_str!("update_key.rs"))),
+            ("bin/sqlite-explorer-install-update.rs", live(include_str!("bin/sqlite-explorer-install-update.rs"))),
             ("gtk_dialog.rs", live(include_str!("gtk_dialog.rs"))),
             ("linux_session.rs", live(include_str!("linux_session.rs"))),
             ("windows_session.rs", live(include_str!("windows_session.rs"))),
             ("terminate.rs", live(include_str!("terminate.rs"))),
+            ("clipboard.rs", live(include_str!("clipboard.rs"))),
+            ("win_clipboard.rs", live(include_str!("win_clipboard.rs"))),
+            ("gtk_clipboard.rs", live(include_str!("gtk_clipboard.rs"))),
             ("shell_keys.rs", live(include_str!("shell_keys.rs"))),
             ("request_pin.rs", live(include_str!("request_pin.rs"))),
             ("windows_file_info.rs", live(include_str!("windows_file_info.rs"))),
+            ("windows_security.rs", live(include_str!("windows_security.rs"))),
             ("qa_ipc_bench.rs", live(include_str!("qa_ipc_bench.rs"))),
             ("folder.rs", live(include_str!("folder.rs"))),
         ] {
@@ -7075,14 +7948,22 @@ mod tests {
                 spawns.push(format!("{name}: {}", &code[at..code[at..].find(')').map_or(code.len(), |end| at + end + 1)]));
             }
         }
-        assert_eq!(spawns, ["native.rs: Command::new(&binary)", "updater.rs: Command::new(PKEXEC)"], "a new child needs its line here");
+        assert_eq!(
+            spawns,
+            ["native.rs: Command::new(&binary)", "updater.rs: Command::new(PKEXEC)", "update_root.rs: Command::new(DPKG)"],
+            "a new child needs its line here"
+        );
         // Every source file of the shell is in the scan above: a new one cannot
         // start a process unseen.
-        let mut sources: Vec<String> = std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src"))
-            .expect("the shell's sources")
-            .map(|entry| entry.expect("a source entry").file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".rs"))
-            .collect();
+        let listed = |folder: &str| -> Vec<String> {
+            std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join(folder))
+                .expect("the shell's sources")
+                .map(|entry| entry.expect("a source entry").file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".rs"))
+                .map(|name| if folder.is_empty() { name } else { format!("{folder}/{name}") })
+                .collect()
+        };
+        let mut sources = [listed(""), listed("bin")].concat();
         sources.sort();
         scanned.sort_unstable();
         assert_eq!(sources, scanned, "a new source file needs its line in the spawn scan");
@@ -7095,12 +7976,22 @@ mod tests {
         assert!(sidecar.contains(".env_clear()") && sidecar.find(".env_clear()") < sidecar.find(".spawn()"));
         assert_eq!(sidecar.matches(".env(").count(), 1, "the sidecar gets the allowlist and nothing else");
         assert!(sidecar.contains("for key in SPAWN_ENV_ALLOWLIST {"));
+        // An allowlisted variable is the shell's own, but for the folder TMPDIR names.
+        assert!(sidecar.contains("sidecar_env(key)"));
+        let value = body(&native, "fn sidecar_env(");
+        assert_eq!(value.matches("key == ").count(), 1, "one variable the shell may give another value");
+        assert!(value.contains("if key == \"TMPDIR\" {"));
         let allowlists: Vec<&str> = native.lines().filter(|line| line.contains("const SPAWN_ENV_ALLOWLIST")).collect();
         assert_eq!(allowlists.len(), 2, "Unix and Windows");
         assert!(allowlists.iter().all(|line| !line.contains("JSC_")), "{allowlists:?}");
         let dpkg = body(&updater, "fn install_with_dpkg(");
         let removed = dpkg.find(".env_remove(crate::JSC_SHARED_ARRAY_BUFFER)").expect("pkexec does not get the option");
-        assert!(removed < dpkg.find("install.status()").expect("the install"));
+        assert!(removed < dpkg.find("run_with_input(install,").expect("the install"));
+        // The root side pkexec starts clears its environment, and dpkg gets the fixed PATH alone.
+        let root = body(&update_root, "fn root_install(");
+        assert!(root.contains("std::env::remove_var(key);"), "the root side clears its environment");
+        let run_dpkg = body(&update_root, "fn run_dpkg(");
+        assert!(run_dpkg.contains(".env_clear().env(\"PATH\", ROOT_PATH)"), "dpkg gets the fixed PATH alone");
     }
 
     /// The pin admits the served origin — reloads, a query string, the page's own
@@ -7444,7 +8335,7 @@ mod tests {
         }
         assert_eq!(shell_key(u32::from(b'R'), true, false, true, false), None, "AltGr+R types a character");
         // The viewer's own keys stay the viewer's.
-        for letter in [b'O', b'S', b'Z', b'Y', b'W'] {
+        for letter in *b"OSZYW" {
             for shift in [false, true] {
                 assert_eq!(shell_key(u32::from(letter), true, shift, false, false), None);
             }
@@ -7653,6 +8544,21 @@ mod tests {
             call.contains("eprintln!"),
             "…and reported on stderr, saying what stops working"
         );
+    }
+
+    /// The macOS copy gate's input monitor goes in from `setup`, with a failure
+    /// reported rather than dropped, and comes off at exit.
+    #[test]
+    fn the_copy_gates_input_monitor_is_installed_in_setup_and_removed_at_exit() {
+        let source = include_str!("lib.rs");
+        let setup = source.split(".setup(|app| {").nth(1).expect("setup");
+        let install = setup.find("if let Err(e) = clipboard::install_input_monitor() {").expect("installed, its failure reported");
+        assert!(setup[install..install + 200].contains("eprintln!"), "reported on stderr");
+        let exit = source.split("fn finish_app_exit(app: &AppHandle) {").nth(1).expect("finish_app_exit");
+        let exit = &exit[..exit.find("
+}
+").expect("finish_app_exit ends")];
+        assert!(exit.contains("clipboard::remove_input_monitor();"), "removed at exit");
     }
 
     /// The flag is per window: window 1 being dirty must not block window 2's
@@ -8047,18 +8953,11 @@ mod tests {
         assert_eq!(parse_settings(deep_object.as_bytes()), serde_json::json!({}));
     }
 
-    /// Regression for a bug an adversarial review found (2026-08-18). Was a
-    /// characterisation test asserting the bug; it is now the positive
-    /// assertion.
-    ///
-    /// `quit_decision` used to add the per-window counts with `+`. Every value
-    /// is pushed by a page through `set_unsaved_state`, so two windows
-    /// reporting 2^31 each summed to exactly 2^32: in debug that panicked
-    /// inside the main-thread menu handler, and in the release profile
-    /// `tauri build` ships (overflow checks off) it wrapped to zero, so ⌘Q
-    /// quit with NO unsaved-changes prompt — data loss driven entirely from
-    /// the webview. The decision is now `any`, never the total, so no
-    /// arithmetic a page can steer reaches it.
+    /// Every count is pushed by a page through `set_unsaved_state`, so the
+    /// decision is `any`, never the total, and no arithmetic a page can steer
+    /// reaches it: two windows reporting 2^31 each sum to exactly 2^32, which
+    /// panics with overflow checks on and wraps to zero with them off (the
+    /// release profile `tauri build` ships).
     #[test]
     fn quit_never_skips_the_prompt_for_hostile_unsaved_counts() {
         let halves = [
@@ -8114,7 +9013,7 @@ mod tests {
 
     // -- Dispatch, non-regular files, cross-window writers --------------------
 
-    /// BUG-1 / BUG-2, as an invariant rather than one measurement.
+    /// Where command bodies run, as an invariant rather than one measurement.
     ///
     /// `#[tauri::command(async)]` on a SYNC body is the trap: it reads like
     /// "off the main thread, therefore safe" and in fact means "on a worker of
@@ -8130,6 +9029,7 @@ mod tests {
         for (file, source) in [
             ("lib.rs", include_str!("lib.rs")),
             ("native.rs", include_str!("native.rs")),
+            ("clipboard.rs", include_str!("clipboard.rs")),
             ("qa_ipc_bench.rs", include_str!("qa_ipc_bench.rs")),
         ] {
             // The needle is assembled, and matched only where an ATTRIBUTE
@@ -8167,6 +9067,7 @@ mod tests {
         for (file, source) in [
             ("lib.rs", include_str!("lib.rs")),
             ("native.rs", include_str!("native.rs")),
+            ("clipboard.rs", include_str!("clipboard.rs")),
             ("qa_ipc_bench.rs", include_str!("qa_ipc_bench.rs")),
         ] {
             let lines: Vec<&str> = source.lines().collect();
@@ -8196,11 +9097,10 @@ mod tests {
         }
         // Every command in `generate_handler!` is accounted for; a new one
         // added without an annotation would drop this count.
-        assert_eq!(seen, 21, "the command surface changed size");
+        assert_eq!(seen, 23, "the command surface changed size");
         assert_eq!(bench, 3, "the bench build's command surface changed size");
 
-        // …and the file-I/O commands: the two the review named specifically,
-        // plus the import read that joined them.
+        // …and the file-I/O commands, the import read included.
         let source = include_str!("lib.rs");
         for command in [
             "async fn read_database_bytes",
@@ -8243,6 +9143,75 @@ mod tests {
         let submit = body.find("submit_awaited_page").expect("submitted");
         assert!(gate < submit && before < submit, "gate and identity before the sidecar sees it");
         assert!(body.rfind("assert_file_current").expect("checked after") > submit, "identity after the answer");
+
+        // copy_ticket gates on the main thread and issues the ticket only after
+        // the gate; write_copy redeems it on the main thread before it reads the
+        // body, builds the HTML on the blocking pool, answers, and adds the HTML
+        // on the main thread from a task of its own; every main-thread hop is
+        // awaited on a oneshot, so no thread waits for the main thread, and the
+        // answer waits for no clipboard call.
+        let source = include_str!("clipboard.rs");
+        let body = source
+            .split("#[cfg(any(target_os = \"macos\", windows, target_os = \"linux\"))]\nasync fn write_copy_here(")
+            .nth(1)
+            .expect("the write_copy that adds the HTML");
+        let body = &body[..body.find("\n}\n").expect("write_copy_here ends")];
+        let gate = body.find("redeem_ticket(").expect("its ticket redeemed");
+        let read = body.find("request.body()").expect("the body is read");
+        let build = body.find("crate::blocking(").expect("built on the blocking pool");
+        let task = body.find("tauri::async_runtime::spawn(async move {").expect("the add runs on a task of its own");
+        let add = body.find("platform::add_html(").expect("added");
+        assert!(gate < read && read < build && build < task && task < add, "gate, read, build, then the add's task");
+        assert!(body.ends_with("    });\n    Ok(true)"), "answered without waiting for the add: {body}");
+        assert_eq!(body.matches("on_main_thread(&app, move ||").count(), 1, "the gate");
+        assert_eq!(body.matches("on_main_thread(&main, move ||").count(), 1, "the add");
+        // Focus is read with the ticket and the change mark, not at the add: the
+        // user may be in the spreadsheet by then, and the mark and the text say
+        // whether the clipboard still holds this copy.
+        assert!(body[..read].contains("platform::window_focused("), "focus at the redeem");
+        assert!(!body[task..].contains("window_focused("), "no focus asked at the add: {body}");
+        assert!(!body.contains("recv("), "nothing in write_copy blocks a thread");
+        assert!(!body.contains("copy_gate(") && !body.contains("take_input("), "the gate is the ticket's");
+        let ticket = source
+            .split("#[cfg(any(target_os = \"macos\", windows, target_os = \"linux\"))]\nasync fn copy_ticket_here(")
+            .nth(1)
+            .expect("the copy_ticket that gates");
+        let ticket = &ticket[..ticket.find("\n}\n").expect("copy_ticket_here ends")];
+        assert_eq!(ticket.matches("on_main_thread(&app, move ||").count(), 1, "{ticket}");
+        let focus = ticket.find("platform::window_focused(").expect("focus");
+        let gate = ticket.find("copy_gate(focused, || platform::take_input(&window))?").expect("gated, one an input");
+        let issue = ticket.find("issue_ticket(").expect("issued");
+        assert!(focus < gate && gate < issue, "issued only after the gate passes: {ticket}");
+        assert!(!ticket.contains("recv("), "nothing in copy_ticket blocks a thread");
+        let hop = source.split("async fn on_main_thread").nth(1).expect("on_main_thread");
+        let hop = &hop[..hop.find("\n}\n").expect("on_main_thread ends")];
+        assert!(hop.contains("app.run_on_main_thread(") && hop.contains("rx.await"), "{hop}");
+        assert!(!hop.contains("recv(") && !hop.contains("blocking_recv"), "the answer is awaited");
+    }
+
+    /// bridge.js offers copyTicket and writeCopy on every platform: the first
+    /// asks for a ticket with nothing, the second hands the shell the copy body
+    /// as the raw request body and the ticket's number in its header.
+    #[test]
+    fn the_bridge_calls_copy_ticket_and_write_copy_by_name() {
+        let bridge = include_str!("../bridge.js");
+        assert!(
+            bridge.contains(
+                "    async copyTicket() {\n      \
+                 const number = await invoke('copy_ticket');"
+            ),
+            "{bridge}"
+        );
+        assert!(
+            bridge.contains(
+                "    async writeCopy(bytes, ticket) {\n      \
+                 return (await invoke('write_copy', bytes, { headers: { 'x-copy-ticket': String(ticket) } })) === true;"
+            ),
+            "{bridge}"
+        );
+        assert_eq!(bridge.matches("copy_ticket").count(), 1, "one call site");
+        assert_eq!(bridge.matches("write_copy").count(), 1, "one call site");
+        assert!(include_str!("clipboard.rs").contains("const TICKET_HEADER: &str = \"x-copy-ticket\";"));
     }
 
     /// bridge.js reaches the page route by name, with the dbId and the
@@ -8314,13 +9283,11 @@ mod tests {
         assert!(uses >= 5, "the bench's wiring moved; re-check this pin");
     }
 
-    /// BUG-2. `read_database_bytes` used to be `fs::read` on the MAIN thread.
-    /// A FIFO at an allowlisted path (the F3 swap: a local attacker owning the
-    /// database's directory replaces the file between the pick and the read)
-    /// makes `open(2)` block forever with no timeout and nothing to interrupt
-    /// it — the whole app, every window, dead until SIGKILL.
+    /// `read_database_bytes` never waits on what it opens. A FIFO at an
+    /// allowlisted path makes a plain `open(2)` block forever with no timeout
+    /// and nothing to interrupt it — on the main thread, the whole app.
     ///
-    /// The read now opens `O_NONBLOCK` and `fstat`s the DESCRIPTOR, so the
+    /// The read opens `O_NONBLOCK` and `fstat`s the DESCRIPTOR, so the
     /// open returns immediately for every file type and the type check
     /// describes exactly the object about to be read.
     ///
@@ -8358,7 +9325,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// D4, the WASM half. The page-side host falls back to the WASM engine
+    /// The WASM half: the page-side host falls back to the WASM engine
     /// whenever a native open fails — including when it failed because
     /// another window already has the file open — and the WASM engine's save
     /// writes the WHOLE image, so an unguarded fallback would produce exactly
@@ -8542,6 +9509,7 @@ mod tests {
         fs::write(&picked, b"SQLite format 3\0picked").unwrap();
         if !dir.join("casex").join("x.db").exists() {
             eprintln!("skipped: {} tells names apart by case", dir.display());
+            fs::remove_dir_all(&dir).unwrap();
             return;
         }
         let allowlist = SessionAllowlist::default();
@@ -8559,11 +9527,9 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// F13's read half (CLAUDE.md "symlink-race cluster", read half): a folder or the
-    /// file on a picked path that is swapped for a link AFTER the pick is not followed by
-    /// the WebAssembly read, so another of the user's files cannot be read in under the
-    /// picked name (and a Save then write its bytes into the folder of whoever swapped
-    /// it). The controls keep what a user does today: an ordinary file reads, a path the
+    /// A folder or the file on a picked path that is swapped for a link AFTER the pick is
+    /// not followed by the WebAssembly read, so the picked name never reads another file
+    /// through it. The controls keep what a user does today: an ordinary file reads, a path the
     /// user picked THROUGH a link reads its target, and that link retargeted since the
     /// pick reads the new target, as it always did.
     #[cfg(unix)]
@@ -8637,9 +9603,8 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// The picked file renamed over, after the pick, by a second name of another of the
-    /// user's files (macOS lets a user give a file they do not own a second name in a
-    /// folder they can write): neither engine opens it. A file an ordinary save puts in
+    /// The picked file replaced, after the pick, by a file with more than one name, here a
+    /// second name of another file: neither engine opens it. A file an ordinary save puts in
     /// place (one name) still opens, and so does a picked file with two names of its own.
     #[cfg(unix)]
     #[test]
@@ -8850,14 +9815,199 @@ mod tests {
         let (_bytes, generation) = read_regular_file_bounded(&db, None).unwrap();
         record_generation(&state, &db, Some(generation));
         write_atomically(&db, b"SQLite format 3\0saved").unwrap();
-        record_written(&state, &db, b"SQLite format 3\0saved");
+        record_written(&state, &db, b"SQLite format 3\0saved", None);
         assert!(move_change_time_only(&db), "a metadata change moved the change time");
         assert_generation_current(&state, &db).expect("the next save goes through");
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// With no digest of the recorded bytes (never taken, or the generation moved while it
-    /// was being taken), a change to the change time alone refuses, as any change does.
+    /// The folder is moved away while a save writes into it, and another program puts a file
+    /// of the same size at the path: that file is not the one the save wrote, so the next
+    /// save does not write over it. One that holds the same bytes may be written over.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_took_the_path_during_a_save_is_not_recorded_as_the_saved_one() {
+        for (theirs, passes) in [(&b"SQLite format 3\0your"[..], false), (&b"SQLite format 3\0mine"[..], true)] {
+            let root = scratch_dir("save-moved-folder");
+            let folder = root.join("d");
+            fs::create_dir(&folder).unwrap();
+            let db = folder.join("x.db");
+            fs::write(&db, b"SQLite format 3\0read").unwrap();
+            let state = WindowState::default();
+            let (from, to, at) = (folder.clone(), root.join("d-moved"), db.clone());
+            let published = with_write_hook(
+                move |step, _tmp| {
+                    if step == WriteStep::Written {
+                        fs::rename(&from, &to).unwrap();
+                        fs::create_dir(&from).unwrap();
+                        fs::write(&at, theirs).unwrap();
+                    }
+                },
+                || write_published(&db, b"SQLite format 3\0mine"),
+            )
+            .unwrap();
+            record_written(&state, &db, b"SQLite format 3\0mine", published);
+            let checked = assert_generation_current(&state, &db);
+            let saved = fs::read(root.join("d-moved").join("x.db")).unwrap();
+            fs::remove_dir_all(&root).unwrap();
+            assert_eq!(saved, b"SQLite format 3\0mine");
+            assert_eq!(checked.is_ok(), passes, "{checked:?}");
+        }
+    }
+
+    /// Both times can move after this window's save with nothing written: a CIFS client
+    /// closes the saved file up to a second later. The next save and the reopen go through
+    /// and take the times the file has now; a rewrite of the same size is still refused.
+    #[test]
+    fn times_that_moved_over_the_same_bytes_keep_the_save_and_the_reopen() {
+        let dir = scratch_dir("moved-times");
+        let db = dir.join("moved.db");
+        fs::write(&db, b"SQLite format 3\0read").unwrap();
+        let spelled = db.to_str().unwrap().to_string();
+        let allowlist = SessionAllowlist::default();
+        allowlist.add_picked(db.clone());
+        let files = native::OpenFiles::default();
+        let state = WindowState::default();
+        read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap();
+        move_write_time(&db);
+        assert!(database_still_read(&allowlist, &files, &state, "main", &spelled, None).unwrap(), "the reopen");
+        move_write_time(&db);
+        assert_generation_current(&state, &db).expect("a save after the read");
+        write_atomically(&db, b"SQLite format 3\0saved").unwrap();
+        record_written(&state, &db, b"SQLite format 3\0saved", None);
+        move_write_time(&db);
+        assert_generation_current(&state, &db).expect("a save right after the last");
+        let recorded = state.generations.lock().unwrap().get(&fs::canonicalize(&db).unwrap()).unwrap().generation;
+        assert_eq!(recorded, WasmGeneration::of_path(&db).unwrap(), "the record takes the generation the file has now");
+
+        fs::write(&db, b"SQLite format 3\0other").unwrap();
+        assert_eq!(fs::metadata(&db).unwrap().len(), recorded.len);
+        let refused = assert_generation_current(&state, &db).unwrap_err();
+        assert_eq!(refused, format!("ERR_FILE_CHANGED: {FILE_CHANGED_SENTENCE}"));
+        native::forget_window_holds(&files, "main");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Times that move while the bytes are compared are looked at again, and a file whose
+    /// times never hold still is refused after a bounded number of reads.
+    #[test]
+    fn times_that_move_during_the_comparison_are_read_again_a_bounded_number_of_times() {
+        let dir = scratch_dir("moving-times");
+        let db = dir.join("moving.db");
+        fs::write(&db, b"SQLite format 3\0").unwrap();
+        for (moves, passes, reads) in [(1, true, 2), (usize::MAX, false, RECORDED_BYTES_READS)] {
+            let state = WindowState::default();
+            record_written(&state, &db, b"SQLite format 3\0", None);
+            move_write_time(&db);
+            let (moving, mut left) = (db.clone(), moves);
+            AFTER_DIGEST.with(|after| {
+                *after.borrow_mut() = Some(Box::new(move || {
+                    if left > 0 {
+                        left -= 1;
+                        move_write_time(&moving);
+                    }
+                }))
+            });
+            let before = FILES_DIGESTED.with(|files| files.get());
+            let checked = assert_generation_current(&state, &db);
+            AFTER_DIGEST.with(|after| *after.borrow_mut() = None);
+            assert_eq!(checked.is_ok(), passes, "{moves} moves: {checked:?}");
+            assert_eq!(FILES_DIGESTED.with(|files| files.get()) - before, reads, "{moves} moves");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where a volume keeps whole-second write times (FAT32: every 2 seconds), a write
+    /// right after the read or the save can be given the time the file had, so an equal
+    /// generation is checked by the bytes: another program's are refused, the same pass.
+    /// Played on this volume by setting such a time and recording the file's generation
+    /// after the other write.
+    #[test]
+    fn a_write_within_the_same_coarse_tick_is_refused() {
+        let dir = scratch_dir("coarse-tick");
+        let db = dir.join("coarse.db");
+        let whole_second = || UNIX_EPOCH + std::time::Duration::from_secs(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs());
+        let written = |bytes: &[u8]| {
+            fs::write(&db, bytes).unwrap();
+            fs::OpenOptions::new().write(true).open(&db).unwrap().set_modified(whole_second()).unwrap();
+        };
+        for (theirs, passes) in [(&b"SQLite format 3\0mine"[..], true), (&b"SQLite format 3\0your"[..], false)] {
+            let state = WindowState::default();
+            written(b"SQLite format 3\0mine");
+            record_written(&state, &db, b"SQLite format 3\0mine", None);
+            written(theirs);
+            let canonical = fs::canonicalize(&db).unwrap();
+            let now = WasmGeneration::of_path(&db).unwrap();
+            state.generations.lock().unwrap().get_mut(&canonical).unwrap().generation = now;
+            let checked = assert_generation_current(&state, &db);
+            assert_eq!(checked.is_ok(), passes, "{checked:?}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The bytes are read only where the times cannot answer: never for a save after a
+    /// read or another save on a volume with finer times, nor for a file whose
+    /// whole-second time is old (an archive's); once within a coarse tick.
+    #[test]
+    fn an_untouched_file_is_not_read_again_where_its_times_answer() {
+        let dir = scratch_dir("digest-count");
+        let db = dir.join("counted.db");
+        let bytes = b"SQLite format 3\0counted";
+        let spelled = db.to_str().unwrap().to_string();
+        let allowlist = SessionAllowlist::default();
+        allowlist.add_picked(db.clone());
+        let files = native::OpenFiles::default();
+        let state = WindowState::default();
+        let read = || read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap();
+        let reads_for = |check: &dyn Fn()| {
+            let before = FILES_DIGESTED.with(|files| files.get());
+            check();
+            FILES_DIGESTED.with(|files| files.get()) - before
+        };
+        // Written until its time has a part below a second, which any one write can lack.
+        let finely = |write: &dyn Fn()| loop {
+            write();
+            if WasmGeneration::of_path(&db).unwrap().tick_open_at(UNIX_EPOCH) {
+                continue;
+            }
+            break;
+        };
+        finely(&|| fs::write(&db, bytes).unwrap());
+        read();
+        let quick = reads_for(&|| {
+            for _ in 0..3 {
+                assert_generation_current(&state, &db).unwrap();
+                finely(&|| write_atomically(&db, bytes).unwrap());
+                record_written(&state, &db, bytes, None);
+            }
+            read();
+            assert!(database_still_read(&allowlist, &files, &state, "main", &spelled, None).unwrap());
+            assert_generation_current(&state, &db).unwrap();
+        });
+        assert_eq!(quick, 0, "three saves, a refresh and a reopen in a row");
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        for (age, reads) in [(3600, 0), (0, 1)] {
+            let whole_second = UNIX_EPOCH + std::time::Duration::from_secs(now - age);
+            fs::OpenOptions::new().write(true).open(&db).unwrap().set_modified(whole_second).unwrap();
+            read();
+            assert_eq!(reads_for(&|| assert_generation_current(&state, &db).unwrap()), reads, "written {age} s ago");
+        }
+        native::forget_window_holds(&files, "main");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Moves `path`'s write time by less than a second, and its change time with it, as a
+    /// CIFS server does when the client closes a file it has renamed into place.
+    fn move_write_time(path: &Path) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        let moved = file.metadata().unwrap().modified().unwrap() + std::time::Duration::from_micros(1300);
+        file.set_modified(moved).unwrap();
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), moved, "the volume keeps the time");
+    }
+
+    /// With no digest of the recorded bytes, a change to the change time alone refuses, as
+    /// any change does.
     #[test]
     fn a_change_time_change_with_no_digest_refuses() {
         let dir = scratch_dir("no-digest");
@@ -8997,7 +10147,7 @@ mod tests {
             assert_generation_current(&state, &db).is_err(),
             "the rename made a new inode; without re-recording the next save would refuse"
         );
-        record_written(&state, &db, b"SQLite format 3\0mine");
+        record_written(&state, &db, b"SQLite format 3\0mine", None);
         assert_generation_current(&state, &db).unwrap();
 
         // Replaced outside the app (mv over it): refused; deleted: refused.
@@ -9019,7 +10169,7 @@ mod tests {
         let save = &save[..save.find("async fn save_file_as").expect("save_file_as follows")];
         let allowlisted = save.find("assert_allowlisted").expect("layer 1");
         let guard = save.find("assert_generation_current").expect("the stale-image guard");
-        let write = save.find("write_atomically").expect("the write");
+        let write = save.find("write_published(").expect("the write");
         let rerecord = save.find("record_written").expect("re-record after the rename");
         assert!(allowlisted < guard && guard < write && write < rerecord, "order: allowlist, guard, write, re-record");
         assert!(save.contains("crate::blocking("), "the guard and the write share one blocking body");
@@ -9160,7 +10310,7 @@ mod tests {
         // This window's own Save, and a Save As that adopts the path: each records the
         // generation it wrote, with no spelling.
         write_atomically(&db, b"SQLite format 3\0saved").unwrap();
-        record_written(&state, &db, b"SQLite format 3\0saved");
+        record_written(&state, &db, b"SQLite format 3\0saved", None);
         assert!(!ask(&spelled), "saved since the read");
         read(&spelled);
         assert!(ask(&spelled));
@@ -9413,7 +10563,35 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Same F3-class swap as the database read: a FIFO planted at the picked path
+    /// The window's spare starts when an open becomes likely: before the Open dialog is
+    /// shown (the menu's Open reaches it through the page), and when a path the OS
+    /// delivered or a drop is delivered or parked for the window; never when a window is
+    /// made, nor for the import dialog. No unit test can show a dialog or make a window,
+    /// so the wiring is pinned on the source; native.rs holds what a start does.
+    #[test]
+    fn an_open_becoming_likely_starts_the_windows_spare() {
+        let source = include_str!("lib.rs");
+        let body = |start: &str| {
+            let rest = source.split(start).nth(1).unwrap_or_else(|| panic!("{start}"));
+            rest[..rest.find("\n}\n").expect("its end")].to_string()
+        };
+        let pick = body("async fn pick_database(");
+        let started = pick.find("expect_open(&app, state)").expect("the Open dialog starts the spare");
+        assert!(started < pick.find("file_dialog(").expect("the dialog"), "before the dialog is shown");
+        assert!(pick.contains(".states.lock().unwrap().get(window.label()).cloned()"), "a window already gone gets none");
+        let open = body("fn open_into_window(");
+        assert!(
+            open.contains("if !matches!(admitted, OpenAdmission::Refused(_)) {\n        expect_open(app, Arc::clone(&state));"),
+            "a path delivered or parked for the window"
+        );
+        assert!(body("fn drop_into_window(").contains("expect_open(app, Arc::clone(&state));"), "a drop");
+        assert!(body("fn expect_open(").contains("std::thread::spawn(move || native::replenish_spare(&app, &state.sidecars));"));
+        for made in ["fn open_new_window(", "async fn pick_import_source("] {
+            assert!(!body(made).contains("expect_open("), "{made} starts no spare");
+        }
+    }
+
+    /// As for the database read, a FIFO planted at the picked path
     /// must be refused, not waited on forever. Driven on a worker thread with a
     /// deadline so a regression fails instead of wedging the suite.
     #[cfg(unix)]

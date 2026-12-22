@@ -5,7 +5,8 @@ name: CI
 # output fails on all three systems. The script and viewer tests run on all
 # three as well; the shell's unit tests and clippy too, because its lock,
 # file-identity and session code differs per system. The native lane (the
-# real tjs engine through the shipped sidecar bundle) runs on macOS. The
+# real tjs engine through the shipped sidecar bundle) runs on macOS; on Linux
+# and Windows the sidecar is started from its bytecode image and answers. The
 # --ignored live-sidecar tests are not run here. Installed-app checks remain
 # manual (docs/qa/).
 on:
@@ -76,7 +77,7 @@ jobs:
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 
       - name: Clippy
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --features linux-update-helper -- -D warnings
 
   shell:
     name: Shell tests & lint (${{ matrix.os }})
@@ -143,6 +144,12 @@ jobs:
       - name: The committed viewer-dist is what viewer/ builds
         run: node scripts/build-viewer.mjs --check --target aarch64-macos
 
+      # Started as the shell starts it, with this system's pinned runtime. A
+      # sidecar that ran the source bundle instead of the image fails here; in
+      # the app that is one line on stderr.
+      - name: The sidecar runs from its bytecode image
+        run: node scripts/qa/native-image-host-check.mjs
+
       - name: Script and viewer tests
         run: npm test
 
@@ -156,4 +163,4 @@ jobs:
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 
       - name: Clippy
-        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --features linux-update-helper -- -D warnings

@@ -3623,8 +3623,11 @@ dependencies = [
 name = "sqlite-explorer-desktop"
 version = "0.4.1"
 dependencies = [
+ "base64 0.23.1",
+ "block2",
  "gtk",
  "libc",
+ "minisign-verify",
  "objc2",
  "percent-encoding",
  "reqwest",

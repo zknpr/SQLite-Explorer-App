@@ -201,11 +201,7 @@ pub(crate) fn setup(app: &mut tauri::App) {
     keep_awake(app);
     let databases = [app.state::<Bench>().database.clone(), app.state::<Bench>().other_database.clone()];
     for path in databases.into_iter().flatten() {
-        app.state::<crate::SessionAllowlist>()
-            .0
-            .lock()
-            .unwrap()
-            .insert(path);
+        app.state::<crate::SessionAllowlist>().add_picked(path);
     }
     // The read-only import list, never the session list: what `pick_import_source`
     // inserts for a picked file (`ImportSourceAllowlist`).

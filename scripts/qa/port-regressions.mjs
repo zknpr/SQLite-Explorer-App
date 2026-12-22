@@ -38,7 +38,20 @@ WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1100)
 INSERT INTO bulk SELECT x,'row '||x FROM n;
 `);
 sqlite(secondaryDb, "CREATE TABLE people(id INTEGER PRIMARY KEY,name TEXT); INSERT INTO people VALUES(9,'Second database');");
-const allowed = new Set([primaryDb, secondaryDb]);
+// Names a file can give its columns and indexes, for the confirmations: sixty
+// indexes named in U+FDFD, one of the widest glyphs, a column named in 3,000
+// characters with two hundred indexes, and an ordinary column with one
+// ordinary index.
+const dialogsDb = join(evidence, 'dialogs.sqlite');
+const wideIndexes = Array.from({ length: 60 }, (_, index) => '\uFDFD'.repeat(8) + index);
+const longColumn = 'notes (hidden, not dropped). ' + 'Reviewed. '.repeat(297) + 'end';
+const longIndexes = Array.from({ length: 200 }, (_, index) => `idx_long_${String(index).padStart(3, '0')}`);
+sqlite(dialogsDb, `CREATE TABLE wide(id INTEGER PRIMARY KEY, w TEXT, o TEXT, "${longColumn}" TEXT);
+INSERT INTO wide VALUES(1, 'a', 'b', 'c');
+CREATE INDEX idx_wide_o ON wide(o);
+${wideIndexes.map(name => `CREATE INDEX "${name}" ON wide(w);`).join('\n')}
+${longIndexes.map(name => `CREATE INDEX ${name} ON wide("${longColumn}");`).join('\n')}`);
+const allowed = new Set([primaryDb, secondaryDb, dialogsDb]);
 const artifacts = Object.fromEntries(await Promise.all(['viewer.html', 'worker.js', 'sql-wasm.js', 'sql-wasm.wasm'].map(async name => [name, createHash('sha256').update(await readFile(join(viewerDir, name))).digest('hex')])));
 const saves = [];
 const errors = [];
@@ -443,6 +456,135 @@ try {
         await page.waitForFunction(() => document.querySelectorAll('.db-tab-select').length === 1);
         assert.equal(sqlite(secondaryDb, 'SELECT name FROM people WHERE id=9;'), 'Second database');
         assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=1;'), 'Alice edited');
+    });
+    await step('a name of any length or width leaves a confirmation\'s words and buttons in view; an ordinary one reads as 0.4.1 drew it', async () => {
+        // What the user sees of a confirmation: each paragraph's text and
+        // nodes, the names in boxes, and the app's words or buttons that are
+        // out of view (a box scrolls, so the names in one are not counted).
+        const look = (modalId) => page.evaluate((modalId) => {
+            const overlay = document.getElementById(modalId);
+            const body = overlay.querySelector('.modal-body');
+            const view = body.getBoundingClientRect();
+            const inView = (rect) => rect.top >= Math.max(view.top, 0) - 0.5 && rect.bottom <= Math.min(view.bottom, innerHeight) + 0.5
+                && rect.left >= Math.max(view.left, 0) - 0.5 && rect.right <= Math.min(view.right, innerWidth) + 0.5;
+            const wordsOutOfView = [];
+            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                if (node.parentElement.closest('.confirm-names')) continue;
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                if (![...range.getClientRects()].every(inView)) wordsOutOfView.push(node.data.slice(0, 80));
+            }
+            const buttonsOutOfView = [...overlay.querySelectorAll('.modal-footer button')].filter(button => {
+                const rect = button.getBoundingClientRect();
+                return rect.top < 0 || rect.left < 0 || rect.bottom > innerHeight || rect.right > innerWidth;
+            }).map(button => button.textContent);
+            return {
+                paragraphs: [...body.children].map(paragraph => ({ text: paragraph.textContent, nodes: [...paragraph.childNodes].map(node => node.nodeName) })),
+                boxes: [...body.querySelectorAll('.confirm-names')].map(box => box.textContent),
+                lineBoxes: body.querySelectorAll('.confirm-names-line').length,
+                wordsOutOfView,
+                buttonsOutOfView,
+                scrolls: body.scrollHeight - body.clientHeight > 1 || body.scrollWidth - body.clientWidth > 1
+            };
+        }, modalId);
+        // `whileOpen` runs while the column drop's confirmation is open.
+        const dropColumn = async (column, shot, whileOpen) => {
+            await table('wide');
+            const header = await page.$$eval('th[data-column]', (headers, column) => headers.findIndex(th => th.dataset.column === column), column);
+            await page.locator('th[data-column] .select-column-icon').nth(header).click();
+            await page.locator('#btnDeleteRows').click();
+            await page.locator('#deleteModal').waitFor({ state: 'visible' });
+            const asked = await look('deleteModal');
+            await page.screenshot({ path: join(evidence, `09-${shot}-delete.png`) });
+            await page.locator('#btnSubmitDelete').click();
+            const prompt = page.locator('#destructiveConfirmModal');
+            await prompt.waitFor({ state: 'visible' });
+            const confirmed = await look('destructiveConfirmModal');
+            await page.screenshot({ path: join(evidence, `09-${shot}-confirm.png`) });
+            if (whileOpen) await whileOpen();
+            await prompt.locator('.modal-cancel').click();
+            await prompt.waitFor({ state: 'hidden' });
+            if (await page.locator('#deleteModal').isVisible()) await page.locator('#deleteModal .modal-cancel').click();
+            return { asked, confirmed };
+        };
+        const inView = (shown) => {
+            assert.deepEqual(shown.wordsOutOfView, []);
+            assert.deepEqual(shown.buttonsOutOfView, []);
+            assert.equal(shown.scrolls, false);
+        };
+        const warning = /^This cannot be undone with .+ — it ends the undo history for this database\.$/;
+        // The window resized, or zoomed, to 480x320 (1200x800 at 250%) while
+        // the confirmation is open, and back.
+        const resized = async (shot, settled) => {
+            await page.setViewportSize({ width: 480, height: 320 });
+            await page.waitForFunction(settled);
+            const narrow = await look('destructiveConfirmModal');
+            await page.screenshot({ path: join(evidence, `09-${shot}-480x320.png`) });
+            await page.setViewportSize({ width: 800, height: 500 });
+            await page.waitForFunction(() => !document.querySelector('#destructiveConfirmModal .confirm-names-line'));
+            return { narrow, back: await look('destructiveConfirmModal') };
+        };
+        const nextFrame = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(() => resolve(true))));
+        nextPick = dialogsDb;
+        await menu('open-db');
+        // The smallest window the app opens.
+        await page.setViewportSize({ width: 800, height: 500 });
+        try {
+            // An ordinary column and index: one text node a paragraph, no box,
+            // at 800x500 and at 480x320.
+            let ordinaryResized;
+            const ordinary = await dropColumn('o', 'ordinary', async () => { ordinaryResized = await resized('ordinary', nextFrame); });
+            assert.deepEqual(ordinaryResized.narrow.paragraphs, ordinary.confirmed.paragraphs);
+            assert.deepEqual(ordinaryResized.back.paragraphs, ordinary.confirmed.paragraphs);
+            assert.deepEqual(ordinary.asked.paragraphs, [{
+                text: 'Are you sure you want to delete 1 column (o)? This will permanently remove the column and its data.', nodes: ['#text']
+            }]);
+            assert.deepEqual(ordinary.confirmed.paragraphs.slice(0, 2), [
+                { text: 'Drop column o from "wide"?', nodes: ['#text'] },
+                { text: 'These indexes depend on it and will be dropped first: idx_wide_o.', nodes: ['#text'] }
+            ]);
+            assert.match(ordinary.confirmed.paragraphs[2].text, warning);
+            assert.deepEqual(ordinary.confirmed.paragraphs[2].nodes, ['#text']);
+            for (const shown of [ordinary.asked, ordinary.confirmed, ordinaryResized.narrow, ordinaryResized.back]) {
+                assert.deepEqual(shown.boxes, []);
+                inView(shown);
+            }
+            // Sixty of the widest glyph's names: every one listed, in a box.
+            const wide = await dropColumn('w', 'wide-indexes');
+            const listed = wide.confirmed.paragraphs[1].text;
+            assert.ok(listed.startsWith('These indexes depend on it and will be dropped first: ') && listed.endsWith('.'), listed.slice(0, 80));
+            const names = listed.slice('These indexes depend on it and will be dropped first: '.length, -1);
+            assert.deepEqual(names.split(', ').sort(), [...wideIndexes].sort());
+            assert.deepEqual(wide.confirmed.boxes, [names]);
+            assert.match(wide.confirmed.paragraphs[2].text, warning);
+            inView(wide.confirmed);
+            // A column named in 3,000 characters, with two hundred indexes:
+            // shown whole, in boxes; at 480x320, in boxes one line high.
+            let longResized;
+            const long = await dropColumn(longColumn, 'long-column', async () => {
+                longResized = await resized('long-column', () => document.querySelector('#destructiveConfirmModal .confirm-names-line'));
+            });
+            assert.equal(long.asked.paragraphs[0].text,
+                `Are you sure you want to delete 1 column (${longColumn})? This will permanently remove the column and its data.`);
+            assert.deepEqual(long.asked.boxes, [longColumn]);
+            const longParagraphs = [
+                `Drop column ${longColumn} from "wide"?`,
+                `These indexes depend on it and will be dropped first: ${longIndexes.join(', ')}.`
+            ];
+            for (const shown of [long.confirmed, longResized.narrow, longResized.back]) {
+                assert.deepEqual(shown.paragraphs.slice(0, 2).map(paragraph => paragraph.text), longParagraphs);
+                assert.match(shown.paragraphs[2].text, warning);
+                assert.deepEqual(shown.boxes, [longColumn, longIndexes.join(', ')]);
+                inView(shown);
+            }
+            assert.equal(long.confirmed.lineBoxes, 0);
+            assert.equal(longResized.narrow.lineBoxes, 2);
+            assert.equal(longResized.back.lineBoxes, 0);
+            inView(long.asked);
+        } finally {
+            await page.setViewportSize({ width: 1440, height: 1000 });
+        }
     });
     await writeFile(join(evidence, 'results.json'), JSON.stringify({ viewerDir, artifacts, saves, errors }, null, 2));
     console.log(`Evidence: ${evidence}`);

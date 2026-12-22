@@ -7,7 +7,7 @@
     "tauri": "tauri",
     "build:viewer": "node scripts/build-viewer.mjs",
     "check:viewer": "node scripts/build-viewer.mjs --check",
-    "test": "node --test scripts/*.test.mjs scripts/release/*.test.mjs && npm run test:viewer",
+    "test": "node scripts/test-tmpdir.mjs \"node --test scripts/*.test.mjs scripts/release/*.test.mjs && npm run test:viewer\"",
     "test:viewer": "cd viewer && tsx --tsconfig tsconfig.test.json --import ./tests/no-sparkplug.mjs --test tests/unit/*.test.ts",
     "typecheck:viewer": "tsc --noEmit -p viewer/tsconfig.json",
     "native-lane": "cd viewer && tsx scripts/native-lane.mjs",

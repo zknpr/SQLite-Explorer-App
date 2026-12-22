@@ -166,7 +166,7 @@ fn wide_path_call(
 /// already verbatim, or a device path ("\\.\"), is left as it is. The app does not
 /// declare itself long-path aware, so a plain path over the limit makes the call fail.
 #[cfg(any(windows, test))]
-fn verbatim(path: &std::ffi::OsStr) -> std::ffi::OsString {
+pub(crate) fn verbatim(path: &std::ffi::OsStr) -> std::ffi::OsString {
     let bytes = path.as_encoded_bytes();
     if bytes.starts_with(br"\\?\") || bytes.starts_with(br"\\.\") {
         return path.to_os_string();
