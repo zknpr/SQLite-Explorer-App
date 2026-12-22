@@ -1,0 +1,378 @@
+# Engines, SQLite versions and undo history
+
+The native sidecar and the WebAssembly worker: sessions, key order, reads and writes, and what the engine keeps for undo.
+
+## Engine
+
+- Engine: native `tjs` sidecar first, with a sql.js WASM worker fallback. Both keep
+  edits pending until Save; natively in one session transaction, which a change's own frame
+  asks the sidecar to open when none is open (`inSession`, `native-host.js` `dispatchFrame`), so a
+  console ROLLBACK, Stop and discard or a Save's COMMIT queued ahead of it cannot put it on the file
+  before Save, and a console frame commits only a transaction it began. The session begins with
+  a deferred `BEGIN`, the page's (`desktop-host.js` `ensureSessionTxn`) or the frame's, as on
+  0.4.1: what the page sends, and when, is 0.4.1's. A write by key on a WITHOUT ROWID table first
+  reads the table's key order (`worker.js` `primaryKeyOrder`) unless that is kept (below): one
+  statement that walks the key's own b-tree in its order and hands each row to the runtime's
+  `sqlite_explorer_key_order` (`src/runtime/query-plan.c`, both engines; DIRECTONLY, and it allocates
+  nothing outside SQLite's allocator), an aggregate that compares each row with the one before as
+  SQLite's `sqlite3MemCompare` does (BINARY in the database's encoding, NOCASE and RTRIM as UTF-8) and
+  answers whether one is out of order: 36 ms at a million rows natively, 62 ms in sql.js. A key under
+  any other collation is read through a window over the same walk, as before.
+  `scripts/test-runtime-sanitizers.mjs` fuzzes the aggregate against that window read under ASan and
+  UBSan, `key_order_aggregate.test.ts` in the shipped WebAssembly build. The read waits for the change's first write to main (`keyOrderBeforeWrite`,
+  which every such write calls first: worker.js's own and engine-history.js's `beforeMainWrite`),
+  so a change refused before it writes (a trigger guard, an oversized cell, a missing row, the undo
+  budget) holds what it held on 0.4.1. An ordered write that moves keys makes the TEMP table it
+  follows its rows in after that call, which ends a read still part way through on WebAssembly
+  (SQLite drops no table beside one): of what can refuse such a change before its first write, only
+  a TEMP object a console gave that table's own name (`__sqlx_at`) does so after the lock. At that first write, in a transaction that holds no write
+  lock yet, the
+  change takes the lock first (`lockBeforeKeyOrderScan`: a `DELETE` whose `WHERE` is false, which
+  deletes no row and fires nothing), so another program's commit cannot land between that read and
+  the write; it meets a lock another program holds as 0.4.1's write did, at once. Refused, the
+  change goes on without it: the read, then the write, which meets the lock as 0.4.1's did (in WAL
+  a commit during the read leaves the transaction's snapshot behind and SQLite refuses the write;
+  under a rollback journal the read's shared lock keeps every commit out). A read
+  by key never takes it. The key order of a WITHOUT ROWID table a page showed (the last four,
+  `noteKeyOrderShown`) is also read between requests, once the engine has been idle 100 ms
+  (`worker.js` `startKeyOrderBackground`), so that the edit after finds it kept; never on a
+  read-only connection nor under `query_only` (which a console can set), where no edit can be made
+  (`keyOrderBackgroundCandidate`). Natively it runs
+  on the runtime's thread pool with no lock wait (`sqljs-shim.js` `backgroundReadAsync`; the reads
+  that choose it run under `runQuietly`, and a read refused with the transaction as it was is no
+  failed run); every frame interrupts it and waits for it to stop before it runs (`native-host.js`
+  `frameChain`), as does the exit's close; never while an answer transfer is open, nor while a cell
+  read session is, whose expiry ends its savepoint on a timer, outside any frame. With no
+  transaction open it reads every such table in WAL mode, which `journalModeUnlocked` asks without
+  a lock at each start, so a console's `PRAGMA journal_mode` holds from the next start on. Under a
+  rollback journal (any other mode, or a mode that cannot be read) a read's shared lock holds another
+  program's commit for as long as it reads, so there only the page's word (below) starts one, of the
+  table it names, `KEY_ORDER_NOW_STARTS` (3) times a table per connection, counted as each read
+  starts (`keyOrderIntent`'s `starts`), and a request that stops that read starts it again as it
+  ends (`restartNow`, `restartWord`), within the same count: no first page or idle time starts one,
+  and a page that is only viewed holds no lock between its requests. A
+  first edit with no such read kept reads the key order itself. Measured on macOS (release builds,
+  the 3.55 runtime against 0.4.1's, alternating, 10 runs, load under 5), a program committing every
+  5 ms while a page is viewed (its first page, count and two more pages, 1.5 s) had a median 4 commits
+  refused at a million rows (0-7; 0.4.1 3, 1-6) and 9 at ten million (8-11; 0.4.1 9, 7-11) with no busy
+  timeout, and with a 1 s busy timeout a longest wait of 11 ms (2-65; 0.4.1 13, 3-13) and 49 ms (45-76;
+  0.4.1 50, 44-74). The word's read holds such a commit while it runs (a metadata read sent with the
+  word answered in 39-41 ms at a million rows, 155-164 ms at four million and 382-390 ms at ten
+  million, medians of four series): from the word to Save, with the edit 300 ms after the word,
+  that program had 18 commits refused at a million rows (15-26; 0.4.1 4, 2-6), 45 at four million
+  (42-94; 0.4.1 4, 2-6) and 100 at ten million (96-200; 0.4.1 4, 2-6), and with a 1 s busy timeout a
+  longest wait of 76 ms (71-103; 0.4.1 28, 23-47), 219 ms (169-229; 0.4.1 27, 24-47) and 402 ms
+  (392-1049; 0.4.1 28, 23-48); 0.4.1 read no key order. An edit sent during the word's read waits for
+  it to end (its metadata read joins it, below): with no other program writing, an edit sent at the
+  word was done 47 ms after it at a million rows (42-83; 0.4.1 11.5, 7-16), 161 ms at four million
+  (154-185; 0.4.1 6) and 391 ms at ten million (360-413; 0.4.1 7); sent 100 ms after the word, 5 ms
+  (0.4.1 7), 60 ms (0.4.1 6) and 295 ms (0.4.1 6); 300 ms after, 5, 5 and 87 ms (0.4.1 5 each); 1 s
+  after, 5.6, 6.7 and 6.4 ms (0.4.1 5.5, 5.9 and 5.2; at ten million one run in ten took 535 ms, the
+  metadata read sent with its word 1,528 ms, and the 100 ms series ran to 1,346 ms). In a
+  transaction that holds work it runs in either mode. On WebAssembly, in a worker holding the page's
+  pending word (below), a table's first
+  `KEY_ORDER_NOW_STARTS` reads are the edit's own statement, stepped once under a progress handler
+  that stops it as soon as the page has posted a message that does not join it (`keyOrderAggregateSlice`; a statement that
+  only reads ends with the transaction as it was; a write by key, or a read of a cell's metadata by key,
+  of the table it reads joins it: the page marks such a message as it counts it, `countPendingMessage`,
+  from `KEY_ORDER_JOINING_WRITES` and `KEY_ORDER_JOINING_READS`, which a unit test holds to
+  `keyOrderReadJoinedBy`): the message goes first, and the read starts again
+  from the beginning as it ends while the table has starts left (`restartNow`). Otherwise it is one statement (the window read, which answers between rows) stepped between messages in slices of at most 50 ms, one
+  slice set at a time (`scheduleKeyOrderSlice`), that yields at once to a message the page has
+  posted: the page counts each message it posts to a worker on that worker's pending word
+  (`desktop-host.js` `postToWorker`; three words of the console stop's shared memory,
+  `PENDING_WORD_LENGTH`, handed over on their own channel, `PENDING_WORD_CHANNEL`, once the worker's
+  check found that memory shared, and given back when the worker is terminated: 64 a window), the
+  worker counts each off as it arrives, and the slice reads the word between steps of 64 rows
+  (`KEY_ORDER_HEARTBEAT_ROWS`). The words carry that count, how many of those messages join the read,
+  and a tag of the table the read reads (`keyOrderTableTag`; two tables with one tag only make such a
+  message wait for that read), which the worker writes while it steps one: whatever the page writes
+  there makes the read yield or step on. Without a word (memory not
+  shared, the words used up, or a count found wrong) the slices are 0.25 ms, each posted on a
+  MessageChannel of the worker's own (`keyOrderSliceChannel`) rather than set on a timer, which a
+  worker holds about 6 ms once timers nest (a worker with no MessageChannel steps 1 ms on timers);
+  after 50 ms of posted slices one is set on a timer (`KEY_ORDER_POSTED_RUN_MS`), so a host that runs
+  the worker's own posted messages before the page's (Node's worker_threads ran 1,000 first) reaches
+  the page's within about that long.
+  The read is kept across the
+  reads that may run beside it and freed by any other message, then read again. Natively (in WAL mode, or
+  in a transaction that holds work), and in a worker holding the word, a table's first page starts
+  its read as its message ends, with no idle wait (`noteKeyOrderFirstShown`); natively a request
+  that stops that read, or the word's, starts it again as it ends while the table has starts left
+  (`restartNow`; under a rollback journal with no transaction open, only the word's). At a million
+  rows on macOS (WAL natively; measured as above) a first edit 100 ms after the first page took 5.0 ms
+  natively (4.2-6.5; 0.4.1 4.6, 4.3-8.6) and 14.6 ms in WKWebView (12.6-18.1; 0.4.1 14.9, 12.7-19.6),
+  300 ms after 6.1 ms (4.5-11.3; 0.4.1 5.3, 4.6-11.8) and 12.0 ms (11.1-17.4; 0.4.1 14.0, 13.2-17.8);
+  sooner, it waits for the read or reads the key order itself (at once: natively 24 ms, 19-42, 0.4.1
+  10, 9-12; in WKWebView 76 ms, 68-89, 0.4.1 14, 11-19). In WebKitGTK
+  2.52.6 (2 vCPU) the median matched 0.4.1 from 150 ms, with 1 or 2 of 10 runs at 100-200 ms up to
+  300 ms. The page also says
+  when a WITHOUT ROWID grid is about to be edited (`edit-intent.js` `noteEditIntent`: a cell
+  editor opened, rows selected, a value clear or a row delete begun; once per grid load, fire and
+  forget) with the worker method `startKeyOrderRead` (one table name; it runs no statement, changes
+  no session state, answers at once): that table's read starts as soon as the message ends, first and
+  with no idle wait, and with no transaction open under a rollback journal too, while the table has
+  starts left (`keyOrderIntent`). A write by key of the table being read, a read of a cell's metadata by
+  key of it (which the page's cell edit sends first), a replay of a history entry this connection minted
+  for it (`historyEntryTables`), and natively the host's BEGIN after the word wait for the read to end
+  instead of stopping it (`keyOrderReadJoinedBy`; on WebAssembly the
+  request steps it to its end, `keyOrderSlicesBeforeWrite`, `keyOrderSlicesFinishedFor`, when that
+  costs less than reading the table itself, `keyOrderSlicesWorthEnding`: the sliced statement costs
+  about 16 times the request's own a row (`KEY_ORDER_HEARTBEAT_COST`, 17), so a read less than about 94%
+  along is freed and the request reads the table),
+  and the word for that same table is answered without touching the connection
+  (`answerKeyOrderIntentWhileReading`). A key order read natively without the write lock (a read
+  between requests with no transaction open, a read by key in autocommit) carries the
+  `data_version` it was read under, in the read's own statement (`provisional`); the first write
+  it serves compares it, once it holds the write lock, with the connection's `data_version`
+  (`sqljs-shim.js` `dataVersion`) and reads the key order again under the lock when another
+  program committed since (or, in WAL mode, checkpointed: measured on SQLite 3.54.1). Once a table's key order is kept, the same reads check each of its
+  indexes (but a partial one, and none while `writable_schema` is on) lists only keys the key
+  b-tree holds exactly (`indexKeysHeldScanSql`); a page of a table whose indexes all do needs no
+  check of its rows' keys when it is read through one (`pageKeysHeld`, which `fetchTableData`
+  asks before `statementReadsAnIndex` and `unheldKeyRowsOf`). What these reads find is kept only
+  under the facts they started under, and is dropped with the key order
+  (`settleKeyOrderBackground`). The key order a write read is kept per connection, across the host's
+  BEGIN and Save's COMMIT (`keepsKeyOrder`), a read query, a cell read session, another program's
+  commit of rows, and a console run whose statements cannot change a key b-tree
+  (`consoleStatementKeepsKeyOrder`: reads, writes of rows while `writable_schema` is off, plans of
+  either, pragmas that read, a transaction or savepoint begun or committed; neither engine build has
+  `sqlite_dbpage`). Any other console statement drops it (a ROLLBACK, a schema statement, a pragma that
+  sets something), as do a console statement that fails or ends its transaction other than by a commit,
+  another program's schema change (`schema_version`), and any
+  failure but two (`worker.js` `keyOrderAfterFailure`): the host's deferred `BEGIN` refused inside
+  a transaction (the probe's, or `ensureSessionTxn`'s for a change or a console run outside its
+  frame), and a
+  write refused at statement level (a SQLite code in `STATEMENT_LEVEL_CODES`:
+  NOT NULL, an unknown column, `query_only`, another program's lock) whose reply savepoint the sidecar then rolls back
+  (`native-host.js` `runWithReplyTransfer`), which keeps what was read before that write and
+  nothing read inside it (on the WebAssembly engine, which has no reply savepoint, the same refusal of
+  the same four writes, `KEY_ORDER_REFUSAL_KEEPS`, keeps it at once when SQLite kept the transaction through it: the code and the transaction state
+  are read where sql.js reports the failure, `recordSqlJsFailures`, since its errors carry neither). Every
+  rollback drops it, but a cell read session's, which takes back only its own reads (its close
+  ends the transaction its `SAVEPOINT` began: `cellReadSessionEndedItsTransaction`). A sidecar ends on stdin EOF, else on its orphan watchdog
+  (`parent-watch.js`). On Windows every sidecar is also in one app-wide kill-on-close
+  job object (`native::SidecarJob`); only sidecars go in, never the shell.
+  When an open becomes likely (the Open dialog is shown, `pick_database`; a path the OS
+  delivered, by Finder, an association, Open Recent or a launch argument, or a drop, is delivered
+  or parked for the window: lib.rs `expect_open`) and after each native open, the shell starts
+  the window's next sidecar with no database (`--unbound`, `native::replenish_spare`; never
+  when a window is made and only where the native engine is there; one per window and one start
+  at a time, the slot taken before the spawn, `start_spare`, so a page calling `pick_database`
+  again and again starts no second one; 8.7 MiB RSS, outside the registry and its cap,
+  kept after the window's last native database closes and across a page reload, which leaves
+  nothing of the page's in it (no database, no DbId, no route from the page), and killed when
+  the window closes or the app exits, the latched `drain_registry`): the next open, waiting for
+  a start still under way (`take_spare`, at most `SPARE_START_WAIT`), binds it with a shell-channel
+  `bind` frame carrying the canonical path and mode its argv would have carried, after every
+  check the open makes, then runs the same handshake (`bind_spare`); a spare that fails is
+  reaped and the open spawns one. It saves the runtime's start and the load of the worker's
+  bytecode image (next section), about 6.5 ms on macOS: a ready spare answers
+  `initializeDatabase` 1.7 ms after its bind, a sidecar started for the open 8.3 ms after its
+  start (medians of 60 runs). Native read-query plans load the pinned
+  `native/query-plan.dylib` beside `tjs` on the same database connection; the shell
+  requires the library, binary, loader and worker bundle before reporting native availability
+  (`locate_native_dir`), not the image, without which the loader runs the bundle.
+  The page keeps a WebAssembly worker with sql.js loaded beside its WebAssembly databases
+  (`prepareSpareWorker`, `reconcileSpareWorker`: about 10 MB of the window's web process
+  footprint, 10-14 MB measured, mostly WebKit Malloc, and about 20 MB of RSS, only while one
+  is open; it holds no database); an open with no clean boot placeholder to take takes it, and a
+  WebAssembly open starts its worker while the shell reads the file unless it will take one
+  of those. The FTS3/FTS4 handover (`wasmEntryForMissingModules`), which is how a database
+  reaches WebAssembly while the native engine is there, takes its worker the same way. That worker also keeps the bytes the shell's read handed the open, which a clean
+  close hands back to the page for a reopen of the unchanged file (`keptImages`, below).
+  A native console read's rows come back as JSON lines SQLite writes (`core/native/console-json-rows.js`):
+  in a UTF-8 database each line is the runtime's `sqlite_explorer_console_row` (`src/runtime/query-plan.c`,
+  native builds only; `scripts/test-runtime-sanitizers.mjs` fuzzes it against the SQL expression it
+  replaced), with the cells it cannot write marked and resolved in JavaScript; any other encoding is
+  read the usual way.
+  A console write that runs inside an open transaction is not under the query deadline
+  (`executeWithProgressHandler`'s `suspendDeadline`): SQLite rolls the whole transaction back
+  when such a write is interrupted, and with it every unsaved edit of the session. Reads keep
+  the deadline. The console's Stop interrupts a run (`src/core/console-stop.ts`; the controls are
+  `console-run.js`, the host side `desktop-host.js` `stopConsoleRun`): the ENGINE classes each
+  statement before it runs it (a read; a write; a write whose interrupt would discard unsaved
+  work, from `inTransaction`, the page's `unsavedEdits` for the transaction open at the run's
+  start, and whether that transaction already held work the engine saw succeed in it,
+  `transactionHoldsWork`: the page's count can lag an edit queued ahead of the run) and decides a stop: "stop if safe" interrupts anything but the last class, which answers
+  `confirm`; only the user's "Stop and discard" in the in-page question (never `window.confirm`)
+  sends the forced stop. A stop between two statements interrupts nothing and the run ends
+  before the next one; a Stop on a native run still waiting its turn behind an earlier call
+  takes it out of the queue (`callWorker`'s `beforeSend`), and none of it runs. Natively each console statement runs on the runtime's thread pool
+  (`sqljs-shim.js` `materializeAsync`, and a read's JSON-line read `readFirstColumnAsync`; the
+  fork's `allAsync` on the same connection, with an `AbortSignal`), so the sidecar reads the shell's out-of-band stop (`native_stop_console`,
+  answered in `native-host.js` `answerConsoleStop` outside `frameChain`) while it runs; this costs
+  about 0.04 ms a console statement. On WebAssembly the run's stop words are shared memory the
+  progress handler polls (`allocateSharedWords`: WKWebView hides the `SharedArrayBuffer` global
+  but shares WebAssembly memory on an isolated page), and a run carries them only to a worker
+  that showed it receives them shared: `probeSharedWords` posts each new worker one word and a
+  nonce before its first RPC (`SHARED_WORDS_PROBE`, its own channel, folded out of the native
+  bundle), the worker writes the nonce into the word it got, and the page reads its own word.
+  A worker one database hands to another (the boot placeholder's, taken by an open; the spare)
+  carries its answer with it (`bootWorkerFor`'s `taken`), never a fresh `pending`.
+  A refused clone, a copy, or an RPC answered before the check leaves Stop disabled with its
+  reason, and the console runs as before. The gate is that answer, never `crossOriginIsolated`,
+  which WebKitGTK's page never reports. Nothing waits for the answer: it lands before the open's
+  `initializeDatabase` answer. macOS shares because the page is cross-origin isolated, Linux because the shell turns
+  on JavaScriptCore's SharedArrayBuffer (both below). A run past the query timeout shows a live
+  "still running" line.
+  `runConsole` has no client deadline (`rpc-constants.js`): a write may outlive any.
+
+- **A stale snapshot reads the key order before its refusal.** A change whose lock
+  (`lockBeforeKeyOrderScan`) is refused because its transaction's snapshot is older than
+  another program's commit cannot write, but reads the key order (unlocked) before its write is
+  refused: the runtime reports primary result codes only (probed on SQLite 3.54.1 and 3.55.0), so
+  that refusal is SQLITE_BUSY like a lock another program holds now. Extended result codes
+  (`sqlite3_extended_result_codes`) in the runtime's next reship would let it refuse at once.
+
+## The sidecar's bytecode image
+
+- **What runs.** The shell starts the native sidecar on `native/native-worker-loader.js`
+  (`native.rs` `SIDECAR_SCRIPT`), bound or as the spare alike. The loader evaluates
+  `native/native-worker-desktop.bytecode`, the QuickJS bytecode image of the worker bundle
+  `native/native-worker-desktop.js`, so a start does not parse the bundle.
+  `viewer/scripts/lib/native-image.mjs` holds all of it. In the image a stack frame names the
+  bundle by its bare file name, not its path, and a function's source text is gone
+  (`Function.prototype.toString`): nothing in the worker may depend on either.
+- **How it is built.** `scripts/build-viewer.mjs` compiles the image from the bundle it has
+  just staged (`compileImage`) with the pinned `tjs` of the machine it runs on, after checking
+  that binary's sha256 against its pin (`pinnedHostRuntime`), and writes the loader for that image
+  (`loaderSource`). A machine that no pinned runtime runs on cannot build the viewer. One image
+  serves every target: it holds no path of the build, and `npm run check:viewer` compiles it again
+  on macOS arm64, Linux x64 and Windows x64 in CI and requires the committed bytes. Both files are
+  in `manifest.json`.
+- **Trust.** Reading QuickJS bytecode is running native code: its reader does not validate, and
+  its own checksum is not cryptographic. So the image is trusted as `tjs` and the bundle are, as a
+  file of the installed app that the build made, and as nothing else. The loader reads two fixed
+  names in its own folder (`import.meta.dirname`); no argument, no variable the shell passes and
+  nothing a page sends chooses what it loads. It checks the image's length and SHA-512
+  against the values the build wrote into it, and deserializes the bytes it checked (the file is
+  read once). That check finds a damaged or stale image; who can write the app's folder can
+  change the loader and `tjs` as well.
+- **Fallback.** With the image missing, cut short, changed or refused by QuickJS, the loader runs the
+  bundle, after one line on stderr:
+  `[native-worker-loader] the bytecode image is not used: <reason>; running native-worker-desktop.js`.
+  Only before the image's evaluation starts; a failure after that is the sidecar's own. The engine
+  works the same, and starts as slowly as before the image. The shell copies the line to its own
+  stderr, which an installed app does not show (a Windows release build has no console), so tests
+  hold each platform to the image. On macOS the native lane does: it sets
+  `SQLX_NATIVE_IMAGE_ONLY=1`, under which a refused image ends the sidecar with code 4 (the shell's
+  `SPAWN_ENV_ALLOWLIST` does not carry it), and `sidecar/image/*` runs each refusal. On Linux and
+  Windows CI runs `node scripts/qa/native-image-host-check.mjs`, which starts the loader as the shell
+  does and fails when the bundle ran in the image's place; the release workflow runs it on every
+  platform it builds a package for. No job runs the image on macOS x64 or Linux arm64, which have
+  no package.
+- **A natives re-pin rebuilds the image.** The image belongs to the runtime that compiled it.
+  QuickJS refuses another bytecode version, but a runtime that kept the version and changed an
+  opcode would run it wrongly. So after `viewer/scripts/refresh-natives.mjs`, as after any change
+  to the bundle, run `npm run build:viewer` and commit `viewer-dist/` with the binaries.
+  `check:viewer`, a script test and the native lane fail on an image that is not the pinned
+  runtime's compile of the committed bundle.
+- **The first collection.** The loader raises QuickJS's next-collection mark to 16 MiB
+  (`IMAGE_GC_FLOOR`) before it evaluates the image, so that the first collection falls neither in a
+  ready spare's bind nor in the first grid page (`loaderSource`'s comment has the measurements).
+- **Figures** (macOS arm64, December 21, 2026: medians, the versions taken in turn in every run,
+  RSS as `ps` gives it). "Bundle" is the loader without its image or, marked *, the bundle run
+  directly, as before the image. The app's own open, shell included, was not measured.
+
+  | | Image | Bundle | 0.4.1 | Runs |
+  |---|---|---|---|---|
+  | Start to the usage exit | 6.1 ms | 17.3 ms | 15.5 ms | 150 |
+  | Start with a database, to the `initializeDatabase` answer | 8.3 ms | 19.9 ms | 19.1 ms | 60 |
+  | Start with `--unbound`, bound at once, to the first answer | 6.5 ms | 17.8 ms | 15.9 ms | 60 |
+  | Bind of a ready spare, to the `initializeDatabase` answer | 1.7 ms | 1.8 ms* | 2.4 ms | 60 |
+  | RSS of a spare 500 ms after its start | 8.7 MiB | 10.7 MiB | 10.1 MiB | 60 |
+  | RSS after `initializeDatabase` | 10.2 MiB | 12.2 MiB | 12.3 MiB | 60 |
+  | RSS after a first page of 5,000 rows | 71.1 MiB | 80.4 MiB* | 70.1 MiB | 40 |
+  | RSS after six such pages | 110.4 MiB | 118.0 MiB* | 104.9 MiB | 40 |
+
+## The two engines' SQLite
+
+- The two engines' SQLite: the native runtime carries 3.55.0
+  (`viewer/scripts/lib/native-runtime-sqlite.mjs`: the native lane holds the pinned binary to
+  it, `runtime/sqlite-is-the-release-the-sanitizer-lane-tests`, and the sanitizer lane compiles
+  the runtime helpers against it as well as against sql.js's), sql.js 3.54.1
+  (`build-query-plan.mjs`). Where 3.55 changed SQLite (measured on both):
+  a negative zero written to a column of INTEGER, NUMERIC or REAL affinity stays REAL -0.0,
+  where 3.54.1 stored INTEGER 0 (REAL 0.0 under REAL affinity), and a STRICT table's INTEGER
+  column refuses it ("cannot store REAL value in INTEGER column"). The app's own writes go on
+  storing what 3.54.1 stored, on both engines: the number -0, and text such a column turns
+  into a negative zero (`-0.0`, ` -0e0 `, `-1e-400`), is written as 0. A cell edit replaces
+  such a value among its staged values, which SQLite judges, in one UPDATE that runs only when
+  some staged value is one its column's affinity converts
+  (`engine-history.js` `editCells`); `updateCell`, an added row and an import tell it from
+  the value (`worker.js` `negativeZeroFold`: `sqlite3AtoF`'s grammar for a number, and SQLite
+  itself only for digits an exponent takes below the smallest REAL); an undo or redo writes
+  what its entry recorded. A column of no affinity, TEXT or BLOB keeps what was sent, as does
+  a STRICT table's ANY column (`readDeclaredColumnTypes` reads its type as none), and a
+  console statement is SQLite's own to read, so a console `SET n = -0.0` stores REAL -0.0
+  natively and INTEGER 0 on WebAssembly, and such a cell then reads `0.0` in the grid. So is
+  a JSON merge, whose value `json_patch` computes
+  (`lockstep/known-divergence/a-json-merge-stores-what-json-patch-computes`). Native lane
+  `lockstep/negative-zero/*` (the same values by every route as 0.4.1 stored) and
+  `lockstep/known-divergence/a-console-statement-stores-negative-zero-as-its-sqlite-does`;
+  `wasm_worker.test.ts` holds every route to SQLite 3.54.1's own conversion.
+  The text `Inf` (any case, signed or not) is infinity to an expression that asks for a number
+  (`CAST('Inf' AS REAL)`, `'-inf' + 0`), where 3.54.1 read 0; a column's affinity keeps it text
+  on both (`lockstep/known-divergence/the-text-inf-is-a-number-to-an-expression-on-the-native-engine`).
+  A REAL -2^63 written to an INTEGER column is INTEGER natively (3.54.1 kept it REAL); a
+  read-only native connection does not load the main schema's triggers (they are still
+  listed, from `sqlite_schema`; a file whose stored trigger no longer parses is read there,
+  where a read-write open and the WebAssembly engine refuse it as malformed);
+  `VACUUM temp INTO` copies the temporary database where 3.54.1 ignored it, which the
+  runtime's authorizer and the shim refuse like every `VACUUM INTO`
+  (`runtime/vacuum-into-refused-without-the-shim`); JSON5 takes a keyword as an object label.
+  Beside SQLite, the pinned runtime's `tjs:sqlite` (`viewer/scripts/refresh-natives.mjs` names
+  its commit and run) has `pinFolder`, `pinFolderByIdentity` (macOS only; it throws elsewhere),
+  `Database#mainFileIdentity`, `mapFolderFlush`/`unmapFolderFlush` and
+  `Database#vacuumIntoFolder`.
+
+## Undo history
+
+- Undo history: the ENGINE keeps it (`viewer/worker/engine-history.js`, the same code on
+  both engines). An edit, row delete, insert or import writes what its undo needs (each
+  cell's prior and stored value, or the rows' images) into a TEMP table of its own
+  (`temp."__sqlx_h<id>"`, `<id>` an integer the engine mints) or, at most 64 cells or rows
+  and 1 MiB (`SMALL_ENTRY_LIMIT`, `SMALL_ENTRY_BYTES`: a shared entry is held twice while it
+  is copied), into the shared tables of its shape (`sharedShape`: the work table
+  `temp."__sqlx_w_<shape>"` its SQL writes and reads, emptied when the operation or replay
+  ends, and the store `temp."__sqlx_s_<shape>"` that keeps it by id, so no small operation
+  changes the TEMP schema), and a row of
+  `temp."__sqlx_history"`, in the savepoint of the change itself, and answers a handle
+  (`history: {id, bytes, …}`). The page's `ModificationTracker` keeps the handle, never the
+  cell or row values (a view's entry still carries its definitions); undo and redo send `undoHistoryEntry`/`redoHistoryEntry` with the id. A replay is
+  set based (`UPDATE … FROM`, OR ABORT) where nothing can see the write order, else ordered
+  (a TEMP view whose INSTEAD OF triggers run one UPDATE a unit), and writes a cell only where
+  it still holds exactly what the history recorded. TEMP is transactional, so the history
+  lives with the session: a Save (COMMIT) keeps it; a ROLLBACK takes back the entries made
+  since the last Save, and the host follows a console one (`reconcileConsoleRollback`, from
+  the worker's `trackConsoleTransaction`, which reads the transaction and the change counters
+  statement by statement so a rollback inside a run cannot mask a change after it, and
+  `markConsoleRun`'s TEMP mark, written before a run's first statement that is not a SELECT or VALUES), takes a console COMMIT as a Save, and marks the database clean
+  only once it is the file again (`reconcileConsoleRun`'s `settle`); a drop that a
+  rollback took back is made again (`settleDrops`); a reopen, Refresh From Disk or
+  `temp_store` change drops it all; a page reload loses it. The native engine sets `temp_store = MEMORY` at open, so no
+  history reaches a temp file beside a guarded database. The tracker charges each entry's
+  `history.bytes` against `maxUndoMemory`. Entries it lets go are dropped in the engine
+  (`dropHistoryEntries`): evicted and cut ones once 64 ids or 1 MiB of their history wait,
+  any other discard at once. Whatever the page sends, the engine charges an edit at least what
+  its new values store and refuses an entry past 4,096 live ones or 1.25 GiB (`admitEntry`,
+  in the catalog row's own INSERT).
+  Nothing in TEMP is trusted: the catalog and a shape's two shared tables must be exactly what
+  the module makes, with no index of anyone else's on the shared ones, and no trigger may
+  sit on a `__sqlx_*` TEMP object (`ensureTemp`, one statement before every write to them,
+  replays included); rows a console put under an entry's next id are removed before it is
+  stored; a catalog row's meta is checked before it
+  reaches SQL text (`validMeta`), and 2^e for a REAL is `pow`, checked exact once per
+  connection; every pragma and table on these paths names `main`. What an operation reads
+  about its table (identity, rowid alias, declared types, insertable columns, encoding, the
+  compiled UPDATE/INSERT/DELETE program checks) is kept per connection (`schemaFactsFor`) and
+  dropped at the end of every message outside `SCHEMA_STABLE_METHODS` (nothing is kept while
+  one runs), on any failed message, on the native shim's `schemaGeneration` (a ROLLBACK, a
+  schema_version or writable_schema write, a failed run) and, where another connection can
+  open the file, on the main schema cookie; a refusal is never kept. The history's statements
+  stay prepared per connection (`keptHistoryStatements`, 64 at most, found by `===`: the
+  native engine's QuickJS missed long texts as Map keys); SQLite recompiles one whose schema
+  changed. JSON-merge batches (`json_patch`) keep their
+  per-cell states in TEMP as well (`keepJsCells`) and replay row by row. The import
+  fingerprint skips every one of these TEMP tables (`HISTORY_TEMP_OBJECTS_SQL`).

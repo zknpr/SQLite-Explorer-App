@@ -222,7 +222,7 @@
 ## 0.3.1 — 2026-10-09
 
 - On Windows, the app refuses every web request to a host other than its own
-  before it leaves the machine. WebView2 sent a refused navigation's request
+  before it leaves the machine. WebView2 sends a refused navigation's request
   anyway.
 
 ## 0.3.0 — not published

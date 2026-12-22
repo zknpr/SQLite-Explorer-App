@@ -1,0 +1,117 @@
+# Architecture, commands and repository
+
+What the parts are, every command with its details, and how the repository came about.
+
+## Parts
+
+- `viewer/` — the viewer's sources: the page (`core/ui`, entry `desktop-viewer.js`), the
+  native engine bridge (`core/native`), the shared TypeScript core (`src/core`), the WASM
+  worker (`worker/worker.js`), sql.js and the query-plan library
+  (`vendor/`, `src/runtime/query-plan.c`), the pinned engine binaries (`natives/<target>/`),
+  the unit tests (`tests/unit`) and the native lane. `viewer/scripts/build.mjs` is the
+  esbuild build.
+
+- `viewer-dist/` — the built viewer: `web/` (`viewer.html`, `worker.js`, `sql-wasm.{js,wasm}`,
+  `codicons/`; the app's embedded pages, `frontendDist`), `native/` (the engine: the runtime
+  `tjs`, the query-plan library, the worker bundle `native-worker-desktop.js`, its bytecode image
+  `native-worker-desktop.bytecode` and `native-worker-loader.js`, which the shell starts and which
+  runs the image, `engines.md`; bundled as resources and never served) and a sha256
+  `manifest.json`, written by
+  `scripts/build-viewer.mjs`, never by hand. Committed as built for `aarch64-macos`; CI
+  requires `npm run check:viewer` to reproduce it byte for byte.
+
+- `src-tauri/` — the shell (Rust, Tauri v2). Owns the window, the native menus (app menu: About / Check for
+  Updates… / Check for Updates Automatically / Hide / Quit; File: Open in New Window / Open / Open Recent / Save / Export / Import CSV/JSON /
+  Refresh From Disk; Edit: native items; View: Theme submenu, SQL Console, Zoom ⌘+/⌘−/⌘0,
+  Toggle Developer Tools in debug builds only; Window: predefined items),
+  dialog-mediated file access behind a **session allowlist**, atomic saves, the settings
+  store, zoom persistence, the recents store, Finder file associations
+  (`bundle.fileAssociations` mirrors `DB_EXTENSIONS` — a cargo test holds them in
+  lockstep), and a strict CSP. `RunEvent::Opened` delivers association opens; they park in
+  `PendingOpen` until the page signals `viewer_ready`, then flush in arrival order through
+  `deliver_opens` — a QUEUE bounded by `MAX_PARKED_OPENS`, because a cold-start Finder
+  multi-selection admits every path before the page is ready and a single slot kept only
+  the last (overflow is refused on stderr, never dropped silently).
+  The webview reaches the shell only through the `window.__SQLITE_DESKTOP__` bridge
+  injected by `src-tauri/bridge.js` — the viewer bundle never calls Tauri APIs directly.
+
+- Theming: the viewer ships 5 palettes (`data-theme` blocks; `system` resolves to
+  dark/light from the OS). Two pickers drive one state: the View>Theme CheckMenuItems
+  (shell) and the Configuration modal select (viewer); the shell re-syncs checkmarks
+  inside `save_settings` after each successful write. Menu **accelerators are resolved by
+  AppKit against the active keyboard layout and fail silently** — verify them by
+  keypress, never by menu click (that is why Zoom In ships `CmdOrCtrl+Shift+Equal`,
+  which AppKit renders as ⌘+; bare `=` is unreachable on some layouts).
+
+The UI's only backend seam is `viewer/core/ui/modules/api.js`; the build swaps in
+`desktop-api.js` (esbuild `onResolve`), which calls an in-page `desktop-host.js` that owns
+the worker, the `ModificationTracker` undo/redo history (handles to the engine's), and file
+I/O via the bridge.
+
+## Commands
+
+- `npm ci`, then `npm run build:viewer` — build `viewer/` into `viewer-dist/` with this
+  machine's engine (`-- --target <t>` for another: `aarch64-macos`, `x86_64-macos`,
+  `aarch64-linux-gnu`, `x86_64-linux-gnu`, `x86_64-windows`). All-or-nothing: it stages
+  beside `viewer-dist/`, runs every check there (the `KNOWN_METHODS` and transfer pins
+  against `native.rs` included), then swaps by rename, so a failed build leaves
+  `viewer-dist/` byte-identical. It compiles the sidecar's bytecode image with this machine's
+  pinned `tjs`, whatever the target, so it needs a machine one runs on. Run it after every
+  natives re-pin too (`engines.md`).
+
+- `npm run check:viewer` — fail unless `viewer/` builds the committed `viewer-dist/` byte for
+  byte (CI runs it on every OS with `--target aarch64-macos`)
+
+- `node scripts/build-viewer.mjs --verify` — check `viewer-dist/` against its manifest
+
+- `node scripts/qa/native-image-host-check.mjs` — on this machine, that its pinned `tjs`
+  compiles the committed bytecode image and that a sidecar started as the shell starts it runs
+  from it, not from the bundle (CI on Linux and Windows, the release workflow on every platform
+  it builds; no `npm ci` needed)
+
+- `npm run tauri dev` — fast iteration, **but serves over localhost with NO CSP**
+
+- `cargo run --features tauri/custom-protocol` (from `src-tauri/`) — the real `tauri://`
+  asset protocol with CSP enforced. **Use this to verify any CSP / asset-protocol claim** —
+  `tauri dev` cannot.
+
+- `npm test` — script tests (`scripts/`, `scripts/release/`) and the viewer's unit tests
+  (`viewer/tests/unit`), in a TMPDIR of their own (`scripts/test-tmpdir.mjs`), which fails
+  the run when a test leaves anything there (tsx's and npm's caches aside) and is then
+  removed; `npm run typecheck:viewer` — tsc over `viewer/`; `npm run
+  native-lane` — the real tjs engine through the built sidecar, from its bytecode image; `cd src-tauri &&
+  cargo test --lib` — shell unit tests.
+  The live lock tests drive `sqlite3` and skip without it; `SQLX_REQUIRE_SQLITE3=1` (set by
+  CI on every runner, macOS, Linux and Windows) turns that skip into a failure.
+  `cargo test --lib -- --ignored` also runs eight live-sidecar tests (twelve on macOS: saves and
+  exports onto FAT32 and exFAT images, database exports onto an APFS image mounted to
+  ignore ownership, a database on such an image edited and exported beside itself, and the
+  held-file audit on an exFAT image, through hdiutil), one runtime-pool measurement and the tests
+  that add a copy's HTML on the system clipboard: two on Windows, one on Linux (in a desktop
+  session, with xclip). On Windows, `cargo test --test windows_focus -- --ignored` opens two
+  windows and clicks into each, to check the copy gate's focus reading; run it alone, in a desktop
+  session no one is using.
+
+- `npm run test:gui` — headless Chrome checks against `viewer-dist/` and the real WASM
+  worker, with isolated fixtures, saved-byte checks via sqlite3, screenshots and an
+  artifact hash report in `/tmp/sqlite-explorer-port-*` (or under
+  `SQLITE_EXPLORER_GUI_EVIDENCE_DIR`). Requires Chrome and sqlite3.
+  This does not verify AppKit menus, Finder opens, or Tauri CSP enforcement.
+
+- GUI smoke: `scripts/qa/` (`make-test-db.sh` builds the edge-case fixture, `click.swift` is
+  the CGEvent input helper with click/dclick/rclick/move/scroll/drag, `guarded-input.sh`
+  refuses any synthetic event while another app is frontmost, `wait-idle.sh` + `winid.swift`
+  + `islocked.swift` gate a scripted batch on the human being away and capture the app window
+  by CGWindowID only, `smoke-checklist.md` is the macOS pass) — must fully pass
+  before a release. Steps 21-22, 57-67, 69 and 80 need a **bundled app**
+  (`npm run tauri build -- --debug`): LaunchServices only registers `.app` bundles, never the
+  bare `cargo run` binary — and stale registrations from raw dev binaries can intercept
+  Finder opens with a "(null)" permission error (`lsregister -f <the .app>` to clean).
+
+## Repo model
+
+The public repository starts from a single snapshot commit on `main`. The viewer
+was imported into `viewer/` from the extension repository's desktop port of v1.9.0 and is
+developed here since; the two codebases diverge from that point.
+`docs/superpowers/`, `.superpowers/` and `.playwright-mcp/` are local working files, excluded
+through `.git/info/exclude` rather than `.gitignore`; never commit them.

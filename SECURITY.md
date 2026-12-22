@@ -74,30 +74,25 @@ Out of scope:
   kept offline by the maintainer, so control of the GitHub repository alone
   cannot ship an update. The page can neither start an update nor change the
   setting: no capability or app command reaches the updater.
+- On Linux the administrator prompt runs a small helper that the package
+  installs beside the app (`/usr/bin/pkexec /usr/bin/sqlite-explorer-install-update`),
+  only from a binary that root alone can change. The helper contains the standard
+  library and the few crates its checks need, and nothing of the app: no Tauri,
+  GTK or WebKit code is loaded as root. It clears its environment, reads the
+  package from the app once, and checks the signature and the version again
+  itself, against the key the app was built to trust and dpkg's record of the
+  installed copy. Only then does it write those bytes to a folder only root can
+  reach and run `dpkg -i` on them. No path from the user's side reaches root.
 
 ## Known limitations
 
 With a local attacker who already controls the database's directory:
 
 - A link that was on a database's path when it was picked is followed wherever
-  it points now; links swapped in after the pick are refused. A folder link
+  it points now; links swapped in after the pick are refused. The native engine
+  refuses a database whose own name is a link, whenever it was made. A folder link
   swapped in is still followed on Linux without `openat2` (before 5.6) and, for
-  the WebAssembly engine's read, on macOS before 11. On Windows a save's final
-  rename and its permission copy still go by path.
-- A native database export is written by SQLite, which opens its staging file by
-  full path. On macOS (APFS, HFS+) that path names the staging folder by its
-  identity, and renaming the folder or putting a link at its name did not
-  redirect it in testing (the kernel's handling of such paths is undocumented). Elsewhere
-  (Linux, and macOS volumes that do not serve `/.vol`) the engine refuses a
-  staging folder that is not the one the app made and creates the file inside
-  the folder it checked, but between SQLite's lookup of that path and its open,
-  someone who can rename entries in the destination's folder can still redirect
-  the write; the export then fails, but the image has been written where they
-  pointed it. Where someone can write inside the staging folder itself (its
-  access list could not be closed), they can redirect it on any route. On
-  Windows the staging file is written by path as before.
-- A save or export over an existing file keeps its permission bits (on Windows,
-  its read-only attribute) but not its group or access-control list.
+  the WebAssembly engine's read, on macOS before 11.
 
 With a compromised page (attacker code running in the viewer), which the
 design otherwise keeps away from files:
