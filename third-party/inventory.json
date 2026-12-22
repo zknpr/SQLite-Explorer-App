@@ -8445,8 +8445,8 @@
       ]
     },
     {
-      "component": "txiki.js b9415b58b19f5611df9399e3a9017dc2cfe43edb",
-      "source": "https://github.com/zknpr/txiki.js/tree/b9415b58b19f5611df9399e3a9017dc2cfe43edb",
+      "component": "txiki.js 391925446adcec36452893b9dbcc47300c4c502a",
+      "source": "https://github.com/zknpr/txiki.js/tree/391925446adcec36452893b9dbcc47300c4c502a",
       "notices": [
         {
           "file": "LICENSE",
@@ -8456,7 +8456,7 @@
     },
     {
       "component": "txiki embedded src/js/core/path.js",
-      "source": "https://github.com/zknpr/txiki.js/tree/b9415b58b19f5611df9399e3a9017dc2cfe43edb/src/js/core/path.js",
+      "source": "https://github.com/zknpr/txiki.js/tree/391925446adcec36452893b9dbcc47300c4c502a/src/js/core/path.js",
       "notices": [
         {
           "file": "src/js/core/path.js",
@@ -8466,7 +8466,7 @@
     },
     {
       "component": "txiki embedded src/js/stdlib/utils.js",
-      "source": "https://github.com/zknpr/txiki.js/tree/b9415b58b19f5611df9399e3a9017dc2cfe43edb/src/js/stdlib/utils.js",
+      "source": "https://github.com/zknpr/txiki.js/tree/391925446adcec36452893b9dbcc47300c4c502a/src/js/stdlib/utils.js",
       "notices": [
         {
           "file": "src/js/stdlib/utils.js",
@@ -8476,7 +8476,7 @@
     },
     {
       "component": "txiki embedded src/js/run-repl/repl.js",
-      "source": "https://github.com/zknpr/txiki.js/tree/b9415b58b19f5611df9399e3a9017dc2cfe43edb/src/js/run-repl/repl.js",
+      "source": "https://github.com/zknpr/txiki.js/tree/391925446adcec36452893b9dbcc47300c4c502a/src/js/run-repl/repl.js",
       "notices": [
         {
           "file": "src/js/run-repl/repl.js",
@@ -8486,7 +8486,7 @@
     },
     {
       "component": "txiki embedded src/js/polyfills/text-encode-transform.js",
-      "source": "https://github.com/zknpr/txiki.js/tree/b9415b58b19f5611df9399e3a9017dc2cfe43edb/src/js/polyfills/text-encode-transform.js",
+      "source": "https://github.com/zknpr/txiki.js/tree/391925446adcec36452893b9dbcc47300c4c502a/src/js/polyfills/text-encode-transform.js",
       "notices": [
         {
           "file": "src/js/polyfills/text-encode-transform.js",
@@ -8496,7 +8496,7 @@
     },
     {
       "component": "deps/miniz/miniz.c",
-      "source": "https://github.com/zknpr/txiki.js/tree/b9415b58b19f5611df9399e3a9017dc2cfe43edb/deps/miniz/miniz.c",
+      "source": "https://github.com/zknpr/txiki.js/tree/391925446adcec36452893b9dbcc47300c4c502a/deps/miniz/miniz.c",
       "notices": [
         {
           "file": "deps/miniz/miniz.c",
@@ -8506,17 +8506,17 @@
     },
     {
       "component": "deps/sqlite3/sqlite3.c",
-      "source": "https://github.com/zknpr/txiki.js/tree/b9415b58b19f5611df9399e3a9017dc2cfe43edb/deps/sqlite3/sqlite3.c",
+      "source": "https://github.com/zknpr/txiki.js/tree/391925446adcec36452893b9dbcc47300c4c502a/deps/sqlite3/sqlite3.c",
       "notices": [
         {
           "file": "deps/sqlite3/sqlite3.c",
-          "sha256": "ef19dbfe4b78ee575b369622d42742f439d1035deabeb271716affda5d26a8b6"
+          "sha256": "458b87e355a6a3b433c87f2cee117ffdc2e65d46d2f2442ee991c9f6ac107f75"
         }
       ]
     },
     {
       "component": "miniz header public-domain attribution",
-      "source": "https://github.com/zknpr/txiki.js/tree/b9415b58b19f5611df9399e3a9017dc2cfe43edb/deps/miniz/miniz.h",
+      "source": "https://github.com/zknpr/txiki.js/tree/391925446adcec36452893b9dbcc47300c4c502a/deps/miniz/miniz.h",
       "notices": [
         {
           "file": "deps/miniz/miniz.h header",
@@ -8526,7 +8526,7 @@
     },
     {
       "component": "formdata-polyfill adapted in txiki.js",
-      "source": "https://github.com/zknpr/txiki.js/tree/b9415b58b19f5611df9399e3a9017dc2cfe43edb/src/js/polyfills/form-data.js",
+      "source": "https://github.com/zknpr/txiki.js/tree/391925446adcec36452893b9dbcc47300c4c502a/src/js/polyfills/form-data.js",
       "notices": [
         {
           "file": "LICENSE",
@@ -8537,7 +8537,7 @@
     },
     {
       "component": "event-target-shim adapted in txiki.js",
-      "source": "https://github.com/zknpr/txiki.js/tree/b9415b58b19f5611df9399e3a9017dc2cfe43edb/src/js/polyfills/event-target.js",
+      "source": "https://github.com/zknpr/txiki.js/tree/391925446adcec36452893b9dbcc47300c4c502a/src/js/polyfills/event-target.js",
       "notices": [
         {
           "file": "LICENSE",

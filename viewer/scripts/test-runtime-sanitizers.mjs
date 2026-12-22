@@ -6,8 +6,10 @@
  * worker's process, where a bad read is memory corruption rather than a
  * WebAssembly trap. The engines' own differential tests run the shipped,
  * unsanitized builds. This lane compiles the helpers with AddressSanitizer
- * and UndefinedBehaviorSanitizer against the same SQLite amalgamation the
- * runtime builder pins, and drives them with tests/runtime/query-plan-fuzz.c.
+ * and UndefinedBehaviorSanitizer against the SQLite amalgamation the runtime
+ * builder pins (the WebAssembly engine's) and against the one the pinned
+ * native runtime carries (scripts/lib/native-runtime-sqlite.mjs), where they
+ * are different releases, and drives them with tests/runtime/query-plan-fuzz.c.
  *
  *   node scripts/test-runtime-sanitizers.mjs              sanitized fuzz run
  *   node scripts/test-runtime-sanitizers.mjs --mutations  control arm: each
@@ -29,6 +31,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { patchSqliteMath } from './lib/sqlite-math-patch.mjs';
+import { NATIVE_RUNTIME_SQLITE } from './lib/native-runtime-sqlite.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const helper = path.join(root, 'src', 'runtime', 'query-plan.c');
@@ -97,7 +100,46 @@ const mutations = [
     ''],
   ['console row writes -0 as 0',
     'int negative_zero = real == 0.0 && (number.bits >> 63) != 0;',
-    'int negative_zero = 0;']
+    'int negative_zero = 0;'],
+  ['key order takes equal keys as in order',
+    '    if (state->has_previous && !after) state->bad = 1;',
+    '    if (state->has_previous && !after && decided) state->bad = 1;'],
+  ['key order reads a descending member as ascending',
+    '                after = member->descending ? order < 0 : order > 0;',
+    '                after = order > 0;'],
+  ['key order RTRIM keeps trailing spaces',
+    '        while (na > 0 && a[na - 1] == \' \') na--;\n        while (nb > 0 && b[nb - 1] == \' \') nb--;\n',
+    ''],
+  ['key order NOCASE compares the other way round',
+    'int order = sqlite3_strnicmp((const char *) a, (const char *) b, na < nb ? na : nb);',
+    'int order = sqlite3_strnicmp((const char *) b, (const char *) a, na < nb ? na : nb);'],
+  ['key order NOCASE ignores the lengths',
+    '        return order != 0 ? order : na - nb;',
+    '        return order;'],
+  ['key order compares a REAL with an INTEGER the wrong way round',
+    '        return -key_order_int_real(previous->integer, sqlite3_value_double(value));',
+    '        return key_order_int_real(previous->integer, sqlite3_value_double(value));'],
+  ['key order compares an INTEGER with a REAL as doubles',
+    '    if (integer < truncated) return -1;\n    if (integer > truncated) return 1;\n',
+    '    (void) truncated;\n'],
+  ['key order puts TEXT before numbers',
+    '    if (number) return -1;\n    if (previous_number) return 1;',
+    '    if (number) return 1;\n    if (previous_number) return -1;'],
+  ['key order takes a NULL member as in order',
+    '            /* A sound key holds no NULL member. */\n            state->bad = 1;\n            return;',
+    '            /* A sound key holds no NULL member. */\n            continue;'],
+  ['key order compares every row with the first',
+    '        if (key_order_keep(member, type, value, bytes, length) != SQLITE_OK) {',
+    '        if (!state->has_previous && key_order_keep(member, type, value, bytes, length) != SQLITE_OK) {'],
+  ['key order compares BINARY TEXT of a UTF-16 database as UTF-8',
+    '    if (collation != KEY_ORDER_BINARY || encoding == SQLITE_UTF8) {',
+    '    if (collation >= 0) {'],
+  ['key order copies a key one byte short',
+    '        for (int i = 0; i < length; i++) member->bytes[i] = bytes[i];\n        member->length = length;',
+    '        for (int i = 0; i < length; i++) member->bytes[i] = bytes[i];\n        member->length = length > 0 ? length - 1 : 0;'],
+  ['key order leaks its buffers when stopped',
+    '        for (int i = 0; i < state->members; i++) sqlite3_free(state->member[i].bytes);\n',
+    '']
 ];
 
 function parseArguments(argv) {
@@ -185,8 +227,7 @@ function buildMathDriver(options, amalgamation, source, tag, extraFlags = []) {
   return binary;
 }
 
-async function fetchAmalgamation() {
-  const pin = pinnedAmalgamation();
+async function fetchAmalgamation(pin = pinnedAmalgamation()) {
   const zip = path.join(work, `${pin.name}.zip`);
   const matches = () => fs.existsSync(zip)
     && createHash('sha3-256').update(fs.readFileSync(zip)).digest('hex') === pin.sha3;
@@ -199,15 +240,18 @@ async function fetchAmalgamation() {
       throw new Error(`${pin.url} does not have the pinned sha3-256 ${pin.sha3}`);
     }
   }
-  const extracted = path.join(work, 'amalgamation');
+  const extracted = path.join(work, pin.name);
   fs.rmSync(extracted, { recursive: true, force: true });
   fs.mkdirSync(extracted, { recursive: true });
   run('unzip', ['-q', zip, '-d', extracted]);
   return path.join(extracted, pin.name);
 }
 
-function buildVariant(options, amalgamation, name, helperSource, tag = name) {
+/** `release` names the SQLite release in the object names, so two amalgamations do not share objects. */
+function buildVariant(options, amalgamation, name, helperSource, tag = name, release = '') {
   const { flags } = variants[name];
+  name += release;
+  tag += release;
   const sqliteObject = path.join(work, `sqlite3-${name}.o`);
   if (!fs.existsSync(sqliteObject)) {
     run(options.cc, [...sanitize, ...sqliteFlags, ...flags, '-w', '-I', amalgamation, '-c', path.join(amalgamation, 'sqlite3.c'), '-o', sqliteObject]);
@@ -260,13 +304,21 @@ async function main() {
     return;
   }
 
+  // The helpers run inside both engines' SQLite: the WebAssembly engine's
+  // (the amalgamation above) and the native runtime's.
+  const releases = [['', amalgamation]];
+  if (NATIVE_RUNTIME_SQLITE.name !== path.basename(amalgamation)) {
+    releases.push([`-${NATIVE_RUNTIME_SQLITE.version}`, await fetchAmalgamation(NATIVE_RUNTIME_SQLITE)]);
+  }
   const runs = [];
-  for (const [name, variant] of Object.entries(variants)) {
-    const binary = buildVariant(options, amalgamation, name, helper);
-    for (let index = 0; index < variant.seeds; index++) {
-      const seed = (options.seed ?? 1) + index * 1000 + name.length;
-      runs.push(runAsync(binary, [String(seed), String(options.databases ?? variant.databases), String(options.statements ?? variant.statements)])
-        .then(result => ({ name, seed, ...result })));
+  for (const [release, source] of releases) {
+    for (const [name, variant] of Object.entries(variants)) {
+      const binary = buildVariant(options, source, name, helper, name, release);
+      for (let index = 0; index < variant.seeds; index++) {
+        const seed = (options.seed ?? 1) + index * 1000 + name.length;
+        runs.push(runAsync(binary, [String(seed), String(options.databases ?? variant.databases), String(options.statements ?? variant.statements)])
+          .then(result => ({ name: name + release, seed, ...result })));
+      }
     }
   }
   let failed = 0;

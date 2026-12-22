@@ -15,7 +15,12 @@
  *   - like_any: 1 or 0 agrees with OR-ed LIKE '%needle%' ESCAPE '\';
  *   - console_row: equals the SQL expression it stands in for
  *     (core/native/console-json-rows.js cellSql, its REAL mark written as the
- *     function writes it), and refuses a database that is not UTF-8.
+ *     function writes it), and refuses a database that is not UTF-8;
+ *   - key_order: answers as the window-function read it stands in for
+ *     (worker.js primaryKeyOrderScanSql) over row sequences, every pair of a
+ *     list of near neighbours and WITHOUT ROWID tables read through their key
+ *     b-tree, in all three encodings, and frees what it holds when a read is
+ *     interrupted (check_key_orders below).
  * The SQL oracles run in UTF-8 databases only, where engines use them.
  */
 #include <math.h>
@@ -307,7 +312,14 @@ static void run_statement(sqlite3 *db, int utf8_db) {
             "sqlite_explorer_cell_pack(8, 8, zeroblob(100000), zeroblob(0), CAST(zeroblob(9) AS TEXT))",
             "sqlite_explorer_cell_preview(zeroblob(100000), 16, 4)", "sqlite_explorer_cell_text_check(CAST(zeroblob(9) AS TEXT), 100)",
             "sqlite_explorer_console_row()", "sqlite_explorer_console_row(3)", "sqlite_explorer_console_row(3, 'UTF-8')",
-            "sqlite_explorer_console_row(3, 'UTF-8', zeroblob(100000), CAST(zeroblob(9) AS TEXT), printf('%.*c', 70000, char(1)))" };
+            "sqlite_explorer_console_row(3, 'UTF-8', zeroblob(100000), CAST(zeroblob(9) AS TEXT), printf('%.*c', 70000, char(1)))",
+            "sqlite_explorer_key_order()", "sqlite_explorer_key_order('8B+')", "sqlite_explorer_key_order(NULL, 1)", "sqlite_explorer_key_order(x'38422b', 1)",
+            "sqlite_explorer_key_order('8', 1)", "sqlite_explorer_key_order('8X+', 1)", "sqlite_explorer_key_order('zB+', 1)", "sqlite_explorer_key_order('8B*', 1)",
+            "sqlite_explorer_key_order('8B+', 1, 2)", "sqlite_explorer_key_order('8B+B+', 1)", "sqlite_explorer_key_order('8B+', zeroblob(100000))",
+            "sqlite_explorer_key_order('lB+', 'x')", "sqlite_explorer_key_order('8N-', CAST(zeroblob(9) AS TEXT))", "sqlite_explorer_key_order('8B+', 1) OVER ()",
+            "(SELECT sqlite_explorer_key_order('8B+N-R+', a, b, c) FROM t)", "(SELECT sqlite_explorer_key_order('lB+', a) FROM t)",
+            "(SELECT group_concat(k) FROM (SELECT sqlite_explorer_key_order('8B+N-', a, c) AS k FROM t GROUP BY e))",
+            "(SELECT sqlite_explorer_key_order('8R+', h) FROM (SELECT h FROM t ORDER BY h))" };
         add(&s, misuse[pick(sizeof misuse / sizeof *misuse)]);
     }
     add(&s, sources[source]);
@@ -459,6 +471,474 @@ static void fill_table(sqlite3 *db, int utf8_db) {
     sqlite3_finalize(raw);
 }
 
+/* ---- key order ----------------------------------------------------------- */
+
+/*
+ * sqlite_explorer_key_order against the window-function read it stands in
+ * for (worker.js primaryKeyOrderScanSql), in three ways:
+ *   - sequences: the same rows fed to both in one explicit order (a rowid
+ *     table read by rowid), sorted under the key, sorted with two neighbours
+ *     swapped, or shuffled, over values near each other in every storage
+ *     class, with REAL columns, NULs inside TEXT and TEXT that is not valid
+ *     in the database's encoding;
+ *   - tables: WITHOUT ROWID tables read through their key b-tree by the SQL
+ *     the worker builds, before and after the collation or direction they
+ *     declare is changed under their rows (writable_schema), which leaves
+ *     rows out of order; key columns may be named as the reads' own aliases,
+ *     and the aggregate's read must not sort;
+ *   - an interrupt in the middle of the walk frees everything it held.
+ * Each encoding and collation must see both answers.
+ */
+static const char *key_collations[] = { "BINARY", "NOCASE", "RTRIM" };
+static const char key_codes[] = { 'B', 'N', 'R' };
+static const char key_encoding_codes[] = { '8', 'l', 'b' };
+static long key_sequences_checked, key_pairs_checked, key_tables_checked, key_interrupts_checked;
+static long key_answers[3][3][2];
+
+struct key_bytes { const char *bytes; int length; };
+
+/* raw: the statement stores a BLOB as TEXT of its bytes (CAST), which is how
+ * TEXT not valid in the database's encoding gets in. */
+static void bind_key_value(sqlite3_stmt *stmt, int index, int raw) {
+    static const sqlite3_int64 ints[] = { 0, 1, -1, 2, 140737488355327LL, 140737488355328LL, 9007199254740992LL,
+        9007199254740993LL, INT64_MAX, INT64_MIN };
+    static const double reals[] = { 0.0, -0.0, 0.5, 1.0, 1.5, 2.0, 140737488355327.0, 9007199254740992.0,
+        9223372036854775808.0, -9223372036854775808.0, 1e300, INFINITY, -INFINITY };
+    static const struct key_bytes texts[] = {
+        { "", 0 }, { "a", 1 }, { "A", 1 }, { "a ", 2 }, { "A ", 2 }, { "a  ", 3 }, { " a", 2 }, { "b", 1 }, { "B", 1 },
+        { "ab", 2 }, { "aB", 2 }, { "Ab", 2 }, { "z", 1 }, { "Z", 1 }, { "[", 1 }, { "_", 1 }, { "\x60", 1 }, { "{", 1 },
+        { "1", 1 }, { "1.0", 3 }, { "\xc3\xa9", 2 }, { "\xc3\x89", 2 }, { "\xff", 1 }, { "\xc3", 1 }, { "a\0b", 3 },
+        { "a\0c", 3 }, { "A\0b", 3 }, { "a\0", 2 }, { "\0", 1 }, { "a\t", 2 }, { "a\0 ", 3 },
+        { "\xc4\x80", 2 }, { "\xe2\x82\xac", 3 }, { "\xef\xbf\xbd", 3 }, { "\xf0\x90\x80\x80", 4 } };
+    static const struct key_bytes blobs[] = { { "", 0 }, { "\0", 1 }, { "a", 1 }, { "a\0", 2 }, { "b", 1 }, { "A", 1 },
+        { "a ", 2 }, { "\0a", 2 }, { "a\0a", 3 }, { "\0\xd8", 2 }, { "\xd8\0", 2 }, { "a\0b\0", 4 } };
+    unsigned kind = pick(24);
+    if (kind == 0) sqlite3_bind_null(stmt, index);
+    else if (kind <= 4) sqlite3_bind_int64(stmt, index, ints[pick(sizeof ints / sizeof *ints)]);
+    else if (kind <= 8) sqlite3_bind_double(stmt, index, reals[pick(sizeof reals / sizeof *reals)]);
+    else if (kind <= 19) {
+        const struct key_bytes *text = &texts[pick(sizeof texts / sizeof *texts)];
+        if (raw) sqlite3_bind_blob(stmt, index, text->bytes, text->length, SQLITE_STATIC);
+        else sqlite3_bind_text(stmt, index, text->bytes, text->length, SQLITE_STATIC);
+    } else {
+        const struct key_bytes *blob = &blobs[pick(sizeof blobs / sizeof *blobs)];
+        sqlite3_bind_blob(stmt, index, blob->bytes, blob->length, SQLITE_STATIC);
+    }
+}
+
+static int exec_ok(sqlite3 *db, const char *sql) {
+    char *error = 0;
+    if (sqlite3_exec(db, sql, 0, 0, &error) == SQLITE_OK) return 1;
+    fail(error ? error : sqlite3_errmsg(db), sql);
+    sqlite3_free(error);
+    return 0;
+}
+
+/* The one integer a statement answers, or -1 with a failure noted. */
+static int single_answer(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *stmt = 0;
+    int answer = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, 0) != SQLITE_OK) { fail(sqlite3_errmsg(db), sql); return -1; }
+    if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) == SQLITE_INTEGER) answer = sqlite3_column_int(stmt, 0);
+    else fail(sqlite3_errmsg(db), sql);
+    sqlite3_finalize(stmt);
+    return answer;
+}
+
+static void add_identifier(struct sql *s, const char *name) {
+    add(s, "\"");
+    for (const char *p = name; *p; p++) {
+        char one[2] = { *p, 0 };
+        add(s, *p == '"' ? "\"\"" : one);
+    }
+    add(s, "\"");
+}
+
+/*
+ * The two reads of members (names, descending, collation) of the rows of
+ * source (a FROM clause naming one table): worker.js primaryKeyOrderScanSql's
+ * window read, whose window is ordered by window_order, and its aggregate
+ * read, whose rows are ordered by row_order.
+ */
+static void key_order_reads(struct sql *window, struct sql *aggregate, int members, const char *const *names, const int *descending,
+                            const int *collation, char encoding_code, const char *source, const char *window_order, const char *row_order) {
+    char spec[16], number[16];
+    int at = 0;
+    spec[at++] = encoding_code;
+    for (int i = 0; i < members; i++) { spec[at++] = key_codes[collation[i]]; spec[at++] = descending[i] ? '-' : '+'; }
+    spec[at] = 0;
+    struct sql scan = { 0, 0, 0 }, bad = { 0, 0, 0 }, inner = { 0, 0, 0 }, after = { 0, 0, 0 };
+    add(&scan, "SELECT ");
+    add(&inner, "SELECT ");
+    add(aggregate, "SELECT sqlite_explorer_key_order('"); add(aggregate, spec); add(aggregate, "'");
+    for (int i = 0; i < members; i++) {
+        snprintf(number, sizeof number, "%d", i);
+        if (i) { add(&scan, ", "); add(&inner, ", "); }
+        add(&scan, "+"); add_identifier(&scan, names[i]); add(&scan, " AS c"); add(&scan, number);
+        add(&scan, ", first_value("); add_identifier(&scan, names[i]); add(&scan, ") OVER w AS p"); add(&scan, number);
+        add(&inner, "+"); add_identifier(&inner, names[i]); add(&inner, " AS c"); add(&inner, number);
+        add(aggregate, ", c"); add(aggregate, number);
+        add(&bad, i ? " OR c" : "c"); add(&bad, number); add(&bad, " IS NULL");
+    }
+    add(&scan, source); add(&scan, " WINDOW w AS (ORDER BY "); add(&scan, window_order); add(&scan, " ROWS BETWEEN 1 PRECEDING AND 1 PRECEDING)");
+    /* after: the first member that differs differs upwards (downwards for DESC). */
+    add(&after, "");
+    for (int i = members - 1; i >= 0; i--) {
+        char step[96], equal[96];
+        snprintf(step, sizeof step, "c%d COLLATE %s %s p%d", i, key_collations[collation[i]], descending[i] ? "<" : ">", i);
+        snprintf(equal, sizeof equal, "c%d COLLATE %s = p%d", i, key_collations[collation[i]], i);
+        struct sql next = { 0, 0, 0 };
+        if (i == members - 1) add(&next, step);
+        else { add(&next, "("); add(&next, step); add(&next, " OR ("); add(&next, equal); add(&next, " AND "); add(&next, after.text); add(&next, "))"); }
+        free(after.text);
+        after = next;
+    }
+    add(&bad, " OR (p0 IS NOT NULL AND NOT "); add(&bad, after.text); add(&bad, ")");
+    add(window, "SELECT EXISTS (SELECT 1 FROM ("); add(window, scan.text); add(window, ") WHERE "); add(window, bad.text); add(window, ")");
+    add(&inner, source); add(&inner, " ORDER BY "); add(&inner, row_order);
+    add(aggregate, ") FROM ("); add(aggregate, inner.text); add(aggregate, ")");
+    free(scan.text); free(bad.text); free(after.text); free(inner.text);
+}
+
+static void note_key_answer(int encoding, int collation, int answer) {
+    if (answer == 0 || answer == 1) key_answers[encoding][collation][answer]++;
+}
+
+static void check_key_sequence(sqlite3 *db, int encoding) {
+    static const char *plain_names[] = { "a", "b", "c" }, *real_names[] = { "ra", "rb", "rc" };
+    int members = 1 + (int) pick(3), descending[3], collation[3];
+    const char *names[3];
+    for (int i = 0; i < members; i++) {
+        descending[i] = pick(3) == 0;
+        collation[i] = (int) pick(3);
+        names[i] = pick(4) == 0 ? real_names[i] : plain_names[i];
+    }
+    if (!exec_ok(db, "DELETE FROM kst; DELETE FROM ks")) return;
+    sqlite3_stmt *plain = 0, *raw = 0;
+    const char *plain_sql = "INSERT INTO kst(a, b, c, ra, rb, rc) VALUES (?1, ?2, ?3, ?1, ?2, ?3)";
+    const char *raw_sql = "INSERT INTO kst(a, b, c, ra, rb, rc) VALUES (CAST(?1 AS TEXT), CAST(?2 AS TEXT), CAST(?3 AS TEXT), ?1, ?2, ?3)";
+    if (sqlite3_prepare_v2(db, plain_sql, -1, &plain, 0) != SQLITE_OK || sqlite3_prepare_v2(db, raw_sql, -1, &raw, 0) != SQLITE_OK) {
+        fail(sqlite3_errmsg(db), plain_sql);
+        sqlite3_finalize(plain);
+        return;
+    }
+    int rows = 2 + (int) pick(4);
+    for (int row = 0; row < rows; row++) {
+        sqlite3_stmt *stmt = pick(encoding == 0 ? 6 : 3) == 0 ? raw : plain;
+        for (int i = 1; i <= 3; i++) bind_key_value(stmt, i, stmt == raw);
+        if (sqlite3_step(stmt) != SQLITE_DONE) fail(sqlite3_errmsg(db), stmt == raw ? raw_sql : plain_sql);
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(plain);
+    sqlite3_finalize(raw);
+    struct sql order = { 0, 0, 0 }, copy = { 0, 0, 0 };
+    unsigned mode = pick(3);
+    for (int i = 0; i < members; i++) {
+        if (i) add(&order, ", ");
+        add(&order, names[i]); add(&order, " COLLATE "); add(&order, key_collations[collation[i]]); if (descending[i]) add(&order, " DESC");
+    }
+    add(&copy, "INSERT INTO ks(a, b, c, ra, rb, rc) SELECT a, b, c, ra, rb, rc FROM kst ORDER BY ");
+    add(&copy, mode == 2 ? "random()" : order.text);
+    int ok = exec_ok(db, copy.text);
+    if (ok && mode == 1) {
+        char swap[160];
+        int k = 1 + (int) pick((unsigned) rows - 1);
+        snprintf(swap, sizeof swap, "UPDATE ks SET i = -1 WHERE i = %d; UPDATE ks SET i = %d WHERE i = %d; UPDATE ks SET i = %d WHERE i = -1", k, k, k + 1, k + 1);
+        ok = exec_ok(db, swap);
+    }
+    if (ok) {
+        struct sql window = { 0, 0, 0 }, aggregate = { 0, 0, 0 };
+        key_order_reads(&window, &aggregate, members, names, descending, collation, key_encoding_codes[encoding], " FROM ks", "i", "ks.i");
+        int want = single_answer(db, window.text), got = single_answer(db, aggregate.text);
+        key_sequences_checked++;
+        if (want != got) {
+            char detail[96];
+            snprintf(detail, sizeof detail, "key_order answered %d where the window read answers %d", got, want);
+            fail(detail, aggregate.text);
+            sqlite3_stmt *dump = 0;
+            if (sqlite3_prepare_v2(db, "SELECT i, quote(a), quote(b), quote(c), quote(ra), quote(rb), quote(rc), hex(a), hex(b), hex(c) FROM ks ORDER BY i", -1, &dump, 0) == SQLITE_OK) {
+                while (sqlite3_step(dump) == SQLITE_ROW) {
+                    fprintf(stderr, "  row");
+                    for (int column = 0; column < 10; column++) fprintf(stderr, " %s", (const char *) sqlite3_column_text(dump, column));
+                    fprintf(stderr, "\n");
+                }
+            }
+            sqlite3_finalize(dump);
+        }
+        note_key_answer(encoding, collation[0], want);
+        free(window.text); free(aggregate.text);
+    }
+    free(order.text); free(copy.text);
+}
+
+/* The worker's two reads of main.<table> through its key b-tree, built as it builds them from pragma_index_xinfo. */
+static int table_key_reads(sqlite3 *db, const char *table, int encoding, struct sql *window, struct sql *aggregate, int *first_collation) {
+    char *index_name = 0;
+    sqlite3_stmt *stmt = 0;
+    char *list = sqlite3_mprintf("SELECT name FROM pragma.pragma_index_list(%Q, 'main') WHERE origin = 'pk'", table);
+    if (sqlite3_prepare_v2(db, list, -1, &stmt, 0) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) index_name = sqlite3_mprintf("%s", sqlite3_column_text(stmt, 0));
+    sqlite3_finalize(stmt);
+    if (!index_name) { fail("a WITHOUT ROWID table without its key index", list); sqlite3_free(list); return 0; }
+    sqlite3_free(list);
+    char *names[3] = { 0, 0, 0 };
+    int descending[3], collation[3], members = 0, ok = 1;
+    char *xinfo = sqlite3_mprintf("SELECT name, \"desc\", coll FROM pragma.pragma_index_xinfo(%Q, 'main') WHERE key = 1 ORDER BY seqno", index_name);
+    if (sqlite3_prepare_v2(db, xinfo, -1, &stmt, 0) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW && members < 3) {
+            const char *coll = (const char *) sqlite3_column_text(stmt, 2);
+            names[members] = sqlite3_mprintf("%s", sqlite3_column_text(stmt, 0));
+            descending[members] = sqlite3_column_int(stmt, 1);
+            collation[members] = -1;
+            for (int c = 0; c < 3; c++) if (coll && sqlite3_stricmp(coll, key_collations[c]) == 0) collation[members] = c;
+            if (collation[members] < 0) ok = 0;
+            members++;
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (!ok || members == 0) { fail("a key member with a collation the reads do not know", xinfo); ok = 0; }
+    if (ok) {
+        struct sql source = { 0, 0, 0 }, window_order = { 0, 0, 0 }, row_order = { 0, 0, 0 };
+        add(&source, " FROM main."); add_identifier(&source, table); add(&source, " INDEXED BY "); add_identifier(&source, index_name);
+        for (int i = 0; i < members; i++) {
+            if (i) { add(&window_order, ", "); add(&row_order, ", "); }
+            add_identifier(&window_order, names[i]);
+            add(&row_order, "main."); add_identifier(&row_order, table); add(&row_order, "."); add_identifier(&row_order, names[i]);
+            struct sql *orders[2] = { &window_order, &row_order };
+            for (int o = 0; o < 2; o++) {
+                add(orders[o], " COLLATE "); add_identifier(orders[o], key_collations[collation[i]]); if (descending[i]) add(orders[o], " DESC");
+            }
+        }
+        key_order_reads(window, aggregate, members, (const char *const *) names, descending, collation, key_encoding_codes[encoding],
+            source.text, window_order.text, row_order.text);
+        *first_collation = collation[0];
+        free(source.text); free(window_order.text); free(row_order.text);
+    }
+    for (int i = 0; i < members; i++) sqlite3_free(names[i]);
+    sqlite3_free(xinfo);
+    sqlite3_free(index_name);
+    return ok;
+}
+
+/* Both reads of the table answer alike, and want when want is 0 or 1; the aggregate's read walks the key b-tree. */
+static void compare_table_reads(sqlite3 *db, const char *table, int encoding, int want) {
+    struct sql window = { 0, 0, 0 }, aggregate = { 0, 0, 0 }, plan = { 0, 0, 0 };
+    int collation = 0;
+    if (!table_key_reads(db, table, encoding, &window, &aggregate, &collation)) return;
+    exec_ok(db, pick(2) ? "PRAGMA reverse_unordered_selects = 1" : "PRAGMA reverse_unordered_selects = 0");
+    add(&plan, "EXPLAIN QUERY PLAN "); add(&plan, aggregate.text);
+    sqlite3_stmt *stmt = 0;
+    if (sqlite3_prepare_v2(db, plan.text, -1, &stmt, 0) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *detail = (const char *) sqlite3_column_text(stmt, 3);
+            if (detail && strstr(detail, "TEMP B-TREE")) fail("the aggregate's read sorts its rows instead of walking the key b-tree", aggregate.text);
+        }
+    } else fail(sqlite3_errmsg(db), plan.text);
+    sqlite3_finalize(stmt);
+    int window_answer = single_answer(db, window.text), aggregate_answer = single_answer(db, aggregate.text);
+    key_tables_checked++;
+    if (window_answer != aggregate_answer || (want >= 0 && window_answer != want)) {
+        char detail[128];
+        snprintf(detail, sizeof detail, "table %s: key_order answered %d, the window read %d, expected %d", table, aggregate_answer, window_answer, want);
+        fail(detail, aggregate.text);
+    }
+    note_key_answer(encoding, collation, window_answer);
+    exec_ok(db, "PRAGMA reverse_unordered_selects = 0");
+    free(plan.text); free(window.text); free(aggregate.text);
+}
+
+static void check_key_table(sqlite3 *db, int encoding, int serial) {
+    static const char *names[] = { "k", "c0", "C1", "c2", "p0", "x y", "Ab", "v\"q" };
+    static const char *types[] = { "", " TEXT", " INTEGER", " REAL", " BLOB", " NUMERIC" };
+    char table[32];
+    snprintf(table, sizeof table, "kt%d", serial);
+    int members = 1 + (int) pick(3), chosen[3], collation[3], descending[3], type[3];
+    for (int i = 0; i < members; i++) {
+        int again;
+        do {
+            chosen[i] = (int) pick(sizeof names / sizeof *names);
+            again = 0;
+            for (int j = 0; j < i; j++) if (sqlite3_stricmp(names[chosen[j]], names[chosen[i]]) == 0) again = 1;
+        } while (again);
+        collation[i] = (int) pick(3);
+        descending[i] = pick(3) == 0;
+        type[i] = (int) pick(sizeof types / sizeof *types);
+    }
+    /* The table as created, then as declared again over the same rows with one member's collation (and maybe direction) changed. */
+    for (int changed = 0; changed < 2; changed++) {
+        struct sql create = { 0, 0, 0 };
+        add(&create, "CREATE TABLE "); add_identifier(&create, table); add(&create, "(");
+        for (int i = 0; i < members; i++) {
+            add_identifier(&create, names[chosen[i]]); add(&create, types[type[i]]);
+            add(&create, " COLLATE "); add(&create, key_collations[collation[i]]); add(&create, ", ");
+        }
+        add(&create, "v, PRIMARY KEY (");
+        for (int i = 0; i < members; i++) {
+            if (i) add(&create, ", ");
+            add_identifier(&create, names[chosen[i]]); if (descending[i]) add(&create, " DESC");
+        }
+        add(&create, ")) WITHOUT ROWID");
+        if (!changed) {
+            if (!exec_ok(db, create.text)) { free(create.text); return; }
+            struct sql insert = { 0, 0, 0 };
+            add(&insert, "INSERT OR IGNORE INTO "); add_identifier(&insert, table); add(&insert, " VALUES (?1");
+            for (int i = 1; i < members; i++) { char p[8]; snprintf(p, sizeof p, ", ?%d", i + 1); add(&insert, p); }
+            add(&insert, ", NULL)");
+            sqlite3_stmt *stmt = 0;
+            if (sqlite3_prepare_v2(db, insert.text, -1, &stmt, 0) == SQLITE_OK) {
+                for (int row = 0; row < 40; row++) {
+                    for (int i = 1; i <= members; i++) bind_key_value(stmt, i, 0);
+                    if (sqlite3_step(stmt) != SQLITE_DONE) fail(sqlite3_errmsg(db), insert.text);
+                    sqlite3_reset(stmt);
+                }
+            } else fail(sqlite3_errmsg(db), insert.text);
+            sqlite3_finalize(stmt);
+            free(insert.text);
+            compare_table_reads(db, table, encoding, 0);
+            int member = (int) pick((unsigned) members);
+            collation[member] = (collation[member] + 1 + (int) pick(2)) % 3;
+            if (pick(4) == 0) descending[member] = !descending[member];
+        } else {
+            char *update = sqlite3_mprintf("UPDATE sqlite_schema SET sql = %Q WHERE name = %Q", create.text, table);
+            if (exec_ok(db, "PRAGMA writable_schema = ON") && exec_ok(db, update) && exec_ok(db, "PRAGMA writable_schema = RESET")) {
+                compare_table_reads(db, table, encoding, -1);
+            }
+            exec_ok(db, "PRAGMA writable_schema = OFF");
+            sqlite3_free(update);
+            char *drop = sqlite3_mprintf("DROP TABLE %Q", table);
+            exec_ok(db, drop);
+            sqlite3_free(drop);
+        }
+        free(create.text);
+    }
+}
+
+
+struct key_pair_value { int type; sqlite3_int64 integer; double real; const char *bytes; int length; int raw; };
+
+/*
+ * Every ordered pair of values from a list of near neighbours, fed to both
+ * reads as a two-row sequence under each collation and direction: the
+ * comparisons at their edges (an integer against a double past 2^53 and at
+ * 2^63, -0.0, NUL inside TEXT, trailing spaces, case, '_' between the cases,
+ * UTF-16 byte order against code point order, TEXT against BLOB) are each
+ * met, whatever the random sequences reach.
+ */
+static void check_key_pairs(sqlite3 *db, int encoding) {
+    static const struct key_pair_value pool[] = {
+        { SQLITE_INTEGER, 0, 0, 0, 0, 0 }, { SQLITE_INTEGER, 1, 0, 0, 0, 0 }, { SQLITE_INTEGER, -1, 0, 0, 0, 0 },
+        { SQLITE_INTEGER, 9007199254740992LL, 0, 0, 0, 0 }, { SQLITE_INTEGER, 9007199254740993LL, 0, 0, 0, 0 },
+        { SQLITE_INTEGER, INT64_MAX, 0, 0, 0, 0 }, { SQLITE_INTEGER, INT64_MIN, 0, 0, 0, 0 },
+        { SQLITE_FLOAT, 0, 0.0, 0, 0, 0 }, { SQLITE_FLOAT, 0, -0.0, 0, 0, 0 }, { SQLITE_FLOAT, 0, 1.0, 0, 0, 0 },
+        { SQLITE_FLOAT, 0, 1.5, 0, 0, 0 }, { SQLITE_FLOAT, 0, 9007199254740992.0, 0, 0, 0 },
+        { SQLITE_FLOAT, 0, 9223372036854775808.0, 0, 0, 0 }, { SQLITE_FLOAT, 0, -9223372036854775808.0, 0, 0, 0 },
+        { SQLITE_FLOAT, 0, INFINITY, 0, 0, 0 }, { SQLITE_FLOAT, 0, -INFINITY, 0, 0, 0 },
+        { SQLITE_TEXT, 0, 0, "", 0, 0 }, { SQLITE_TEXT, 0, 0, "a", 1, 0 }, { SQLITE_TEXT, 0, 0, "A", 1, 0 },
+        { SQLITE_TEXT, 0, 0, "a ", 2, 0 }, { SQLITE_TEXT, 0, 0, "ab", 2, 0 }, { SQLITE_TEXT, 0, 0, "a\0b", 3, 0 },
+        { SQLITE_TEXT, 0, 0, "a\0c", 3, 0 }, { SQLITE_TEXT, 0, 0, "A\0c", 3, 0 }, { SQLITE_TEXT, 0, 0, "_", 1, 0 },
+        { SQLITE_TEXT, 0, 0, "Z", 1, 0 }, { SQLITE_TEXT, 0, 0, "z", 1, 0 }, { SQLITE_TEXT, 0, 0, "\xc3\xa9", 2, 0 },
+        { SQLITE_TEXT, 0, 0, "\xc3\x89", 2, 0 }, { SQLITE_TEXT, 0, 0, "\xc4\x80", 2, 0 }, { SQLITE_TEXT, 0, 0, "\xe2\x82\xac", 3, 0 },
+        { SQLITE_TEXT, 0, 0, "\xef\xbf\xbd", 3, 0 }, { SQLITE_TEXT, 0, 0, "\xf0\x90\x80\x80", 4, 0 }, { SQLITE_TEXT, 0, 0, "\xff", 1, 0 },
+        { SQLITE_TEXT, 0, 0, "a\0", 2, 1 }, { SQLITE_TEXT, 0, 0, "\0\xd8", 2, 1 }, { SQLITE_TEXT, 0, 0, "a\0b", 3, 1 },
+        { SQLITE_BLOB, 0, 0, "", 0, 0 }, { SQLITE_BLOB, 0, 0, "a", 1, 0 }, { SQLITE_BLOB, 0, 0, "a\0", 2, 0 } };
+    enum { POOL = sizeof pool / sizeof *pool };
+    sqlite3_stmt *insert = 0, *insert_raw = 0, *reads[3][2][2];
+    const char *insert_sql = "INSERT INTO ks(i, a) VALUES (?1, ?2)", *raw_sql = "INSERT INTO ks(i, a) VALUES (?1, CAST(?2 AS TEXT))";
+    memset(reads, 0, sizeof reads);
+    int ok = sqlite3_prepare_v2(db, insert_sql, -1, &insert, 0) == SQLITE_OK && sqlite3_prepare_v2(db, raw_sql, -1, &insert_raw, 0) == SQLITE_OK;
+    for (int collation = 0; ok && collation < 3; collation++) {
+        for (int descending = 0; ok && descending < 2; descending++) {
+            static const char *const names[] = { "a" };
+            struct sql window = { 0, 0, 0 }, aggregate = { 0, 0, 0 };
+            key_order_reads(&window, &aggregate, 1, names, &descending, &collation, key_encoding_codes[encoding], " FROM ks", "i", "ks.i");
+            ok = sqlite3_prepare_v2(db, window.text, -1, &reads[collation][descending][0], 0) == SQLITE_OK
+                && sqlite3_prepare_v2(db, aggregate.text, -1, &reads[collation][descending][1], 0) == SQLITE_OK;
+            if (!ok) fail(sqlite3_errmsg(db), aggregate.text);
+            free(window.text); free(aggregate.text);
+        }
+    }
+    for (int first = 0; ok && first < POOL; first++) {
+        for (int second = 0; ok && second < POOL; second++) {
+            if (!exec_ok(db, "DELETE FROM ks")) { ok = 0; break; }
+            for (int row = 0; row < 2; row++) {
+                const struct key_pair_value *value = &pool[row ? second : first];
+                sqlite3_stmt *stmt = value->raw ? insert_raw : insert;
+                sqlite3_bind_int(stmt, 1, row + 1);
+                if (value->type == SQLITE_INTEGER) sqlite3_bind_int64(stmt, 2, value->integer);
+                else if (value->type == SQLITE_FLOAT) sqlite3_bind_double(stmt, 2, value->real);
+                else if (value->type == SQLITE_TEXT && !value->raw) sqlite3_bind_text(stmt, 2, value->bytes, value->length, SQLITE_STATIC);
+                else sqlite3_bind_blob(stmt, 2, value->bytes, value->length, SQLITE_STATIC);
+                if (sqlite3_step(stmt) != SQLITE_DONE) { fail(sqlite3_errmsg(db), insert_sql); ok = 0; }
+                sqlite3_reset(stmt);
+            }
+            for (int collation = 0; ok && collation < 3; collation++) {
+                for (int descending = 0; descending < 2; descending++) {
+                    int answers[2];
+                    for (int read = 0; read < 2; read++) {
+                        sqlite3_stmt *stmt = reads[collation][descending][read];
+                        answers[read] = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : -1;
+                        sqlite3_reset(stmt);
+                    }
+                    key_pairs_checked++;
+                    if (answers[0] < 0 || answers[0] != answers[1]) {
+                        char detail[160];
+                        snprintf(detail, sizeof detail, "key_order answered %d where the window read answers %d for pool values %d then %d under %s%s",
+                            answers[1], answers[0], first, second, key_collations[collation], descending ? " DESC" : "");
+                        fail(detail, sqlite3_sql(reads[collation][descending][1]));
+                    }
+                    note_key_answer(encoding, collation, answers[0]);
+                }
+            }
+        }
+    }
+    for (int collation = 0; collation < 3; collation++) for (int descending = 0; descending < 2; descending++) {
+        sqlite3_finalize(reads[collation][descending][0]);
+        sqlite3_finalize(reads[collation][descending][1]);
+    }
+    sqlite3_finalize(insert);
+    sqlite3_finalize(insert_raw);
+}
+
+static int interrupt_after;
+static int interrupt_progress(void *context) {
+    (void) context;
+    return --interrupt_after <= 0;
+}
+
+/* An aggregate stopped mid-walk with its buffers grown frees them: SQLite's
+ * memory in use is back to what it was before the statement. */
+static void check_key_order_interrupt(sqlite3 *db, int encoding) {
+    if (!exec_ok(db, "CREATE TABLE ki(k TEXT PRIMARY KEY, v) WITHOUT ROWID;"
+        "INSERT INTO ki SELECT printf('%05d', n) || hex(randomblob(200 + n % 1800)), n FROM "
+        "(WITH RECURSIVE s(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM s WHERE n < 600) SELECT n FROM s)")) return;
+    char sql[256];
+    snprintf(sql, sizeof sql, "SELECT sqlite_explorer_key_order('%cB+', c0) FROM (SELECT +k AS c0 FROM main.ki INDEXED BY sqlite_autoindex_ki_1 ORDER BY main.ki.k COLLATE BINARY)",
+        key_encoding_codes[encoding]);
+    if (single_answer(db, sql) != 0) fail("an ordered table read out of order", sql);
+    for (int attempt = 0; attempt < 4; attempt++) {
+        sqlite3_int64 before = sqlite3_memory_used();
+        sqlite3_stmt *stmt = 0;
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, 0) != SQLITE_OK) { fail(sqlite3_errmsg(db), sql); return; }
+        interrupt_after = 5 + (int) pick(900);
+        sqlite3_progress_handler(db, 10, interrupt_progress, 0);
+        int rc = sqlite3_step(stmt);
+        sqlite3_progress_handler(db, 0, 0, 0);
+        if (rc != SQLITE_INTERRUPT && rc != SQLITE_ROW) fail(sqlite3_errmsg(db), sql);
+        if (rc == SQLITE_INTERRUPT) key_interrupts_checked++;
+        sqlite3_finalize(stmt);
+        if (sqlite3_memory_used() != before) fail("an interrupted key_order read kept memory", sql);
+    }
+}
+
+/* pairs: also every pair of check_key_pairs (once per encoding is enough). */
+static void check_key_orders(sqlite3 *db, int encoding, int sequences, int pairs) {
+    if (!exec_ok(db, "CREATE TABLE ks(i INTEGER PRIMARY KEY, a, b, c, ra REAL, rb REAL, rc REAL);"
+        "CREATE TABLE kst(a, b, c, ra REAL, rb REAL, rc REAL)")) return;
+    for (int index = 0; index < sequences; index++) check_key_sequence(db, encoding);
+    if (pairs) check_key_pairs(db, encoding);
+    for (int index = 0; index < 6; index++) check_key_table(db, encoding, index);
+    check_key_order_interrupt(db, encoding);
+}
+
 int main(int argc, char **argv) {
     uint64_t seed = argc > 1 ? strtoull(argv[1], 0, 10) : 1;
     long databases = argc > 2 ? atol(argv[2]) : 30, per_database = argc > 3 ? atol(argv[3]) : 2000;
@@ -480,12 +960,25 @@ int main(int argc, char **argv) {
         if (index % 5 == 4) { sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 100000); sqlite3_limit(db, SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 40); }
         for (long step = 0; step < per_database; step++) run_statement(db, index % 3 == 0);
         check_real_texts(db, 400);
+        check_key_orders(db, (int) (index % 3), 150, index < 3);
         if (sqlite3_close(db) != SQLITE_OK) { fprintf(stderr, "close: %s\n", sqlite3_errmsg(db)); failures++; }
     }
     if (!console_rows_checked) { fprintf(stderr, "FAIL: no console row was checked against its SQL expression\n"); failures++; }
-    printf("seed %llu: %ld statements (%ld distinct inputs), %ld rows; packs %ld, previews %ld, likes %ld (%ld decided), REAL texts %ld, console rows %ld; failures %ld\n",
+    /* Every encoding the run reached and every collation: both answers, from both reads alike. */
+    for (int encoding = 0; encoding < 3 && encoding < databases; encoding++) {
+        for (int collation = 0; collation < 3; collation++) {
+            if (!key_answers[encoding][collation][0] || !key_answers[encoding][collation][1]) {
+                fprintf(stderr, "FAIL: key orders in %s under %s did not see both answers (%ld in order, %ld out of order)\n",
+                    encodings[encoding], key_collations[collation], key_answers[encoding][collation][0], key_answers[encoding][collation][1]);
+                failures++;
+            }
+        }
+    }
+    if (!key_interrupts_checked) { fprintf(stderr, "FAIL: no key_order read was interrupted mid-walk\n"); failures++; }
+    printf("seed %llu: %ld statements (%ld distinct inputs), %ld rows; packs %ld, previews %ld, likes %ld (%ld decided), REAL texts %ld, console rows %ld, "
+        "key orders: %ld sequences, %ld pairs, %ld tables, %ld interrupts; failures %ld\n",
         (unsigned long long) seed, statements, distinct_inputs, rows_checked, packs_checked, previews_checked, likes_checked, likes_decided,
-        real_texts_checked, console_rows_checked, failures);
+        real_texts_checked, console_rows_checked, key_sequences_checked, key_pairs_checked, key_tables_checked, key_interrupts_checked, failures);
     free(seen);
     /* Release SQLite's own allocations so a leak report names only real leaks. */
     sqlite3_reset_auto_extension();
