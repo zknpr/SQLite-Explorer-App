@@ -1062,10 +1062,10 @@
       ]
     },
     {
-      "component": "cookie 0.18.2",
+      "component": "cookie 0.18.3",
       "ecosystem": "Cargo",
       "license": "MIT OR Apache-2.0",
-      "source": "https://crates.io/crates/cookie/0.18.2",
+      "source": "https://crates.io/crates/cookie/0.18.3",
       "repository": "https://github.com/SergioBenitez/cookie-rs",
       "notices": [
         {

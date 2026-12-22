@@ -1,5 +1,85 @@
 # Changelog
 
+## 0.5.0
+
+On macOS and Linux, restart the app after updating from 0.4.1. Until then,
+databases you open use the WebAssembly engine, and one that another program
+has open in WAL mode is refused.
+
+### Speed
+
+- A database opens on the native engine in about half the time: 12 ms against
+  22 ms in 0.4.1 (median, Apple Silicon Mac). The engine starts from a
+  precompiled image, and it starts while the Open dialog is up.
+- Long console scripts take less time on the WebAssembly engine: 20,000
+  inserts 327 ms against 430 ms in 0.4.1, and 5,000 selects 36 ms against
+  138 ms (measured with the engine alone, outside the app).
+- The first edit in a `WITHOUT ROWID` table with millions of rows can take
+  longer, because the app checks the order of the table's keys first. At ten
+  million rows an edit sent at once took about 0.4 s (median, native engine,
+  same Mac), against 7 ms in 0.4.1.
+
+### Files
+
+- A database is opened at the place you picked. If the file, or a folder on
+  its path, has been replaced by a link since, the app refuses it and asks you
+  to open it again.
+- Saving or exporting over an existing file now also keeps its group (macOS
+  and Linux) and its access list (macOS, Linux and Windows).
+- On the native engine, an export to a network share is prepared on this
+  computer's disk first, which takes a little longer. On macOS so is an export
+  to a FAT or exFAT disk, and a table export to most external disks. If this
+  computer's disk is too full, the message says so and names the folder.
+- On macOS, the native engine first writes an export into an encrypted vault
+  without encryption in the app's private cache on this computer's disk, and
+  removes it afterwards.
+- Windows: on a share that does not let the app set permissions, a file with
+  permissions of its own is not replaced. The message asks you to save or
+  export under a new name.
+- A WebAssembly save right after another one on a network share is no longer
+  refused as changed on disk.
+- Refresh From Disk applies the maximum file size to databases in the
+  WebAssembly engine too.
+- When a save on the native engine fails at its last step, the message says
+  that the changes may or may not be in the file, and the table is loaded from
+  the file again.
+- macOS and Linux: when another program removes or moves the `-wal` or `-shm`
+  file of an open WAL database, the native engine can stop with a message. You
+  then reload the database, without its unsaved changes.
+
+### Editing
+
+- Editing by key is refused in a damaged `WITHOUT ROWID` table whose keys are
+  out of order, and rows that a damaged index lists but the table does not
+  hold are shown read-only.
+- A table with a generated column named `rowid` is read-only, as a table with
+  any other column of that name already was.
+- Confirmations show line breaks, hidden characters and long runs of blanks in
+  a name as codes such as `\n`. A very long name scrolls in its own box, so
+  the question and its buttons stay in view.
+
+### Copy, export and console
+
+- When a copied cell could start a formula, the copy also carries an HTML
+  table, so spreadsheets that read it paste that cell as text. The plain text
+  is as before.
+- CSV export quotes values that hold a semicolon or a tab.
+- Completing a table or column name in the console inserts exactly that name,
+  also when it contains a quote.
+
+### Updates
+
+- Before it installs an update, the app reads the version on disk again and
+  refuses to replace it with an older one.
+- Linux: the administrator prompt runs a small helper that checks the package
+  again before it installs it. The first update to use it is the one after
+  0.5.0.
+
+### Native engine
+
+- The native engine uses SQLite 3.55.0. The WebAssembly engine stays on
+  3.54.1.
+
 ## 0.4.1
 
 ### Speed
