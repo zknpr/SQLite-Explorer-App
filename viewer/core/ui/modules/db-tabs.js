@@ -150,7 +150,7 @@ async function requestCloseDatabase(dbId) {
         database = closing();
         if (!database) return false;
     }
-    if (database.isDirty || host.hasCellDraft?.(dbId)) {
+    if (database.isDirty || host.hasUnsavedWork?.(dbId)) {
         const askingHost = host;
         const activeId = host.activeDatabaseId();
         // Browser confirm is unavailable in the desktop webview. Reuse the

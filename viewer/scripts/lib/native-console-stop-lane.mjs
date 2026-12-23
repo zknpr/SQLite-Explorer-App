@@ -109,12 +109,12 @@ const CASES = [
     // (desktop-host.js startConsoleRun). A grid edit issued just before it has
     // opened the session transaction and run in it, but its answer has not
     // reached the page: the run waits its turn behind it (runNativeTurn) with
-    // the page saying nothing is unsaved.
+    // the page's history holding nothing unsaved.
     ['a-write-issued-while-an-edit-awaits-its-answer-asks-before-it-discards-the-edit', async ({ host, edit, consoleRun, values, scalar, disk, holdAnswer }) => {
         const held = holdAnswer('updateCellBatch');
         const editing = edit('x', 'y');
         await held.answered;
-        const unsavedWhenIssued = host.hasUnsavedChanges();
+        const unsavedWhenIssued = host.listDatabases()[0].isDirty;
         const running = consoleRun(ENDLESS_WRITE);
         held.release();
         await editing;

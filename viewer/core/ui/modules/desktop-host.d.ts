@@ -351,6 +351,8 @@ export interface DesktopHost {
     noteCellDraft(dbId: string | null, hasDraft: boolean): void;
     /** The last such word: unsaved work, as `isDirty` is. */
     hasCellDraft(dbId: string): boolean;
+    /** Whether closing `dbId` would lose something: an unsaved change (`isDirty`), one on its way, or a typed cell text. */
+    hasUnsavedWork(dbId: string): boolean;
     /**
      * Makes `dbId` active, swapping the viewer's per-database UI state out of
      * the outgoing database and into the incoming one. Resolves false when it

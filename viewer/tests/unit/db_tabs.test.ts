@@ -396,7 +396,7 @@ test('a close stores the text of the open cell editor first, and asks as for any
     const elements = installDocument();
     const active = db('a', { isActive: true });
     const drafts = new Set<string>();
-    const host = Object.assign(makeHost([active, db('b')]), { hasCellDraft: (dbId: string) => drafts.has(dbId) });
+    const host = Object.assign(makeHost([active, db('b')]), { hasUnsavedWork: (dbId: string) => drafts.has(dbId) });
     const { initDatabaseTabs, renderDatabaseTabs } = await import(dbTabsModulePath);
     const asked: string[] = [];
     let leaving: () => Promise<boolean> | null = () => null;

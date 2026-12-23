@@ -3711,8 +3711,9 @@ enum CloseDecision {
 /// Fails CLOSED by construction: the only value that yields `Proceed` is a
 /// reported zero. A window whose page never pushed anything reads as the
 /// `Default` — zero — which is correct, because a page that has not pushed has
-/// not edited anything either; the first edit pushes before the user can reach
-/// ⌘W.
+/// not edited anything either: it pushes a change as it is made, and one that is
+/// not answered yet once that takes 200 ms (desktop-host.js
+/// `watchChangesOnTheirWay`).
 fn close_decision(unsaved: UnsavedState) -> CloseDecision {
     if unsaved.databases == 0 {
         CloseDecision::Proceed

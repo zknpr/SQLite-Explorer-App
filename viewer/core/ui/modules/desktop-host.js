@@ -218,6 +218,12 @@ const BARRIER_METHODS = new Set([
     'insertRowBatch'
 ]);
 
+/** How long a change is out before the shell is told of it (watchChangesOnTheirWay). */
+const CHANGE_REPORT_MS = 200;
+
+/** One statement that can only read. Any other console text, a WITH or a leading comment included, may write. */
+const ONLY_READS = /^\s*(?:select|values|explain)\b[^;]*(?:;\s*)?$/i;
+
 // The web demo's 16 MiB export cap is a browser-download-path policy (the
 // worker RPC can't stream), not a native limit here: the desktop already
 // moves whole DB images through saveToDisk. exportTable below assembles the
@@ -582,6 +588,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             turns: new Set(),
             // The changes the page is about to ask for (host.changeComing).
             comingChanges: new Set(),
+            // While a change is on its way (watchChangesOnTheirWay): the timer
+            // set as the first began, and whether the shell was told of it.
+            changeTimer: null,
+            changeReported: false,
             // What its rows stood by as another database was put in front (rowsMark), or null.
             parkedRows: null,
             // Replica of the worker dispatch's cell-read-session guard, tracked
@@ -794,7 +804,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * not ask for another: a Save on every change is part of that change's
      * (saveToDisk).
      */
-    function takeTurn(entry, kind, method) {
+    function takeTurn(entry, kind, method, mayChange = kind !== 'save' && kind !== 'refresh') {
         const waits = [...entry.turns]
             .map(turn => (kind !== 'change' || turn.kind === 'step' || turn.kind === 'refresh' ? turn.ended : turn.waiting))
             .filter(wait => wait !== null);
@@ -803,10 +813,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         let end;
         const turn = {
             kind,
+            mayChange,
             waiting: waits.length === 0 ? null : new Promise(resolve => { begun = resolve; }),
             ended: new Promise(resolve => { end = resolve; })
         };
         entry.turns.add(turn);
+        watchChangesOnTheirWay(entry);
         return {
             ready: waits.length === 0 ? null
                 : Promise.all(waits).then(() => assertSameConnection(entry, generation, kind, method)),
@@ -816,6 +828,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             },
             end() {
                 entry.turns.delete(turn);
+                watchChangesOnTheirWay(entry);
                 begun();
                 end();
             }
@@ -2498,14 +2511,45 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return undefined;
     }
 
-    const hasUnsavedWork = (entry) => entry.hasCellDraft || entry.tracker.hasUncommittedChanges();
+    /**
+     * Whether a change of `entry` is asked for and not answered: it may be made,
+     * and the history does not hold it yet. A console run counts unless its text
+     * can only read (ONLY_READS).
+     */
+    const changeOnItsWay = (entry) => entry.comingChanges.size > 0 || [...entry.turns].some(turn => turn.mayChange);
+    /** What a close, a window's or the tab's, would lose. The title and the edited marks show the history alone. */
+    const hasUnsavedWork = (entry) => entry.hasCellDraft || entry.tracker.hasUncommittedChanges() || changeOnItsWay(entry);
+    /** The same as told to the shell, which hears of a change on its way only once it takes long. */
+    const reportedUnsaved = (entry) => entry.hasCellDraft || entry.tracker.hasUncommittedChanges() || entry.changeReported;
+
+    /**
+     * Called as a change is asked for and as one ends, however it ended: tells
+     * the shell of one that is out for CHANGE_REPORT_MS, and that it is over,
+     * where that changes what the shell knows. A quick edit costs no message.
+     */
+    function watchChangesOnTheirWay(entry) {
+        if (changeOnItsWay(entry)) {
+            entry.changeTimer ??= setTimeout(() => {
+                const known = reportedUnsaved(entry);
+                entry.changeReported = true;
+                if (!known) notifyDatabasesChanged({ shellOnly: true });
+            }, CHANGE_REPORT_MS);
+            return;
+        }
+        if (entry.changeTimer === null) return;
+        clearTimeout(entry.changeTimer);
+        entry.changeTimer = null;
+        if (!entry.changeReported) return;
+        entry.changeReported = false;
+        if (databases.get(entry.dbId) === entry && !reportedUnsaved(entry)) notifyDatabasesChanged({ shellOnly: true });
+    }
 
     /**
      * The registry changed shape, active pointer, or dirty state. Optional
      * webview hook: the tab strip and the sidebar overview render from it.
      * Never propagates — a broken renderer must not fail a save.
      */
-    function notifyDatabasesChanged() {
+    function notifyDatabasesChanged({ shellOnly = false } = {}) {
         const list = listDatabases();
         // Push the window's whole registry summary to the shell on this one
         // signal. It is the only place that sees every transition:
@@ -2516,9 +2560,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // unsaved — the shell needs it SYNCHRONOUSLY when the OS asks whether
         // a window may close (it cannot await the page at that moment), so the
         // answer has to already be there. A text still in a cell editor counts
-        // as an edit does. This matches `hasUnsavedChanges` exactly — both walk
-        // every entry, including the retained scratch placeholder that no tab
-        // can reach.
+        // as an edit does, and so does a change that is out for a while
+        // (watchChangesOnTheirWay). Like `hasUnsavedChanges` this walks every
+        // entry, including the retained scratch placeholder that no tab can
+        // reach.
         //
         // paths — which files this window has open, whichever engine serves
         // them. The shell has no visible open/close pair for the WASM engine,
@@ -2527,12 +2572,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // editable copies of one database silently overwrite each other. A
         // path-less database (the boot placeholder, a dropped file) reports
         // null and is dropped here — it has no file to collide over.
-        const unsaved = [...databases.values()].filter(hasUnsavedWork).length;
+        const unsaved = [...databases.values()].filter(reportedUnsaved).length;
         const paths = list
             .map(database => database.path)
             .filter(path => typeof path === 'string' && path.length > 0);
         bridge.setUnsavedState?.(unsaved > 0, unsaved, paths)
             ?.catch(error => console.warn('setUnsavedState failed:', error));
+        if (shellOnly) return;
         notifyWebview('databasesChanged', [list])
             .catch(error => console.warn('databasesChanged notification failed:', error));
         reconcileSpareWorker();
@@ -4381,7 +4427,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         assertSameConnection(entry, generation, 'console', method);
                         run.unsaved = entry.tracker.hasUncommittedChanges();
                     }
-                    turn = takeTurn(entry, 'console', method);
+                    turn = takeTurn(entry, 'console', method,
+                        args[1]?.explain !== true && entry.connectionInfo.isReadOnly !== true && !ONLY_READS.test(args[0]));
                     if (turn.ready) {
                         if (await Promise.race([turn.ready, takenOut]) === QUEUED_RUN_STOPPED) {
                             turn.ready.catch(() => {});
@@ -4865,8 +4912,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             let asked;
             const coming = new Promise(resolve => { asked = resolve; });
             entry.comingChanges.add(coming);
+            watchChangesOnTheirWay(entry);
             return () => {
                 entry.comingChanges.delete(coming);
+                watchChangesOnTheirWay(entry);
                 asked();
             };
         },
@@ -4888,6 +4937,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         hasUnsavedChanges: () => [...databases.values()]
             .some(hasUnsavedWork),
         hasCellDraft: (dbId) => databases.get(dbId)?.hasCellDraft === true,
+        /** hasUnsavedChanges for one database, before its tab is closed. */
+        hasUnsavedWork: (dbId) => databases.has(dbId) && hasUnsavedWork(databases.get(dbId)),
         noteCellDraft(dbId, hasDraft) {
             const entry = databases.get(dbId);
             // Asked on every key, passed on when the answer changes.

@@ -5413,6 +5413,7 @@ test('a typed cell text counts as unsaved work in the push while it lasts, once 
   for (const has of [true, true, true]) host.noteCellDraft(dbA, has);
   assert.deepEqual(pushes, [[true, 1]], 'pushed when it starts, not on every key');
   assert.equal(host.hasCellDraft(dbA), true);
+  assert.equal(host.hasUnsavedWork(dbA), true);
   assert.equal(host.hasUnsavedChanges(), true);
   assert.equal(host.listDatabases()[0].isDirty, false, 'the engine holds no change');
   host.noteCellDraft(dbA, false);
@@ -7837,6 +7838,8 @@ const ENGINES = ['native', 'wasm'] as const;
 async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, unknown> = {}) {
   const cell = { value: 'original' as unknown, file: 'original' as unknown };
   const history = new Map<number, { before: unknown; after: unknown }>();
+  /** How many databases the shell was told have unsaved work, at each push. */
+  const told: number[] = [];
   const held = new Map<string, Promise<void>>();
   const hold = (call: 'open' | 'begin' | 'edit' | 'undo' | 'redo' | 'save' | 'metadata' | 'console') => {
     let release!: (error?: Error) => void;
@@ -7886,7 +7889,8 @@ async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, u
     saveDatabase: async (_path: string, bytes: Uint8Array) => {
       await gated('save', () => { cell.file = JSON.parse(new TextDecoder().decode(bytes)); });
     },
-    nativeStopConsole: async () => 'idle'
+    nativeStopConsole: async () => 'idle',
+    setUnsavedState: async (_unsaved: boolean, count: number) => { told.push(count); }
   }, hostOptions);
   const tick = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
   const editTo = (value: unknown, label?: string) =>
@@ -7894,7 +7898,94 @@ async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, u
   const undo = () => made.host.invoke('triggerUndo', []);
   const redo = () => made.host.invoke('triggerRedo', []);
   const isDirty = () => made.host.hasUnsavedChanges();
-  return { ...made, cell, hold, tick, editTo, undo, redo, isDirty };
+  return { ...made, cell, hold, tick, editTo, undo, redo, isDirty, told };
+}
+
+for (const engine of ENGINES) {
+  test(`a change on its way is unsaved work: at once for its tab, for the shell once it takes long (${engine})`, async (t) => {
+    const { host, hold, editTo, undo, told } = await cellHost(engine);
+    const dbId = host.activeDatabaseId()!;
+    const unsaved = () => [host.hasUnsavedWork(dbId), host.listDatabases()[0].isDirty];
+    let drawn = 0;
+    host.setWebviewMethods({ refreshContent: async () => ({ success: true }), databasesChanged: async () => { drawn += 1; } });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
+    // Out for as long as the test holds it, then answered or refused.
+    const slow = async (call: 'edit' | 'undo' | 'save' | 'console' | 'metadata', ask: () => Promise<unknown>, answer?: Error) => {
+      told.length = 0;
+      const release = hold(call);
+      const asked = ask().then(() => 'answered', () => 'refused');
+      await settle();
+      const seen = { atOnce: unsaved(), told: [] as number[], outcome: '' };
+      t.mock.timers.tick(199);
+      assert.deepEqual(told, [], 'a quick change costs no message');
+      const before = drawn;
+      t.mock.timers.tick(1);
+      await settle();
+      assert.equal(drawn, before, 'the tabs are for what is answered');
+      seen.told = told.splice(0);
+      release(answer);
+      seen.outcome = await asked;
+      await settle();
+      return seen;
+    };
+
+    assert.deepEqual(await slow('edit', () => editTo('refused'), new Error('no')), { atOnce: [true, false], told: [1], outcome: 'refused' });
+    assert.deepEqual([told, unsaved()], [[0], [false, false]], 'a refused change leaves nothing');
+    assert.deepEqual(await slow('edit', () => editTo('typed')), { atOnce: [true, false], told: [1], outcome: 'answered' });
+    assert.deepEqual([[...new Set(told)], unsaved()], [[1], [true, true]], 'counted without a moment between');
+    // The history is back at the last Save as the undo is asked for, the engine when it answers.
+    assert.deepEqual(await slow('undo', undo), { atOnce: [true, false], told: [1], outcome: 'answered' });
+    assert.deepEqual([told.at(-1), unsaved()], [0, [false, false]]);
+    // The page's word that a change is coming, before the host is asked for it.
+    const asked = host.changeComing();
+    assert.deepEqual(unsaved(), [true, false]);
+    asked();
+    assert.deepEqual(unsaved(), [false, false]);
+
+    told.length = 0;
+    await editTo('quick');
+    const pushed = told.length;
+    t.mock.timers.tick(10_000);
+    assert.deepEqual([told.at(-1), told.length], [1, pushed]);
+    // A Save changes nothing in the database.
+    assert.deepEqual(await slow('save', () => host.saveToDisk()), { atOnce: [true, true], told: [], outcome: 'answered' });
+    assert.deepEqual([told.at(-1), unsaved()], [0, [false, false]]);
+
+    // Closed under it: the database is gone from the count, and nothing is said of it later.
+    const release = hold('edit');
+    const lost = editTo('lost').then(() => 'answered', () => 'refused');
+    await settle();
+    t.mock.timers.tick(200);
+    assert.equal(told.at(-1), 1);
+    await host.closeDatabase(dbId);
+    assert.deepEqual([told.at(-1), host.hasUnsavedWork(dbId)], [0, false]);
+    release();
+    assert.equal(await lost, 'refused');
+    await settle();
+    t.mock.timers.tick(10_000);
+    assert.equal(told.at(-1), 0);
+  });
+
+  test(`a console run on its way is unsaved work unless its text can only read (${engine})`, async () => {
+    const { host, hold, tick } = await cellHost(engine);
+    const dbId = host.activeDatabaseId()!;
+    const counted = async (sql: string, options = {}) => {
+      const release = hold('console');
+      const run = host.invoke('runConsole', [sql, options]).catch(() => {});
+      await tick();
+      const answer = host.hasUnsavedWork(dbId);
+      release(new Error('refused before it ran'));
+      await run;
+      assert.equal(host.hasUnsavedWork(dbId), false, sql);
+      return answer;
+    };
+    for (const sql of ['SELECT 1', '  values (1);  ', 'explain DELETE FROM t']) assert.equal(await counted(sql), false, sql);
+    assert.equal(await counted('DELETE FROM t', { explain: true }), false);
+    for (const sql of ['UPDATE t SET c = 1', 'SELECT 1; DELETE FROM t', 'WITH a AS (SELECT 1) DELETE FROM t', 'PRAGMA user_version = 3', 'selection', '']) {
+      assert.equal(await counted(sql), true, sql);
+    }
+  });
 }
 
 test('changes asked for right after a Save reach the engine in the order they were asked for', async () => {

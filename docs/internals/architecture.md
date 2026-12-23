@@ -109,6 +109,13 @@ I/O via the bridge.
   pushes only when the answer changes, so the shell's questions at a window's close, Quit, a reload
   and an update cover it. Closing its tab stores the text first, as leaving the cell does, and then
   asks about it like any unsaved change (`requestCloseDatabase`).
+- **A change on its way is unsaved work** too, from when it is asked for until it is answered, whatever
+  the answer: the page's word (`changeComing`), a change's, undo's or redo's turn, and a console run's
+  unless its text is one statement starting with SELECT, VALUES or EXPLAIN (`ONLY_READS`; anything else
+  counts, a WITH included). A tab's close asks at once (`hasUnsavedWork`). The shell is told only of one
+  that is out for 200 ms, and again when it ends, where that changes what the shell knows
+  (`watchChangesOnTheirWay`), so a quick edit costs no message; a window closed within those 200 ms
+  asks nothing. The title and the edited marks show answered changes only (`isDirty`).
 
 ## Commands
 
