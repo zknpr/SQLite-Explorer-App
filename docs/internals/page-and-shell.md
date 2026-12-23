@@ -45,17 +45,18 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   browser would then give every site SharedArrayBuffer: strip it there. `linux_shares_memory_with_web_workers_first_and_keeps_it_from_the_shells_children`
   holds the order, the scope, the unset-only rule and that list of children.
 
-- **The console's stop** (`native_stop_console`, bridge `nativeStopConsole`). Out of band on
+- **The console's stop** (`native_stop_console`, bridge `nativeStopConsole`), which also ends a row
+  count that gives way to the next request (`engines.md`, "A count gives way"). Out of band on
   purpose: a `native_rpc` waits behind the statement it would stop, at the page (one call per
   database in flight), the shell and the sidecar (`frameChain`). The page sends the DbId, the
-  messageId of the run's `runConsole` envelope and `force`; the shell resolves the DbId in the
+  messageId of the run's `runConsole` (or the count's `fetchTableCount`) envelope and `force`; the shell resolves the DbId in the
   calling window's own registry (`core_for`, as `native_rpc`), holds the run to a page messageId
   (1-256 UTF-16 units, never `__shell`: `check_stop_run`), sends nothing when that request is
   not pending (a stop after its run ended is `idle`), and builds the `{channel:"shell",
   kind:"stop-console"}` frame itself under its own `__shell_stop_<n>` id. The sidecar acts on it
-  only for a console run it holds under that id, so a late stop cannot reach the next run. No
-  path, no SQL, no method: a page can only interrupt a console statement it started, which it
-  could equally end by closing the database. Bounded (`STOP_TIMEOUT`, 5 s, awaited on a oneshot;
+  only for a console run, or a count asked with `yields`, it holds under that id, so a late stop
+  cannot reach the next run. No path, no SQL, no method: a page can only interrupt a console
+  statement or a count it started, which it could equally end by closing the database. Bounded (`STOP_TIMEOUT`, 5 s, awaited on a oneshot;
   a full write queue is refused at once) and parks no thread. Cargo tests cover each refusal and
   the late stop.
 

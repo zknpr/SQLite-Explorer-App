@@ -611,6 +611,18 @@ test('the import methods route through host.invoke: pick/read are bare, importRo
   }
 });
 
+test('a row count outlasts the client deadline of other calls: it waits for those it gives way to', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const answers: Record<string, (value: unknown) => void> = {};
+  initDesktopApi({ invoke: (method: string) => new Promise(resolve => { answers[method] = resolve; }) } as never);
+  const count = backendApi.fetchTableCount('t', {});
+  const page = assert.rejects(backendApi.fetchTableData('t', {}), /RPC timeout: fetchTableData/);
+  t.mock.timers.tick(10 * 60_000);
+  await page;
+  answers.fetchTableCount({ count: 3, isExact: true });
+  assert.deepEqual(await count, { count: 3, isExact: true });
+});
+
 test('confirmLargeChanges presents the affected count in-page and honours BOTH answers', async () => {
   initDesktopApi(fakeHost() as never);
 

@@ -2248,6 +2248,23 @@ export function createShimDatabase(config = {}, deps = {}) {
         },
 
         /**
+         * readFirstColumnAsync for a read of the worker's own that a request
+         * waiting behind it may end (worker.js fetchTableCount). It keeps the
+         * request's lock wait. Failing with the transaction as it found it, an
+         * interrupt included, it is not a failed run (runQuietly).
+         */
+        async readFirstColumnQuietlyAsync(sql, params, signal) {
+            assertOpen();
+            const outer = quiet;
+            quiet = { open: backing.inTransaction };
+            try {
+                return await database.readFirstColumnAsync(sql, params, signal);
+            } finally {
+                quiet = outer;
+            }
+        },
+
+        /**
          * A read of the worker's own text on the runtime's thread pool, for
          * work it does while no request is being served (worker.js
          * startKeyOrderBackground): with no lock wait while it runs (the wait

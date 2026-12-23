@@ -303,6 +303,18 @@ export async function reloadAfterOwnMutation(contentGenerationBeforeMutation, is
     return loadTableData();
 }
 
+/**
+ * A count under the reload guard. The host answers `superseded` for one it gave
+ * up when a request went to other rows; a load that still wants it asks again.
+ */
+async function fetchCount(table, options, isSuperseded) {
+    let result;
+    do {
+        result = await backendApi.fetchTableCount(table, options);
+    } while (result?.superseded === true && !isSuperseded());
+    return result;
+}
+
 export async function loadTableData(showSpinner = true, saveScrollPosition = true, navIntent) {
     if (!state.selectedTable) return;
 
@@ -567,11 +579,10 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             // that either its page index or its row phase has changed. Inexact
             // counts use a full reverse page and retain their bounded fast path.
             const storeCount = prepareCountStore(countIdentity);
-            countResult = normalizeCountResult(
-                await backendApi.fetchTableCount(requestedTable, countOptions)
-            );
-            countWasFetchedForLoad = true;
+            const counted = await fetchCount(requestedTable, countOptions, isSuperseded);
             if (isSuperseded()) return; // a newer load started, or the user switched tables
+            countResult = normalizeCountResult(counted);
+            countWasFetchedForLoad = true;
             storeCount(countResult);
         }
 
@@ -664,7 +675,7 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
                     }
                     if (isSuperseded()) return;
                 }
-                countOutcome = await backendApi.fetchTableCount(requestedTable, countOptions);
+                countOutcome = await fetchCount(requestedTable, countOptions, isSuperseded);
             }
             if (isSuperseded()) return; // superseded during the count
             countResult = normalizeCountResult(countOutcome);
@@ -741,10 +752,9 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
                 // count lets us clamp an index beyond the new end. It also
                 // keeps containment retries from hiding concurrently added rows.
                 const storeCount = prepareCountStore(countIdentity);
-                countResult = normalizeCountResult(
-                    await backendApi.fetchTableCount(requestedTable, countOptions)
-                );
+                const counted = await fetchCount(requestedTable, countOptions, isSuperseded);
                 if (isSuperseded()) return;
+                countResult = normalizeCountResult(counted);
                 storeCount(countResult);
                 countWasFetchedForLoad = true;
                 totalRecordCount = countResult.count;

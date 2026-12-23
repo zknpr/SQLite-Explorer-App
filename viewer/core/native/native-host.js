@@ -1783,6 +1783,16 @@ async function dispatchFrame(event) {
       await runConsoleInFrame(content);
       return;
     }
+    if (yieldsToAStop(content)) {
+      // The count's stop channel for the worker (consoleStop), for exactly as long as it runs.
+      activeConsoleRun = consoleRuns.get(content.messageId) ?? null;
+      try {
+        await globalThis.onmessage?.(event);
+      } finally {
+        activeConsoleRun = null;
+      }
+      return;
+    }
     await globalThis.onmessage?.(event);
   } catch (error) {
     sendGuarded(frameErrorResponse(nameEngineFailure(error), messageIdOf(envelope)));
@@ -1794,7 +1804,8 @@ async function dispatchFrame(event) {
 // ---------------------------------------------------------------------------
 
 /**
- * The console runs this sidecar has received and not yet finished, by
+ * The console runs, and the row counts that give way to a stop
+ * (yieldsToAStop), this sidecar has received and not yet finished, by
  * messageId: registered as each frame arrives (transport.onmessage), before it
  * waits for its turn, so a stop also finds a run that has not started, and
  * forgotten when its dispatch ends. A stop naming any other id finds nothing
@@ -1803,7 +1814,7 @@ async function dispatchFrame(event) {
  * @type {Map<string, { controller: AbortController, statement: number, stopped: boolean }>}
  */
 const consoleRuns = new Map();
-/** The run whose runConsole the worker is executing (runConsoleInFrame). */
+/** The run whose runConsole the worker is executing (runConsoleInFrame), or the count it reads (dispatchFrame). */
 let activeConsoleRun = null;
 
 /** worker.js consoleStopControl's native channel: the run in the frame now, or null. */
@@ -1855,10 +1866,21 @@ function answerConsoleStop(envelope) {
   return true;
 }
 
-/** Registers an arriving runConsole frame (consoleRuns); its messageId, or null for any other frame. */
+/**
+ * A row count the page asked for with `yields` (worker.js fetchTableCount): it
+ * runs on the thread pool as a console statement does, and a stop that names
+ * it ends it for the request that waits behind it at the page (desktop-host.js
+ * countGivesWay). It only reads, so a stop is never held to an answer.
+ */
+function yieldsToAStop(content) {
+  return content?.kind === 'invoke' && content.targetMethod === 'fetchTableCount'
+    && Array.isArray(content.payload) && content.payload[1]?.yields === true;
+}
+
+/** Registers an arriving runConsole frame, or a count's that yields (consoleRuns); its messageId, or null for any other frame. */
 function noteConsoleRun(envelope) {
   const content = envelope?.channel === 'rpc' ? envelope.content : undefined;
-  if (content?.kind !== 'invoke' || content.targetMethod !== 'runConsole' || !isWorkerMessageId(content.messageId)
+  if (content?.kind !== 'invoke' || (content.targetMethod !== 'runConsole' && !yieldsToAStop(content)) || !isWorkerMessageId(content.messageId)
     || consoleRuns.has(content.messageId)) return null;
   consoleRuns.set(content.messageId, { controller: new AbortController(), statement: STATEMENT_NONE, stopped: false });
   return content.messageId;

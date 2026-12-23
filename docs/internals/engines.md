@@ -384,6 +384,24 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   proves the count and none is asked for. An empty later page is never drawn: it may lie past the end,
   which the count tells. A page a seek filled is drawn and checked against the count, and read again by
   OFFSET where they disagree.
+- **A count gives way.** The next request on a database does not wait for a `COUNT(*)` in flight:
+  `desktop-host.js` `countRows` ends it, and asks for the count again once the database has had no call
+  for 100 ms, or after 1 s. The queue and its order stay as they are: the count keeps its turn and
+  answers `{stopped: true}`, which is a result and no error. Natively a `fetchTableCount` asked with
+  `yields` runs on the runtime's thread pool as a console statement does and is held beside the console
+  runs (`native-host.js` `yieldsToAStop`); `countGivesWay` sends it the console's stop as the next call
+  is queued. SQLite rolls nothing back for an interrupted read, and the count's signal is let go as it
+  settles, so a late stop reaches neither the next frame nor its write; a read ended this way is no
+  failed run (`readFirstColumnQuietlyAsync`). On WebAssembly the count's progress handler reads the
+  pending word (`countStopControl`): without shared memory the count runs to its end, as does a bare
+  `COUNT(*)` over a table, which SQLite reads in one step. A count gives way three times
+  (`COUNT_STOPS`) and is then let through, so it ends while the user goes on. `startKeyOrderRead` says
+  an edit is coming and starts a read the count would stop, so the count waits the full second then. A
+  count of a table or of filters the page has left answers `{superseded: true}` and is not asked again,
+  the same count asked twice is one, and one the engine refuses beside an open cell read session is asked
+  again. The page sets no deadline of its own for the whole of it (`rpc-constants.js`): the calls it gives
+  way to may take any time, and the query timeout bounds each run. Outside a session transaction each run
+  holds the shared lock no longer than the whole count did, and the wait holds none.
 - **Kept row counts.** The page drops its counts on every table click, tab switch and refresh. The engine
   keeps the last unfiltered count of each ordinary table (`fetchTableCount`, `rowCountStamp`) and answers
   it again only while `total_changes()`, `data_version`, the schema cookie and the native shim's

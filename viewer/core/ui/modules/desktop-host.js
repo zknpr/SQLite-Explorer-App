@@ -521,6 +521,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // reopen/refresh must reuse this spelling, never the user's).
             nativeBoundPath: nativeBoundPath ?? null,
             tracker: null,
+            // The row count asked for and not answered yet (countRows), or null.
+            count: null,
             connectionInfo: { isReadOnly: false },
             // Advances on every (re)initialisation of this database's engine
             // session — open, refresh, fallback — and rides every connection
@@ -1037,8 +1039,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * other than the one it was issued against. The chain advances when the
      * call's own promise settles (an answer, a transport refusal, or the
      * close/retire fanout), so a failed call never holds up the ones behind it.
+     * A row count in flight gives way to the call (countGivesWay).
      */
-    function runNativeTurn(entry, method, send) {
+    function runNativeTurn(entry, method, send, args = []) {
+        countGivesWay(entry, method, args);
         const issuedTo = entry.nativeDbId;
         const turn = entry.nativeQueue.then(() => {
             if (entry.invalidatedError) throw entry.invalidatedError;
@@ -1049,6 +1053,134 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         });
         entry.nativeQueue = turn.then(() => undefined, () => undefined);
         return turn;
+    }
+
+    // ---- row counts --------------------------------------------------------
+    // COUNT(*) can read a whole table, and an engine answers one call at a
+    // time. So a count gives way: the next call on its database stops it, and
+    // it is asked again once the database is idle. The calls and their order
+    // are those of a count that ran to its end; only its read is cut short. The
+    // stop is the shell's out-of-band native_stop_console; on WebAssembly the
+    // worker sees the call waiting (worker.js countStopControl).
+
+    /** How often a count gives way. The next run is not stopped, so a count ends while the user keeps working. */
+    const COUNT_STOPS = 3;
+    /** How long a database is without a call before a stopped count is asked again. */
+    const COUNT_IDLE_MS = 100;
+    /** The longest a stopped count waits for that. */
+    const COUNT_WAIT_MAX_MS = 1000;
+    /** What a count resolves to when the page left the rows it counts, or asked for another. */
+    const COUNT_SUPERSEDED = Object.freeze({ superseded: true });
+    /** A stopped count's turn came with nothing sent yet (its beforeSend). */
+    const COUNT_NOT_SENT = Symbol('row count gave way before it was sent');
+
+    /** The rows a count, or a page read, names of its table. */
+    const rowsNamed = (options) => JSON.stringify([
+        options?.filters ?? [], options?.globalFilter ?? null, options?.globalFilter ? options.globalFilterColumns ?? null : null
+    ]);
+
+    /**
+     * fetchTableCount: its answer, or COUNT_SUPERSEDED. One count a database: a
+     * request for the same one joins it, any other takes its place.
+     */
+    function countRows(entry, args) {
+        const key = JSON.stringify(args);
+        const before = entry.count;
+        if (before !== null) {
+            if (before.key === key && !before.left) return before.answer;
+            before.left = true;
+            stopCount(entry, before);
+        }
+        const count = { key, table: args[0], rows: rowsNamed(args[1]), stops: 0, run: null, left: false, called: false, editing: false, answer: null };
+        entry.count = count;
+        count.answer = runCount(entry, count, args).finally(() => {
+            if (entry.count === count) entry.count = null;
+        });
+        return count.answer;
+    }
+
+    /**
+     * The engine refuses a count beside an open cell read session, which so
+     * waits and is asked again. The flag can outlast a session the engine
+     * expired, so countWaits still ends and the engine decides.
+     */
+    const besideSnapshot = (entry) => entry.cellReadSessionOpen && !entry.invalidatedError && databases.has(entry.dbId);
+
+    async function runCount(entry, count, [table, options]) {
+        for (let again = false; ; again = true) {
+            if (!count.left && (again || besideSnapshot(entry))) await countWaits(entry, count);
+            if (count.left) return COUNT_SUPERSEDED;
+            const native = entry.engine === 'native';
+            // Natively the page decides whether a run is stopped, on WebAssembly the worker.
+            const yields = native ? typeof bridge.nativeStopConsole === 'function' : count.stops < COUNT_STOPS;
+            const run = { messageId: null, nativeDbId: entry.nativeDbId, sent: false, ended: false, stopping: false };
+            count.run = run;
+            try {
+                const result = await callWorker(entry, 'fetchTableCount', [table, yields ? { ...options, yields } : options], {
+                    onMessageId: (id) => { run.messageId = id; },
+                    ...(native ? {
+                        beforeSend: () => {
+                            if (run.stopping) throw COUNT_NOT_SENT;
+                            run.sent = true;
+                        }
+                    } : {})
+                });
+                if (result?.stopped !== true) return result;
+            } catch (error) {
+                if (error !== COUNT_NOT_SENT && !besideSnapshot(entry)) throw error;
+            } finally {
+                run.ended = true;
+                count.run = null;
+            }
+            count.stops += 1;
+        }
+    }
+
+    /**
+     * Until a stopped count may be asked again: no call for COUNT_IDLE_MS and
+     * none in flight, at most COUNT_WAIT_MAX_MS. The page's word that an edit is
+     * coming (startKeyOrderRead) started a read that the edit needs and the
+     * count would stop, so it waits that long then.
+     */
+    async function countWaits(entry, count) {
+        const since = performance.now();
+        for (;;) {
+            count.called = false;
+            await new Promise(resolve => setTimeout(resolve, COUNT_IDLE_MS));
+            if (count.left) return;
+            if (performance.now() - since >= COUNT_WAIT_MAX_MS) break;
+            if (!besideSnapshot(entry) && !count.called && !count.editing && ![...pendingCalls.values()].some(call => call.dbId === entry.dbId)) break;
+        }
+        count.editing = false;
+    }
+
+    /** A call on `entry` is about to queue behind its count, which stops for it unless it has done so COUNT_STOPS times. */
+    function countGivesWay(entry, method, args) {
+        const count = entry.count;
+        if (count === null || method === 'fetchTableCount') return;
+        count.called = true;
+        if (method === 'startKeyOrderRead') count.editing = true;
+        // The page went to another table, or to other rows of this one: nobody waits for this count.
+        if ((method === 'getTableInfo' || method === 'fetchTableData')
+            && (args[0] !== count.table || (method === 'fetchTableData' && rowsNamed(args[1]) !== count.rows))) count.left = true;
+        if (count.left || count.stops < COUNT_STOPS) stopCount(entry, count);
+    }
+
+    /** Ends the count's run, natively; what it does not reach runs to its end, as every count did. */
+    async function stopCount(entry, count) {
+        const { run } = count;
+        if (run === null || run.stopping || entry.engine !== 'native' || typeof bridge.nativeStopConsole !== 'function') return;
+        run.stopping = true;
+        if (!run.sent) return;
+        try {
+            // 'idle' until the shell has the count's own request pending.
+            for (let attempt = 0; attempt < STOP_RETRIES && !run.ended; attempt++) {
+                if (await bridge.nativeStopConsole(run.nativeDbId, run.messageId, false) !== 'idle') return;
+                await new Promise(resolve => setTimeout(resolve, Math.min(STOP_RETRY_MS, 5 * 2 ** attempt)));
+            }
+        } catch (error) {
+            if (!run.ended) console.warn('Stopping a row count failed; it runs to its end:', error);
+        }
     }
 
     function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, beforeSend } = {}) {
@@ -1211,8 +1343,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         rejectPending(messageId, failure);
                     }
                 );
-            })));
+            })), args);
         }
+        countGivesWay(entry, method, args);
         return new Promise((resolve, reject) => {
             register(resolve, reject);
             postToWorker(entry.worker, entry.sharedWords, message, transfer);
@@ -3991,6 +4124,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     throw await retireIfSessionEnded(entry, error, issuedTo);
                 }
             }
+            if (method === 'fetchTableCount') return countRows(entry, args);
             if (method === 'fetchTableData') {
                 // The grid never asks for a cell budget; the SETTING is the one
                 // the user can express, and until now nothing read it. The

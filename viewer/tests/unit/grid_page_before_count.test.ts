@@ -171,4 +171,17 @@ describe('a page read before its count', () => {
         assert.deepStrictEqual(calls, ['offset 10', 'count']);
         assert.match(state.lastGridLoadError, /no page/);
     });
+
+    it('asks again for a count the host gave up, and never shows it as one', async () => {
+        const answers = [{ superseded: true }, { superseded: true }, { count: total, isExact: true }];
+        countAnswer = async () => answers.shift();
+        assert.strictEqual(await loadTableData(false), true);
+        assert.deepStrictEqual(calls, ['offset 10', 'count', 'count', 'count']);
+        assert.strictEqual(elements.pageIndicator.textContent, '3 / 10');
+        (await harness()).invalidateAllCounts();
+        calls = [];
+        answers.push({ superseded: true }, { count: total, isExact: true });
+        assert.strictEqual(await loadTableData(false, false, 'last'), true);
+        assert.deepStrictEqual(calls, ['count', 'count', 'last 45']);
+    });
 });

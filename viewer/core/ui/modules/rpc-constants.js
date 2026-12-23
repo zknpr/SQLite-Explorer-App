@@ -30,6 +30,10 @@ const INTERACTIVE_RPC_METHODS = new Set([
     'pickImportSource',
     'readImportSource',
     'importRows',
+    // A row count gives way to the calls that follow it and is asked again
+    // (desktop-host.js countRows), so it waits as long as they take, a console
+    // write included. Each time it is asked the engine's query timeout bounds it.
+    'fetchTableCount',
     // The desktop SQL console: its engine bounds a read by the query timeout,
     // and a write inside the open transaction runs untimed until it ends or
     // the user stops it (worker.js runConsole, desktop-host.js

@@ -3,11 +3,12 @@
  * built sidecar bundle in the real binary, each case on its own file. The unit
  * suite runs the same cases on WebAssembly (table_reads.test.ts). Then what a
  * page does to the connection's transaction, which only this engine shares with
- * other programs.
+ * other programs, and a row count that gives way (native-count-yield.mjs).
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { runCountYieldCases } from './native-count-yield.mjs';
 import { startSidecar } from './native-sidecar-lane.mjs';
 import { expectCount, TABLE_COUNT_SCHEMA, TABLE_READ_CASES, TABLE_READ_SCHEMA } from '../../tests/unit/helpers/table-read-cases.mjs';
 import { readPackedPage } from '../../core/native/native-page.js';
@@ -129,5 +130,5 @@ export async function runTableReadCases({ binary, scratch, note }) {
         note(failure === '', `table-reads/${kase.name}`, failure);
         checks++;
     }
-    return checks;
+    return checks + await runCountYieldCases({ binary, scratch, note });
 }

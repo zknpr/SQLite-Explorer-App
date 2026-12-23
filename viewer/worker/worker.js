@@ -6093,11 +6093,52 @@ function rowCountStamp() {
 }
 
 /**
+ * What ends a count for a request waiting behind it (fetchTableCount `yields`),
+ * or null where nothing can. Natively it is the sidecar's stop
+ * (core/native/native-host.js consoleStop), which the page sends out of band;
+ * on WebAssembly the count of messages the page has posted (pendingWord), which
+ * the progress handler reads.
+ */
+function countStopControl() {
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE) return engineConsoleStop?.() ?? null;
+  const word = pendingWord;
+  if (word === null) return null;
+  return {
+    signal: undefined,
+    stopped: false,
+    poll() { return (this.stopped ||= Atomics.load(word, 0) > 0); }
+  };
+}
+
+/**
+ * The count sql reads, or null when `stop` ended the read first. Only this read
+ * can be ended: natively it is the one statement on the connection while it
+ * runs on the runtime's thread pool, and its signal is let go as it settles.
+ * SQLite rolls nothing back for an interrupted read, and it runs while SQLite
+ * refuses every write.
+ */
+async function readCountUnlessStopped(sql, params, stop) {
+  if (stop.poll()) return null;
+  try {
+    return await readRefusingWritesAsync(() => executeWithProgressHandlerAsync(async () => (
+      import.meta.env.DESKTOP_NATIVE_ENGINE
+        ? (await db.readFirstColumnQuietlyAsync(sql, params, stop.signal))[0]
+        : db.exec(sql, params)[0]?.values[0]?.[0]
+    ), undefined, undefined, stop));
+  } catch (error) {
+    if (error?.name === 'ConsoleStoppedError') return null;
+    throw error;
+  }
+}
+
+/**
  * Count rows in a table.
  *
  * @param {string} table - Table name
- * @param {Object} options - Query options
- * @returns {Promise<{count: number, isExact: boolean}>} Exact count or safe upper bound
+ * @param {Object} options - Query options. `yields`: the count gives way to a
+ *   request that waits behind it (countStopControl) and answers `{stopped: true}`;
+ *   the caller asks again (desktop-host.js countRows).
+ * @returns {Promise<{count: number, isExact: boolean} | {stopped: true}>} Exact count or safe upper bound
  */
 async function fetchTableCount(table, options = {}) {
   if (!db) throw new Error('No database initialized');
@@ -6106,7 +6147,8 @@ async function fetchTableCount(table, options = {}) {
     columns = [],
     filters = [],
     globalFilter = '',
-    globalFilterColumns = null
+    globalFilterColumns = null,
+    yields = false
   } = options;
 
   let sql = `SELECT COUNT(*) FROM ${escapeMainIdentifier(table)}`;
@@ -6188,13 +6230,12 @@ async function fetchTableCount(table, options = {}) {
   const kept = stamp === null ? undefined : keptRowCounts.get(db)?.get(table);
   if (kept?.stamp === stamp) return { count: kept.count, isExact: true };
 
-  const results = readRefusingWrites(() => executeWithProgressHandler(() => db.exec(sql, params)));
-
-  if (results.length === 0 || results[0].values.length === 0) {
-    return { count: 0, isExact: true };
-  }
-
-  const count = results[0].values[0][0];
+  const stop = yields === true ? countStopControl() : null;
+  const count = stop === null
+    ? readRefusingWrites(() => executeWithProgressHandler(() => db.exec(sql, params)))[0]?.values[0]?.[0]
+    : await readCountUnlessStopped(sql, params, stop);
+  if (count === undefined) return { count: 0, isExact: true };
+  if (count === null) return { stopped: true };
   // Not a view or a virtual table, whose rows may come from anywhere, nor
   // SQLite's own tables (sqlite_sequence), whose writes no change count shows.
   if (stamp !== null && !/^sqlite_/i.test(table) && factIsMainTable(table)) {
