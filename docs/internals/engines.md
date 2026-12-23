@@ -380,6 +380,16 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
 
 ## Table pages
 
+- **A column's name in a read.** SQLite takes a double-quoted name that no column has for a string, so a
+  column another program renamed or dropped showed its own name in every row, a filter compared with that
+  name, and an export wrote it. Every statement that reads a column the page names (a page, its filters and
+  sort, a count, an export and its estimate, a cell's size and value) therefore writes it in backticks
+  (`sql-utils.ts` `escapeColumnReference`), which SQLite never takes for a string: it refuses a name it
+  cannot resolve. A resolved name compiles to the same program under the same header. Writes, DDL and
+  aliases keep `escapeIdentifier`, as do names qualified with their table, which SQLite refuses too.
+  Double-quoted strings stay on for the connection: the console runs the user's own statements. On "no such
+  column" `loadTableData` reads the table's columns and then the page once more. A name the file stores in
+  an encoding other than UTF-8 cannot be named by a statement at all: the page and the export say so.
 - **Sorted pages.** A page of an ordinary rowid table under a sort is read in two steps
   (`keyset-pagination.ts` `buildRowIdLookupSelect`): an inner query finds the page's sort keys and
   rowids, and a join reads those rows by rowid, so a sort without an index holds keys and never whole

@@ -13,7 +13,7 @@
  * parameters. A stale-but-well-formed anchor degrades to the unchanged
  * LIMIT/OFFSET query; a malformed one is rejected loudly.
  */
-import { escapeIdentifier } from './sql-utils';
+import { escapeColumnReference, escapeIdentifier } from './sql-utils';
 import { getActiveFilterValue } from './filter-utils';
 import {
   encodePrimaryKeyValue,
@@ -92,8 +92,8 @@ export function primaryKeyCollations(identity: TableIdentity | undefined): Map<s
 /** An ORDER BY or seek operand: the column, under its key collation when it has one. */
 export function keyColumnOrderSql(column: string, collation: string | undefined): string {
   return collation === undefined
-    ? escapeIdentifier(column)
-    : `${escapeIdentifier(column)} COLLATE ${escapeIdentifier(collation)}`;
+    ? escapeColumnReference(column)
+    : `${escapeColumnReference(column)} COLLATE ${escapeIdentifier(collation)}`;
 }
 
 /**

@@ -194,6 +194,40 @@ describe('a page read before its count', () => {
         assert.match(state.lastGridLoadError, /no page/);
     });
 
+    it('reads a page again with the table\'s columns when it asked for one the table no longer has', async () => {
+        const { getTableInfo } = backendApi;
+        const asked: string[][] = [];
+        const fetchTableData = backendApi.fetchTableData;
+        let names = ['v', 'w'];
+        backendApi.getTableInfo = async () => names.map((identifier, ordinal) => ({ ordinal, identifier, declaredType: 'TEXT', isRequired: 0, defaultExpression: null, primaryKeyPosition: 0 }));
+        backendApi.fetchTableData = async (table: string, options: any) => {
+            asked.push([...options.columns, ...options.filters.map((filter: any) => `filter ${filter.column}`), `by ${options.orderBy}`]);
+            const gone = options.columns.find((column: string) => column !== 'rowid' && !names.includes(column));
+            if (gone) throw new Error(`no such column: ${gone}`);
+            return fetchTableData(table, options);
+        };
+        try {
+            Object.assign(state, {
+                tableColumns: [{ name: 'old', type: 'TEXT' }], currentPageIndex: 0, sortedColumn: 'old', columnFilters: { old: 'x' }
+            });
+            assert.strictEqual(await loadTableData(false), true);
+            assert.deepStrictEqual(asked, [['rowid', 'old', 'filter old', 'by old'], ['rowid', 'v', 'w', 'by null']]);
+            assert.deepStrictEqual(state.tableColumns.map((column: any) => column.name), ['v', 'w']);
+            assert.strictEqual(state.gridData[0][0], 1);
+            assert.strictEqual(state.isGridReloading, false);
+
+            // A name the table lists and no statement can ask for: once more, then the refusal is shown.
+            asked.length = 0;
+            backendApi.fetchTableData = async (_table: string, options: any) => { asked.push(options.columns); throw new Error('no such column: w'); };
+            assert.strictEqual(await loadTableData(false), false);
+            assert.strictEqual(asked.length, 2);
+            assert.match(elements.statusText.textContent, /^Error: no such column: w$/);
+            assert.strictEqual(state.isGridReloading, false);
+        } finally {
+            backendApi.getTableInfo = getTableInfo;
+        }
+    });
+
     it('goes one page on while the count is out, and no further', async () => {
         const { goToPage } = await harness();
         const held = holdCount();

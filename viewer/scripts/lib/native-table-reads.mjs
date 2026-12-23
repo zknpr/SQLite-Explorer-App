@@ -84,6 +84,36 @@ const OTHER_PROGRAM_CASES = [
             await engine.invoke('runQuery', 'COMMIT');
             await expectCount(engine, 't', 11, 'after the transaction');
         }
+    },
+    {
+        name: 'a column another connection renamed or dropped is refused, and read by its new name',
+        schema: "CREATE TABLE t (id INTEGER PRIMARY KEY, price REAL, note TEXT); INSERT INTO t VALUES (1, 10.5, 'a'), (2, 20.5, 'b');",
+        async run(engine, other) {
+            const page = async (column, options, pageTransport) => {
+                const answer = engine.page('t', { columns: ['rowid', 'id', column], limit: 10, offset: 0, filters: [], pageTransport, ...options });
+                return JSON.stringify(await answer.then(({ rows }) => rows.map((row) => row[2]), (error) => String(error?.message ?? error)));
+            };
+            const csv = async (column) => {
+                const answer = engine.invoke('exportTable', { table: 't' }, [column], {}, {}, { format: 'csv' });
+                return answer.then(({ contentChunks }) => contentChunks.join(''), (error) => String(error?.message ?? error));
+            };
+            const expected = (got, want, when) => { if (got !== want) throw new Error(`${when}: ${got} instead of ${want}`); };
+            const changes = [
+                ['price', 'cost', 'ALTER TABLE t RENAME COLUMN price TO cost', '[10.5,20.5]', 'cost\n10.5\n20.5'],
+                ['note', 'id', 'ALTER TABLE t DROP COLUMN note', '[1,2]', 'id\n1\n2']
+            ];
+            for (const [before, after, change, values, text] of changes) {
+                await page(before);
+                other.exec(change);
+                for (const pageTransport of engine.transports) {
+                    expected(await page(before, {}, pageTransport), `"no such column: ${before}"`, change);
+                    expected(await page(before, { filters: [{ column: before, value: '1' }] }, pageTransport), `"no such column: ${before}"`, `a filter after ${change}`);
+                    expected(await page(after, {}, pageTransport), values, `the columns as they are after ${change}`);
+                }
+                expected(await csv(before), `no such column: ${before}`, `an export after ${change}`);
+                expected(await csv(after), text, `an export of the columns as they are after ${change}`);
+            }
+        }
     }
 ];
 const FILTERED_SORT_PAGE = {

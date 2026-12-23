@@ -25,6 +25,20 @@ export function escapeIdentifier(identifier: string): string {
     : `"${identifier}"`;
 }
 
+/**
+ * A column as a statement that reads it names it. SQLite takes a double-quoted
+ * name that no column has for a string literal, so a column another program
+ * renamed or dropped would show its own name in every row, and a filter would
+ * compare with that name. In backticks it is only ever a name: SQLite refuses
+ * one it cannot resolve ("no such column"). A resolved name compiles to the
+ * same program and answers under the same header either way.
+ */
+export function escapeColumnReference(column: string): string {
+  return column.includes('`')
+    ? `\`${column.replace(/`/g, '``')}\``
+    : `\`${column}\``;
+}
+
 /** Qualify a persistent object so a same-named TEMP object cannot intercept DDL/DML. */
 export function escapeMainIdentifier(identifier: string): string {
   return `main.${escapeIdentifier(identifier)}`;

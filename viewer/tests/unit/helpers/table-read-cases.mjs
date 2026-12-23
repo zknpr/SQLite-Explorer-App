@@ -81,6 +81,99 @@ export async function expectCount(engine, table, rows, when) {
     expect(answer.count === rows && answer.isExact === true, `${table} ${when}: the ${time} count is ${show(answer)}, not ${rows}`);
   }
 }
+/** The refusal a call answers, or what it answered instead. */
+const refusalOf = (call) => call.then((answer) => `no refusal but ${show(answer?.rows ?? answer?.contentChunks ?? answer)}`, (error) => String(error?.message ?? error));
+
+const NAMES = ['a"b', 'a`b', '`', 'a]b', '[x]', 'Order', 'stra\u00dfe', '\ufeffmark', 'with space', '?1', 'k0'];
+const quoted = (name) => `"${name.replaceAll('"', '""')}"`;
+const latinTableSql = Array.from('CREATE TABLE latin (id INTEGER PRIMARY KEY, stra\u00dfe REAL)', (char) => char.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+/** Reads that name a column. SQLite takes a double-quoted name no column has for a string: such a read must be refused instead. */
+const COLUMN_NAME_CASES = [
+  {
+    name: 'a read that names a column the table does not have is refused, by that name',
+    schema: "CREATE TABLE t (id INTEGER PRIMARY KEY, kept TEXT); INSERT INTO t VALUES (1, 'gone'), (2, 'b');" +
+      "CREATE TABLE k (id TEXT PRIMARY KEY, kept TEXT) WITHOUT ROWID; INSERT INTO k VALUES ('gone', 'gone'); CREATE VIEW v AS SELECT * FROM t;",
+    async run(engine) {
+      const wrong = [];
+      const refuses = async (what, call) => {
+        const refusal = await refusalOf(call);
+        // A sorted read names it with its table.
+        if (!/no such column: (\w+\.)*gone$/.test(refusal)) wrong.push(`${what}: ${refusal}`);
+      };
+      for (const table of ['t', 'k', 'v']) {
+        const columns = (names) => (table === 'v' ? names : ['rowid', ...names]);
+        for (const pageTransport of engine.transports) {
+          const page = (options) => engine.page(table, { columns: columns(['id', 'kept']), limit: 10, offset: 0, filters: [], pageTransport, ...options });
+          const by = `${table} by ${pageTransport ?? 'rows'}`;
+          expect((await page({ orderBy: 'kept', globalFilter: 'gone' })).rows.length === 1, `${by}: the control page is not one row`);
+          await refuses(`${by}, a page`, page({ columns: columns(['id', 'gone']) }));
+          await refuses(`${by}, a filter`, page({ filters: [{ column: 'gone', value: 'on' }] }));
+          await refuses(`${by}, a search`, page({ globalFilter: 'on', globalFilterColumns: ['kept', 'gone'] }));
+          await refuses(`${by}, a sort`, page({ orderBy: 'gone' }));
+        }
+        const count = (options) => engine.invoke('fetchTableCount', table, { columns: ['id', 'kept'], filters: [], ...options });
+        await refuses(`${table}, a filtered count`, count({ filters: [{ column: 'gone', value: 'on' }] }));
+        await refuses(`${table}, a searched count`, count({ globalFilter: 'on', globalFilterColumns: ['kept', 'gone'] }));
+        for (const format of ['csv', 'json', 'sql']) {
+          for (const utf8Chunks of [false, true]) {
+            await refuses(`${table}, an export as ${format}`, engine.invoke('exportTable', { table }, ['id', 'gone'], {}, {}, { format, utf8Chunks }));
+          }
+        }
+      }
+      await refuses('a cell\'s size', engine.invoke('getCellMetadata', { table: 't', rowId: 1, column: 'gone' }));
+      await refuses('a cell\'s value', engine.invoke('openCellReadSession', { table: 't', rowId: 1, column: 'gone' }));
+      await refuses('an edit', engine.invoke('updateCell', 't', 1, 'gone', 'x'));
+      expect(wrong.length === 0, wrong.join('; '));
+    }
+  },
+  {
+    name: 'a column whose name is not UTF-8 is refused with the reason, and the console reads it',
+    // The table's text in Latin-1, as an old program may have written it.
+    schema: "CREATE TABLE latin (id INTEGER PRIMARY KEY, street REAL); INSERT INTO latin VALUES (1, 9.5); PRAGMA writable_schema = ON;" +
+      `UPDATE sqlite_schema SET sql = CAST(X'${latinTableSql}' AS TEXT) WHERE name = 'latin'; PRAGMA writable_schema = OFF;`,
+    async run(engine) {
+      const name = (await engine.invoke('getTableInfo', 'latin'))[1].identifier;
+      for (const [what, call] of [
+        ['a page', () => engine.page('latin', { columns: ['rowid', 'id', name], limit: 10, offset: 0, filters: [] })],
+        ['an export', () => engine.invoke('exportTable', { table: 'latin' }, ['id', name], {}, {}, { format: 'csv' })]
+      ]) {
+        const refusal = await refusalOf(call());
+        expect(/^no such column: .*encoding other than UTF-8.*SELECT \*/.test(refusal), `${what}: ${refusal}`);
+      }
+      const read = await engine.invoke('runConsole', 'SELECT * FROM latin', {});
+      expect(show(read.results[0].rows) === '[[1,9.5]]', `the console: ${show(read.results)}`);
+    }
+  },
+  {
+    name: 'a column is read, searched, sorted and exported by whatever name it has',
+    schema: `CREATE TABLE t (id INTEGER PRIMARY KEY, ${NAMES.map(quoted).join(', ')}); INSERT INTO t VALUES (1, ${NAMES.map((_, i) => `'one${i}'`).join(', ')}), ` +
+      `(2, ${NAMES.map((_, i) => `'two${i}'`).join(', ')}); CREATE VIEW v AS SELECT * FROM t; CREATE TABLE k (${NAMES.map(quoted).join(', ')}, PRIMARY KEY (${NAMES.map(quoted).join(', ')})) WITHOUT ROWID;` +
+      `INSERT INTO k SELECT ${NAMES.map(quoted).join(', ')} FROM t;`,
+    async run(engine) {
+      const row = (word) => NAMES.map((_, i) => word + i);
+      for (const table of ['t', 'k', 'v']) {
+        const at = table === 'v' ? 0 : 1;
+        const columns = table === 'v' ? NAMES : ['rowid', ...NAMES];
+        for (const pageTransport of engine.transports) {
+          const page = async (options) => {
+            const answer = await engine.page(table, { columns, globalFilterColumns: NAMES, limit: 10, offset: 0, filters: [], pageTransport, ...options });
+            expect(show(answer.headers.slice(at)) === show(NAMES), `${table} is headed ${show(answer.headers)}`);
+            return answer.rows.map((cells) => Array.from(cells).slice(at));
+          };
+          expect(show(await page({})) === show([row('one'), row('two')]), `${table}: ${show(await page({}))}`);
+          for (const [i, name] of NAMES.entries()) {
+            expect(show(await page({ filters: [{ column: name, value: 'two' + i }] })) === show([row('two')]), `${table}, a filter of ${name}`);
+            expect(show(await page({ orderBy: name, orderDir: 'DESC' })) === show([row('two'), row('one')]), `${table}, a sort by ${name}`);
+          }
+          expect(show(await page({ globalFilter: 'one10' })) === show([row('one')]), `${table}, a search`);
+        }
+        const exported = await engine.invoke('exportTable', { table }, NAMES, {}, {}, { format: 'csv', header: false });
+        expect(Array.from(exported.contentChunks).join('') === `${row('one').join(',')}\n${row('two').join(',')}`, `${table}, an export: ${show(exported.contentChunks)}`);
+      }
+    }
+  }
+];
+
 /** A console run, whatever it answers: a statement that fails is part of some cases. */
 const console_ = (engine, sql) => engine.invoke('runConsole', sql, {}).catch(() => {});
 
@@ -238,5 +331,6 @@ export const TABLE_READ_CASES = [
       }
     }
   },
-  ...COUNT_CASES
+  ...COUNT_CASES,
+  ...COLUMN_NAME_CASES
 ];

@@ -1,4 +1,4 @@
-import { escapeIdentifier } from './sql-utils';
+import { escapeColumnReference, escapeIdentifier } from './sql-utils';
 
 /**
  * Table export lines built inside SQLite.
@@ -148,7 +148,7 @@ function printableAscii(x: string, glob = '*[^ -~]*'): string {
 }
 
 function csvCellSql(column: string, index: number, options: ExportLineOptions): string {
-  const x = escapeIdentifier(column);
+  const x = escapeColumnReference(column);
   const quoted = `replace(${x}, '"', '""')`;
   // A printable ASCII character first that is not a space or a formula character.
   const plainStart = `${x} GLOB '[!-*,.-<>?A-~]*'`;
@@ -191,7 +191,7 @@ function csvCellSql(column: string, index: number, options: ExportLineOptions): 
 }
 
 function jsonCellSql(column: string, index: number, options: ExportLineOptions): string {
-  const x = escapeIdentifier(column);
+  const x = escapeColumnReference(column);
   return (
     `CASE typeof(${x}) ` +
     `WHEN 'text' THEN CASE ` +
@@ -213,7 +213,7 @@ function jsonCellSql(column: string, index: number, options: ExportLineOptions):
 
 /** An SQL literal as encodeSqlExportCell writes one (sql-utils.ts cellValueToSql). */
 function sqlCellSql(column: string, index: number, options: ExportLineOptions): string {
-  const x = escapeIdentifier(column);
+  const x = escapeColumnReference(column);
   const quoted = `replace(${x}, '''', '''''')`;
   return (
     `CASE typeof(${x}) ` +
@@ -385,7 +385,7 @@ export function exportLineReadingOnce(
   });
   endRun();
   columns.forEach((column, index) => {
-    if (readOnce[index]) select.push(`${escapeIdentifier(column)} AS ${escapeIdentifier(names[index])}`);
+    if (readOnce[index]) select.push(`${escapeColumnReference(column)} AS ${escapeIdentifier(names[index])}`);
   });
   return { select, line: concatSql(parts.fn, parts.separator, outer) };
 }

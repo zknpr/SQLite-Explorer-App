@@ -4736,7 +4736,7 @@ describe('WASM worker views', () => {
         assert.strictEqual(shadow.keysetAnchors, undefined);
         assert.ok(
             observed.some(sql =>
-                sql === 'SELECT "rowid", "rowid" FROM main."demo_shadow_order" LIMIT 10 OFFSET 0'
+                sql === 'SELECT `rowid`, `rowid` FROM main."demo_shadow_order" LIMIT 10 OFFSET 0'
             ),
             `expected the unchanged shadowed-table SQL, saw:\n${observed.join('\n')}`
         );

@@ -17,7 +17,7 @@ describe('Query Builder', () => {
 
     it('should select specific columns', () => {
       const { sql } = buildSelectQuery('my_table', { columns: ['name', 'age'] });
-      assert.strictEqual(sql, 'SELECT "name", "age" FROM main."my_table"');
+      assert.strictEqual(sql, 'SELECT `name`, `age` FROM main."my_table"');
     });
 
     it('should handle filters', () => {
@@ -25,7 +25,7 @@ describe('Query Builder', () => {
         filters: [{ column: 'name', value: 'John' }]
       };
       const { sql, params } = buildSelectQuery('users', options);
-      assert.strictEqual(sql, 'SELECT * FROM main."users" WHERE "name" LIKE ? ESCAPE \'\\\'');
+      assert.strictEqual(sql, 'SELECT * FROM main."users" WHERE `name` LIKE ? ESCAPE \'\\\'');
       assert.deepStrictEqual(params, ['%John%']);
     });
 
@@ -34,7 +34,7 @@ describe('Query Builder', () => {
         filters: [{ column: 'name', value: '100%' }]
       };
       const { sql, params } = buildSelectQuery('users', options);
-      assert.strictEqual(sql, 'SELECT * FROM main."users" WHERE "name" LIKE ? ESCAPE \'\\\'');
+      assert.strictEqual(sql, 'SELECT * FROM main."users" WHERE `name` LIKE ? ESCAPE \'\\\'');
       assert.deepStrictEqual(params, ['%100\\%%']);
     });
 
@@ -46,7 +46,7 @@ describe('Query Builder', () => {
         orderDir: 'DESC' as const
       };
       const { sql } = buildSelectQuery('logs', options);
-      assert.strictEqual(sql, 'SELECT * FROM main."logs" ORDER BY "created_at" DESC LIMIT 10 OFFSET 20');
+      assert.strictEqual(sql, 'SELECT * FROM main."logs" ORDER BY `created_at` DESC LIMIT 10 OFFSET 20');
     });
 
     it('rejects malformed page bounds instead of emitting an unbounded LIMIT', () => {
@@ -104,7 +104,7 @@ describe('Query Builder', () => {
 
       assert.strictEqual(
         sql,
-        'SELECT * FROM main."entries" ORDER BY "tenant" DESC, "sequence""number" DESC'
+        'SELECT * FROM main."entries" ORDER BY `tenant` DESC, `sequence"number` DESC'
       );
     });
 
@@ -114,7 +114,7 @@ describe('Query Builder', () => {
         globalFilter: 'test'
       };
       const { sql, params } = buildSelectQuery('products', options);
-      assert.strictEqual(sql, 'SELECT "name", "description" FROM main."products" WHERE ("name" LIKE ? ESCAPE \'\\\' OR "description" LIKE ? ESCAPE \'\\\')');
+      assert.strictEqual(sql, 'SELECT `name`, `description` FROM main."products" WHERE (`name` LIKE ? ESCAPE \'\\\' OR `description` LIKE ? ESCAPE \'\\\')');
       assert.deepStrictEqual(params, ['%test%', '%test%']);
     });
 
@@ -128,18 +128,18 @@ describe('Query Builder', () => {
 
       assert.strictEqual(
         sql,
-        'SELECT "rowid" AS "rowid", "value" FROM main."items" WHERE ("value" LIKE ? ESCAPE \'\\\')'
+        'SELECT "rowid" AS "rowid", `value` FROM main."items" WHERE (`value` LIKE ? ESCAPE \'\\\')'
       );
       assert.deepStrictEqual(params, ['%12%']);
     });
 
     it('should handle global filter with default columns (edge case)', () => {
-      // This documents current behavior where default ['*'] results in " * " LIKE ?
+      // This documents current behavior where default ['*'] results in ` * ` LIKE ?
       const options = {
         globalFilter: 'test'
       };
       const { sql, params } = buildSelectQuery('products', options);
-      assert.strictEqual(sql, 'SELECT * FROM main."products" WHERE ("*" LIKE ? ESCAPE \'\\\')');
+      assert.strictEqual(sql, 'SELECT * FROM main."products" WHERE (`*` LIKE ? ESCAPE \'\\\')');
       assert.deepStrictEqual(params, ['%test%']);
     });
 
@@ -160,7 +160,7 @@ describe('Query Builder', () => {
         filters: [{ column: 'name', value: '   ' }],
         globalFilter: '\t '
       });
-      assert.strictEqual(inactive.sql, 'SELECT "name" FROM main."products"');
+      assert.strictEqual(inactive.sql, 'SELECT `name` FROM main."products"');
       assert.deepStrictEqual(inactive.params, []);
 
       const padded = buildSelectQuery('products', {
@@ -185,7 +185,7 @@ describe('Query Builder', () => {
         globalFilter: 'test'
       };
       const { sql, params } = buildCountQuery('products', options);
-      assert.strictEqual(sql, 'SELECT COUNT(*) as count FROM main."products" WHERE ("name" LIKE ? ESCAPE \'\\\' OR "description" LIKE ? ESCAPE \'\\\')');
+      assert.strictEqual(sql, 'SELECT COUNT(*) as count FROM main."products" WHERE (`name` LIKE ? ESCAPE \'\\\' OR `description` LIKE ? ESCAPE \'\\\')');
       assert.deepStrictEqual(params, ['%test%', '%test%']);
     });
 
@@ -198,7 +198,7 @@ describe('Query Builder', () => {
 
       assert.strictEqual(
         sql,
-        'SELECT COUNT(*) as count FROM main."products" WHERE ("visible" LIKE ? ESCAPE \'\\\')'
+        'SELECT COUNT(*) as count FROM main."products" WHERE (`visible` LIKE ? ESCAPE \'\\\')'
       );
       assert.deepStrictEqual(params, ['%needle%']);
     });

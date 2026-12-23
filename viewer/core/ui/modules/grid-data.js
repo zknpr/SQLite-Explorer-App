@@ -409,8 +409,9 @@ async function settleCount(shown) {
 /**
  * Load the selected table's page. Resolves true once its rows are committed: a
  * full page whose count is not known then shows before it (settleCount).
+ * columnsReread: this load follows one that asked for a column the table no longer has.
  */
-export async function loadTableData(showSpinner = true, saveScrollPosition = true, navIntent) {
+export async function loadTableData(showSpinner = true, saveScrollPosition = true, navIntent, columnsReread = false) {
     if (!state.selectedTable) return;
 
     const loadToken = ++activeLoadToken;
@@ -994,6 +995,13 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
         // Don't let a superseded load's error replace the current table's view.
         if (!isSuperseded()) {
             const message = getErrorMessage(err);
+            // Another program renamed or dropped a column: read the page with the columns the table has now.
+            // Not under an open editor, whose cell is one of the columns shown.
+            if (!columnsReread && !state.editingCellInfo && message.includes('no such column')
+                && await loadTableColumns() && !isSuperseded()) {
+                return await loadTableData(showSpinner, saveScrollPosition, undefined, true);
+            }
+            if (isSuperseded()) return;
             state.lastGridLoadError = message;
             updateStatus(`Error: ${message}`);
             // Background filters retain the last successful grid so the UI can

@@ -65,6 +65,7 @@ import {
 } from '../src/core/schema-ddl.ts';
 import {
   assertUsableSqlIdentifier,
+  escapeColumnReference,
   escapeIdentifier,
   escapeMainIdentifier,
   validateRowId
@@ -1355,7 +1356,7 @@ async function resolveCellReadSqlTarget(target) {
 }
 
 function buildMainCellMetadataQuery(target) {
-  const column = escapeIdentifier(target.column);
+  const column = escapeColumnReference(target.column);
   return {
     sql:
       `SELECT typeof(${column}), ` +
@@ -1367,7 +1368,7 @@ function buildMainCellMetadataQuery(target) {
 }
 
 function buildMainCellChunkQuery(target) {
-  const column = escapeIdentifier(target.column);
+  const column = escapeColumnReference(target.column);
   return {
     // Offsets are bytes in SQLite's database encoding, so cast before substr.
     sql:
@@ -4200,7 +4201,7 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
     runSingleStatement(`RELEASE ${savepointName}`);
   } catch (error) {
     safeRollbackSavepoint(savepointName, 'exportTable');
-    throw error;
+    throw withUnreadableNameReason(error);
   }
 
   const headers = selectedColumns;
@@ -4427,7 +4428,7 @@ function estimateWebDemoExportBytes(table, columns, whereSql, params, format, ca
   // Every cell counts 64 bytes, TEXT six times its bytes more and a BLOB its
   // encoded length; octet_length() reads no overflow page.
   const estimateCells = buildBalancedSqlSum(columns.map(column => {
-    const identifier = escapeIdentifier(column);
+    const identifier = escapeColumnReference(column);
     const bytes = `octet_length(${identifier})`;
     const blobEstimate = format === 'csv' || format === 'excel'
       ? ''
@@ -4737,7 +4738,7 @@ const deterministicByDatabase = new WeakMap();
  */
 function readsOneValueAMention(source, columns) {
   try {
-    const program = explainProgram(`SELECT ${columns.length > 0 ? columns.map(escapeIdentifier).join(', ') : 'NULL'} FROM ${escapeMainIdentifier(source)}`);
+    const program = explainProgram(`SELECT ${columns.length > 0 ? columns.map(escapeColumnReference).join(', ') : 'NULL'} FROM ${escapeMainIdentifier(source)}`);
     if (program === null) return null;
     const called = new Set();
     // [first, end) of each OP_Once block: it runs on the first pass only.
@@ -5225,10 +5226,25 @@ async function fetchTableData(table, options = {}) {
   const snapshot = { open: false };
   try {
     return await readTablePage(table, options, snapshot);
+  } catch (error) {
+    throw withUnreadableNameReason(error);
   } finally {
     // It wrote nothing: this ends the read, as a statement's own end does.
     if (snapshot.open && connectionInTransaction()) db.exec('COMMIT');
   }
+}
+
+/**
+ * "no such column" with its reason where the name is one no statement can ask
+ * for: bytes in the file that are not UTF-8 reach the page as U+FFFD.
+ */
+function withUnreadableNameReason(error) {
+  const message = getErrorMessage(error);
+  if (!/^no such column: .*\ufffd/s.test(message)) return error;
+  return new Error(
+    `${message}. This column's name is stored in the file in an encoding other than UTF-8, so its values cannot be ` +
+    'asked for by name. SELECT * in the SQL console shows them.'
+  );
 }
 
 /** fetchTableData's read, in the transaction filteredSortOverIndex may begin (snapshot). */
@@ -5307,8 +5323,8 @@ async function readTablePage(table, options, snapshot) {
     // obtain all columns before stepping a parameterized (filtered) page.
     columnList = valueProjectionColumns.map((column, index) =>
       isRowIdTable && index === 0 && column.toLowerCase() === 'rowid'
-        ? `${escapeIdentifier(column)} AS ${escapeIdentifier('rowid')}`
-        : escapeIdentifier(column)
+        ? `${escapeColumnReference(column)} AS ${escapeIdentifier('rowid')}`
+        : escapeColumnReference(column)
     ).join(', ');
   } else {
     columnList = '*';
