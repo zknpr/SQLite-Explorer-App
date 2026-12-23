@@ -20,7 +20,8 @@ import {
 } from '../../../src/core/cell-edit-policy.ts';
 import { MAX_UNREPRESENTABLE_TEXT_PREVIEW_BYTES } from '../../../src/core/cell-containment.ts';
 import { MAX_CELL_READ_CHUNK_BYTES } from '../../../src/core/cell-read.ts';
-import { getErrorMessage, normalizeBinaryData } from './utils.js';
+import { getErrorMessage, normalizeBinaryData, storedEditValue } from './utils.js';
+import { renameDisplayedRow, updateCellDom } from './edit.js';
 import { layoutJson } from './json-format.js';
 
 
@@ -791,10 +792,17 @@ export class BlobInspector {
                     ? resolveDisplayedCell(targetTable, updatedRowId, targetColumn)
                     : null);
             remapDisplayedRowIdentity(targetTable, targetRowId, updatedRowId, currentCell);
+            renameDisplayedRow(targetTable, targetRowId, updatedRowId);
             if (currentCell) {
-                state.gridData[currentCell.rowIdx][currentCell.colIdx + getRowDataOffset()] = replacementValue;
+                const shownValue = storedEditValue(replacementValue, state.tableColumns[currentCell.colIdx]);
+                state.gridData[currentCell.rowIdx][currentCell.colIdx + getRowDataOffset()] = shownValue;
                 clearExactIntegerText(currentCell.rowIdx, currentCell.colIdx);
                 clearOversizedCellMetadata(currentCell.rowIdx, currentCell.colIdx);
+                // An editor opened on this cell meanwhile keeps its text; it draws the cell when it ends.
+                const editing = state.editingCellInfo;
+                if (editing?.rowIdx !== currentCell.rowIdx || editing?.colIdx !== currentCell.colIdx) {
+                    updateCellDom(currentCell.rowIdx, currentCell.colIdx, shownValue);
+                }
             }
 
             if (this.isReplacementOperationCurrent(operation)) {

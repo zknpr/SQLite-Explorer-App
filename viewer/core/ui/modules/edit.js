@@ -1140,14 +1140,14 @@ export function toggleCellPreviewWrap() {
  * record from its row's data-rowid, so the row showing it takes the new one;
  * without a reload (the web demo) the old id would stay on screen.
  */
-function renameDisplayedRow(targetTable, oldRowId, newRowId) {
+export function renameDisplayedRow(targetTable, oldRowId, newRowId) {
     if (newRowId === undefined || newRowId === oldRowId || state.selectedTable !== targetTable) return;
     for (const tr of document.querySelectorAll('#gridContainer tr.data-row')) {
         if (tr.dataset.rowid === String(oldRowId)) tr.dataset.rowid = newRowId;
     }
 }
 
-function updateCellDom(rowIdx, colIdx, value) {
+export function updateCellDom(rowIdx, colIdx, value) {
     const cellEl = document.getElementById(`cell-${rowIdx}-${colIdx}`);
     if (!cellEl) return;
 

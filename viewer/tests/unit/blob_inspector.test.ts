@@ -1568,6 +1568,53 @@ describe('BlobInspector oversized containment', () => {
             }
         });
 
+        it('shows the new value in the grid, on the row its new key names', async () => {
+            const { installFakeDom, uninstallFakeDom } = await import('./helpers/fake-dom');
+            const { BlobInspector } = await import(inspectorModulePath);
+            const { backendApi } = await import(apiModulePath);
+            const { state } = await import(stateModulePath);
+            const originalUpdateCell = backendApi.updateCell;
+            for (const [type, file, shown, moved] of [
+                ['TEXT', 'NEW TEXT VALUE', 'NEW TEXT VALUE', 'k2'],
+                ['INTEGER', ' 42\n', '42', undefined]
+            ] as const) {
+                const document = installFakeDom() as any;
+                const row = document.createElement('tr');
+                row.className = 'data-row';
+                row.dataset.rowid = 'k1';
+                const cell = document.createElement('td');
+                cell.id = 'cell-0-0';
+                cell.textContent = 'old text';
+                Object.defineProperty(cell, 'classList', { value: { add() {}, remove() {}, toggle: () => false } });
+                row.appendChild(cell);
+                const status = { textContent: '' };
+                const byId = document.getElementById.bind(document);
+                document.getElementById = (id: string) => (id === 'statusText' ? status : id === 'cell-0-0' ? cell : byId(id));
+                document.querySelectorAll = (selector: string) => (selector === '#gridContainer tr.data-row' ? [row] : []);
+                Object.assign(state, {
+                    isReadOnly: false, selectedTable: 'items', selectedTableType: 'table', tableColumns: [{ name: 'body', type }],
+                    gridData: [['k1', 'old text']], gridExactIntegerTexts: {}, gridOversizedCells: {}
+                });
+                const inspector = Object.create(BlobInspector.prototype);
+                Object.assign(inspector, {
+                    currentData: utf8('old text'), currentStorageClass: 'text', currentRowId: 'k1', currentColName: 'body',
+                    currentCellInfo: { rowIdx: 0, colIdx: 0 }, isUploading: false, setUploadState() {}, inspect() {}
+                });
+                backendApi.updateCell = async () => moved;
+                try {
+                    const bytes = utf8(file);
+                    await inspector.uploadFile({ name: 'new.txt', size: bytes.byteLength, arrayBuffer: async () => bytes.buffer });
+                    assert.strictEqual(status.textContent, 'Replaced with new.txt');
+                    assert.strictEqual(cell.textContent + cell.children.map((child: any) => child.textContent).join(''), shown);
+                    assert.strictEqual(row.dataset.rowid, moved ?? 'k1');
+                    assert.strictEqual(String(state.gridData[0][1]), shown);
+                } finally {
+                    backendApi.updateCell = originalUpdateCell;
+                    uninstallFakeDom();
+                }
+            }
+        });
+
         it('refuses a file it cannot read as text and says which encodings it reads', async () => {
             for (const file of [
                 Uint8Array.of(0x63, 0x61, 0x66, 0xe9), // Latin-1
