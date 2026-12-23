@@ -590,6 +590,20 @@ export class BlobInspector {
             && this.currentColName === operation.targetColumn;
     }
 
+    /**
+     * The outcome of an action the inspector no longer shows as its own (it was
+     * closed, or shows another cell). The message names its target.
+     */
+    reportAfter(operation, message) {
+        if ((this.previewGeneration ?? 0) === (operation.generation ?? 0)) reportInInspector(message);
+        else updateStatus(message);
+    }
+
+    /** A file was chosen, and its cell left the inspector before the write began. */
+    reportReplacementAbandoned(operation) {
+        this.reportAfter(operation, `Replace cancelled: ${operation.targetTable}.${operation.targetColumn} was not changed`);
+    }
+
     finishReplacementOperation(operation) {
         if (this.activeReplacement !== operation) return;
         this.activeReplacement = null;
@@ -632,7 +646,10 @@ export class BlobInspector {
                 // NOTE: Use backendApi directly because it has the proper serialize/deserialize
                 // layer for Uint8Array data, ensuring consistent handling across all callers.
                 const result = await backendApi.selectFile();
-                if (!this.isReplacementOperationCurrent(operation)) return;
+                if (!this.isReplacementOperationCurrent(operation)) {
+                    if (result) this.reportReplacementAbandoned(operation);
+                    return;
+                }
                 if (result) {
                     const data = normalizeBinaryData(result.data);
 
@@ -652,6 +669,9 @@ export class BlobInspector {
             console.error('Replace failed:', err);
             if (this.isReplacementOperationCurrent(operation)) {
                 reportInInspector(`Replace failed: ${getErrorMessage(err)}`);
+            } else {
+                this.reportAfter(operation,
+                    `Replace failed for ${operation.targetTable}.${operation.targetColumn}: ${getErrorMessage(err)}`);
             }
         } finally {
             if (!fileInputOwnsOperation && !this.isUploading) {
@@ -709,7 +729,7 @@ export class BlobInspector {
 
     async uploadFile(file, operation = this.beginReplacementOperation()) {
         if (!operation || state.isReadOnly || this.isUploading) return;
-        if (!this.isReplacementOperationCurrent(operation)) return;
+        if (!this.isReplacementOperationCurrent(operation)) return this.reportReplacementAbandoned(operation);
         const {
             targetTable,
             targetRowId,
@@ -738,7 +758,7 @@ export class BlobInspector {
             const buffer = await file.arrayBuffer();
             const uint8Array = new Uint8Array(buffer);
 
-            if (!this.isReplacementOperationCurrent(operation)) return;
+            if (!this.isReplacementOperationCurrent(operation)) return this.reportReplacementAbandoned(operation);
 
             // Recheck the bytes actually read to close size/read races and to
             // distrust file-like providers whose metadata understates data.
@@ -757,7 +777,7 @@ export class BlobInspector {
                     originalValue,
                     () => this.readStoredTextEncoding(operation)
                 );
-                if (!this.isReplacementOperationCurrent(operation)) return;
+                if (!this.isReplacementOperationCurrent(operation)) return this.reportReplacementAbandoned(operation);
             }
             const sizeMB = uint8Array.length / (1024 * 1024);
 
@@ -768,7 +788,7 @@ export class BlobInspector {
                 updateStatus(`Uploading ${file.name}...`);
             }
 
-            if (!this.isReplacementOperationCurrent(operation)) return;
+            if (!this.isReplacementOperationCurrent(operation)) return this.reportReplacementAbandoned(operation);
             const { rowIdx, colIdx } = targetCell;
 
             const updatedRowId = await backendApi.updateCell(
@@ -815,6 +835,8 @@ export class BlobInspector {
                     currentCell?.colIdx ?? colIdx
                 );
                 updateStatus(`Replaced with ${file.name}`);
+            } else {
+                updateStatus(`${targetTable}.${targetColumn} replaced with ${file.name}`);
             }
 
         } catch (err) {
@@ -828,6 +850,8 @@ export class BlobInspector {
                 reportInInspector(`Replace failed: ${errorMessage}`);
             } else if (!operation.database.isCurrent()) {
                 updateStatus(`Replacing ${targetTable}.${targetColumn} failed in ${operation.database.name}: ${errorMessage}`);
+            } else {
+                this.reportAfter(operation, `Replace failed for ${targetTable}.${targetColumn}: ${errorMessage}`);
             }
         } finally {
             this.finishReplacementOperation(operation);
@@ -998,10 +1022,9 @@ export class BlobInspector {
             } else {
                 // Native mode: Use VS Code API to save file via backendApi
                 const result = await backendApi.saveFile(operation.filename, operation.data);
-                if (!this.isDownloadOperationCurrent(operation)) return false;
                 if (result?.success === false) {
                     if (result.cancelled) updateStatus('Save cancelled');
-                    else reportInInspector(result.message || 'Save failed');
+                    else this.reportAfter(operation, result.message || 'Save failed');
                     return false;
                 }
                 // The desktop host names the file its dialog actually wrote
@@ -1014,6 +1037,8 @@ export class BlobInspector {
             console.error('Download failed:', err);
             if (this.isDownloadOperationCurrent(operation)) {
                 reportInInspector(`Download failed: ${getErrorMessage(err)}`);
+            } else {
+                this.reportAfter(operation, `Download failed for ${operation.filename}: ${getErrorMessage(err)}`);
             }
             return false;
         } finally {
@@ -1077,12 +1102,13 @@ export class BlobInspector {
                     ...(operation.download ? { download: true } : {})
                 }
             );
-            if (!this.isFullContentOperationCurrent(operation)) return false;
             if (result?.success === false) {
                 if (result.cancelled) updateStatus('Save cancelled');
-                else reportInInspector(result.message || 'Full content is unavailable in the web demo');
+                else this.reportAfter(operation, result.message || 'Full content is unavailable in the web demo');
                 return false;
             }
+            // Only a saved file needs a word after the inspector moved on; an opened view shows itself.
+            if (result?.mode !== 'download' && !this.isFullContentOperationCurrent(operation)) return false;
             // The desktop host names the file its dialog wrote (`savedAs`), as
             // Download's status does; the VS Code host resolves without one.
             updateStatus(result?.mode === 'download'
@@ -1095,6 +1121,9 @@ export class BlobInspector {
             if (this.isFullContentOperationCurrent(operation)) {
                 const details = getErrorMessage(error);
                 reportInInspector(`Full content unavailable: ${details}`);
+            } else {
+                this.reportAfter(operation,
+                    `Full content unavailable for ${operation.targetTable}.${operation.column}: ${getErrorMessage(error)}`);
             }
             return false;
         } finally {

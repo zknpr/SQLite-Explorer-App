@@ -1847,11 +1847,103 @@ describe('BlobInspector oversized containment', () => {
             assert.deepStrictEqual(inspectedRows, []);
             assert.strictEqual(inspector.currentRowId, 2);
             assert.deepStrictEqual(inspector.currentData, Uint8Array.of(0x02));
-            assert.strictEqual(status.textContent, 'Viewing row 2');
+            assert.strictEqual(status.textContent, 'items.payload replaced with replacement.bin');
             assert.deepStrictEqual(state.gridData[0][1], Uint8Array.of(0xaa));
         } finally {
             backendApi.updateCell = originalUpdateCell;
         }
+    });
+
+    describe('an action that ends after its inspector was closed', () => {
+        async function closedWhile(api: Record<string, (...args: any[]) => unknown>, act: (inspector: any) => Promise<unknown>) {
+            const { BlobInspector } = await import(inspectorModulePath);
+            const { backendApi } = await import(apiModulePath);
+            const { state } = await import(stateModulePath);
+            const originals = Object.fromEntries(Object.keys(api).map(name => [name, backendApi[name]]));
+            const status = { textContent: '' };
+            const modalError = { textContent: '', hidden: true };
+            const modal = { classList: { contains: () => true, add() {}, remove() {} }, querySelector: () => modalError };
+            const consoleError = mock.method(console, 'error', () => {});
+            (globalThis as any).document = {
+                getElementById: (id: string) => (id === 'statusText' ? status : id === 'blob-inspector-modal' ? modal : null)
+            };
+            Object.assign(state, {
+                isReadOnly: false, isDesktop: true, selectedTable: 'items', selectedTableType: 'table',
+                tableColumns: [{ name: 'payload' }], gridData: [[1, Uint8Array.of(1)]], gridExactIntegerTexts: {}, gridOversizedCells: {}
+            });
+            const inspector = Object.create(BlobInspector.prototype);
+            Object.assign(inspector, {
+                currentTable: 'items', currentData: Uint8Array.of(1), currentType: { type: 'binary', ext: 'bin' },
+                currentRowId: 1, currentColName: 'payload', currentCellInfo: { rowIdx: 0, colIdx: 0 },
+                currentOversizedMetadata: null, previewGeneration: 1, isUploading: false,
+                setUploadState() {}, inspect() { assert.fail('a closed inspector must not open again'); }
+            });
+            const close = () => {
+                inspector.previewGeneration++;
+                Object.assign(inspector, { activeReplacement: null, activeFullContent: null, activeDownload: null, currentRowId: null });
+            };
+            for (const [name, answer] of Object.entries(api)) {
+                backendApi[name] = async (...args: unknown[]) => {
+                    if (name !== 'getExtensionSettings') close();
+                    return answer(...args);
+                };
+            }
+            try {
+                await act(Object.assign(inspector, { closeNow: close }));
+            } finally {
+                Object.assign(backendApi, originals);
+                consoleError.mock.restore();
+            }
+            assert.strictEqual(modalError.textContent, '', 'the inspector shows nothing about it');
+            return status.textContent;
+        }
+        const file = { name: 'e.txt', size: 1, arrayBuffer: async () => Uint8Array.of(0xaa).buffer };
+        const upload = (inspector: any) => inspector.uploadFile(file);
+        const saveFull = (inspector: any) => {
+            inspector.currentOversizedMetadata = { storageClass: 'blob', byteLength: 1e9 };
+            return inspector.openFullContent(true);
+        };
+        const native = { getExtensionSettings: () => ({ fileOperations: 'native' }) };
+
+        it('says that Replace stored the file, or why it did not', async () => {
+            assert.strictEqual(await closedWhile({ updateCell: () => undefined }, upload), 'items.payload replaced with e.txt');
+            assert.strictEqual(await closedWhile({
+                updateCell: () => { throw new Error('CHECK constraint failed: length(c) > 100'); }
+            }, upload), 'Replace failed for items.payload: CHECK constraint failed: length(c) > 100');
+        });
+
+        it('says that a chosen file was not written when the inspector closed first', async () => {
+            const unchanged = 'Replace cancelled: items.payload was not changed';
+            const updateCell = () => assert.fail('nothing is written');
+            assert.strictEqual(await closedWhile({ updateCell }, inspector => inspector.uploadFile({
+                ...file, arrayBuffer: async () => { inspector.closeNow(); return new ArrayBuffer(1); }
+            })), unchanged);
+            const bytes = { name: 'e.txt', data: Uint8Array.of(1) };
+            assert.strictEqual(await closedWhile({ ...native, updateCell, selectFile: () => bytes },
+                inspector => inspector.handleReplace()), unchanged);
+            assert.strictEqual(await closedWhile({ ...native, updateCell, selectFile: () => undefined },
+                inspector => inspector.handleReplace()), '');
+        });
+
+        it('says where Save Full wrote the value, or why it did not', async () => {
+            assert.strictEqual(await closedWhile({
+                openCellEditor: () => ({ success: true, mode: 'download', savedAs: 'big.bin' })
+            }, saveFull), 'Saved big.bin');
+            assert.strictEqual(await closedWhile({ openCellEditor: () => ({ success: false, cancelled: true }) }, saveFull),
+                'Save cancelled');
+            assert.strictEqual(await closedWhile({
+                openCellEditor: () => { throw new Error('could not write the file: No space left on device'); }
+            }, saveFull), 'Full content unavailable for items.payload: could not write the file: No space left on device');
+        });
+
+        it('says where Download wrote the value, or why it did not', async () => {
+            const download = (inspector: any) => inspector.download();
+            assert.strictEqual(await closedWhile({ ...native, saveFile: () => ({ success: true, savedAs: 'b.bin' }) }, download),
+                'Saved b.bin');
+            assert.strictEqual(await closedWhile({
+                ...native, saveFile: () => { throw new Error('No space left on device'); }
+            }, download), 'Download failed for blob_1.bin: No space left on device');
+        });
     });
 
     it('replaces a BLOB on rowid zero', async () => {
