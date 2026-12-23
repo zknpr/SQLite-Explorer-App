@@ -4803,7 +4803,8 @@ test('a WebAssembly page asks for columns and reaches its caller as rows; a nati
   const seen: unknown[] = [];
   const columns = {
     rowCount: 2, columnCount: 2,
-    kinds: new Uint8Array([3, 1, 0, 3]), numbers: new Float64Array([5]), units: new Uint32Array([2, 1]), text: 'abc'
+    kinds: new Uint8Array([3, 1, 0, 3]), numbers: new Float64Array([5]), units: new Uint32Array([2, 1]), text: 'abc',
+    integers: new BigInt64Array(0), blobLengths: new Uint32Array(0), blobs: new Uint8Array(0)
   };
   const answers: unknown[] = [
     { headers: ['a', 'b'], columns, exactIntegerTexts: undefined, oversizedCells: { 1: { 1: { storageClass: 'text', byteLength: 70000 } } }, keysetAnchors: { first: 'f' } },
@@ -7241,17 +7242,23 @@ test('a native page crosses as packed bytes; a page the reader declines is asked
   assert.deepEqual(reads[0].content.payload, ['t', { limit: 10, maxInlineCellBytes: 1048576, pageTransport: 'packed' }]);
   assert.equal(nativeMethods(nativeLog).includes('fetchTableData'), false, 'one round trip, over the page route');
 
-  // A BLOB on the second row: declined, and asked for again as rows.
+  // A BLOB crosses the same way.
   answer = (envelope) => packedAnswer(envelope.content.messageId, [packedRow(5, 'ab'), packedRow(6, new Uint8Array([0, 255]))]);
+  assert.deepEqual(await host.invoke('fetchTableData', ['b', { limit: 10 }]), { headers: ['a', 'b'], rows: [[5, 'ab'], [6, new Uint8Array([0, 255])]], exactIntegerTexts: undefined });
+  assert.equal(reads.length, 2);
+  assert.deepEqual(asRows, []);
+
+  // TEXT that is not plain on the second row (it leads with a BOM): declined, and asked for again as rows.
+  answer = (envelope) => packedAnswer(envelope.content.messageId, [packedRow(5, 'ab'), packedRow(6, '\ufeffx')]);
   assert.deepEqual(await host.invoke('fetchTableData', ['t', { limit: 10 }]), { headers: ['a', 'b'], rows: [[9, 'json']] });
   assert.deepEqual(asRows, [{ limit: 10, maxInlineCellBytes: 1048576 }]);
   // The rest of that table's pages go as rows at once; another table's are still packed.
   assert.deepEqual(await host.invoke('fetchTableData', ['t', { limit: 10, offset: 10 }]), { headers: ['a', 'b'], rows: [[9, 'json']] });
-  assert.equal(reads.length, 2, 'the declined table is not asked for packed rows again');
+  assert.equal(reads.length, 3, 'the declined table is not asked for packed rows again');
   assert.deepEqual(asRows.at(-1), { limit: 10, offset: 10, maxInlineCellBytes: 1048576 });
   answer = (envelope) => packedAnswer(envelope.content.messageId, [packedRow(7, 'cd')]);
   assert.deepEqual(await host.invoke('fetchTableData', ['u', { limit: 10 }]), { headers: ['a', 'b'], rows: [[7, 'cd']], exactIntegerTexts: undefined });
-  assert.equal(reads.length, 3);
+  assert.equal(reads.length, 4);
   asRows.length = 0;
 
   // The sidecar's JSON answer settles the call: an error is the caller's.

@@ -17,10 +17,11 @@ export interface PlainPageAnswer {
  * answer for it, with the columns in place of the rows (the host rebuilds
  * them, desktop-host.js). The containment keeps every value of such a page
  * (plainPageFitsContainment), its oversized cells are the SQL-clipped ones,
- * its exact texts the REAL texts, and its keyset anchors are minted from the
- * first and last source rows, as the eager path mints them. That path also
- * excludes a row whose key TEXT it cannot verify, which on a plain page is a
- * clipped one: already oversized, so it mints no anchor either way.
+ * its exact texts the REAL texts and those of INTEGERs outside Number's safe
+ * range, and its keyset anchors are minted from the first and last source
+ * rows, as the eager path mints them. That path also excludes a row whose key
+ * TEXT it cannot verify, which on a plain page is a clipped one: already
+ * oversized, so it mints no anchor either way.
  *
  * Shared by the WebAssembly worker (worker.js fetchTableData) and the native
  * engine's packed page, which the page reads (core/native/native-page.js), so

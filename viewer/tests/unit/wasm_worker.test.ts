@@ -11554,11 +11554,27 @@ describe('web demo worker packed grid pages', () => {
             "CREATE TABLE nul (v TEXT); INSERT INTO nul VALUES ('a' || char(0) || 'b'); " +
             "CREATE TABLE bom (v TEXT); INSERT INTO bom VALUES (char(65279) || 'x'); " +
             "CREATE TABLE shadow (rowid TEXT, v); INSERT INTO shadow VALUES ('r1', 1), ('r2', 2); " +
-            "CREATE TABLE empty (a INTEGER, b TEXT);");
+            "CREATE TABLE empty (a INTEGER, b TEXT); " +
+            "CREATE TABLE blobs (id INTEGER PRIMARY KEY, v, w); " +
+            "INSERT INTO blobs VALUES (1, x'', 'a'), (2, x'00', 9007199254740993), (3, zeroblob(300), 'b'), (4, x'00ff10', printf('%.*c', 300, 'x')); " +
+            "CREATE TABLE flakes (id INTEGER PRIMARY KEY, v); " +
+            "INSERT INTO flakes VALUES (-9007199254740993, 'min'), (5, 'small'), (9007199254740992, 'past'), (9223372036854775807, x'01'); " +
+            "CREATE VIEW flake_view AS SELECT id AS rowid, v FROM flakes; " +
+            "CREATE TABLE aliased (rowid INTEGER PRIMARY KEY, v); INSERT INTO aliased SELECT id, v FROM flakes;");
         for (const [table, options, plain] of [
-            // BLOBs, NUL and BOM-leading TEXT, malformed UTF-8, INTEGERs past 2^53.
+            // NUL and BOM-leading TEXT, malformed UTF-8.
             ['edge', { limit: 50, offset: 0 }, false],
-            ['unsafe', { limit: 50, offset: 0 }, false],
+            // INTEGERs past 2^53 and BLOBs, whole and clipped.
+            ['unsafe', { limit: 50, offset: 0 }, true],
+            ['blobs', { limit: 50, offset: 0 }, true],
+            ['blobs', { limit: 50, offset: 0, maxInlineCellBytes: 64 }, true],
+            ['blobs', { limit: 3, offset: 0, columns: ['rowid', 'id', 'v', 'w'], orderBy: 'v', orderDir: 'DESC', keyset: { mode: 'first' }, pageSize: 3 }, true],
+            // A rowid past 2^53 is its exact text; a column only named so is a value, which the rows route settles.
+            ['flakes', { limit: 50, offset: 0, columns: ['rowid', 'id', 'v'], keyset: { mode: 'first' }, pageSize: 50 }, true],
+            ['flakes', { limit: 50, offset: 0 }, true],
+            ['flake_view', { limit: 50, offset: 0 }, false],
+            ['aliased', { limit: 50, offset: 0 }, false],
+            ['aliased', { limit: 50, offset: 0, columns: ['rowid', 'v'], keyset: { mode: 'first' }, pageSize: 50 }, true],
             // A primary key's record ids are the identity steps' to write.
             ['keyed', { limit: 50, offset: 0, columns: ['rowid', 'k', 'v'] }, false],
             // A rowid table keyed by TEXT is addressed by its rowid.
@@ -11567,7 +11583,7 @@ describe('web demo worker packed grid pages', () => {
             ['bom', { limit: 50, offset: 0 }, false],
             // A declared rowid column shadows the rowid: the identity steps remap the page.
             ['shadow', { limit: 50, offset: 0, columns: ['rowid', 'v'], keyset: { mode: 'first' }, pageSize: 50 }, false],
-            // An empty page: no cells, three empty buffers.
+            // An empty page: no cells, six empty buffers.
             ['empty', { limit: 50, offset: 0 }, true],
             ['empty', { limit: 50, offset: 0, columns: ['rowid', 'a', 'b'], keyset: { mode: 'first' }, pageSize: 50 }, true]
         ] as const) {

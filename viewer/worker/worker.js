@@ -1432,15 +1432,15 @@ function probeGridRowPack() {
  * Step a packed page statement and decode each row from the heap while its
  * column BLOBs are still valid, so no row gets a copied backing store.
  *
- * With `plainPage`, rows are read as a plain page instead (cell-pack.ts
- * readPlainRow: their cells into columns, a copy of their bytes kept) for as
- * long as every one is plain. Returns `{ page }` when all were, with the
+ * With `plainPage` (startPlainPage's options), rows are read as a plain page
+ * instead (cell-pack.ts readPlainRow: their cells into columns, a copy of
+ * their bytes kept) for as long as every one is plain. Returns `{ page }` when all were, with the
  * decoder still holding the copies (decodeKeptRows gives the rows if the
  * caller declines the page), and `{ rows }` otherwise: from the first row
  * that is not, every row is decodeRow's, the rows before it from their
  * copies.
  */
-function readPackedRows(sql, params, heap, decoder, plainPage = false) {
+function readPackedRows(sql, params, heap, decoder, plainPage) {
   const { module } = heap;
   const statement = db.prepare(sql, params);
   try {
@@ -1456,8 +1456,8 @@ function readPackedRows(sql, params, heap, decoder, plainPage = false) {
     let bytes = module.HEAPU8;
     let view = new DataView(bytes.buffer);
     const rows = [];
-    let plain = plainPage;
-    if (plain) decoder.startPlainPage();
+    let plain = plainPage !== undefined;
+    if (plain) decoder.startPlainPage(plainPage);
     while (statement.step()) {
       for (let chunk = 0; chunk < decoder.chunkCount; chunk++) {
         // SQLITE_BLOB; sqlite3_column_blob before sqlite3_column_bytes.
@@ -5331,6 +5331,11 @@ async function fetchTableData(table, options = {}) {
     true
   );
   const transportQuery = containmentQuery.numericTransport;
+  // What a plain page's reader makes of a rowid outside Number's safe range
+  // (cell-pack.ts startPlainPage): the table's own is its exact text, as the
+  // rows below carry it. A first column of that name that is not known to be
+  // the rowid needs the authority read below, which only the rows route makes.
+  const bigRowId = headers[0]?.toLowerCase() !== 'rowid' ? undefined : isRowIdTable ? 'exact' : 'unknown';
   // The native engine answers a page the WebAssembly worker would send as
   // columns (plainPageAllowed below) as packed rows instead, when the host
   // asks (pageTransport 'packed', desktop-host.js): SQLite packs each row in
@@ -5357,6 +5362,7 @@ async function fetchTableData(table, options = {}) {
       inlineCellBytes: containmentQuery.effectiveInlineCellBytes,
       realTextChunks: transportQuery.packedRealTextColumnCount ?? 0,
       maxPageResponseBytes: containmentOptions.maxPageResponseBytes,
+      ...(bigRowId === 'exact' ? { rowId: true } : {}),
       ...(keysetKey && keysetTag !== undefined
         ? { keysetKey: { keyColumns: keysetKey.keyColumns, nullableSortKey: keysetKey.nullableSortKey }, keysetTag }
         : {})
@@ -5382,7 +5388,7 @@ async function fetchTableData(table, options = {}) {
   const packDecoder = !import.meta.env.DESKTOP_NATIVE_ENGINE && packHeap ? new CellPackDecoder(containmentQuery) : undefined;
   // A page whose cells are all plain crosses to the host as columns
   // (cell-pack.ts GridPageColumns) when the host asks for that: structured
-  // clone then copies one string and moves three buffers instead of a value
+  // clone then copies one string and moves the buffers instead of a value
   // per cell, and the page skips the stages below, whose answer for such a
   // page is its values. Never for a page whose rows the identity steps
   // rewrite (a primary key's record ids, a shadowed rowid).
@@ -5403,7 +5409,7 @@ async function fetchTableData(table, options = {}) {
         params,
         packHeap,
         packDecoder,
-        plainPageAllowed
+        plainPageAllowed ? { bigRowId } : undefined
       )))
     : undefined;
   if (packedRead?.page) {
@@ -5414,6 +5420,7 @@ async function fetchTableData(table, options = {}) {
       textCells: page.textCells,
       textBytes: page.textBytes,
       scalarCells: page.scalarCells,
+      blobLengths: page.columns.blobLengths,
       oversizedCells: page.oversizedCells,
       exactIntegerTexts: page.exactTexts,
       maxPageResponseBytes: containmentOptions.maxPageResponseBytes
@@ -11287,8 +11294,8 @@ self.onmessage = async (event) => {
     // clone copy before constructing the download Blob.
     if (targetMethod === 'fetchTableData' && result?.columns) {
       // A plain page's typed arrays move to the host, each its own buffer.
-      const { kinds, numbers, units } = result.columns;
-      self.postMessage(response, [kinds.buffer, numbers.buffer, units.buffer]);
+      const { kinds, numbers, units, integers, blobLengths, blobs } = result.columns;
+      self.postMessage(response, [kinds.buffer, numbers.buffer, units.buffer, integers.buffer, blobLengths.buffer, blobs.buffer]);
     } else if (targetMethod === 'exportDatabase' && result instanceof Uint8Array) {
       const transferableResult = result.byteOffset === 0
         && result.byteLength === result.buffer.byteLength

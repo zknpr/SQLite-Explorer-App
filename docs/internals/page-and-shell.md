@@ -274,8 +274,12 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   its head; a packed page reaches only a `native_read_page` waiter (`Responder::respond_page`:
   any other waiter gets `ERR_NATIVE_PAGE_ROUTE`, a malformed page naming its request gets
   `ERR_NATIVE_PAGE_MALFORMED`, never a hang). The page re-checks the structure and every head
-  field and reads it with the WebAssembly engine's plain-page reader, which bounds every read;
-  any page it would not read as plain is declined and asked for again over `native_rpc`. No
+  field and reads it with the WebAssembly engine's plain-page reader, which bounds every read:
+  NULL, INTEGERs (one outside Number's safe range as its Number with its text in
+  `exactIntegerTexts`; the table's own rowid, which the head's `rowId` says the first column is, as
+  its text), REALs, plain UTF-8 TEXT and BLOBs, TEXT and BLOBs also clipped, each BLOB copied into
+  bytes of its own. Any page it would not read (TEXT that is not plain, a big INTEGER in a first
+  column only named `rowid`) is declined and asked for again over `native_rpc`. No
   path, SQL or authority travels in either direction that `native_rpc` did not already carry.
 
 - **Undo and redo carry ids, not values** (`check_history_payload`). The four engine-history

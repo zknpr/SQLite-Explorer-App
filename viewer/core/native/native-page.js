@@ -37,7 +37,7 @@ const isSafeCount = (value, max) => Number.isSafeInteger(value) && value >= 0 &&
  * parameters and the keyset key, each checked. Throws on any other head.
  */
 function readHead(head, chunkCount) {
-    const { headers, inlineCellBytes, realTextChunks, maxPageResponseBytes, keysetKey, keysetTag } = head;
+    const { headers, inlineCellBytes, realTextChunks, maxPageResponseBytes, rowId, keysetKey, keysetTag } = head;
     if (!Array.isArray(headers) || headers.length < 1 || !headers.every((name) => typeof name === 'string')) {
         throw malformed('its columns are not a list of names');
     }
@@ -49,6 +49,10 @@ function readHead(head, chunkCount) {
     if (!isSafeCount(maxPageResponseBytes, DEFAULT_MAX_PAGE_RESPONSE_BYTES) || maxPageResponseBytes === 0) {
         throw malformed('its page budget is out of bounds');
     }
+    const namedRowId = headers[0].toLowerCase() === 'rowid';
+    if (rowId !== undefined && (rowId !== true || !namedRowId)) throw malformed('its rowid column is not one');
+    // The worker says whether a first column named rowid is the table's own.
+    const bigRowId = !namedRowId ? undefined : rowId === true ? 'exact' : 'unknown';
     let key;
     if (keysetKey !== undefined || keysetTag !== undefined) {
         if (typeof keysetTag !== 'string' || keysetKey === null || typeof keysetKey !== 'object'
@@ -59,7 +63,7 @@ function readHead(head, chunkCount) {
         }
         key = { keyColumns: keysetKey.keyColumns, nullableSortKey: keysetKey.nullableSortKey };
     }
-    return { headers, inlineCellBytes, realTextChunks, maxPageResponseBytes, keysetKey: key, keysetTag };
+    return { headers, inlineCellBytes, realTextChunks, maxPageResponseBytes, bigRowId, keysetKey: key, keysetTag };
 }
 
 /**
@@ -93,7 +97,7 @@ export function readPackedPage(payload, parsed = parsePackedPagePayload(payload)
     const decoder = new CellPackDecoder(plainPageQuery(read));
     // Declined pages are asked for again, never decoded from copies; the
     // buffers are sized from the page itself.
-    decoder.startPlainPage({ keepRows: false, cells: rowCount * read.headers.length, textBytes: payload.length });
+    decoder.startPlainPage({ keepRows: false, cells: rowCount * read.headers.length, textBytes: payload.length, bigRowId: read.bigRowId });
     const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
     const rowStarts = new Array(chunkCount);
     const rowLengths = new Array(chunkCount);
@@ -115,6 +119,7 @@ export function readPackedPage(payload, parsed = parsePackedPagePayload(payload)
         textCells: page.textCells,
         textBytes: page.textBytes,
         scalarCells: page.scalarCells,
+        blobLengths: page.columns.blobLengths,
         oversizedCells: page.oversizedCells,
         exactIntegerTexts: page.exactTexts,
         maxPageResponseBytes: read.maxPageResponseBytes

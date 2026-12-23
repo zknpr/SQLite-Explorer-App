@@ -4,7 +4,7 @@
  * way the page reads it (core/native/native-page.js) must be exactly the page
  * the same call answers as JSON rows without the option, value for value:
  * the rows, their oversized cells, the exact REAL texts, the keyset anchors.
- * A page the plain-page reader does not read is declined; a page the sidecar
+ * A page the plain-page reader does not read (TEXT that is not plain) is declined; a page the sidecar
  * does not pack (an identity page, one over the cell bound or the frame) is
  * answered as rows on both routes.
  *
@@ -30,6 +30,10 @@ function differences(a, b, at = '', found = []) {
     }
     if (Array.isArray(a) !== Array.isArray(b)) {
         found.push(`${at}: array vs object`);
+        return found;
+    }
+    if (a.constructor?.name !== b.constructor?.name) {
+        found.push(`${at}: ${a.constructor?.name} vs ${b.constructor?.name}`);
         return found;
     }
     if (Array.isArray(a)) {
@@ -65,7 +69,7 @@ function anchorDifferences(packed, rows) {
         if (a.tag !== b.tag) found.push(`.keysetAnchors.${side}: tag ${a.tag} vs ${b.tag}`);
         a.values.forEach((value, slot) => {
             const same = a.valueClasses[slot] === b.valueClasses[slot]
-                ? Object.is(value, b.values[slot])
+                ? differences(value, b.values[slot]).length === 0
                 : a.valueClasses[slot] === 'integer' && b.valueClasses[slot] === 'real' && Number(value) === b.values[slot];
             if (!same) found.push(`.keysetAnchors.${side}[${slot}]: ${a.valueClasses[slot]} ${value} vs ${b.valueClasses[slot]} ${b.values[slot]}`);
         });
@@ -109,8 +113,16 @@ export async function runPackedPageCase(binary, scratch, note) {
         INSERT INTO ctrl ${series(20, "replace(hex(zeroblob(200000)), '00', char(1))")};
         CREATE TABLE ranked (i INTEGER, t TEXT);
         INSERT INTO ranked VALUES (5, 'e'), (NULL, 'n'), (-1, 'a'), (7, 'g'), (2, 'b'), (9, 'i'), (2, 'b2'), (40, 'x'), (-9007199254740991, 'min');
-        CREATE TABLE blobs (v); INSERT INTO blobs VALUES (1), (x'00ff10');
-        CREATE TABLE big (v INTEGER); INSERT INTO big VALUES (1), (9007199254740992);
+        CREATE TABLE blobs (v, w); INSERT INTO blobs VALUES (1, 'a'), (x'00ff10', NULL), (x'', 9007199254740993), (x'00', -0.0),
+            (zeroblob(64), x'c3a9'), (zeroblob(65), printf('%.*c', 80, 'x')), (NULL, zeroblob(300)), ('text', x'ff');
+        CREATE TABLE big (v INTEGER); INSERT INTO big VALUES (1), (9007199254740992), (-9007199254740992), (9007199254740991),
+            (-9007199254740991), (9007199254740993), (-9007199254740993), (9223372036854775807), (-9223372036854775808), (NULL);
+        CREATE TABLE flakes (id INTEGER PRIMARY KEY, v, b);
+        INSERT INTO flakes VALUES (-9223372036854775808, 'min', x'00'), (-9007199254740993, 9007199254740993, x''), (7, 'small', NULL),
+            (9007199254740991, 1.5, x'01'), (9007199254740992, 'past', x'0102'), (1234567890123456789, 'flake', 2), (9223372036854775807, 'max', x'ff');
+        CREATE VIEW flake_view AS SELECT id AS rowid, v FROM flakes;
+        CREATE TABLE thumbs (id INTEGER PRIMARY KEY, name TEXT, data BLOB);
+        INSERT INTO thumbs ${series(500, "i, 'n' || i, randomblob(1000 + i)")};
         CREATE TABLE nul (v TEXT); INSERT INTO nul VALUES ('a' || char(0) || 'b');
         CREATE TABLE bom (v TEXT); INSERT INTO bom VALUES (char(65279) || 'x');
         CREATE TABLE malformed (v TEXT); INSERT INTO malformed VALUES (CAST(x'ff41fe' AS TEXT));
@@ -151,9 +163,19 @@ export async function runPackedPageCase(binary, scratch, note) {
             ['stress', { limit: 1000, offset: 2000, orderBy: 'c3', orderDir: 'ASC', maxInlineCellBytes: 1048576 }, 'packed'],
             ['wide', { limit: 40, offset: 0 }, 'packed'],
             ['empty', { limit: 40, offset: 0 }, 'packed'],
-            // Packed, then declined by the page's reader.
-            ['blobs', { limit: 10, offset: 0 }, 'declined'],
-            ['big', { limit: 10, offset: 0 }, 'declined'],
+            // BLOBs, whole and clipped, and INTEGERs past 2^53, a rowid's among them.
+            ['blobs', { limit: 10, offset: 0 }, 'packed'],
+            ['blobs', { limit: 10, offset: 0, maxInlineCellBytes: 64 }, 'packed'],
+            ['blobs', { limit: 3, offset: 1, columns: ['rowid', 'v', 'w'], orderBy: 'v', orderDir: 'DESC', pageSize: 3 }, 'packed'],
+            ['big', { limit: 10, offset: 0 }, 'packed'],
+            ['big', { limit: 4, offset: 0, columns: ['rowid', 'v'], orderBy: 'v', orderDir: 'DESC', keyset: { mode: 'first' }, pageSize: 4 }, 'packed'],
+            ['flakes', { limit: 10, offset: 0 }, 'packed'],
+            ['flakes', { limit: 10, offset: 0, columns: ['rowid', 'id', 'v', 'b'], keyset: { mode: 'first' }, pageSize: 10 }, 'packed'],
+            ['thumbs', { limit: 500, offset: 0, columns: ['rowid', 'id', 'name', 'data'] }, 'packed'],
+            ['thumbs', { limit: 5000, offset: 0, columns: ['rowid', 'id', 'name', 'data'] }, 'packed'],
+            // Packed, then declined by the page's reader: a first column that is
+            // only named rowid, and TEXT that is not plain.
+            ['flake_view', { limit: 10, offset: 0 }, 'declined'],
             ['nul', { limit: 10, offset: 0 }, 'declined'],
             ['bom', { limit: 10, offset: 0 }, 'declined'],
             ['malformed', { limit: 10, offset: 0 }, 'declined'],
@@ -258,6 +280,24 @@ export async function runPackedPageCase(binary, scratch, note) {
             && classes(first.packed?.keysetAnchors?.last) === 'integer,integer' && classes(first.rows?.keysetAnchors?.last) === 'real,real',
             'sidecar/packed-page/sorted-integer-pages-seek-the-same-from-either-anchor',
             seekDiff.join('; ') || `after ${show(second.rows?.rows?.map((row) => row[2]))}, anchors ${classes(first.packed?.keysetAnchors?.last)} / ${classes(first.rows?.keysetAnchors?.last)}`);
+        // Rowids past 2^53, paged by keyset from the packed route's anchors and
+        // from the rows route's: the exact INTEGER, so no row is met twice or missed.
+        {
+            const seen = { rows: [], packed: [] };
+            for (const route of ['rows', 'packed']) {
+                let anchor;
+                for (let offset = 0; offset < 8; offset += 2) {
+                    const keyset = anchor === undefined ? { mode: 'first' } : { mode: 'after', anchor };
+                    const { asRows: rows, packed: bytes } = await bothWays('flakes', { limit: 2, offset, columns: ['rowid', 'v'], keyset, pageSize: 2 });
+                    const page = route === 'rows' ? rows.content?.data : bytes.packed && withGridPageRows(readPackedPage(bytes.packed));
+                    anchor = page?.keysetAnchors?.last;
+                    seen[route].push(...(page?.rows ?? []).map((row) => String(row[0])));
+                }
+            }
+            const expected = ['-9223372036854775808', '-9007199254740993', '7', '9007199254740991', '9007199254740992', '1234567890123456789', '9223372036854775807'];
+            check(seen.rows.join() === expected.join() && seen.packed.join() === expected.join(),
+                'sidecar/packed-page/rowids-past-2-53-page-by-keyset-from-either-anchor', `rows ${seen.rows.join()}; packed ${seen.packed.join()}`);
+        }
         // An error is answered as JSON on the packed route too.
         const missing = await session.invoke('fetchTableData', ['no_such_table', { limit: 10, offset: 0, pageTransport: 'packed' }]);
         check(missing.content?.success === false && /no such table/.test(missing.content?.errorMessage ?? ''),

@@ -3960,9 +3960,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // bridge has no page route.
                     // A table one of whose pages was declined is read as rows
                     // for the rest of this connection: its pages hold what the
-                    // reader declines (BLOBs, INTEGERs past 2^53, TEXT that is
-                    // not plain) more often than not, and asking for packed
-                    // rows first cost such a page about 20 ms more.
+                    // reader declines (TEXT that is not plain) more often than
+                    // not, and asking for packed rows first cost such a page
+                    // about 20 ms more.
                     if (typeof bridge.nativeReadPage === 'function' && !entry.rowPageTables?.has(table)) {
                         const page = await callWorker(entry, method, [table, { ...pageOptions, pageTransport: 'packed' }], { nativePage: true });
                         if (page !== NATIVE_PAGE_DECLINED) return withGridPageRows(page);
