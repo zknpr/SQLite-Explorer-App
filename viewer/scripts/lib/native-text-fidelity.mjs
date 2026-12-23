@@ -41,7 +41,9 @@ export async function runTextFidelityCases({ binary, scratch, note }) {
         checks++;
     } finally {
         session.endStdin();
-        await session.untilExit();
+        const exit = await session.untilExit();
+        note(exit === 0, 'text-fidelity/clean-shutdown', exit === 0 ? '' : `exit ${exit}: ${session.stderr.slice(-300)}`);
+        checks++;
     }
     return checks;
 }

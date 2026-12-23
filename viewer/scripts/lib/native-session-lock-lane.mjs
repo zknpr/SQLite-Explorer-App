@@ -58,20 +58,27 @@ const FILE_READ_WAIT_MS = 5000;
 /**
  * One statement's wait for another connection's exclusive lock under the
  * sidecar's busy timeout, timed on a connection of the lane's own (SQLite's
- * VFS for this platform), and whether that lock refused it at the end.
+ * VFS for this platform), and whether that lock refused it at the end. The
+ * longest of three: on GitHub's macOS runner single waits took 1.2 to 1.8 s.
  */
 function timeOneLockWait(dbPath) {
     const probe = new DatabaseSync(dbPath);
     try {
         probe.exec(`PRAGMA busy_timeout = ${SIDECAR_LOCK_WAIT_MS}`);
-        let refused = false;
-        const t0 = performance.now();
-        try {
-            probe.prepare('SELECT count(*) FROM o').get();
-        } catch (error) {
-            refused = BUSY.test(String(error?.message));
+        let ms = 0;
+        let refused = true;
+        for (let i = 0; i < 3; i++) {
+            let locked = false;
+            const t0 = performance.now();
+            try {
+                probe.prepare('SELECT count(*) FROM o').get();
+            } catch (error) {
+                locked = BUSY.test(String(error?.message));
+            }
+            ms = Math.max(ms, performance.now() - t0);
+            refused &&= locked;
         }
-        return { ms: performance.now() - t0, refused };
+        return { ms, refused };
     } finally {
         probe.close();
     }
