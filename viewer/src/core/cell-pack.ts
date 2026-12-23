@@ -94,11 +94,12 @@ export function buildCellPackWrappedQuery(
 
 // sql.js getString(): Emscripten's UTF8ToString over the stored byte length
 // is a default TextDecoder, which keeps NUL, replaces malformed bytes with
-// U+FFFD and drops a leading BOM. Values must match it, lossy or not.
+// U+FFFD and, as build-query-plan.mjs makes the glue, keeps a leading BOM.
+// Values must match it, lossy or not.
 // txiki's binding decodes differently (it keeps a leading BOM, emits one
 // U+FFFD per byte of a truncated sequence and lone surrogates for encoded
 // ones), so a native caller re-reads a page that has any such value.
-const valueDecoder = new TextDecoder();
+const valueDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
 // The text area holds only bytes the runtime found plain; a fatal decoder
 // fails the page instead of trusting a wrong verdict.
 const plainDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
