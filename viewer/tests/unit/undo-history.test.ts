@@ -52,6 +52,26 @@ describe('ModificationTracker hot-exit persistence', () => {
     assert.strictEqual(pinned.hasEvictedUncommittedEntries, false);
   });
 
+  it('counts evicted unsaved entries as unsaved, whatever is undone, until a checkpoint or a revert to it', async () => {
+    const tracker = new ModificationTracker<LabeledModification>(2);
+    for (let index = 0; index < 5; index++) tracker.record(entry(`edit ${index}`));
+    assert.strictEqual(tracker.uncommittedCount(), 5);
+    while (tracker.stepBack()) { /* undo all that is retained */ }
+    assert.strictEqual(tracker.entryCount, 0);
+    assert.strictEqual(tracker.hasUncommittedChanges(), true);
+    assert.strictEqual(tracker.uncommittedCount(), 3);
+
+    tracker.revertToCheckpoint();
+    assert.strictEqual(tracker.hasUncommittedChanges(), false, 'the engine is at the checkpoint again');
+
+    for (let index = 0; index < 3; index++) tracker.record(entry(`more ${index}`));
+    await tracker.createCheckpoint();
+    assert.strictEqual(tracker.uncommittedCount(), 0);
+    tracker.stepBack();
+    tracker.stepBack();
+    assert.strictEqual(tracker.uncommittedCount(), 2, 'saved entries undone since');
+  });
+
   it('keeps an at-cap unsaved barrier segment complete through hot-exit serialization', () => {
     const tracker = new ModificationTracker<LabeledModification>(100);
     const barrier: LabeledModification = {

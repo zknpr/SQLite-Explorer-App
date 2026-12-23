@@ -7127,6 +7127,57 @@ test('edits past the 100-entry history send dropHistoryEntries with exactly the 
   assert.equal(drops.length, 1, 'the cut entry waits with the next evictions');
 });
 
+/** A host with /tmp/a.db open on the named engine, over the same handlers on both. */
+async function hostOn(
+  engine: 'native' | 'wasm',
+  handlers: Record<string, (args: unknown[]) => unknown>,
+  bridgeOverrides: Record<string, unknown> = {},
+  hostOptions: Record<string, unknown> = {}
+) {
+  const made = engine === 'native'
+    ? makeNativeHost(handlers, {}, bridgeOverrides, {}, hostOptions)
+    : { ...makeHost(handlers, bridgeOverrides, hostOptions), nativeLog: null, txn: null };
+  await made.host.start();
+  made.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await made.host.openFromShellPath('/tmp/a.db');
+  assert.equal((await made.host.invoke('initialize', []) as { engine: string }).engine, engine);
+  return made;
+}
+const ENGINES = ['native', 'wasm'] as const;
+
+for (const engine of ENGINES) {
+  test(`a database whose oldest unsaved edits left the history stays Edited when the rest are undone (${engine})`, async () => {
+    const MiB = 1024 * 1024;
+    let ids = 0;
+    const handlers = {
+      updateCell: () => 1,
+      deleteRows: () => ({ history: { id: ++ids, bytes: 30 * MiB, rows: 1 } }),
+      undoModification: () => ({ success: true }),
+      dropHistoryEntries: (args: unknown[]) => ({ dropped: (args[0] as number[]).length }),
+      exportDatabase: () => new Uint8Array([1])
+    };
+    // 101 edits: the history holds 100, so one stays in the database.
+    const edits = await hostOn(engine, handlers);
+    for (let edit = 1; edit <= 101; edit++) await edits.host.invoke('updateCell', ['users', 1, 'name', `v${edit}`, null, 1048576]);
+    while ((await edits.host.invoke('triggerUndo', []) as { performed: boolean }).performed) { /* all that is left */ }
+    assert.equal(edits.host.hasUnsavedChanges(), true);
+    await edits.host.saveToDisk();
+    assert.equal(edits.host.hasUnsavedChanges(), false);
+    // Two deletes of 30 MiB of history each against the 50 MiB limit.
+    const deletes = await hostOn(engine, handlers);
+    await deletes.host.invoke('deleteRows', ['users', [1]]);
+    await deletes.host.invoke('deleteRows', ['users', [2]]);
+    assert.deepEqual(await deletes.host.invoke('triggerUndo', []), { performed: true });
+    assert.deepEqual(await deletes.host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
+    assert.equal(deletes.host.hasUnsavedChanges(), true, 'the first delete is still in the database');
+    // The control: nothing left the history, and all of it is undone.
+    const control = await hostOn(engine, handlers);
+    await control.host.invoke('updateCell', ['users', 1, 'name', 'v1', null, 1048576]);
+    await control.host.invoke('triggerUndo', []);
+    assert.equal(control.host.hasUnsavedChanges(), false);
+  });
+}
+
 test('an edit after an undo sends the cut redo entries\' ids once they hold a MiB of history, with what waits', async () => {
   // A cut entry is unreachable, so a small one waits for the batch
   // (dropEngineHistory); a large one is sent with the edit that cut it.

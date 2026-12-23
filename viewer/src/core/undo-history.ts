@@ -235,11 +235,12 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    */
   private pinUncommitted: boolean = false;
   /**
-   * An entry after the checkpoint was evicted, so undoing every retained entry
-   * no longer reaches the saved state. Only an unpinned (native) tracker
-   * evicts such entries. Cleared when a checkpoint is set.
+   * Entries after the checkpoint that were evicted: undoing every retained
+   * entry no longer reaches the saved state, so the database is unsaved
+   * while there is one. Only an unpinned tracker evicts such entries. 0 again
+   * when a checkpoint is set or the engine goes back to one (revertToCheckpoint).
    */
-  private uncommittedEntriesEvicted: boolean = false;
+  private uncommittedEntriesEvicted: number = 0;
   /** The engine named by the backup this tracker was deserialized from. */
   private backupEngine: 'native' | 'wasm' | undefined;
   /** Monotonic counter advanced whenever the undo/redo history changes. */
@@ -327,7 +328,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
 
   /** True once the retained history can no longer take the database back to its checkpoint. */
   get hasEvictedUncommittedEntries(): boolean {
-    return this.uncommittedEntriesEvicted;
+    return this.uncommittedEntriesEvicted > 0;
   }
 
   /** True while another edit would make the replay-complete barrier segment unbounded. */
@@ -456,7 +457,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
         break;
       }
 
-      if (this.checkpointIndex === 0) this.uncommittedEntriesEvicted = true;
+      if (this.checkpointIndex === 0) this.uncommittedEntriesEvicted++;
       const removedEntrySize = this.timelineSizes.shift();
       const removed = this.timeline.shift();
       if (removed !== undefined) evicted.push(removed);
@@ -536,19 +537,21 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
   /**
    * Check if there are uncommitted modifications.
    *
-   * @returns True if timeline differs from checkpoint
+   * @returns True if timeline differs from checkpoint, or an unsaved entry was evicted
    */
   hasUncommittedChanges(): boolean {
-    return this.timeline.length !== this.checkpointIndex || this.revertOnRestore.length > 0;
+    return this.uncommittedCount() > 0;
   }
 
   /**
    * How many history steps the database stands from the checkpoint (the last
-   * Save): entries made since, saved entries undone since, and saved entries
-   * kept for a revert. 0 exactly when hasUncommittedChanges() is false.
+   * Save): entries made since (evicted ones too), saved entries undone since,
+   * and saved entries kept for a revert. 0 exactly when hasUncommittedChanges()
+   * is false.
    */
   uncommittedCount(): number {
-    return Math.abs(this.timeline.length - this.checkpointIndex) + this.revertOnRestore.length;
+    return Math.abs(this.timeline.length - this.checkpointIndex) + this.revertOnRestore.length
+      + this.uncommittedEntriesEvicted;
   }
 
   /**
@@ -556,7 +559,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    */
   async createCheckpoint(): Promise<void> {
     this.checkpointIndex = this.timeline.length;
-    this.uncommittedEntriesEvicted = false;
+    this.uncommittedEntriesEvicted = 0;
     this.currentSize -= this.revertOnRestoreSizes.reduce((a, b) => a + b, 0);
     const reverted = this.revertOnRestore;
     this.revertOnRestore = [];
@@ -586,7 +589,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     this.checkpointIndex = 0;
     this.currentSize = 0;
     this.historyRecordingBlockedByBarrierLimit = false;
-    this.uncommittedEntriesEvicted = false;
+    this.uncommittedEntriesEvicted = 0;
     this.invalidateCapturedCheckpointPositions();
     this.discard(discarded, 'reset');
   }
@@ -630,7 +633,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
   createCheckpointAt(position: number): void {
     const relativePosition = position - this.timelineOffset;
     this.checkpointIndex = Math.max(0, Math.min(this.timeline.length, relativePosition));
-    this.uncommittedEntriesEvicted = false;
+    this.uncommittedEntriesEvicted = 0;
     this.currentSize -= this.revertOnRestoreSizes.reduce((a, b) => a + b, 0);
     const reverted = this.revertOnRestore;
     this.revertOnRestore = [];
@@ -738,10 +741,11 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    * ROLLBACK of the session transaction): the entries made since are gone
    * from the engine, history and all, and the entries undone since are
    * applied again. rollbackToCheckpoint's timeline, with the uncommitted
-   * entries discarded instead of kept for redo.
+   * entries discarded instead of kept for redo, the evicted ones with them.
    */
   revertToCheckpoint(): void {
     this.rollbackToCheckpoint();
+    this.uncommittedEntriesEvicted = 0;
     const discarded = this.futureStack;
     this.currentSize -= this.futureStackSizes.reduce((a, b) => a + b, 0);
     this.futureStack = [];
@@ -764,7 +768,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
       checkpointIndex: this.checkpointIndex,
       futureStack: this.futureStack,
       revertOnRestore: this.revertOnRestore,
-      uncommittedEntriesEvicted: this.uncommittedEntriesEvicted,
+      uncommittedEntriesEvicted: this.uncommittedEntriesEvicted > 0,
       ...(engineKind === undefined ? {} : { engineKind })
     };
     // Preserve every non-JSON SQLite value used by undo and hot-exit replay.
@@ -795,7 +799,8 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     tracker.checkpointIndex = payload.checkpointIndex || 0;
     tracker.futureStack = payload.futureStack || [];
     tracker.revertOnRestore = payload.revertOnRestore || [];
-    tracker.uncommittedEntriesEvicted = payload.uncommittedEntriesEvicted === true;
+    // A backup names no count, only that there was one.
+    tracker.uncommittedEntriesEvicted = payload.uncommittedEntriesEvicted === true ? 1 : 0;
     tracker.backupEngine = payload.engineKind === 'native' || payload.engineKind === 'wasm'
       ? payload.engineKind
       : undefined;
