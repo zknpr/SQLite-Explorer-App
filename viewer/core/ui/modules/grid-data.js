@@ -108,6 +108,12 @@ export async function loadTableColumns() {
 let activeLoadToken = 0;
 let activeLoadStartedAt = 0;
 
+// The count the grid on screen waits for: its rows were shown before it
+// (settleCount). Null once it is in, or once other rows are committed.
+let awaitedCount = null;
+// How often settleCount looks whether a load, or an edit, under way has ended.
+const COUNT_SETTLE_MS = 100;
+
 /**
  * Identify the request that currently owns the interaction guard. Filter input
  * retries use this to give each superseding load its own wait deadline.
@@ -315,6 +321,76 @@ async function fetchCount(table, options, isSuperseded) {
     return result;
 }
 
+/**
+ * The count of a page shown before it. The page's load has ended and released
+ * the reload guard, so the user goes on meanwhile; a count in flight gives way
+ * to what that asks of the engine (desktop-host.js countRows). So the count
+ * touches the pager and nothing else, and only while the rows it was asked for
+ * are still the ones on screen. Where it shows that the page has to be read
+ * again, a load does that, under the guard.
+ */
+async function settleCount(shown) {
+    const isCurrent = () => awaitedCount === shown && shown.table === state.selectedTable && shown.dbId === state.dbId;
+    // A load under way replaces these rows, or fails and leaves them.
+    const settled = async (isBusy = () => state.isGridReloading) => {
+        while (isCurrent() && isBusy()) await new Promise(resolve => setTimeout(resolve, COUNT_SETTLE_MS));
+        return isCurrent();
+    };
+    // The load that showed the page releases its guard, and the webview paints it.
+    await undefined;
+    if (typeof requestAnimationFrame === 'function' && document.visibilityState !== 'hidden') {
+        await new Promise(resolve => {
+            requestAnimationFrame(() => setTimeout(resolve, 0));
+        });
+    }
+    let count;
+    try {
+        do {
+            if (!await settled()) return;
+            const storeCount = prepareCountStore(shown.identity);
+            const result = await backendApi.fetchTableCount(shown.table, shown.options);
+            if (result?.superseded === true) continue;
+            count = normalizeCountResult(result);
+            // Engine truth for its identity, whatever became of the grid: but the cache is the active database's.
+            if (shown.dbId === state.dbId) storeCount(count);
+        } while (count === undefined);
+    } catch (err) {
+        console.error('Error counting rows:', err);
+        if (!await settled()) return;
+        awaitedCount = null;
+        state.countStatus = 'unavailable';
+        updatePagination();
+        updateStatus(`${shown.rowCount} records loaded; count unavailable: ${getErrorMessage(err)}`);
+        return;
+    }
+    if (!await settled()) return;
+    if (count.isExact ? count.count < shown.offset + shown.rowCount : shown.offset > 0) {
+        // Rows before the page's end are gone, so it is not the page at its
+        // index any more; or the count is only a bound, which numbers no later
+        // page's rows. Not under an open editor.
+        const isBusy = () => state.isGridReloading || state.editingCellInfo || state.isSavingCell || state.isTransitioningEdit;
+        if (!await settled(isBusy) || await loadTableData(false) !== false || !isCurrent()) return;
+        // The rows stay, and so does their unknown place in the table.
+        awaitedCount = null;
+        state.countStatus = 'unavailable';
+        updatePagination();
+        return;
+    }
+    awaitedCount = null;
+    state.countStatus = 'ready';
+    state.totalRecordCount = count.count;
+    state.totalRecordCountIsExact = count.isExact;
+    state.totalPageCount = Math.max(1, Math.ceil(count.count / shown.pageSize));
+    state.currentPageIndex = Math.min(state.currentPageIndex, state.totalPageCount - 1);
+    updatePagination();
+    // What the user did meanwhile may have a status of its own by now.
+    if (document.getElementById('statusText')?.textContent === shown.status) updateStatus(recordCountStatus());
+}
+
+/**
+ * Load the selected table's page. Resolves true once its rows are committed: a
+ * full page whose count is not known then shows before it (settleCount).
+ */
 export async function loadTableData(showSpinner = true, saveScrollPosition = true, navIntent) {
     if (!state.selectedTable) return;
 
@@ -346,10 +422,10 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
     const isSuperseded = () => loadToken !== activeLoadToken
         || requestedTable !== state.selectedTable
         || requestedDbId !== state.dbId;
-    let earlyDataResult;
 
-    // Both the early page and a count-aware retry use the same atomic row commit.
+    // A page shown before its count and one that waited for it use the same atomic row commit.
     const commitRows = (dataResult, currentPageIndex, container, pageSize) => {
+        awaitedCount = null;
         state.gridData = dataResult.rows || [];
         state.pageSize = pageSize;
         syncPageSizeNote();
@@ -629,8 +705,8 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             const storeCount = prepareCountStore(countIdentity);
             const speculativeOptions = buildDataQueryOptions(currentPageIndex, undefined, undefined);
             let countOutcome;
-            // A native connection serializes these requests. Put the useful
-            // rows ahead of counting, then let the webview paint them first.
+            // An engine answers one request at a time. Put the useful rows ahead
+            // of counting: a full page shows without its count (settleCount).
             // A later page that fails is judged with the count in hand, which
             // may show that it is past the end.
             const [dataOutcome] = await Promise.allSettled([
@@ -661,19 +737,15 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
                     state.currentPageIndex = currentPageIndex;
                     state.countStatus = 'pending';
                     commitRows(page, currentPageIndex, container, requestedPageSize);
-                    earlyDataResult = page;
-                    state.isLoadingData = false;
-                    // Keep the existing reload guard until metadata settles so
-                    // queued filters and edits retain their ordering contract.
                     updatePagination();
-                    updateToolbarButtons();
-                    updateStatus(`${state.gridData.length} records loaded; counting…`);
-                    if (typeof requestAnimationFrame === 'function' && document.visibilityState !== 'hidden') {
-                        await new Promise(resolve => {
-                            requestAnimationFrame(() => setTimeout(resolve, 0));
-                        });
-                    }
-                    if (isSuperseded()) return;
+                    const status = `${pageRowCount} records loaded; counting…`;
+                    updateStatus(status);
+                    awaitedCount = {
+                        table: requestedTable, dbId: requestedDbId, identity: countIdentity, options: countOptions,
+                        offset: speculativeOptions.offset, rowCount: pageRowCount, pageSize: requestedPageSize, status
+                    };
+                    void settleCount(awaitedCount);
+                    return true;
                 }
                 countOutcome = await fetchCount(requestedTable, countOptions, isSuperseded);
             }
@@ -890,11 +962,7 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
         state.totalRecordCountIsExact = totalRecordCountIsExact;
         state.totalPageCount = totalPageCount;
         state.currentPageIndex = currentPageIndex;
-        // A later page painted before its count numbered its rows from its index,
-        // which a count that is only a bound does not support.
-        if (dataResult !== earlyDataResult || (currentPageIndex > 0 && !totalRecordCountIsExact)) {
-            commitRows(dataResult, currentPageIndex, container, requestedPageSize);
-        }
+        commitRows(dataResult, currentPageIndex, container, requestedPageSize);
 
         updatePagination();
         updateStatus(recordCountStatus());
@@ -905,14 +973,6 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
         // Don't let a superseded load's error replace the current table's view.
         if (!isSuperseded()) {
             const message = getErrorMessage(err);
-            if (earlyDataResult) {
-                // Count/recovery failure does not undo a successful row load or
-                // its filter identity. Keep a usable grid and expose the error.
-                state.countStatus = 'unavailable';
-                updatePagination();
-                updateStatus(`${state.gridData.length} records loaded; count unavailable: ${message}`);
-                return true;
-            }
             state.lastGridLoadError = message;
             updateStatus(`Error: ${message}`);
             // Background filters retain the last successful grid so the UI can

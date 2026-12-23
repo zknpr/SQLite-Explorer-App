@@ -81,6 +81,9 @@ function installBackend(backendApi: any, total: number, columnCount: number, off
     return requests;
 }
 
+/** The page shows before its count, which the load does not wait for. */
+const countSettled = () => new Promise(resolve => setImmediate(resolve));
+
 describe('wide table page size', () => {
     afterEach(() => {
         delete (globalThis as any).document;
@@ -110,6 +113,7 @@ describe('wide table page size', () => {
             primeState(state, 500, 'table', 2);
             const requests = installBackend(backendApi, 4500, 500, 1);
             assert.strictEqual(await gridData.loadTableData(false), true);
+            await countSettled();
 
             // 500 columns and the rowid the table query adds.
             assert.deepStrictEqual(requests.map(r => [r.limit, r.offset]), [[400, 800]]);
@@ -151,6 +155,7 @@ describe('wide table page size', () => {
             primeState(state, 49, 'table', 1);
             const requests = installBackend(backendApi, 12000, 49, 1);
             assert.strictEqual(await gridData.loadTableData(false), true);
+            await countSettled();
             assert.deepStrictEqual(requests.map(r => [r.limit, r.offset]), [[5000, 5000]]);
             assert.strictEqual(state.pageSize, 5000);
             assert.strictEqual(elements.statusText.textContent, '12000 records');

@@ -1428,10 +1428,13 @@ export function renderDataGrid(savedScrollTop = null, savedScrollLeft = null) {
 
 export function updatePagination() {
     if (state.countStatus === 'pending' || state.countStatus === 'unavailable') {
+        const isPending = state.countStatus === 'pending';
         document.getElementById('pageIndicator').textContent = `${state.currentPageIndex + 1} / ?`;
-        for (const id of ['btnFirst', 'btnPrev', 'btnNext', 'btnLast']) {
-            document.getElementById(id).disabled = true;
-        }
+        document.getElementById('btnFirst').disabled = !isPending || state.currentPageIndex === 0;
+        document.getElementById('btnPrev').disabled = !isPending || state.currentPageIndex === 0;
+        // Only a full page shows before its count, so there may be another after it (goToPage).
+        document.getElementById('btnNext').disabled = !isPending;
+        document.getElementById('btnLast').disabled = true;
         return;
     }
     const boundPrefix = state.totalRecordCountIsExact ? '' : '≤';

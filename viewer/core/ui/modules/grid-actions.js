@@ -560,7 +560,10 @@ export function onDateFormatChange() {
 }
 
 export function goToPage(pageIndex, navIntent) {
-    if (pageIndex >= 0 && pageIndex < state.totalPageCount) {
+    // While the count is outstanding the pages known are those up to the one
+    // shown, and the one after it may exist: its load finds out.
+    const pageCount = state.totalPageCount + (state.countStatus === 'pending' ? 1 : 0);
+    if (pageIndex >= 0 && pageIndex < pageCount) {
         state.currentPageIndex = pageIndex;
         state.scrollPosition = { top: 0, left: 0 };
         resetMatchNav();

@@ -379,11 +379,16 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   than it saved.
 - **A page before its count.** `COUNT(*)` can read the whole table, and an engine answers one call at a
   time, so `loadTableData` (`grid-data.js`) asks for the rows first when no count is cached, and draws a
-  full page before it asks for the count. The pager says `?` and the reload guard holds edits and filters
-  until the count settles. A short first page, or a short later one read by OFFSET that holds a row,
-  proves the count and none is asked for. An empty later page is never drawn: it may lie past the end,
-  which the count tells. A page a seek filled is drawn and checked against the count, and read again by
-  OFFSET where they disagree.
+  full page before it asks for the count. The load ends there and releases the reload guard, which holds
+  edits and filters only while rows are read: `settleCount` gets the count, belongs to the rows on screen
+  (`awaitedCount`, let go by the next commit), and writes the pager and the status line that says
+  `counting…`, never a row. It waits out a load under way. Meanwhile the pager says `?`; First, Prev and
+  Next work, Next by one page past the one shown (`goToPage`), and Last waits for the count. A short
+  first page, or a short later one read by OFFSET that holds a row, proves the count and none is asked
+  for. An empty later page is never drawn: it may lie past the end, which the count tells, so such a load
+  keeps the guard until it has it. Where the count shows that a drawn page is not the page at its index
+  (rows before it are gone, or the count is only a bound) a load reads it again under the guard, once no
+  editor is open.
 - **A count gives way.** The next request on a database does not wait for a `COUNT(*)` in flight:
   `desktop-host.js` `countRows` ends it, and asks for the count again once the database has had no call
   for 100 ms, or after 1 s. The queue and its order stay as they are: the count keeps its turn and

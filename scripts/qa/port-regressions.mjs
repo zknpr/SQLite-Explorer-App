@@ -58,7 +58,11 @@ ${longIndexes.map(name => `CREATE INDEX ${name} ON wide("${longColumn}");`).join
 const readOnlyDb = join(evidence, 'read-only.sqlite');
 sqlite(readOnlyDb, "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES(1,'as it was');");
 await chmod(readOnlyDb, 0o444);
-const allowed = new Set([primaryDb, secondaryDb, dialogsDb, readOnlyDb]);
+// No count of `series` ends before knob says how long it is.
+const countingDb = join(evidence, 'counting.sqlite');
+sqlite(countingDb, `CREATE TABLE knob(id INTEGER PRIMARY KEY, n INTEGER); INSERT INTO knob VALUES(1, 1000000000000);
+CREATE VIEW series AS WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < (SELECT n FROM knob)) SELECT i FROM c;`);
+const allowed = new Set([primaryDb, secondaryDb, dialogsDb, readOnlyDb, countingDb]);
 const artifacts = Object.fromEntries(await Promise.all(['viewer.html', 'worker.js', 'sql-wasm.js', 'sql-wasm.wasm'].map(async name => [name, createHash('sha256').update(await readFile(join(viewerDir, name))).digest('hex')])));
 const saves = [];
 const errors = [];
@@ -952,6 +956,35 @@ try {
         assert.equal(sqlite(readOnlyDb, 'SELECT body FROM notes;'), 'edited');
         await page.keyboard.press('ControlOrMeta+w');
         await page.waitForFunction(() => document.querySelectorAll('.db-tab-select').length <= 1);
+    });
+    await step('a page works while its rows are counted, and another table opens at once', async () => {
+        nextPick = countingDb;
+        await menu('open-db');
+        await page.waitForFunction(() => document.querySelector('.list-item[data-name="series"][data-type="view"]'));
+        const views = page.locator('.section-toggle[data-section="views"]');
+        if (await views.getAttribute('aria-expanded') !== 'true') await views.click();
+        await page.locator('.list-item[data-name="series"][data-type="view"]').click();
+        await page.waitForFunction(() => document.querySelector('#statusText')?.textContent === '5000 records loaded; counting…');
+        assert.equal(await page.locator('#pageIndicator').innerText(), '1 / ?');
+        // Each request below ends the count, which so never meets this page's query timeout.
+        await page.locator('.data-cell[data-colidx="0"]').first().click();
+        await page.locator('.data-cell.cell-selected').waitFor();
+        await page.locator('#btnNext').click();
+        await page.waitForFunction(() => document.querySelector('#pageIndicator')?.textContent === '2 / ?'
+            && document.querySelector('#btnLast').disabled
+            && document.querySelector('.data-cell[data-colidx="0"]')?.textContent === '5001');
+        await table('knob');
+        await cell(1, 1).dblclick();
+        await page.locator('.cell-input').fill('7001');
+        await page.locator('.cell-input').press('Enter');
+        await page.waitForFunction(() => document.querySelector('.db-tab-dirty'));
+        await page.locator('.list-item[data-name="series"][data-type="view"]').click();
+        await page.waitForFunction(() => document.querySelector('#statusText')?.textContent === '7001 records'
+            && document.querySelector('#pageIndicator')?.textContent === '1 / 2');
+        await saveDb();
+        assert.equal(sqlite(countingDb, 'SELECT n FROM knob;'), '7001');
+        await page.keyboard.press('ControlOrMeta+w');
+        await page.waitForFunction(() => ![...document.querySelectorAll('.db-tab-select')].some(tab => tab.textContent.includes('counting.sqlite')));
     });
     await step('a name of any length or width leaves a confirmation\'s words and buttons in view; an ordinary one reads as 0.4.1 drew it', async () => {
         // What the user sees of a confirmation: each paragraph's text and
