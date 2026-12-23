@@ -32,6 +32,10 @@ function snapshotExportSession() {
     };
 }
 
+function selectedRowsLabel(count) {
+    return `${count} selected row${count === 1 ? '' : 's'}`;
+}
+
 export function initExport() {
     document.getElementById('btnExport')?.addEventListener('click', openExportModal);
     document.getElementById('btnSubmitExport')?.addEventListener('click', submitExport);
@@ -141,7 +145,7 @@ export function onExportFormatChange() {
     const hasSelectedRows = eligibility.hadSelectedRows;
     const selectedExportBlocked = hasSelectedRows
         && eligibility.rowIds.length === 0;
-    if (hasSelectedRows && eligibility.readOnlyCount > 0) {
+    const addNotice = (text) => {
         const notice = document.createElement('div');
         notice.className = 'selection-notice';
         Object.assign(notice.style, {
@@ -149,10 +153,17 @@ export function onExportFormatChange() {
             color: 'var(--text-secondary)',
             fontSize: '12px'
         });
-        notice.textContent = selectedExportBlocked
-            ? `Selected-row export unavailable: ${eligibility.readOnlyReason} Deselect the row to export the full table.`
-            : `${eligibility.readOnlyCount} read-only selected row${eligibility.readOnlyCount === 1 ? '' : 's'} will be skipped: ${eligibility.readOnlyReason}`;
+        notice.textContent = text;
         optionsContainer.appendChild(notice);
+    };
+    // The selection outlives scrolling and filtering, so its rows may be out of sight.
+    if (eligibility.rowIds.length > 0) {
+        addNotice(`Only the ${selectedRowsLabel(eligibility.rowIds.length)} will be exported.`);
+    }
+    if (hasSelectedRows && eligibility.readOnlyCount > 0) {
+        addNotice(selectedExportBlocked
+            ? `Selected-row export unavailable: ${eligibility.readOnlyReason} Deselect the row to export the full table.`
+            : `${eligibility.readOnlyCount} read-only selected row${eligibility.readOnlyCount === 1 ? '' : 's'} will be skipped: ${eligibility.readOnlyReason}`);
     }
     const submitButton = document.getElementById('btnSubmitExport');
     if (submitButton) {
@@ -251,11 +262,12 @@ async function submitExportOnce(session, ownedSession) {
         // streamed, the desktop host names the file its dialog wrote (savedAs),
         // and the web demo resolves with neither — its download finishes out
         // of band, so "initiated" is the honest word there.
+        const selected = options.rowIds ? selectedRowsLabel(options.rowIds.length) : '';
         const completed = result?.success === true && Number.isSafeInteger(result.rowCount)
-            ? `Exported ${result.rowCount} row${result.rowCount === 1 ? '' : 's'}`
+            ? `Exported ${result.rowCount}${selected && ' selected'} row${result.rowCount === 1 ? '' : 's'}`
             : result?.savedAs
-                ? `Exported to ${result.savedAs}`
-                : 'Export initiated';
+                ? `Exported ${selected && `${selected} `}to ${result.savedAs}`
+                : `Export${selected && ` of ${selected}`} initiated`;
         updateStatus(skippedReadOnlyRows > 0
             ? `${completed}; skipped ${skippedReadOnlyRows} read-only selected row${skippedReadOnlyRows === 1 ? '' : 's'}`
             : completed);
