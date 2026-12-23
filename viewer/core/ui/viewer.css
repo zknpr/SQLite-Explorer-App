@@ -530,6 +530,10 @@ button.section-title:focus-visible,
     overflow: auto;
     position: relative;
     border: 2px solid transparent;
+    /* The spacers above and below the rows keep every row's place, so the
+       browser must not correct the scroll when the rows between them change:
+       with a cell focused, Chromium moved a jump away from it back up. */
+    overflow-anchor: none;
 }
 
 /* The container holds focus parked from a cell that left the rendered window,

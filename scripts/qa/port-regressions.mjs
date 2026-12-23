@@ -555,6 +555,21 @@ try {
         await saveDb();
         assert.equal(sqlite(primaryDb, 'SELECT count(*) FROM bulk;'), '1100');
     });
+    // With the focus on a cell, Chromium took the rows a jump replaces as a
+    // change above the reader and moved the grid back up, by as many rows as
+    // the focused one was from the top.
+    await step('a scroll jump away from a focused cell stays where it was put', async () => {
+        await table('bulk');
+        await cell(13, 1).click();
+        for (const top of [5200, 15600, 2600]) {
+            const landed = await page.locator('#gridContainer').evaluate(async (grid, top) => {
+                grid.scrollTop = top;
+                for (let frame = 0; frame < 6; frame++) await new Promise(done => requestAnimationFrame(done));
+                return grid.scrollTop;
+            }, top);
+            assert.equal(landed, top, 'The grid must stay at ' + top);
+        }
+    });
     await step('console Stop: a write inside a console BEGIN asks first; Keep running keeps it, Stop and discard takes it back', async () => {
         assert.equal(await page.evaluate(() => globalThis.crossOriginIsolated), true, 'the page must be cross-origin isolated');
         await table('bulk');
