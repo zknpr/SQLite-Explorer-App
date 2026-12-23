@@ -420,7 +420,10 @@ async function processFilterQueue(table = state.selectedTable, reloadWait = null
 
     if (state.filterApplyPending) {
         state.filterApplyPending = false;
+        const dbId = state.dbId;
         const result = await loadTableData(false);
+        // Another database is in front: its filters are not this load's to settle.
+        if (state.dbId !== dbId) return result;
         if (result !== true) {
             // Text typed during the failed request is a distinct successor and
             // should still be tried immediately against the retained grid.

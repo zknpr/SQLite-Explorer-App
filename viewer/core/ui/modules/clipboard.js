@@ -21,6 +21,7 @@ import {
 import { validateRowId, escapeIdentifier, getErrorMessage } from './utils.js';
 import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-change-guard.js';
 import { saveHint } from './platform.js';
+import { operationDatabase } from './operation-database.js';
 import { noteEditIntent } from './edit-intent.js';
 import { unmountedRows } from './result-window.js';
 import { createCsvTextInspection, inspectCsvTextChunk } from '../../../src/core/export-encoding.ts';
@@ -1071,6 +1072,8 @@ export async function clearSelectedCellValues() {
 
     const label = `Clear ${updates.length} cell${updates.length > 1 ? 's' : ''}`;
     const targetTable = state.selectedTable;
+    const database = operationDatabase();
+    const isOnTargetTable = () => database.isCurrent() && state.selectedTable === targetTable;
     const targetSelectionSignature = cellSelectionSignature();
     isClearingSelectedCellValues = true;
     try {
@@ -1081,7 +1084,7 @@ export async function clearSelectedCellValues() {
         // Cleared values may leave an active filter's match set, so the
         // table's cached filtered counts are no longer trustworthy.
         noteCellValuesChanged(targetTable);
-        const stillOnTargetTable = state.selectedTable === targetTable;
+        const stillOnTargetTable = isOnTargetTable();
         if (stillOnTargetTable) showClearedCells(updates, outcomes ?? []);
 
         if (stillOnTargetTable && cellSelectionSignature() === targetSelectionSignature) {
@@ -1093,15 +1096,20 @@ export async function clearSelectedCellValues() {
         if (stillOnTargetTable) {
             await reloadAfterOwnMutation(
                 contentGenerationBeforeClear,
-                () => state.selectedTable === targetTable
+                isOnTargetTable
             );
+        }
+        if (isOnTargetTable()) {
             updateToolbarButtons();
             updateStatus(`${label} - ${saveHint()}`);
+        } else if (!database.isCurrent()) {
+            updateStatus(`${label}: done in ${database.name} - save it there`);
         }
 
     } catch (err) {
         console.error('Clear cells failed:', err);
-        if (state.selectedTable === targetTable) updateStatus(`Clear failed: ${getErrorMessage(err)}`);
+        if (isOnTargetTable()) updateStatus(`Clear failed: ${getErrorMessage(err)}`);
+        else updateStatus(`Clear failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}: ${getErrorMessage(err)}`);
     } finally {
         isClearingSelectedCellValues = false;
     }

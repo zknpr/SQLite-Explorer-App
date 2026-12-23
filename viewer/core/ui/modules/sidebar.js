@@ -31,6 +31,7 @@ import { closeDatabaseTargetModals } from './modals.js';
 import { getErrorMessage } from './utils.js';
 import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-change-guard.js';
 import { keepEnterSingleLine, pasteWithoutTrailingLineBreak } from './text-editor.js';
+import { operationDatabase } from './operation-database.js';
 
 let isApplyingBatchUpdate = false;
 let activeSchemaLoadToken = 0;
@@ -637,7 +638,7 @@ export async function applyBatchUpdate() {
     // on the desktop, to a whole different database (the host targeted the
     // active one when the RPC was issued, and `state` is swapped on a switch).
     const targetTable = state.selectedTable;
-    const targetDbId = state.dbId;
+    const database = operationDatabase();
     const targetSelectionSignature = cellSelectionSignature();
     isApplyingBatchUpdate = true;
     const applyButton = document.getElementById('btnApplyBatchUpdate');
@@ -663,7 +664,10 @@ export async function applyBatchUpdate() {
         // that database's undo history; only this page's bookkeeping is left,
         // and none of it belongs to the database now on screen. Its own grid
         // reload will show the new values when the user switches back.
-        if (targetDbId !== state.dbId) return;
+        if (!database.isCurrent()) {
+            updateStatus(`${label}: done in ${database.name} - save it there`);
+            return;
+        }
         // Edited values may enter/leave an active filter's match set, so the
         // table's cached filtered counts are no longer trustworthy.
         noteCellValuesChanged(targetTable);
@@ -732,7 +736,7 @@ export async function applyBatchUpdate() {
             }
         }
 
-        if (state.selectedTable === targetTable) {
+        if (database.isCurrent() && state.selectedTable === targetTable) {
             updateStatus(eligibility.readOnlyCount > 0
                 ? `Batch update completed; excluded ${eligibility.readOnlyCount} read-only selected cell${eligibility.readOnlyCount === 1 ? '' : 's'}`
                 : 'Batch update completed');
@@ -740,9 +744,9 @@ export async function applyBatchUpdate() {
 
     } catch (err) {
         console.error('Batch update failed:', err);
-        if (state.selectedTable === targetTable) {
-            updateStatus(`Batch update failed: ${getErrorMessage(err)}`);
-        }
+        updateStatus(database.isCurrent() && state.selectedTable === targetTable
+            ? `Batch update failed: ${getErrorMessage(err)}`
+            : `Batch update failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}: ${getErrorMessage(err)}`);
     } finally {
         isApplyingBatchUpdate = false;
         updateBatchSidebar();
@@ -844,6 +848,7 @@ export async function selectTableItem(name, type) {
     // switch's first load fetches its count in parallel with data, so this
     // costs no extra latency class.
     invalidateAllCounts();
+    const dbId = state.dbId;
     state.selectedTable = name;
     state.selectedTableType = type;
     syncSelectedTableIdentity();
@@ -897,16 +902,19 @@ export async function selectTableItem(name, type) {
     const clearFilterButton = document.getElementById('btnClearFilter');
     if (clearFilterButton) clearFilterButton.hidden = true;
 
+    // Every answer below is this selection's only: the user may have chosen
+    // another table, or put another database with a table of this name in front.
+    const isStillSelected = () => state.dbId === dbId && state.selectedTable === name && state.selectedTableType === type;
     if (!await loadTableColumns()) {
-        if (state.selectedTable === name && state.selectedTableType === type) {
+        if (isStillSelected()) {
             showErrorState('Unable to load table columns');
             updateToolbarButtons();
         }
         return;
     }
-    if (state.selectedTable !== name || state.selectedTableType !== type) return;
+    if (!isStillSelected()) return;
     await loadTableData(true, false);
-    if (state.selectedTable !== name || state.selectedTableType !== type) return;
+    if (!isStillSelected()) return;
     persistState();
 }
 

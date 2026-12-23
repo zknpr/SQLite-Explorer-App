@@ -81,6 +81,17 @@ The UI's only backend seam is `viewer/core/ui/modules/api.js`; the build swaps i
 the worker, the `ModificationTracker` undo/redo history (handles to the engine's), and file
 I/O via the bridge.
 
+- **An operation belongs to the database it began in** (`desktop-api.js` `requestsForThisDatabase`
+  and `questionsForThisDatabase`, `operation-database.js`). The host takes a call without a database
+  id to the active one, as the call is made. So an operation of several calls (a cell edit reads the
+  stored value's size first; a column or view drop reads what depends on it) names its database on
+  each, and a cell read session stays with the database that opened it. The host refuses an id that
+  is not open; it never takes the active database in its place. A question is asked only while its
+  own database is in front: later, the operation is cancelled and the status line says so.
+  An answer changes the page only if its database is still in front: compare `state.dbId`, never the
+  table's name alone, for another database can have a table of that name with the same row ids. An
+  answer that comes after a switch says in the status line which database it is about.
+
 ## Commands
 
 - `npm ci`, then `npm run build:viewer` — build `viewer/` into `viewer-dist/` with this

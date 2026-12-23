@@ -12,6 +12,7 @@
 import { RPC_TIMEOUT_MS, getRpcTimeoutMs } from './rpc-constants.js';
 import { MAX_WEBVIEW_BINARY_VALUE_BYTES } from './transport.js';
 import { modLabel } from './platform.js';
+import { state } from './state.js';
 import { confirmDestructiveAction, nameParts } from './modals.js';
 import {
     CellEditPolicyError,
@@ -92,6 +93,28 @@ function requestsForThisDatabase() {
     return (method, args) => sendRpcRequest(method, args, dbId);
 }
 
+/** The name of an open database, for a message about one that is not in front. */
+const databaseName = (dbId) => host?.listDatabases?.().find(database => database.dbId === dbId)?.name;
+
+/**
+ * Asks the question of an `operation` that begins now, over its own database
+ * only: over another one it would be read as that one's. Null when the user
+ * agreed, else the operation's answer, with what to tell them when they had
+ * gone to another database.
+ */
+function questionsForThisDatabase(operation) {
+    const { dbId } = state;
+    return async (question) => {
+        if (state.dbId === dbId && await confirmDestructiveAction(question) && state.dbId === dbId) return null;
+        if (state.dbId === dbId) return { cancelled: true };
+        const name = databaseName(dbId) ?? 'its own database';
+        return { cancelled: true, message: `${operation} cancelled: it has to be confirmed in ${name}, and another database is in front` };
+    };
+}
+
+/** How the requests of each open cell read session are sent: to the database that opened it. */
+const cellReadRequests = new Map();
+
 // Import-parity no-ops: the desktop build has no message channel.
 export function handleRpcResponse(_message) {}
 export function sendRpcResult(_correlationId, _result) {}
@@ -121,6 +144,7 @@ export function saveVsCodeState(_stateObj) {}
 
 // Backend API proxy
 export const backendApi = {
+    databaseName,
     initialize: () => sendRpcRequest('initialize', []),
     // (side, position) — ui.js calls it that way and api.js forwards both, but
     // this lane declared ONE parameter, so the width was dropped on the floor
@@ -134,6 +158,7 @@ export const backendApi = {
     // Database operations
     updateCell: async (table, rowId, column, value, originalValue) => {
         const send = requestsForThisDatabase();
+        const ask = questionsForThisDatabase('Replacing the large value');
         // Bounded like web-api.js: a prior that keeps changing under the
         // confirmation is reported, not chased forever.
         // The change is asked for once the read below is answered: a Save, undo
@@ -156,13 +181,13 @@ export const backendApi = {
                 && metadata.byteLength > DEFAULT_MAX_CELL_EDIT_BYTES
             ) {
                 asked();
-                const approved = await confirmDestructiveAction({
+                const declined = await ask({
                     title: 'Replace oversized value',
                     message: [formatOversizedCellReplacementWarning(table, column, metadata)],
                     confirmLabel: 'Replace'
                 });
-                if (!approved) {
-                    throw new Error('Oversized cell replacement cancelled');
+                if (declined) {
+                    throw new Error(declined.message ?? 'Oversized cell replacement cancelled');
                 }
                 try {
                     return await send('replaceOversizedCell', [
@@ -214,11 +239,19 @@ export const backendApi = {
         throw new Error(OVERSIZED_CELL_REPLACEMENT_RETRY_EXHAUSTED_MESSAGE);
     },
     getCellMetadata: (target) => sendRpcRequest('getCellMetadata', [target]),
-    openCellReadSession: (target) => sendRpcRequest('openCellReadSession', [target]),
+    openCellReadSession: async (target) => {
+        const send = requestsForThisDatabase();
+        const session = await send('openCellReadSession', [target]);
+        if (typeof session?.sessionId === 'string') cellReadRequests.set(session.sessionId, send);
+        return session;
+    },
     readCellChunk: (sessionId, byteOffset, maxBytes) =>
-        sendRpcRequest('readCellChunk', [sessionId, byteOffset, maxBytes]),
-    closeCellReadSession: (sessionId) =>
-        sendRpcRequest('closeCellReadSession', [sessionId]),
+        (cellReadRequests.get(sessionId) ?? sendRpcRequest)('readCellChunk', [sessionId, byteOffset, maxBytes]),
+    closeCellReadSession: (sessionId) => {
+        const send = cellReadRequests.get(sessionId) ?? sendRpcRequest;
+        cellReadRequests.delete(sessionId);
+        return send('closeCellReadSession', [sessionId]);
+    },
     insertRow: (table, data) => sendRpcRequest(
         'insertRow',
         [table, data, DEFAULT_MAX_CELL_EDIT_BYTES]
@@ -251,6 +284,7 @@ export const backendApi = {
      */
     deleteColumns: async (table, columns) => {
         const send = requestsForThisDatabase();
+        const ask = questionsForThisDatabase('Drop column');
         const dependentIndexes = await send('findDependentIndexes', [table, columns]);
         if (!Array.isArray(dependentIndexes)) {
             throw new Error('Invalid dependent-index response from the worker');
@@ -281,12 +315,12 @@ export const backendApi = {
             ]);
         }
         paragraphs.push('This cannot be undone with ' + modLabel('Z') + ' — it ends the undo history for this database.');
-        const approved = await confirmDestructiveAction({
+        const declined = await ask({
             title: columns.length === 1 ? 'Drop column' : 'Drop columns',
             message: paragraphs,
             confirmLabel: columns.length === 1 ? 'Drop column' : 'Drop columns'
         });
-        if (!approved) return { cancelled: true };
+        if (declined) return declined;
         // OMIT the third argument when there is nothing to confirm rather than
         // pass `undefined`: on the native lane the argument list is serialised
         // as JSON, which has no `undefined`, so a trailing hole would arrive
@@ -311,6 +345,7 @@ export const backendApi = {
     createView: (view, selectSql) => sendRpcRequest('createView', [view, selectSql]),
     editView: async (view, selectSql, preserveTriggers, expectedSql, expectedTriggers) => {
         const send = requestsForThisDatabase();
+        const ask = questionsForThisDatabase('Edit view');
         let triggerSnapshot = expectedTriggers;
         if (!preserveTriggers) {
             const current = await send('getViewDefinition', [view]);
@@ -319,7 +354,7 @@ export const backendApi = {
             triggerSnapshot ??= current.triggers ?? [];
             if (current.triggers?.length > 0) {
                 const triggerNames = current.triggers.map(trigger => trigger.identifier);
-                const approved = await confirmDestructiveAction({
+                const declined = await ask({
                     title: 'Drop INSTEAD OF triggers',
                     message: [[
                         'Editing view "', { name: view }, '" without preserving triggers will permanently drop '
@@ -327,9 +362,7 @@ export const backendApi = {
                     ]],
                     confirmLabel: 'Edit view'
                 });
-                if (!approved) {
-                    return { cancelled: true };
-                }
+                if (declined) return declined;
             }
         }
         return send('editView', [
@@ -342,6 +375,7 @@ export const backendApi = {
     },
     dropView: async (view) => {
         const send = requestsForThisDatabase();
+        const ask = questionsForThisDatabase('Drop view');
         const current = await send('getViewDefinition', [view]);
         const triggerSnapshot = current.triggers ?? [];
         const triggerNames = triggerSnapshot.map(trigger => trigger.identifier);
@@ -349,14 +383,12 @@ export const backendApi = {
             ? [['Drop view "', { name: view }, '"? This will permanently drop its INSTEAD OF triggers: ',
                 ...nameParts(triggerNames), '.']]
             : [['Drop view "', { name: view }, '"?']];
-        const approved = await confirmDestructiveAction({
+        const declined = await ask({
             title: 'Drop view',
             message,
             confirmLabel: 'Drop view'
         });
-        if (!approved) {
-            return { cancelled: true };
-        }
+        if (declined) return declined;
         return send('dropView', [view, current.sql, triggerSnapshot]);
     },
     updateCellBatch: (table, updates, label) => sendRpcRequest(

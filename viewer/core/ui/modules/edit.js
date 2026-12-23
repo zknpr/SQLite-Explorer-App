@@ -31,6 +31,7 @@ import { ensureGridCellMaterialized, scheduleVirtualGridUpdate } from './grid-re
 import { noteEditIntent } from './edit-intent.js';
 import { closeModal, openModal, showModalError } from './modals.js';
 import { saveHint } from './platform.js';
+import { operationDatabase } from './operation-database.js';
 
 let blobInspector;
 let isSavingCellPreview = false;
@@ -236,7 +237,7 @@ export async function finishCellEdit() {
 }
 
 async function saveCellEditOnce() {
-    const database = state.dbId;
+    const database = operationDatabase();
     const editSession = state.editingCellInfo;
     // Target and typing rules come from the snapshot taken at edit start, not
     // from live selection state: a deferred blur commit may run after the user
@@ -290,7 +291,10 @@ async function saveCellEditOnce() {
         noteCellValuesChanged(targetTable);
         // The value is in the database it was typed in. Another one is on screen
         // now, and its rows are not this edit's, whatever table they are of.
-        if (state.dbId !== database) return true;
+        if (!database.isCurrent()) {
+            updateStatus(`${targetTable}.${columnName} updated in ${database.name} - save it there`);
+            return true;
+        }
 
         // A broadcast refresh can reorder gridData before this RPC resolves.
         // Resolve by stable identity only if the original table is still
@@ -352,7 +356,7 @@ async function saveCellEditOnce() {
             updateStatus(`Save failed: ${errorMessage}`);
         } else {
             if (state.editingCellInfo === editSession) cleanupCellEdit();
-            updateStatus(`Save failed for ${targetTable}.${columnName}: ${errorMessage}`);
+            updateStatus(`Save failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}.${columnName}: ${errorMessage}`);
         }
         return false;
     } finally {
@@ -367,6 +371,7 @@ async function saveCellEditAndMove(direction) {
     // already drifted, the post-save advance below must compare against the
     // table the edit belongs to, not whatever is now selected.
     const targetTable = editSession.table;
+    const targetDbId = state.dbId;
     const targetConnectionGeneration = state.connectionGeneration;
     const { rowIdx, colIdx, originalValue, originalText } = editSession;
     const submittedValue = state.activeCellInput?.value;
@@ -399,7 +404,7 @@ async function saveCellEditAndMove(direction) {
     const contentGenerationBeforeSave = state.contentGeneration;
     if (!await saveCellEdit()) return;
     const refreshBaseline = ownEditGenerationBaseline(contentGenerationBeforeSave);
-    if (state.selectedTable !== targetTable) return;
+    if (state.selectedTable !== targetTable || state.dbId !== targetDbId) return;
     if (targetRowId === editSession.rowId && editSession.updatedRowId !== undefined) {
         targetRowId = editSession.updatedRowId;
     }
@@ -422,6 +427,7 @@ async function saveCellEditAndMove(direction) {
                 }
             }
             if (state.selectedTable !== targetTable
+                || state.dbId !== targetDbId
                 || state.connectionGeneration !== targetConnectionGeneration
                 || state.editingCellInfo) return;
             // That echo reloaded rows after the write; only the web demo, or
@@ -833,7 +839,7 @@ export async function saveCellPreview() {
 
 /** False when the value was refused, with the reason in the preview. */
 async function saveCellPreviewOnce() {
-    const database = state.dbId;
+    const database = operationDatabase();
     const previewSession = state.cellPreviewInfo;
     if (!previewSession) return true;
     showModalError('cellPreviewModal', '');
@@ -905,7 +911,10 @@ async function saveCellPreviewOnce() {
         noteCellValuesChanged(targetTable);
         // The value is in the database it was typed in. Another one is on screen
         // now, and its rows are not this edit's, whatever table they are of.
-        if (state.dbId !== database) return true;
+        if (!database.isCurrent()) {
+            updateStatus(`${targetTable}.${columnName} updated in ${database.name} - save it there`);
+            return true;
+        }
 
         // A broadcast refresh can reorder both rows and columns while the RPC is
         // pending. Resolve the preview target from its stable database identity
@@ -935,7 +944,9 @@ async function saveCellPreviewOnce() {
         return true;
     } catch (err) {
         console.error('Save failed:', err);
-        updateStatus(`Save failed: ${getErrorMessage(err)}`);
+        updateStatus(database.isCurrent()
+            ? `Save failed: ${getErrorMessage(err)}`
+            : `Save failed for ${database.name}, ${targetTable}.${columnName}: ${getErrorMessage(err)}`);
         if (state.cellPreviewInfo === previewSession) {
             showModalError('cellPreviewModal', `Save failed: ${getErrorMessage(err)}`);
         }

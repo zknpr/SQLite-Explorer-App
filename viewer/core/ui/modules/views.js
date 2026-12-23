@@ -11,6 +11,7 @@ import { formatCellValueAsText, getErrorMessage } from './utils.js';
 import { handleTextareaTab, resetTextareaTabFocusEscape } from './text-editor.js';
 import { invalidateAllCounts } from './count-cache.js';
 import { saveHint } from './platform.js';
+import { operationDatabase } from './operation-database.js';
 import {
     isViewDefinitionConflictError,
     isViewSourceChangedError,
@@ -341,6 +342,7 @@ async function saveDraft() {
     const targetDefinitionSql = editingViewDefinitionSql;
     const targetDefinitionTriggers = editingViewDefinitionTriggers;
     const targetConnectionGeneration = activeViewConnectionGeneration;
+    const database = operationDatabase();
     savingViewSessions.add(modalSession);
     const saveElements = getElements();
     const saveButton = saveElements.save;
@@ -387,13 +389,14 @@ async function saveDraft() {
             : await backendApi.createView(draft.name, draft.selectSql);
         if (result?.cancelled) {
             if (isCurrentModalSession(modalSession)) setFeedback('Edit cancelled.');
+            if (result.message) updateStatus(result.message);
             return;
         }
 
         const changedView = targetView ?? draft.name;
         const ownsModal = isCurrentModalSession(modalSession);
         const targetConnectionIsCurrent = () => (
-            targetConnectionGeneration === state.connectionGeneration
+            database.isCurrent() && targetConnectionGeneration === state.connectionGeneration
         );
         // A redefined view is a different query — and any OTHER view that
         // projects it changed row set too, without a table switch to
@@ -431,6 +434,7 @@ async function saveDraft() {
             else setFeedback(getErrorMessage(err), true);
         }
         if (modalSession === activeViewModalSession) updateStatus(`Error: ${getErrorMessage(err)}`);
+        if (!database.isCurrent()) updateStatus(`Saving view ${targetView ?? draft.name} failed in ${database.name}: ${getErrorMessage(err)}`);
     } finally {
         savingViewSessions.delete(modalSession);
         if (modalSession === activeViewModalSession) {
@@ -524,10 +528,15 @@ export async function dropViewFromSidebar(view) {
 
     if (droppingViews.has(view)) return;
     droppingViews.add(view);
+    const database = operationDatabase();
     try {
         const result = await backendApi.dropView(view);
         if (result?.cancelled) {
-            updateStatus('Drop view cancelled');
+            updateStatus(result.message ?? 'Drop view cancelled');
+            return;
+        }
+        if (!database.isCurrent()) {
+            updateStatus(`View "${view}" dropped in ${database.name} - save it there`);
             return;
         }
 
@@ -549,7 +558,9 @@ export async function dropViewFromSidebar(view) {
         await refreshSchema();
         updateStatus(`View "${view}" dropped - ${saveHint()}`, { clearOnRefresh: true });
     } catch (err) {
-        updateStatus(`Error: ${getErrorMessage(err)}`);
+        updateStatus(database.isCurrent()
+            ? `Error: ${getErrorMessage(err)}`
+            : `Drop view ${view} failed in ${database.name}: ${getErrorMessage(err)}`);
     } finally {
         droppingViews.delete(view);
     }

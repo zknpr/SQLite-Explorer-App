@@ -10,6 +10,7 @@ import {
     resolveDisplayedCell
 } from './data-utils.js';
 import { updateStatus } from './ui.js';
+import { operationDatabase } from './operation-database.js';
 import { writeSelectedTextCopy } from './clipboard.js';
 import { noteCellValuesChanged } from './count-cache.js';
 import { closeModal, openModal, registerModalCloseHandler, showModalError } from './modals.js';
@@ -504,6 +505,7 @@ export class BlobInspector {
         if (!targetTable || !this.currentCellInfo) return null;
         const operation = {
             generation: this.previewGeneration,
+            database: operationDatabase(),
             connectionGeneration: state.connectionGeneration,
             contentGeneration: state.contentGeneration,
             targetTable,
@@ -524,6 +526,7 @@ export class BlobInspector {
     isReplacementOperationCurrent(operation) {
         return this.activeReplacement === operation
             && this.previewGeneration === operation.generation
+            && operation.database.isCurrent()
             && state.connectionGeneration === operation.connectionGeneration
             && state.contentGeneration === operation.contentGeneration
             && state.selectedTable === operation.targetTable
@@ -713,6 +716,11 @@ export class BlobInspector {
             // set, so the table's cached filtered counts can't be trusted.
             noteCellValuesChanged(targetTable);
 
+            if (!operation.database.isCurrent()) {
+                updateStatus(`${targetTable}.${targetColumn} replaced in ${operation.database.name} - save it there`);
+                return;
+            }
+
             const currentCell = resolveDisplayedCell(targetTable, targetRowId, targetColumn)
                 ?? (updatedRowId !== undefined
                     ? resolveDisplayedCell(targetTable, updatedRowId, targetColumn)
@@ -745,6 +753,8 @@ export class BlobInspector {
             }
             if (this.isReplacementOperationCurrent(operation)) {
                 reportInInspector(`Replace failed: ${errorMessage}`);
+            } else if (!operation.database.isCurrent()) {
+                updateStatus(`Replacing ${targetTable}.${targetColumn} failed in ${operation.database.name}: ${errorMessage}`);
             }
         } finally {
             this.finishReplacementOperation(operation);
