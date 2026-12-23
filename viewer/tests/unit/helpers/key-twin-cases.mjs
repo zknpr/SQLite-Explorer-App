@@ -373,8 +373,30 @@ KEY_TWIN_CASES.push({
 
 // PRAGMA reverse_unordered_selects (a console statement) reverses a SELECT
 // with no ORDER BY: the read of a key b-tree's order walks the key's own
-// index in the key's order whatever it says, and a sound table stays
-// editable, whether an edit reads it or the engine read it between requests.
+// index in the key's order whatever it says. A key stored backwards ([c, b, a])
+// refuses with it on and off, and a sound table stays editable, whether an edit
+// reads it or the engine read it between requests.
+const BACKWARDS = 'CREATE TABLE backwards (a TEXT, v TEXT, PRIMARY KEY (a DESC)) WITHOUT ROWID; ' +
+  "INSERT INTO backwards VALUES ('a', 'one'), ('b', 'two'), ('c', 'three'); " +
+  relabel('backwards', 'CREATE TABLE backwards (a TEXT, v TEXT, PRIMARY KEY (a)) WITHOUT ROWID');
+for (const reverse of ['ON', 'OFF']) {
+  for (const background of [false, true]) {
+    KEY_TWIN_CASES.push({
+      name: 'a key stored backwards under PRAGMA reverse_unordered_selects = ' + reverse + ' ([c, b, a], b)' +
+        (background ? ', after the engine read the table between requests' : ''),
+      schema: BACKWARDS + SIDE,
+      table: 'backwards',
+      refuses: true,
+      async prepare(t) {
+        await consoleRun(t, 'PRAGMA reverse_unordered_selects = ' + reverse);
+        if (!background) return;
+        await t.edit('side', [{ rowId: t.id(K, ['s']), column: 'v', value: 'work' }]);
+        await shownAndIdle(t, 'backwards', ['a', 'v']);
+      },
+      act: (t) => t.edit('backwards', [{ rowId: t.id(A, ['b']), column: 'v', value: 'edited' }])
+    });
+  }
+}
 for (const background of [false, true]) {
   KEY_TWIN_CASES.push({
     name: 'a sound NOCASE key under PRAGMA reverse_unordered_selects = ON: an edit by key lands' +

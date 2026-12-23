@@ -17,7 +17,13 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   `sqlite_explorer_key_order` (`src/runtime/query-plan.c`, both engines; DIRECTONLY, and it allocates
   nothing outside SQLite's allocator), an aggregate that compares each row with the one before as
   SQLite's `sqlite3MemCompare` does (BINARY in the database's encoding, NOCASE and RTRIM as UTF-8) and
-  answers whether one is out of order: 36 ms at a million rows natively, 62 ms in sql.js. A key under
+  answers whether one is out of order: 31 ms of CPU a million rows natively, 56 ms in sql.js (a TEXT
+  key). The aggregate stands directly over the walk of the key's index, which SQLite steps from its
+  first entry to its last (`Rewind`, `Next`; nothing sorts, and the tests hold that plan). Only
+  `PRAGMA reverse_unordered_selects` walks a SELECT with no ORDER BY backwards, where a sound table
+  reads out of order and one stored backwards in order: `primaryKeyOrderScanSql` reads the pragma, and
+  with it on hands the aggregate the rows of a subquery with the key's ORDER BY, as every read did
+  before (a coroutine, 47 and 77 ms). A key under
   any other collation is read through a window over the same walk, as before.
   `scripts/test-runtime-sanitizers.mjs` fuzzes the aggregate against that window read under ASan and
   UBSan, `key_order_aggregate.test.ts` in the shipped WebAssembly build. The read waits for the change's first write to main (`keyOrderBeforeWrite`,
@@ -119,7 +125,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   instead of stopping it (`keyOrderReadJoinedBy`; on WebAssembly the
   request steps it to its end, `keyOrderSlicesBeforeWrite`, `keyOrderSlicesFinishedFor`, when that
   costs less than reading the table itself, `keyOrderSlicesWorthEnding`: the sliced statement costs
-  about 16 times the request's own a row (`KEY_ORDER_HEARTBEAT_COST`, 17), so a read less than about 94%
+  about 23 times the request's own a row (`KEY_ORDER_HEARTBEAT_COST`, 23), so a read less than about 96%
   along is freed and the request reads the table),
   and the word for that same table is answered without touching the connection
   (`answerKeyOrderIntentWhileReading`). A key order read natively without the write lock (a read

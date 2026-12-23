@@ -10,7 +10,9 @@ import initSqlJs from '../../vendor/sql.js/sql-wasm.js';
  * Every ordered pair of a list of near neighbours; sequences sorted under the
  * key, sorted with two neighbours swapped, or shuffled; and WITHOUT ROWID
  * tables read through their key b-tree, before and after the collation they
- * declare is changed under their rows. tests/runtime/query-plan-fuzz.c runs
+ * declare is changed under their rows, by the aggregate over the plain walk
+ * as well, which must step the key's index from its first entry to its last
+ * and sort nothing. tests/runtime/query-plan-fuzz.c runs
  * the same checks on the native builds, under sanitizers.
  */
 const COLLATIONS = ['BINARY', 'NOCASE', 'RTRIM'];
@@ -42,7 +44,9 @@ function reads(members: Member[], encoding: number, source: string, windowOrder:
     return {
         window: 'SELECT EXISTS (SELECT 1 FROM (' + scan + ') WHERE ' + bad + ')',
         aggregate: "SELECT sqlite_explorer_key_order('" + spec + "', " + members.map((_, i) => 'c' + i).join(', ') + ') FROM (SELECT ' +
-            members.map((m, i) => '+' + m.name + ' AS c' + i).join(', ') + source + ' ORDER BY ' + rowOrder + ')'
+            members.map((m, i) => '+' + m.name + ' AS c' + i).join(', ') + source + ' ORDER BY ' + rowOrder + ')',
+        /** The same with no ORDER BY: the rows in the order SQLite walks source. */
+        walk: "SELECT sqlite_explorer_key_order('" + spec + "', " + members.map((m) => '+' + m.name).join(', ') + ')' + source
     };
 }
 
@@ -148,6 +152,10 @@ describe('sqlite_explorer_key_order in the WebAssembly build answers as the wind
                             if (want !== null) assert.strictEqual(single(db, sql.window), want, 'kt' + table + ' as created');
                         }
                         db.run('PRAGMA reverse_unordered_selects = 0');
+                        compare(db, encoding, members[0].collation, { window: sql.window, aggregate: sql.walk }, 'the walk of table kt' + table);
+                        const steps = db.exec('EXPLAIN ' + sql.walk)[0].values.map((r: unknown[]) => String(r[1]))
+                            .filter((opcode: string) => /^(Rewind|Next|Last|Prev|Seek|Sorter|OpenEphemeral|InitCoroutine)/.test(opcode));
+                        assert.deepStrictEqual(steps, ['Rewind', 'Next'], 'the walk of kt' + table + ' does more than step the index forwards: ' + sql.walk);
                     };
                     byKey(0);
                     const member = members[pick(members.length)];

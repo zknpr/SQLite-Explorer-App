@@ -3,7 +3,7 @@
  * desktop-host.js over the committed sidecar bundle in the real binary.
  *
  * A write by key on a WITHOUT ROWID table first reads the table's key order
- * (worker.js primaryKeyOrder), about 40 ms a million rows natively, unless it
+ * (worker.js primaryKeyOrder), about 30 ms a million rows natively, unless it
  * is kept. The session begins with 0.4.1's deferred BEGIN, so that read held a
  * snapshot, and the other program's commit meanwhile left the change's write
  * unable to take the lock: SQLITE_BUSY_SNAPSHOT in WAL mode, SQLITE_BUSY with
@@ -40,9 +40,9 @@ import { encodePrimaryKeyRecordId } from '../../src/core/row-identity.ts';
 /**
  * The rows of each key-ordered table: enough that its key-order read lasts
  * past MIN_SCAN_INTERVALS writer intervals and DURING_SCAN_MS with room (the
- * calibration checks the first): 147 ms natively, one calibration.
+ * calibration checks the first): about 190 ms of CPU natively, at 31 ms a million rows.
  */
-const ROWS = 4000000;
+const ROWS = 6000000;
 const WRITER_INTERVAL_MS = 25;
 /** The key-order read must last at least this many of the writer's intervals. */
 const MIN_SCAN_INTERVALS = 4;
@@ -999,7 +999,7 @@ function keptByCpu(editCpuMs, whole) {
 
 /**
  * CPU time a key-order read of t2 takes in a stretch it ran through (two clock
- * ticks; the whole read takes 140-180 ms), and at most what the sidecar takes
+ * ticks; the whole read takes about 190 ms), and at most what the sidecar takes
  * through PAUSE_WATCH_MS answering its pings (a read going on through it
  * would take about PAUSE_WATCH_MS).
  */

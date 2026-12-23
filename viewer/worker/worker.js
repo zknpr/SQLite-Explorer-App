@@ -9215,9 +9215,12 @@ function primaryKeyIndexName(table) {
 function primaryKeyOrderScanSql(table, heartbeat = false) {
   const keyIndex = primaryKeyIndexName(table);
   if (keyIndex === null) return null;
-  // Each member's name, direction and collation, and the database's encoding (the aggregate's spec).
+  // Each member's name, direction and collation, the database's encoding (the
+  // aggregate's spec), and whether a SELECT with no ORDER BY walks backwards.
   const members = db.exec(
-    'SELECT name, "desc", coll, (SELECT encoding FROM pragma.pragma_encoding) FROM pragma.pragma_index_xinfo(?, \'main\') WHERE key = 1 ORDER BY seqno',
+    'SELECT name, "desc", coll, (SELECT encoding FROM pragma.pragma_encoding), ' +
+    '(SELECT reverse_unordered_selects FROM pragma.pragma_reverse_unordered_selects) ' +
+    "FROM pragma.pragma_index_xinfo(?, 'main') WHERE key = 1 ORDER BY seqno",
     [keyIndex]
   )[0]?.values ?? [];
   if (members.length === 0 || members.some(([name, , coll]) => typeof name !== 'string' || typeof coll !== 'string')) return null;
@@ -9258,16 +9261,26 @@ function primaryKeyOrderScanSql(table, heartbeat = false) {
     // Read as one statement, the rows go to the runtime library's aggregate
     // (query-plan.c sqlite_explorer_key_order), which compares each with the
     // one before as the window read does and answers what its EXISTS answers,
-    // for an eighth of its cost natively and a tenth in sql.js. The rows come in the key's order, which
-    // the key's index yields (no sorter). Its ORDER BY names each column
-    // through its table: bare, a key column named c0 was the subquery's own
-    // alias c0 (+column), which SQLite sorted, and a table out of order read
-    // as in order.
-    const rows = 'SELECT ' + members.map((_, i) => '+' + column(i) + ' AS c' + i).join(', ') +
-      ' FROM ' + escapeMainIdentifier(table) + ' INDEXED BY ' + escapeIdentifier(keyIndex) +
-      ' ORDER BY ' + members.map((_, i) => escapeMainIdentifier(table) + '.' + column(i) + collation(i) + (descending(i) ? ' DESC' : '')).join(', ');
-    return "SELECT (SELECT sqlite_explorer_key_order('" + spec + "', " + members.map((_, i) => 'c' + i).join(', ') + ') FROM (' + rows + ')), ' +
-      '(SELECT data_version FROM pragma.pragma_data_version)';
+    // for about a tenth of its cost. The walk itself fixes their order: one
+    // table and no ORDER BY, so SQLite steps the key's index from its first
+    // entry to its last and has nothing to sort. Only PRAGMA
+    // reverse_unordered_selects steps it backwards, where a sound table reads
+    // out of order and one stored backwards reads in order. With it on, the
+    // rows come from a subquery with the key's ORDER BY, which the key's index
+    // yields (no sorter) for up to half more CPU: SQLite runs such a subquery as
+    // a coroutine, a row at a time. That ORDER BY names each column through
+    // its table: bare, a key column named c0 was the subquery's own alias c0
+    // (+column), which SQLite sorted, and a table out of order read as in
+    // order. The pragma cannot change between here and the read: only a
+    // console statement sets it, and none runs beside this read (it is run at
+    // once, or between requests, where a request stops it first).
+    const walk = ' FROM ' + escapeMainIdentifier(table) + ' INDEXED BY ' + escapeIdentifier(keyIndex);
+    const read = Number(members[0][4]) === 0
+      ? "sqlite_explorer_key_order('" + spec + "', " + members.map((_, i) => '+' + column(i)).join(', ') + ')' + walk
+      : "sqlite_explorer_key_order('" + spec + "', " + members.map((_, i) => 'c' + i).join(', ') + ') FROM (' +
+        'SELECT ' + members.map((_, i) => '+' + column(i) + ' AS c' + i).join(', ') + walk +
+        ' ORDER BY ' + members.map((_, i) => escapeMainIdentifier(table) + '.' + column(i) + collation(i) + (descending(i) ? ' DESC' : '')).join(', ') + ')';
+    return 'SELECT (SELECT ' + read + '), (SELECT data_version FROM pragma.pragma_data_version)';
   }
   return 'SELECT EXISTS (SELECT 1 FROM (' + scan + ') WHERE ' + bad + '), (SELECT data_version FROM pragma.pragma_data_version)';
 }
@@ -10334,20 +10347,20 @@ function keyOrderSlicesFinishedFor(table) {
 /**
  * WebAssembly: what the read stepped in slices costs a row against the
  * statement an edit runs (primaryKeyOrderScanSql's heartbeat form against
- * the runtime library's aggregate, stepped to the end in sql.js: 1.02 s
- * against 0.062 s at a million rows, medians of 10, 15.6 to 17.3 times run
- * by run), rounded up: a cost set too high frees a read nearly done and the
+ * the runtime library's aggregate, stepped to the end in sql.js: 1.27 s
+ * against 0.056 s of CPU at a million rows, medians of 10, a TEXT key; 28
+ * times for an INTEGER one), rounded up: a cost set too high frees a read nearly done and the
  * request reads the table, one aggregate read, where one set too low steps
  * the rest of a read just begun.
  */
-const KEY_ORDER_HEARTBEAT_COST = 17;
+const KEY_ORDER_HEARTBEAT_COST = 23;
 
 /**
  * WebAssembly: steps read's statement to its end and frees it; whether the
  * table is in order, or null when it was not read. A read that has less than
  * KEY_ORDER_HEARTBEAT_COST times cheaper left to step than a read of the whole
  * table by the request's own statement is freed unread instead (null), and
- * the request reads it itself: a read just begun cost about 16 times what
+ * the request reads it itself: a read just begun cost about 23 times what
  * that would.
  */
 function keyOrderSlicesToEnd(read) {

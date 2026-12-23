@@ -639,7 +639,7 @@ describe("the page's word that a table is about to be edited (WebAssembly)", () 
     /**
      * Until the read between requests has answered for at least fraction of the table's ROWS rows.
      * An edit joins it only past 1 - 1 / KEY_ORDER_HEARTBEAT_COST of them (worker.js
-     * keyOrderSlicesWorthEnding: 17, so about 0.94); before, it reads the table itself.
+     * keyOrderSlicesWorthEnding: 23, so about 0.957); before, it reads the table itself.
      */
     const ROWS = 200000;
     const readPast = async (fraction: number) => {
@@ -748,6 +748,30 @@ describe("the page's word that a table is about to be edited (WebAssembly)", () 
         assert.strictEqual(ownReadSql.length, 1, 'the edit read the key order ' + ownReadSql.length + ' times');
         assert.ok(ownReadSql[0].includes("sqlite_explorer_key_order('8N+R-'"), 'the edit read the key order by ' + ownReadSql[0]);
         assert.deepStrictEqual((await invoke('runConsole', 'SELECT v FROM lc', {})).results.at(-1).rows[0], ['two']);
+    });
+
+    it('the read walks the key\'s index with nothing in between; under reverse_unordered_selects its rows are ordered by the key', async () => {
+        const schema = "CREATE TABLE wk (a TEXT, b INTEGER, v TEXT, PRIMARY KEY (a COLLATE NOCASE, b DESC)) WITHOUT ROWID; INSERT INTO wk VALUES ('x', 1, 'one'), ('Y', 2, 'two')";
+        const invoke = await workerInvoker(await seeded(schema));
+        const key = encodePrimaryKeyRecordId([{ identifier: 'a', declaredType: 'TEXT', position: 1 }, { identifier: 'b', declaredType: 'INTEGER', position: 2 }], ['x', 1]);
+        const SQL: any = await initSqlJs({ wasmBinary: wasmBinary.slice().buffer });
+        assert.strictEqual(SQL._sqlite_explorer_register_query_plan(), 0, 'the runtime functions register');
+        const twin = new SQL.Database();
+        try {
+            twin.exec(schema);
+            for (const [reverse, walks] of [[0, ['Rewind', 'Next']], [1, ['InitCoroutine', 'Rewind', 'Next', 'InitCoroutine']], [0, ['Rewind', 'Next']]] as [number, string[]][]) {
+                await invoke('runConsole', 'PRAGMA reverse_unordered_selects = ' + reverse, {});
+                twin.exec('PRAGMA reverse_unordered_selects = ' + reverse);
+                ownReadSql.length = 0;
+                await invoke('updateCellBatch', 'wk', encodeCellEdits('wk', [{ rowId: key, column: 'v', value: 'edit ' + reverse }]), null, null, null, null, null);
+                assert.strictEqual(ownReadSql.length, 1, 'the edit read the key order ' + ownReadSql.length + ' times');
+                const steps = twin.exec('EXPLAIN ' + ownReadSql[0].split(', (SELECT data_version')[0])[0].values.map((row: unknown[]) => String(row[1]))
+                    .filter((opcode: string) => /^(Rewind|Next|Last|Prev|Seek|Sorter|OpenEphemeral|InitCoroutine)/.test(opcode));
+                assert.deepStrictEqual(steps, walks, 'reverse_unordered_selects = ' + reverse + ': ' + ownReadSql[0]);
+            }
+        } finally {
+            twin.close();
+        }
     });
 
     it('the control: with no word and no idle time, the edit reads the key order itself', async () => {
