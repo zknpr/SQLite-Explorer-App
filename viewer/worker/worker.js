@@ -5189,16 +5189,17 @@ const lastRowCounts = new WeakMap();
  * plan are the page's; a page at an OFFSET keeps SQLite's walk. snapshot.open
  * is set when this began the read transaction its reads and the page's share,
  * so that another program's commit cannot fall between them: the caller ends it.
+ * Native only: sql.js has the whole file in memory, where a lookup costs little
+ * more than a scan's row, and the probe made most such pages dearer.
  */
 function filteredSortOverIndex(table, key, plan, offset, limit, whereClauses, filterParams, snapshot) {
-  if (!key?.nullableSortKey || (!plan && offset !== 0)) return undefined;
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || !key?.nullableSortKey || (!plan && offset !== 0)) return undefined;
   const walk = plan ? keysetWalk(plan) : { direction: key.direction, limit };
   if (!walk || factSortOrderSource(table, key.keyColumns[0]) !== 'index') return undefined;
   const page = {
     escapedTable: escapeMainIdentifier(table), keyColumns: key.keyColumns, filterSql: whereClauses.join(' AND '), filterParams, ...walk
   };
-  // The WebAssembly engine's database has no other connection.
-  if (import.meta.env.DESKTOP_NATIVE_ENGINE && connectionInTransaction() === false) {
+  if (connectionInTransaction() === false) {
     db.exec('BEGIN');
     snapshot.open = true;
   }

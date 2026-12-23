@@ -364,7 +364,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   does on a WITHOUT ROWID table. A page read backwards, or from two ranges, sorts its keys before the
   join; up to OFFSET `INDEX_OFFSET_MAX` skipping index entries costs less, so an unfiltered page there
   is read by OFFSET.
-- **Filtered pages under an indexed sort.** SQLite walks the index and looks up each row in the table
+- **Filtered pages under an indexed sort (native).** SQLite walks the index and looks up each row in the table
   to test the filter: soon done where the filter matches much, up to 20 times the cost of a scan where
   it matches little. Neither is known beforehand, so `filtered-sort.ts` `readFilteredSort` walks the
   index in steps (keys and the filter's answer only) and times them against a sample of the scan. The
@@ -373,8 +373,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   to need more than another one. A page so costs at most 1.5 times what the walk costs, and the probe
   (20,000 index rows, 6,000 table rows), wherever its matches lie. A filled or finished walk is
   answered from the rowids it found. It covers first, last and seek pages of an ordinary rowid table;
-  not a page at an OFFSET, nor a seek of two ranges. Natively its reads and the page's share one read
-  transaction where none is open (`filteredSortOverIndex`), which `fetchTableData` ends.
+  not a page at an OFFSET, nor a seek of two ranges. Its reads and the page's share one read
+  transaction where none is open (`filteredSortOverIndex`), which `fetchTableData` ends. WebAssembly
+  keeps SQLite's walk: with the file in memory a lookup is cheap, and the probe cost most sorts more
+  than it saved.
 - **A page before its count.** `COUNT(*)` can read the whole table, and an engine answers one call at a
   time, so `loadTableData` (`grid-data.js`) asks for the rows first when no count is cached, and draws a
   full page before it asks for the count. The pager says `?` and the reload guard holds edits and filters
