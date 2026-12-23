@@ -1,4 +1,4 @@
-import { escapeColumnReference, escapeIdentifier } from './sql-utils';
+import { escapeColumnReference, escapeIdentifier, SQL_CHAR_CHAIN_MAX } from './sql-utils';
 
 /**
  * Table export lines built inside SQLite.
@@ -214,17 +214,20 @@ function jsonCellSql(column: string, index: number, options: ExportLineOptions):
 /** An SQL literal as encodeSqlExportCell writes one (sql-utils.ts cellValueToSql). */
 function sqlCellSql(column: string, index: number, options: ExportLineOptions): string {
   const x = escapeColumnReference(column);
-  const quoted = `replace(${x}, '''', '''''')`;
+  // No NUL, which cellValueToSql writes as char(), and none of the markers;
+  // every other character goes in the quotes as it is, but a CR (sql-utils.ts sqlTextOfChars).
+  const whole = options.textCheck
+    ? `${plainUtf8(x)} AND ${noMarker(x)}`
+    // ASCII only.
+    : `length(${x}) = octet_length(${x}) AND ${x} NOT GLOB concat('*[^', char(3), '-', char(127), ']*')`;
+  const literal = options.textCheck ? `quote(${x})` : `concat('''', replace(${x}, '''', ''''''), '''')`;
+  const returns = `length(${x}) - length(replace(${x}, char(13), ''))`;
   return (
     `CASE typeof(${x}) ` +
     `WHEN 'text' THEN CASE ` +
-    // No NUL, which cellValueToSql writes as a chain, and none of the markers;
-    // every other character goes in the quotes as it is.
-    (options.textCheck
-      ? `WHEN ${plainUtf8(x)} AND ${noMarker(x)} THEN quote(${x}) `
-      // ASCII only.
-      : `WHEN length(${x}) = octet_length(${x}) AND ${x} NOT GLOB concat('*[^', char(3), '-', char(127), ']*') ` +
-        `THEN concat('''', ${quoted}, '''') `) +
+    `WHEN ${whole} AND instr(${x}, char(13)) = 0 THEN ${literal} ` +
+    `WHEN ${whole} AND ${returns} <= ${SQL_CHAR_CHAIN_MAX} ` +
+    `THEN concat('(', replace(${literal}, char(13), ''' || char(13) || '''), ')') ` +
     `ELSE ${slowCellSql(index, x, 'text')} END ` +
     "WHEN 'null' THEN 'NULL' " +
     `WHEN 'integer' THEN CAST(${x} AS TEXT) ` +

@@ -109,21 +109,28 @@ export function validateSqlType(type: string): void {
 }
 
 /**
- * A || chain holds two operators per NUL, and SQLite refuses an expression
- * deeper than 1000 (SQLITE_MAX_EXPR_DEPTH). Text with more NULs than this is
- * written as one quoted literal with each NUL escaped, which two nested
- * replace() calls undo: U+E000 stands for itself followed by 'a' and for a
- * NUL followed by 'b'. Every U+E000 in the escaped text is followed by its
- * letter, so the 'b' pairs are exactly the NULs, and once they are gone the
- * 'a' pairs are exactly the original U+E000s.
+ * The characters a SQL script does not carry safely inside a quoted literal: a
+ * NUL ends it, and the sqlite3 command line drops the CR of a CR LF (other
+ * readers of a text file turn every CR into LF). char() gives both back.
+ *
+ * A || chain holds two operators for each, and SQLite refuses an expression
+ * deeper than 1000 (SQLITE_MAX_EXPR_DEPTH). Text with more of them than
+ * SQL_CHAR_CHAIN_MAX is written as one quoted literal with each escaped, which
+ * nested replace() calls undo: U+E000 stands for itself followed by 'a', for a
+ * NUL followed by 'b' and for a CR followed by 'c'. Every U+E000 in the
+ * escaped text is followed by its letter, so the 'b' and 'c' pairs are exactly
+ * the NULs and CRs, and once they are gone the 'a' pairs are exactly the
+ * original U+E000s.
  */
-export const SQL_NUL_CHAIN_MAX_NULS = 100;
-export const SQL_NUL_TEXT_PREFIX = "replace(replace('";
-export const SQL_NUL_TEXT_SUFFIX = "', char(57344, 98), char(0)), char(57344, 97), char(57344))";
+export const SQL_CHAR_CHAIN_MAX = 100;
 
-/** The quoted body between SQL_NUL_TEXT_PREFIX and SQL_NUL_TEXT_SUFFIX. */
-export function escapeSqlNulText(text: string): string {
-  return text.replace(/'/g, "''").replace(/\uE000/g, '\uE000a').replace(/\0/g, '\uE000b');
+function sqlTextOfChars(text: string): string {
+  const quoted = text.replace(/'/g, "''");
+  if ((text.match(/[\0\r]/g)?.length ?? 0) <= SQL_CHAR_CHAIN_MAX) {
+    return `('${quoted.replace(/[\0\r]/g, char => `' || char(${char.charCodeAt(0)}) || '`)}')`;
+  }
+  const escaped = quoted.replace(/\uE000/g, '\uE000a').replace(/\0/g, '\uE000b').replace(/\r/g, '\uE000c');
+  return `replace(replace(replace('${escaped}', char(57344, 99), char(13)), char(57344, 98), char(0)), char(57344, 97), char(57344))`;
 }
 
 /**
@@ -141,17 +148,11 @@ export function cellValueToSql(value: CellValue | undefined): string {
     return value.toString();
   }
   if (typeof value === 'string') {
-    // A NUL is unsafe inside a SQL script. char(0) between quoted segments
-    // gives it back as TEXT in whatever encoding the target database uses;
-    // a CAST of hex bytes would be read as that encoding, so UTF-8 bytes
+    // A NUL or a CR is unsafe inside a SQL script. char() between quoted
+    // segments gives it back as TEXT in whatever encoding the target database
+    // uses; a CAST of hex bytes would be read as that encoding, so UTF-8 bytes
     // replayed into a UTF-16 database would come back cut at the NUL.
-    if (value.includes('\0')) {
-      const segments = value.split('\0');
-      if (segments.length - 1 > SQL_NUL_CHAIN_MAX_NULS) {
-        return `${SQL_NUL_TEXT_PREFIX}${escapeSqlNulText(value)}${SQL_NUL_TEXT_SUFFIX}`;
-      }
-      return `(${segments.map(segment => `'${segment.replace(/'/g, "''")}'`).join(' || char(0) || ')})`;
-    }
+    if (value.includes('\0') || value.includes('\r')) return sqlTextOfChars(value);
     // Escape single quotes by doubling them (SQL standard)
     return `'${value.replace(/'/g, "''")}'`;
   }

@@ -268,6 +268,36 @@ const COUNT_CASES = [
 ].map((kase) => ({ schema: TABLE_COUNT_SCHEMA, ...kase }));
 
 /**
+ * Text whose line ends or NULs a reader of a SQL script would change, with few
+ * and with many of them: the sqlite3 command line drops the CR of a CR LF.
+ */
+const LINE_END_TEXTS = [
+  'first line\r\nsecond line', 'a lone \r, a lone \n and a last \r', "it's\r\nü", '\r', 'plain', 'nul \0 and \r\n', 'nul \0 alone',
+  "it's\r\nü \uE000c \uE000 \0".repeat(40), 'x\r\n'.repeat(100), 'x\r\n'.repeat(101), "a 'line'\r\n".repeat(20000)
+];
+const LINE_END_CASES = ['UTF-8', 'UTF-16le'].map((encoding) => ({
+  name: `a SQL export holds no CR and gives back every one (${encoding})`,
+  schema: `PRAGMA encoding = '${encoding}'; CREATE TABLE lines (id INTEGER PRIMARY KEY, v TEXT);`,
+  async run(engine) {
+    for (const text of LINE_END_TEXTS) await engine.invoke('runQuery', 'INSERT INTO lines (v) VALUES (?)', [text]);
+    const stored = async () => (await engine.invoke('runConsole', 'SELECT id, typeof(v), hex(v) FROM lines ORDER BY id')).results[0].rows.map(String);
+    const before = await stored();
+    expect(before.length === LINE_END_TEXTS.length, `the table holds ${before.length} rows`);
+    for (const utf8Chunks of [false, true]) {
+      const { contentChunks } = await engine.invoke('exportTable', { table: 'lines' }, ['id', 'v'], {}, {}, { format: 'sql', utf8Chunks });
+      const script = contentChunks.map((chunk) => (typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk))).join('');
+      expect(!/[\r\0]/.test(script), `the script holds ${show(/.{0,40}[\r\0].{0,20}/s.exec(script)?.[0])}`);
+      await engine.invoke('runQuery', 'DELETE FROM lines');
+      const { error } = await engine.invoke('runConsole', script);
+      expect(!error, `the script does not run: ${show(error)}`);
+      const after = await stored();
+      after.forEach((row, index) => expect(row === before[index], `${show(LINE_END_TEXTS[index])} came back as ${row.slice(0, 200)}`));
+      expect(after.length === before.length, `${after.length} rows came back`);
+    }
+  }
+}));
+
+/**
  * A console answer as the page gets it, and the text its CSV and its cells
  * hold: an INTEGER past 2^53 keeps its digits and a REAL stays a REAL.
  */
@@ -367,6 +397,7 @@ export const TABLE_READ_CASES = [
   },
   ...COUNT_CASES,
   ...COLUMN_NAME_CASES,
+  ...LINE_END_CASES,
   consoleIntegerCase('UTF-8'),
   consoleIntegerCase('UTF-16le')
 ];
