@@ -243,9 +243,58 @@ function updateBadge(badgeId, filteredCount, totalCount, isFiltered) {
     }
 }
 
+/**
+ * What each sidebar list shows. renderSidebar runs on every table click, undo,
+ * redo and content refresh, nearly always over a schema that did not change,
+ * and a list costs time for each of its items: 1,500 tables take longer to
+ * build and lay out than the page of rows the click asked for. A list that
+ * would come out the same keeps its items, and with them a keyboard user's
+ * focus on one of them; only the selected item's marks move.
+ */
+const shownLists = new WeakMap();
+
+/** Whether `list` already shows `items`; otherwise records that it is about to. */
+function listShows(list, items, emptyText) {
+    const shown = shownLists.get(list);
+    // The buttons of a view's item follow isReadOnly.
+    if (shown && shown.readOnly === state.isReadOnly && shown.items.length === items.length
+        && (items.length > 0 || shown.emptyText === emptyText)
+        && items.every(({ name, table }, index) => (
+            name === shown.items[index].name && table === shown.items[index].table
+        ))) return true;
+    shownLists.set(list, {
+        items: items.map(({ name, table }) => ({ name, table })),
+        emptyText,
+        readOnly: state.isReadOnly,
+        elements: new Map(),
+        selected: undefined
+    });
+    return false;
+}
+
+/** Move the selection marks to the item of the selected table or view, if `list` shows it. */
+function markSelectedItem(list, type) {
+    const shown = shownLists.get(list);
+    const selected = state.selectedTableType === type ? shown.elements.get(state.selectedTable) : undefined;
+    if (selected === shown.selected) return;
+    if (shown.selected) {
+        shown.selected.li.classList.remove('selected');
+        shown.selected.selectButton.removeAttribute('aria-current');
+    }
+    if (selected) {
+        selected.li.classList.add('selected');
+        selected.selectButton.setAttribute('aria-current', 'true');
+    }
+    shown.selected = selected;
+}
+
 function renderSidebarList(listId, items, type, iconClass, emptyText) {
     const list = document.getElementById(listId);
     if (!list) return;
+    if (listShows(list, items, emptyText)) {
+        markSelectedItem(list, type);
+        return;
+    }
 
     list.replaceChildren(); // Clear list
 
@@ -258,13 +307,11 @@ function renderSidebarList(listId, items, type, iconClass, emptyText) {
         return;
     }
 
+    const { elements } = shownLists.get(list);
     const fragment = document.createDocumentFragment();
     items.forEach(item => {
         const li = document.createElement('li');
         li.className = 'list-item';
-        if (state.selectedTable === item.name && state.selectedTableType === type) {
-            li.classList.add('selected');
-        }
         // Data attributes for delegation
         li.dataset.name = item.name;
         if (type) li.dataset.type = type;
@@ -274,9 +321,7 @@ function renderSidebarList(listId, items, type, iconClass, emptyText) {
         selectButton.type = 'button';
         selectButton.className = 'list-item-select';
         selectButton.setAttribute('aria-label', `Open ${type} ${item.name}`);
-        if (state.selectedTable === item.name && state.selectedTableType === type) {
-            selectButton.setAttribute('aria-current', 'true');
-        }
+        elements.set(item.name, { li, selectButton });
 
         const icon = document.createElement('span');
         icon.className = `item-icon codicon ${iconClass}`;
@@ -319,12 +364,13 @@ function renderSidebarList(listId, items, type, iconClass, emptyText) {
 
         fragment.appendChild(li);
     });
+    markSelectedItem(list, type);
     list.appendChild(fragment);
 }
 
 function renderIndexesList(listId, indexes, emptyText) {
     const indexesList = document.getElementById(listId);
-    if (!indexesList) return;
+    if (!indexesList || listShows(indexesList, indexes, emptyText)) return;
 
     indexesList.replaceChildren();
 
