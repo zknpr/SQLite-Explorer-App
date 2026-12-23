@@ -25,6 +25,7 @@ import {
 } from './data-utils.js';
 import { BlobInspector } from './blob-inspector.js';
 import { handleTextareaTab, keepLineBreaks, resetTextareaTabFocusEscape } from './text-editor.js';
+import { layoutJson } from './json-format.js';
 import { revealGridCell } from './grid-reveal.js';
 import { resetMatchNav } from './match-nav.js';
 import { ensureGridCellMaterialized, scheduleVirtualGridUpdate } from './grid-render.js';
@@ -1096,8 +1097,7 @@ export function formatCellPreviewJson() {
     const textarea = document.getElementById('cellPreviewTextarea');
     showModalError('cellPreviewModal', '');
     try {
-        const parsed = JSON.parse(textarea.value);
-        const formatted = JSON.stringify(parsed, null, 2);
+        const formatted = layoutJson(textarea.value, 2);
         if (formatted !== textarea.value && state.cellPreviewInfo) {
             state.cellPreviewInfo.valueMode = 'value';
             state.cellPreviewInfo.dirty = true;
@@ -1105,7 +1105,7 @@ export function formatCellPreviewJson() {
         textarea.value = formatted;
         updateCellPreviewCharCount();
     } catch (e) {
-        reportInPreview('Content is not valid JSON');
+        reportInPreview(e instanceof SyntaxError ? 'Content is not valid JSON' : getErrorMessage(e));
     }
 }
 
@@ -1113,8 +1113,7 @@ export function compactCellPreviewJson() {
     const textarea = document.getElementById('cellPreviewTextarea');
     showModalError('cellPreviewModal', '');
     try {
-        const parsed = JSON.parse(textarea.value);
-        const compacted = JSON.stringify(parsed);
+        const compacted = layoutJson(textarea.value, 0);
         if (compacted !== textarea.value && state.cellPreviewInfo) {
             state.cellPreviewInfo.valueMode = 'value';
             state.cellPreviewInfo.dirty = true;
@@ -1122,7 +1121,7 @@ export function compactCellPreviewJson() {
         textarea.value = compacted;
         updateCellPreviewCharCount();
     } catch (e) {
-        reportInPreview('Content is not valid JSON');
+        reportInPreview(e instanceof SyntaxError ? 'Content is not valid JSON' : getErrorMessage(e));
     }
 }
 

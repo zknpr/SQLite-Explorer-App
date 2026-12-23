@@ -21,6 +21,7 @@ import {
 import { MAX_UNREPRESENTABLE_TEXT_PREVIEW_BYTES } from '../../../src/core/cell-containment.ts';
 import { MAX_CELL_READ_CHUNK_BYTES } from '../../../src/core/cell-read.ts';
 import { getErrorMessage, normalizeBinaryData } from './utils.js';
+import { layoutJson } from './json-format.js';
 
 
 /**
@@ -1703,7 +1704,7 @@ export class BlobInspector {
             const pre = document.createElement('pre');
             if (type.type === 'json') {
                 try {
-                    pre.textContent = JSON.stringify(JSON.parse(text), null, 2);
+                    pre.textContent = layoutJson(text, 2);
                 } catch {
                     pre.textContent = text;
                 }

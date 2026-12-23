@@ -1176,6 +1176,16 @@ describe('BlobInspector oversized containment', () => {
         }
     }
 
+    it('shows a JSON value with its numbers and repeated keys as they are stored', async () => {
+        const { BlobInspector } = await import(inspectorModulePath);
+        const { inspector, previewContainer } = streamedInspectorHarness(BlobInspector);
+        (globalThis as any).document = { createElement: previewElement, getElementById() { return null; } };
+        const stored = '{"id":1234567890123456789,"price":1.10,"a":1,"a":2}';
+        inspector.inspect(new TextEncoder().encode(stored), 1, 'payload', 0, 0);
+        assert.strictEqual(previewText(previewContainer.children.at(-1)).textContent,
+            '{\n  "id": 1234567890123456789,\n  "price": 1.10,\n  "a": 1,\n  "a": 2\n}');
+    });
+
     it('rejects an over-edit-limit replacement before reading the file', async () => {
         const { BlobInspector } = await import(inspectorModulePath);
         const { backendApi } = await import(apiModulePath);
