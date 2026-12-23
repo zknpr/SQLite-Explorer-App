@@ -90,16 +90,25 @@ export function formatStatus(result) {
 }
 
 /**
- * Builds one result set's pane: a scroll wrapper around a table whose
- * `<thead>` the stylesheet makes sticky.
+ * Builds one result set's pane: a scroll wrapper, empty until
+ * {@link fillPane} puts the set's table in it.
  *
- * @param {{ headers: string[], rows: unknown[][] }} set
  * @returns {HTMLElement}
  */
-function buildPane(set) {
+function buildPane() {
     const pane = document.createElement('div');
     pane.className = 'sql-console-results-pane';
+    return pane;
+}
 
+/**
+ * Puts one result set's table, whose `<thead>` the stylesheet makes sticky,
+ * into its pane.
+ *
+ * @param {HTMLElement} pane
+ * @param {{ headers: string[], rows: unknown[][] }} set
+ */
+function fillPane(pane, set) {
     const table = document.createElement('table');
     table.className = 'sql-console-results-table';
 
@@ -137,14 +146,13 @@ function buildPane(set) {
     table.appendChild(thead);
     table.appendChild(tbody);
     pane.appendChild(table);
-    return pane;
 }
 
 /**
  * Builds the tab strip for a multi-set run and wires it to show exactly one
  * pane. Selection state lives in this closure — it is per render, so a new
  * run can never inherit a stale index. `onSelect` hears every change so the
- * export control can follow the visible set.
+ * export control can follow the visible set and its table can be built.
  *
  * @param {HTMLElement[]} panes
  * @param {(index: number) => void} onSelect
@@ -299,7 +307,8 @@ function isRenderableRun(payload) {
  *
  * Two payload shapes, discriminated by a non-blank `error`:
  * - success: runConsole's result — a status line, a tab strip when (and only
- *   when) there is more than one result set, and one table per set.
+ *   when) there is more than one result set, and one pane per set, whose table
+ *   is built when the pane is first shown.
  * - failure: the error message, plus the fixed multi-statement note when the
  *   failed run had more than one statement.
  *
@@ -348,9 +357,17 @@ export function renderConsoleResults(container, payload, options) {
     container.appendChild(buildStatusRow(payload, options, selected));
     renderNotice(container, payload);
 
-    const panes = payload.results.map(set => buildPane(set));
-    if (panes.length > 1) {
-        container.appendChild(buildTabStrip(panes, index => { selected.index = index; }));
-    }
+    // A set's table is built when its pane is first shown: a script of several
+    // SELECTs pays for the ones that are looked at.
+    const panes = payload.results.map(() => buildPane());
+    const filled = new Set();
+    const show = index => {
+        selected.index = index;
+        if (filled.has(index)) return;
+        filled.add(index);
+        fillPane(panes[index], payload.results[index]);
+    };
+    if (panes.length > 1) container.appendChild(buildTabStrip(panes, show));
+    else if (panes.length === 1) show(0);
     for (const pane of panes) container.appendChild(pane);
 }
