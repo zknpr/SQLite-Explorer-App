@@ -45,6 +45,10 @@ const INT64_MAX = 2n ** 63n - 1n;
 const HEX = Array.from({ length: 256 }, (_, i) => (i < 16 ? '0' : '') + i.toString(16));
 
 function hex(bytes: Uint8Array): string {
+  // The runtime's own where it has one (WKWebView, tjs): the same lower-case
+  // text, where the loop built a 16 MiB value's a byte at a time.
+  const native = (Uint8Array.prototype as { toHex?: () => string }).toHex;
+  if (typeof native === 'function') return native.call(bytes);
   let out = '';
   for (let i = 0; i < bytes.length; i++) out += HEX[bytes[i]];
   return out;
