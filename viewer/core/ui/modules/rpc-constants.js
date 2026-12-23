@@ -9,6 +9,18 @@ const INTERACTIVE_RPC_METHODS = new Set([
     'dropView',
     'updateCell',
     'updateCellBatch',
+    // Every other change the desktop page asks for (desktop-host.js
+    // UNDOABLE_METHODS, BARRIER_METHODS), which may wait behind a console write
+    // of any length: rejected at 60 s it was made all the same, so a row added
+    // again was there twice and a delete said to have failed was saved.
+    'insertRow',
+    'insertRowBatch',
+    'deleteRows',
+    'replaceOversizedCell',
+    'createTable',
+    'createView',
+    'addColumn',
+    'setPragma',
     'confirmLargeChanges',
     'confirmLargeSelection',
     'openCellEditor',
@@ -46,6 +58,15 @@ const INTERACTIVE_RPC_METHODS = new Set([
     'triggerUndo',
     'triggerRedo'
 ]);
+
+/** The changes the desktop page asks for, by what the status line calls one that takes long (desktop-api.js). */
+export const CHANGE_NAMES = Object.freeze({
+    updateCell: 'The edit', updateCellBatch: 'The edit', replaceOversizedCell: 'The edit',
+    insertRow: 'The insert', insertRowBatch: 'The insert', importRows: 'The import', deleteRows: 'The delete',
+    createTable: 'Creating the table', addColumn: 'Adding the column', deleteColumns: 'Dropping the columns',
+    createView: 'Creating the view', editView: 'Changing the view', dropView: 'Dropping the view',
+    setPragma: 'The setting', triggerUndo: 'Undo', triggerRedo: 'Redo'
+});
 
 /**
  * Interactive host calls are intentionally unbounded at the webview transport layer.

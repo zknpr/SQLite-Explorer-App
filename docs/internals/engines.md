@@ -273,7 +273,11 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   "still running" line.
   `runConsole` has no client deadline (`rpc-constants.js`) and none of the shell's (`native.rs`
   `has_no_limit`; every other call is given up after `RPC_TIMEOUT`, 10 minutes): a write may outlive any.
-  Its wait ends with its answer or its sidecar.
+  Its wait ends with its answer or its sidecar. No other change has a client deadline either, since it may wait
+  behind such a run and is made whatever the page was told (a test holds the list to the host's own lists), nor
+  has the read a cell edit starts with (`sendRpcRequest`'s `partOf`);
+  after 10 s the status line names one that nothing else does (`desktop-api.js` `tellStillRunning`). Reads
+  keep the page's 60 s.
 
 - **A stale snapshot reads the key order before its refusal.** A change whose lock
   (`lockBeforeKeyOrderScan`) is refused because its transaction's snapshot is older than

@@ -9,7 +9,7 @@
  * host.invoke(method, args), set once via initDesktopApi(host).
  */
 
-import { RPC_TIMEOUT_MS, getRpcTimeoutMs } from './rpc-constants.js';
+import { CHANGE_NAMES, RPC_TIMEOUT_MS, getRpcTimeoutMs } from './rpc-constants.js';
 import { MAX_WEBVIEW_BINARY_VALUE_BYTES } from './transport.js';
 import { modLabel } from './platform.js';
 import { state } from './state.js';
@@ -57,11 +57,44 @@ function withoutTrailingUndefined(args) {
     return end === args.length ? args : args.slice(0, end);
 }
 
-export async function sendRpcRequest(method, args, dbId) {
+/** How long a change runs before the status line says so, where nothing else does. */
+const STILL_RUNNING_MS = 10_000;
+
+/**
+ * A change has no deadline, so one that takes long is named in the status line,
+ * unless that already tells of something under way ("Inserting row...") or says
+ * something new since. Returns what ends it.
+ */
+function tellStillRunning(name) {
+    const line = globalThis.document?.getElementById('statusText');
+    if (!line) return () => {};
+    const { dbId } = state;
+    const before = line.textContent;
+    const said = `${name} is still running...`;
+    const timer = setTimeout(() => {
+        if (line.textContent === before && !/(\.\.\.|…)$/.test(before) && state.dbId === dbId) line.textContent = said;
+    }, STILL_RUNNING_MS);
+    return () => {
+        clearTimeout(timer);
+        if (line.textContent === said) line.textContent = 'Ready';
+    };
+}
+
+/** `partOf`: the change a read belongs to, waited for as that change is. */
+export async function sendRpcRequest(method, args, dbId, partOf = method) {
     if (!host) throw new Error('Desktop host not initialized');
-    const timeoutMs = getRpcTimeoutMs(method);
+    const timeoutMs = getRpcTimeoutMs(partOf);
     const invocation = host.invoke(method, withoutTrailingUndefined(args), dbId);
-    if (timeoutMs === undefined) return invocation;
+    if (timeoutMs === undefined) {
+        const name = Object.hasOwn(CHANGE_NAMES, partOf) ? CHANGE_NAMES[partOf] : null;
+        if (name === null) return invocation;
+        const ended = tellStillRunning(name);
+        try {
+            return await invocation;
+        } finally {
+            ended();
+        }
+    }
     // The Promise executor below runs synchronously on construction, so
     // timeoutId is already assigned before Promise.race is even evaluated —
     // `finally` can always find it, whichever side of the race wins.
@@ -90,7 +123,7 @@ export async function sendRpcRequest(method, args, dbId) {
  */
 function requestsForThisDatabase() {
     const dbId = host?.activeDatabaseId?.() ?? undefined;
-    return (method, args) => sendRpcRequest(method, args, dbId);
+    return (method, args, partOf) => sendRpcRequest(method, args, dbId, partOf);
 }
 
 /** The name of an open database, for a message about one that is not in front. */
@@ -172,7 +205,7 @@ export const backendApi = {
                     table,
                     rowId,
                     column
-                }]);
+                }], 'updateCell');
             } catch (error) {
                 asked();
                 throw error;

@@ -1,5 +1,6 @@
 import { afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { initDesktopApi, backendApi, getVsCodeState, saveVsCodeState, getRpcTimeoutMs } from '../../core/ui/modules/desktop-api.js';
 import { DEFAULT_MAX_CELL_EDIT_BYTES } from '../../src/core/cell-edit-policy';
 import { encodeFrameValue, decodeFrameValue } from '../../core/native/frame-codec.js';
@@ -11,6 +12,7 @@ import { modLabel } from '../../core/ui/modules/platform.js';
 // on the desktop), so these tests need a document to render into.
 const dom = installFakeDom();
 const modalsModulePath = '../../core/ui/modules/modals.js';
+const rpcConstantsPath = '../../core/ui/modules/rpc-constants.js';
 
 before(async () => {
   const modals = await import(modalsModulePath);
@@ -610,6 +612,67 @@ test('the import methods route through host.invoke: pick/read are bare, importRo
   for (const method of ['importRows', 'pickImportSource', 'readImportSource', 'triggerUndo', 'triggerRedo']) {
     assert.equal(getRpcTimeoutMs(method), undefined, `${method} must not have a client deadline`);
   }
+});
+
+test('no change the page can ask for has a client deadline: reported as failed at 60 s, it would still be made', async () => {
+  const { CHANGE_NAMES } = await import(rpcConstantsPath);
+  // The host's own lists, under the names the engine has for them; the page asks for a row's insert as insertRow.
+  const host = readFileSync(new URL('../../core/ui/modules/desktop-host.js', import.meta.url), 'utf8');
+  const listed = ['UNDOABLE_METHODS', 'BARRIER_METHODS'].flatMap(name => {
+    const list = new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)\\]\\)`).exec(host);
+    assert.ok(list, name);
+    return [...list[1].matchAll(/'(\w+)'/g)].map(match => match[1]);
+  });
+  assert.ok(listed.length >= 13);
+  const changes = [...new Set(listed.map(name => name === 'insertRowWithHistory' ? 'insertRow' : name)), 'updateCell', 'triggerUndo', 'triggerRedo'];
+  for (const method of changes) assert.equal(getRpcTimeoutMs(method), undefined, `${method} must not have a client deadline`);
+  assert.deepEqual(changes.filter(method => !Object.hasOwn(CHANGE_NAMES, method)), []);
+  for (const method of ['fetchTableData', 'getCellMetadata', 'fetchSchema', 'executeReadQuery']) assert.equal(getRpcTimeoutMs(method), 60_000);
+});
+
+test('a change that takes long is named in the status line where nothing says so, and answered when it is made', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const line = dom.getElementById('statusText') ?? dom.body.appendChild(Object.assign(dom.createElement('span'), { id: 'statusText' }));
+  const answers: Record<string, (value: unknown) => void> = {};
+  initDesktopApi({ invoke: (method: string) => new Promise(resolve => { answers[method] = resolve; }) } as never);
+  line.textContent = 'Cell updated';
+  const undo = backendApi.triggerUndo();
+  t.mock.timers.tick(9_999);
+  assert.equal(line.textContent, 'Cell updated');
+  t.mock.timers.tick(1);
+  assert.equal(line.textContent, 'Undo is still running...');
+  t.mock.timers.tick(10 * 60_000);
+  answers.triggerUndo({ performed: true });
+  assert.deepEqual(await undo, { performed: true });
+  assert.equal(line.textContent, 'Ready');
+  // Its own words stay, and so does what was said meanwhile.
+  line.textContent = 'Inserting row...';
+  const insert = backendApi.insertRow('t', {});
+  t.mock.timers.tick(60_000);
+  assert.equal(line.textContent, 'Inserting row...');
+  answers.insertRow(4);
+  assert.equal(await insert, 4);
+  line.textContent = 'Ready';
+  const redo = backendApi.triggerRedo();
+  line.textContent = 'Saved a.db';
+  t.mock.timers.tick(60_000);
+  answers.triggerRedo({ performed: true });
+  await redo;
+  assert.equal(line.textContent, 'Saved a.db');
+});
+
+test('a cell edit waits for the read it starts with as long as for itself; the same read alone keeps its deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const answers: Record<string, (value: unknown) => void> = {};
+  initDesktopApi({ invoke: (method: string) => new Promise(resolve => { answers[method] = resolve; }) } as never);
+  const alone = assert.rejects(backendApi.getCellMetadata({ table: 't', rowId: 1, column: 'c' }), /RPC timeout: getCellMetadata/);
+  const edit = backendApi.updateCell('t', 1, 'c', 'new', 'old');
+  t.mock.timers.tick(10 * 60_000);
+  await alone;
+  answers.getCellMetadata({ storageClass: 'text', byteLength: 3 });
+  await flush();
+  answers.updateCell(1);
+  assert.equal(await edit, 1);
 });
 
 test('a row count outlasts the client deadline of other calls: it waits for those it gives way to', async (t) => {
