@@ -2733,13 +2733,17 @@ fn write_lock_refusal(path: &Path) -> Option<String> {
 }
 
 /// The write of an in-place WebAssembly save. The last look at what other programs do with
-/// the file is right before the rename, not before the image is written and flushed, which
-/// can take seconds: first the lock of one that is writing, then the generation again, for
-/// one that wrote and committed meanwhile.
+/// the file is right before the rename, not only before the image is written and flushed,
+/// which can take seconds. First the log beside the file: a program that opened a WAL-mode
+/// database meanwhile keeps its rows there, holds no lock on the file itself and leaves the
+/// file as it was. Then the lock of a program that is writing, then the generation again,
+/// for one that wrote to the file and committed.
 fn write_over_database(state: &WindowState, path: &Path, bytes: &[u8]) -> Result<Published, String> {
-    write_atomically_to(path, &temp_path_for(path), bytes, &|| match write_lock_refusal(path) {
-        Some(refusal) => Err(refusal),
-        None => assert_generation_current(state, path),
+    write_atomically_to(path, &temp_path_for(path), bytes, &|| {
+        match snapshot_refusal(path).or_else(|| write_lock_refusal(path)) {
+            Some(refusal) => Err(refusal),
+            None => assert_generation_current(state, path),
+        }
     })
 }
 
@@ -5994,6 +5998,34 @@ mod tests {
         .expect_err("a commit during the write");
         assert!(refused.starts_with("ERR_FILE_CHANGED: "), "{refused}");
         assert_eq!(rows(&db), "one,theirs");
+
+        // A database in WAL mode that nobody had open, opened by another program while the
+        // image is being written: what it commits is in its log, not in the file.
+        for (name, held, want) in [
+            ("wal-commit.db", "INSERT INTO t VALUES ('theirs');", "one,theirs"),
+            ("wal-read.db", "SELECT count(*) FROM t;", "one"),
+        ] {
+            let (db, state) = opened(name);
+            run(&db, "PRAGMA journal_mode=WAL;");
+            let (before, generation) = read_regular_file_bounded(&db, None).unwrap();
+            record_generation(&state, &db, Some(generation));
+            assert_eq!(snapshot_refusal(&db), None, "{name}: nobody has it open when the save starts");
+            let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let (opens, other) = (holder.clone(), db.clone());
+            let refused = with_write_hook(
+                move |step, _tmp| {
+                    if step == WriteStep::Written {
+                        *opens.borrow_mut() = Some(hold(&other, held));
+                    }
+                },
+                || write_over_database(&state, &db, &image),
+            )
+            .expect_err(name);
+            assert!(refused.starts_with("ERR_DATABASE_HAS_WAL: "), "{name}: {refused}");
+            assert_eq!(fs::read(&db).unwrap(), before, "{name}: the file is as it was");
+            finish(holder.take().unwrap(), "");
+            assert_eq!(rows(&db), want, "{name}");
+        }
 
         // Controls: a program that only reads, or has the file open, does not stop a save.
         for (name, held) in [("reading.db", "BEGIN; SELECT count(*) FROM t;"), ("open.db", "SELECT count(*) FROM t;")] {
