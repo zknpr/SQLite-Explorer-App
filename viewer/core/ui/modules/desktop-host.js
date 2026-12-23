@@ -2376,11 +2376,23 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
     }
 
+    /** The title the shell was last asked to show; null before the first and after one it refused. */
+    let requestedTitle = null;
+
     function updateTitle() {
         const entry = activeEntry();
         const name = entry ? entry.currentName : STARTUP_DB_NAME;
         const dirty = entry?.tracker.hasUncommittedChanges() ? ' — Edited' : '';
-        void bridge.setTitle(`${name}${dirty} — SQLite Explorer`);
+        const title = `${name}${dirty} — SQLite Explorer`;
+        // Every edit comes through here and nearly all leave the title as it
+        // is: setting it again is a call to the shell's main thread for each.
+        if (title !== requestedTitle) {
+            requestedTitle = title;
+            bridge.setTitle(title).catch(error => {
+                if (requestedTitle === title) requestedTitle = null;
+                console.warn('setTitle failed:', error);
+            });
+        }
         notifyDatabasesChanged();
     }
 

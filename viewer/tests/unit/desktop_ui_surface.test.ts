@@ -153,6 +153,24 @@ test('an edited path-less database is dirty and reports itself unsaved (precondi
     assert.deepEqual(host.listDatabases().map(d => [d.name, d.path]), [['untitled.db', null]]);
 });
 
+test('the shell is asked for a window title only when it changes, and again after it refused one', async () => {
+    const { host, titles } = makeHost();
+    await host.start();
+    for (let row = 0; row < 3; row++) await host.invoke('insertRow', ['t', { a: row }]);
+    assert.deepEqual(titles, ['untitled.db — SQLite Explorer', 'untitled.db — Edited — SQLite Explorer']);
+
+    const asked: string[] = [];
+    const refusing = makeHost({}, {
+        setTitle: async (title: string) => {
+            asked.push(title);
+            if (asked.length === 2) throw new Error('no window');
+        }
+    });
+    await refusing.host.start();
+    for (let row = 0; row < 3; row++) await refusing.host.invoke('insertRow', ['t', { a: row }]);
+    assert.deepEqual(asked.slice(1), Array(2).fill('untitled.db — Edited — SQLite Explorer'));
+});
+
 test('⌘S on a path-less database saves it through Save As and adopts the picked file', async () => {
     // Was: `saveToDisk` short-circuited on `!entry.currentPath` and returned a
     // quiet `false` that both callers discarded — no dialog, no status line, no
