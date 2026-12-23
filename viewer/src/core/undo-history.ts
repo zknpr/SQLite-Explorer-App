@@ -261,11 +261,22 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    */
   private readonly onDiscard: ((entries: T[], reason: TrackerDiscardReason) => void) | undefined;
 
+  /**
+   * This history is never serialized and replayed onto the saved file (the
+   * desktop: the engine holds the unsaved changes themselves). An unsaved
+   * barrier and the entries after it are then kept whole for nobody: they are
+   * evicted like any other entry, and recording never waits for a Save.
+   * Refusing was worse than useless there, where an entry is recorded once
+   * the engine has made the change: the change stayed, without its entry.
+   */
+  private readonly neverReplayed: boolean;
+
   constructor(
     maxEntries: number = 100,
     maxMemory: number = 50 * 1024 * 1024,
-    options: { onDiscard?: (entries: T[], reason: TrackerDiscardReason) => void } = {}
+    options: { onDiscard?: (entries: T[], reason: TrackerDiscardReason) => void; neverReplayed?: boolean } = {}
   ) {
+    this.neverReplayed = options.neverReplayed === true;
     this.maxEntries = maxEntries;
     this.maxMemory = maxMemory;
     this.onDiscard = options.onDiscard;
@@ -446,7 +457,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
       // after it would create a non-contiguous replay and silently lose later
       // edits. Once an unsaved barrier reaches the front, pin the complete
       // uncommitted segment until a save establishes a new checkpoint.
-      if (this.checkpointIndex === 0 && this.hasUncommittedHistoryBarrier) {
+      if (this.checkpointIndex === 0 && !this.neverReplayed && this.hasUncommittedHistoryBarrier) {
         break;
       }
 
@@ -476,7 +487,8 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     // At equality the *next* entry would cross the cap. Stop before that entry's
     // backend write; the threshold-crossing entry itself remains fully retained.
     this.historyRecordingBlockedByBarrierLimit =
-      this.checkpointIndex === 0
+      !this.neverReplayed
+      && this.checkpointIndex === 0
       && this.hasUncommittedHistoryBarrier
       && (
         this.timeline.length >= this.maxEntries

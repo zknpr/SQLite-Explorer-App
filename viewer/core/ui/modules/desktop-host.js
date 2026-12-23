@@ -481,7 +481,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // Evictions come one an edit once the history is full, and a new
             // edit after an undo cuts the redo entries: both batched. A
             // checkpoint, a reset or a revert is rare and sent at once.
-            onDiscard: (entries, reason) => dropEngineHistory(entry, entries, { now: reason !== 'evicted' && reason !== 'cut' })
+            onDiscard: (entries, reason) => dropEngineHistory(entry, entries, { now: reason !== 'evicted' && reason !== 'cut' }),
+            // No change is refused, or left out, for the history's limits.
+            neverReplayed: true
         });
     }
 

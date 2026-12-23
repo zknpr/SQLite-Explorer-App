@@ -147,6 +147,27 @@ describe('Undo/Redo Memory Limit', () => {
         assert.strictEqual(tracker.stepBack()?.label, 'normal-1');
     });
 
+    it('evicts an unsaved barrier segment like any other entry when the history is never replayed', () => {
+        const entry = (label: string, undoPolicy?: 'barrier') => ({
+            label, description: label, modificationType: 'cell_update' as ModificationType, payload: 'small', undoPolicy
+        } as MockMod);
+        const evicted: string[] = [];
+        const tracker = new ModificationTracker<MockMod>(3, 1024 * 1024, {
+            neverReplayed: true, onDiscard: (entries) => evicted.push(...entries.map(candidate => candidate.label))
+        });
+        tracker.record(entry('barrier', 'barrier'));
+        for (let index = 0; index < 5; index++) {
+            tracker.ensureCanRecord();
+            tracker.record(entry(`edit ${index}`));
+        }
+        assert.deepStrictEqual(evicted, ['barrier', 'edit 0', 'edit 1']);
+        assert.strictEqual(tracker.uncommittedCount(), 6, 'the evicted changes are still unsaved');
+        // A barrier that is the newest entry still stops undo.
+        tracker.record(entry('second barrier', 'barrier'));
+        assert.strictEqual(tracker.stepBack(), undefined);
+        assert.strictEqual(tracker.undoBlockingEntry?.label, 'second barrier');
+    });
+
     it('should respect memory limit', () => {
         // Limit to 200 bytes.
         // Each entry overhead is ~8 bytes.

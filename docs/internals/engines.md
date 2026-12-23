@@ -462,7 +462,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   history reaches a temp file beside a guarded database. The tracker charges each entry's
   `history.bytes` against `maxUndoMemory` and keeps 100 entries. An unsaved change whose entry it let
   go is still in the database, so that stays Edited until a Save or a whole rollback, whatever is
-  undone (`uncommittedEntriesEvicted`). Entries it lets go are dropped in the engine
+  undone (`uncommittedEntriesEvicted`). A change undo cannot cross (a schema change, a console write)
+  leaves the history like any other: nothing replays the desktop's history onto a file, so the
+  tracker keeps no such run of entries whole and refuses no change for it (`neverReplayed`). Entries it lets go are dropped in the engine
   (`dropHistoryEntries`): evicted and cut ones once 64 ids or 1 MiB of their history wait,
   any other discard at once. Whatever the page sends, the engine charges an edit at least what
   its new values store and refuses an entry past 4,096 live ones or 1.25 GiB (`admitEntry`,

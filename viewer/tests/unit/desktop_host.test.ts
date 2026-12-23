@@ -7178,6 +7178,41 @@ for (const engine of ENGINES) {
   });
 }
 
+for (const engine of ENGINES) {
+  test(`changes after an unsaved schema change are recorded past the history's limits, and none is refused (${engine})`, async () => {
+    const MiB = 1024 * 1024;
+    const applied: string[] = [];
+    let ids = 0;
+    const handlers = {
+      addColumn: () => { applied.push('addColumn'); },
+      updateCell: () => { applied.push('edit'); return 1; },
+      replaceOversizedCell: () => { applied.push('replace'); return { success: true }; },
+      deleteRows: () => { applied.push('delete'); return { history: { id: ++ids, bytes: 30 * MiB, rows: 1 } }; },
+      undoModification: () => ({ success: true }),
+      dropHistoryEntries: (args: unknown[]) => ({ dropped: (args[0] as number[]).length }),
+      exportDatabase: () => new Uint8Array([1])
+    };
+    const { host } = await hostOn(engine, handlers);
+    await host.invoke('addColumn', ['users', 'extra', 'TEXT', null]);
+    for (let edit = 1; edit <= 120; edit++) await host.invoke('updateCell', ['users', 1, 'name', `v${edit}`, null, 1048576]);
+    assert.equal(applied.length, 121);
+    let undone = 0;
+    while ((await host.invoke('triggerUndo', []) as { performed: boolean }).performed) undone++;
+    assert.equal(undone, 100, 'the newest 100 are undone, the rest are still there');
+    assert.equal(host.hasUnsavedChanges(), true);
+    await host.saveToDisk();
+    assert.equal(host.hasUnsavedChanges(), false);
+    // The same by memory: a large cell replaced (its old value is not kept, so
+    // no undo passes it), 60 MiB of history behind it, and a change after that.
+    const large = await hostOn(engine, handlers);
+    await large.host.invoke('replaceOversizedCell', ['users', 9, 'data', 'new', { storageClass: 'blob', byteLength: 14680064 }]);
+    for (const row of [1, 2]) await large.host.invoke('deleteRows', ['users', [row]]);
+    await large.host.invoke('updateCell', ['users', 3, 'name', 'last', null, 1048576]);
+    assert.deepEqual(await large.host.invoke('triggerUndo', []), { performed: true });
+    assert.equal(large.host.hasUnsavedChanges(), true);
+  });
+}
+
 test('an edit after an undo sends the cut redo entries\' ids once they hold a MiB of history, with what waits', async () => {
   // A cut entry is unreachable, so a small one waits for the batch
   // (dropEngineHistory); a large one is sent with the edit that cut it.
