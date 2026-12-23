@@ -6013,6 +6013,27 @@ test('a WASM save the shell refuses as stale (ERR_FILE_CHANGED) surfaces the sen
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
+test('a WASM save refused while another program writes the file is told in words and keeps the edits', async () => {
+  const refusal = 'ERR_DATABASE_LOCKED: Another program is writing "w.db" or keeps it locked, so it was not saved: '
+    + 'what that program writes would be lost. Your unsaved changes remain available: save again once it has '
+    + 'finished, or use File > Export Database to save them to a different file.';
+  let locked = true;
+  const { host } = makeHost(
+    { updateCell: () => 1, exportDatabase: () => new Uint8Array([9]) },
+    { saveDatabase: async () => { if (locked) throw new Error(refusal); } }
+  );
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/w.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+
+  await assert.rejects(() => host.saveToDisk(), { message: refusal.slice('ERR_DATABASE_LOCKED: '.length) });
+  assert.equal(host.hasUnsavedChanges(), true);
+  locked = false;
+  assert.deepEqual(await host.saveToDisk(), { success: true, savedAs: 'w.db' });
+  assert.equal(host.hasUnsavedChanges(), false);
+});
+
 test('the reload-required reason is per-database UI state', () => {
   assert.equal(PER_DB_STATE_FIELDS.includes('reloadRequiredReason'), true,
     'a retired database\'s Reload prompt must not follow the user to another tab');

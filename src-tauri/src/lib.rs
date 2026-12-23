@@ -676,7 +676,7 @@ type Published = Option<(u64, u128)>;
 
 /// `write_atomically`, answering which file it put in place (`record_written`).
 fn write_published(target: &Path, bytes: &[u8]) -> Result<Published, String> {
-    write_atomically_to(target, &temp_path_for(target), bytes)
+    write_atomically_to(target, &temp_path_for(target), bytes, &|| Ok(()))
 }
 
 /// Where a test may act inside an atomic write, playing someone who can rename entries
@@ -722,8 +722,15 @@ pub(crate) fn with_write_hook<R>(hook: impl FnMut(WriteStep, &Path) + 'static, b
 /// The folder is opened once, and the temp file is made, given its mode and renamed
 /// relative to that descriptor (`folder.rs`): someone who can rename the folder, or an
 /// entry in it, cannot send a later step through a link swapped in after the open.
+/// `ready` is asked right before the rename, with the bytes flushed: its refusal is the
+/// write's, and leaves the target as it was.
 #[cfg(unix)]
-fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<Published, String> {
+fn write_atomically_to(
+    target: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+    ready: &dyn Fn() -> Result<(), String>,
+) -> Result<Published, String> {
     let dir = target.parent().ok_or("target has no parent directory")?;
     let name = target.file_name().ok_or("target has no file name")?;
     let tmp_name = tmp
@@ -783,6 +790,7 @@ fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<Publis
     }
     let made = folder::identity(&file)
         .map_err(|e| cleanup(&file, format!("could not examine temp file {}: {e}", tmp.display())))?;
+    ready().map_err(|e| cleanup(&file, e))?;
     folder.rename(tmp_name, made, &folder, name).map_err(|e| cleanup(&file, e.to_string()))?;
     // Best effort: flush the folder so the rename itself survives a crash.
     let _ = folder.sync();
@@ -791,9 +799,14 @@ fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<Publis
 }
 
 /// The atomic write itself, with the temp path injected so tests can plant a file
-/// at the exact path we are about to use.
+/// at the exact path we are about to use. `ready` is asked right before the rename.
 #[cfg(not(unix))]
-fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<Published, String> {
+fn write_atomically_to(
+    target: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+    ready: &dyn Fn() -> Result<(), String>,
+) -> Result<Published, String> {
     let dir = target.parent().ok_or("target has no parent directory")?;
     #[cfg(test)]
     write_hook(WriteStep::Resolved, tmp);
@@ -825,6 +838,7 @@ fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<Publis
         let _ = file.set_permissions(meta.permissions());
     }
     drop(file);
+    ready().map_err(cleanup)?;
     fs::rename(tmp, target).map_err(|e| cleanup(e.to_string()))?;
     // Best effort: fsync the directory so the rename itself survives a crash. Not
     // every platform or filesystem allows opening a directory for this, and a failure
@@ -2397,7 +2411,8 @@ fn log_beside_at(file: &Path, main_file: MainFile) -> Result<Option<LogBeside>, 
     // -shm lock to see, and its -wal can be empty, or not yet created. It holds SQLite's
     // EXCLUSIVE lock on the file for as long as it is open, which a rollback-mode
     // connection in EXCLUSIVE mode holds too; the header tells them apart, and that
-    // one's file is whole between its transactions.
+    // one's file is whole between its transactions, so it can be read. A save asks more
+    // (`write_lock_refusal`).
     let main = match main_file {
         MainFile::Follow => at_name(file, regular_read_options().open(file)),
         MainFile::NoFollow => {
@@ -2564,7 +2579,12 @@ fn wal_connection_holds(shm: &File) -> bool {
 /// SQLite's lock bytes in a database file, the same in its Unix and Windows VFS: after
 /// PENDING_BYTE (1 GiB) and RESERVED_BYTE, the SHARED_SIZE bytes from SHARED_FIRST. A
 /// reader holds a shared lock over that range; the EXCLUSIVE lock is an exclusive one
-/// over it.
+/// over it. A connection locks RESERVED_BYTE exclusively from a transaction's first write
+/// to its end.
+#[cfg(unix)]
+const PENDING_BYTE: u64 = 0x4000_0000;
+#[cfg(windows)]
+const RESERVED_BYTE: u64 = 0x4000_0001;
 const SHARED_FIRST: u64 = 0x4000_0002;
 const SHARED_SIZE: u64 = 510;
 
@@ -2573,13 +2593,26 @@ const SHARED_SIZE: u64 = 510;
 /// conflicts with, so readers' shared locks never answer; it takes no lock.
 #[cfg(unix)]
 fn exclusive_lock_held(main: &File) -> bool {
+    write_locked(main, SHARED_FIRST, SHARED_SIZE)
+}
+
+/// Whether a connection in another process is writing the database, or keeps it locked
+/// to write: any write lock on SQLite's lock bytes (RESERVED from a transaction's first
+/// write, PENDING, EXCLUSIVE). Readers lock those bytes for reading alone.
+#[cfg(unix)]
+fn write_lock_held(main: &File) -> bool {
+    write_locked(main, PENDING_BYTE, SHARED_FIRST + SHARED_SIZE - PENDING_BYTE)
+}
+
+#[cfg(unix)]
+fn write_locked(main: &File, first: u64, len: u64) -> bool {
     use std::os::unix::io::AsRawFd;
     // SAFETY: `flock` is plain data, and F_GETLK only fills it in; it takes no lock.
     let mut probe: libc::flock = unsafe { std::mem::zeroed() };
     probe.l_type = libc::F_RDLCK as _;
     probe.l_whence = libc::SEEK_SET as _;
-    probe.l_start = SHARED_FIRST as _;
-    probe.l_len = SHARED_SIZE as _;
+    probe.l_start = first as _;
+    probe.l_len = len as _;
     // SAFETY: a valid descriptor and a valid flock for the call's duration.
     let rc = unsafe { libc::fcntl(main.as_raw_fd(), libc::F_GETLK, &mut probe) };
     rc == 0 && probe.l_type != libc::F_UNLCK as libc::c_short
@@ -2593,21 +2626,34 @@ fn exclusive_lock_held(main: &File) -> bool {
 /// transient reader, and its EXCLUSIVE try then fails once and its busy handler retries.
 #[cfg(windows)]
 fn exclusive_lock_held(main: &File) -> bool {
+    shared_lock_refused(main, SHARED_FIRST, SHARED_SIZE, "a database's shared lock range")
+}
+
+/// Whether a connection in another process is writing the database, or keeps it locked to
+/// write. The PENDING byte is left out: a reader takes it exclusively here for a moment
+/// as it starts, and a writer that holds it holds RESERVED or the shared range as well.
+#[cfg(windows)]
+fn write_lock_held(main: &File) -> bool {
+    shared_lock_refused(main, RESERVED_BYTE, 1, "a database's RESERVED byte") || exclusive_lock_held(main)
+}
+
+#[cfg(windows)]
+fn shared_lock_refused(main: &File, first: u64, len: u64, what: &str) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{LockFileEx, UnlockFileEx, LOCKFILE_FAIL_IMMEDIATELY};
     use windows_sys::Win32::System::IO::OVERLAPPED;
     let handle = main.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
     // SAFETY: OVERLAPPED is plain data; only its offset is set.
     let mut at: OVERLAPPED = unsafe { std::mem::zeroed() };
-    at.Anonymous.Anonymous.Offset = SHARED_FIRST as u32;
-    at.Anonymous.Anonymous.OffsetHigh = (SHARED_FIRST >> 32) as u32;
+    at.Anonymous.Anonymous.Offset = first as u32;
+    at.Anonymous.Anonymous.OffsetHigh = (first >> 32) as u32;
     // SAFETY: a valid handle and OVERLAPPED for the calls' duration.
     unsafe {
-        if LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY, 0, SHARED_SIZE as u32, 0, &mut at) != 0 {
-            UnlockFileEx(handle, 0, SHARED_SIZE as u32, 0, &mut at);
+        if LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY, 0, len as u32, 0, &mut at) != 0 {
+            UnlockFileEx(handle, 0, len as u32, 0, &mut at);
             false
         } else {
-            failed_lock_try_is_held("a database's shared lock range")
+            failed_lock_try_is_held(what)
         }
     }
 }
@@ -2661,6 +2707,42 @@ pub(crate) fn snapshot_refusal(path: &Path) -> Option<String> {
     })
 }
 
+/// Why an in-place WebAssembly save must not replace the file at `path` now: another
+/// program is in a transaction that writes it, or keeps it locked to write
+/// (`PRAGMA locking_mode=EXCLUSIVE`). The save puts a new file at the name, and what such
+/// a program wrote and goes on to write is in the file that was there: its COMMIT succeeds
+/// and nobody finds the rows. A volume that answers no lock query cannot run such a
+/// connection (`wal_connection_holds`).
+fn write_lock_refusal(path: &Path) -> Option<String> {
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let kept = "Your unsaved changes remain available";
+    match regular_read_options().open(path) {
+        Ok(main) => write_lock_held(&main).then(|| {
+            format!(
+                "ERR_DATABASE_LOCKED: Another program is writing \"{name}\" or keeps it locked, so it was not saved: \
+                 what that program writes would be lost. {kept}: save again once it has finished, or use \
+                 File > Export Database to save them to a different file."
+            )
+        }),
+        Err(e) => Some(format!(
+            "ERR_DATABASE_LOCKED: SQLite Explorer could not check whether another program is writing \"{name}\" \
+             ({e}), so it was not saved. {kept}: save again, or use File > Export Database to save them to a \
+             different file."
+        )),
+    }
+}
+
+/// The write of an in-place WebAssembly save. The last look at what other programs do with
+/// the file is right before the rename, not before the image is written and flushed, which
+/// can take seconds: first the lock of one that is writing, then the generation again, for
+/// one that wrote and committed meanwhile.
+fn write_over_database(state: &WindowState, path: &Path, bytes: &[u8]) -> Result<Published, String> {
+    write_atomically_to(path, &temp_path_for(path), bytes, &|| match write_lock_refusal(path) {
+        Some(refusal) => Err(refusal),
+        None => assert_generation_current(state, path),
+    })
+}
+
 /// The WASM lane's open/refresh read. `max_bytes` is the page's configured maxFileSize
 /// (0/absent = unlimited), refused on the open descriptor BEFORE any allocation — the
 /// same bound `native_open` applies before spawning. The generation of the descriptor
@@ -2688,7 +2770,8 @@ async fn read_database_bytes(
 /// The WASM lane's in-place save. Besides the allowlist, the write is refused
 /// (`ERR_FILE_CHANGED`) unless the file is still the generation this window last read or
 /// wrote there, or differs from it in its times alone with the same bytes — see
-/// `WasmGeneration`. The native lane never comes here: its saves are the
+/// `WasmGeneration`; and while another program is writing the file
+/// (`write_over_database`). The native lane never comes here: its saves are the
 /// sidecar's own COMMIT, guarded by the identity pin in native.rs.
 #[tauri::command]
 async fn save_database(
@@ -2725,7 +2808,7 @@ async fn save_database(
         if let Some(refusal) = read_only_refusal(&path) {
             return Err(refusal);
         }
-        let published = write_published(&path, &bytes)?;
+        let published = write_over_database(&state, &path, &bytes)?;
         // The rename made a new inode at the path: what is there NOW is what this
         // window's image describes. An unverifiable post-write stat drops the record, so
         // the next save fails closed rather than trusting a stale one.
@@ -5828,6 +5911,103 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// An in-place save puts a new file at the name, so rows another program has written
+    /// and not committed, or writes later under a lock it keeps, would go to a file nobody
+    /// opens again. It is refused while such a program holds a write lock, at the last
+    /// moment before the rename, and so is one over rows committed while the image was
+    /// being written.
+    #[test]
+    fn a_save_is_refused_while_another_program_writes_the_file() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::process::{Child, Command, Stdio};
+        // The arms need real SQLite connections in another process.
+        if !sqlite3_available("save beside a writer test") {
+            return;
+        }
+        let run = |db: &Path, sql: &str| {
+            let out = Command::new("sqlite3").arg(db).arg(sql).output().unwrap();
+            assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // A connection left open once it has run `sql`.
+        let hold = |db: &Path, sql: &str| -> Child {
+            let mut child = Command::new("sqlite3").arg(db).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            writeln!(child.stdin.as_mut().unwrap(), "{sql} SELECT 'READY';").unwrap();
+            child.stdin.as_mut().unwrap().flush().unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            assert!(lines.any(|l| l.is_ok_and(|l| l == "READY")), "the holder did not get through {sql:?}");
+            child
+        };
+        let finish = |mut child: Child, sql: &str| {
+            writeln!(child.stdin.as_mut().unwrap(), "{sql}").unwrap();
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        };
+        let dir = scratch_dir("save-beside-a-writer");
+        // What the page would save: the same database with its own row in it.
+        let image = {
+            let mine = dir.join("mine.db");
+            run(&mine, "CREATE TABLE t(v); INSERT INTO t VALUES ('one'), ('mine');");
+            fs::read(&mine).unwrap()
+        };
+        let opened = |name: &str| {
+            let db = dir.join(name);
+            run(&db, "CREATE TABLE t(v); INSERT INTO t VALUES ('one');");
+            let state = WindowState::default();
+            let (_bytes, generation) = read_regular_file_bounded(&db, None).unwrap();
+            record_generation(&state, &db, Some(generation));
+            (db, state)
+        };
+        let rows = |db: &Path| run(db, "SELECT group_concat(v) FROM t;");
+
+        // Refused, with the other program's rows in the file it finds at the name afterwards.
+        for (name, held, then, want) in [
+            ("writing.db", "BEGIN; INSERT INTO t VALUES ('theirs');", "COMMIT;", "one,theirs"),
+            ("about-to.db", "BEGIN IMMEDIATE;", "INSERT INTO t VALUES ('theirs'); COMMIT;", "one,theirs"),
+            ("exclusive.db", "PRAGMA locking_mode=EXCLUSIVE; INSERT INTO t VALUES ('theirs');", "INSERT INTO t VALUES ('later');", "one,theirs,later"),
+        ] {
+            let (db, state) = opened(name);
+            let holder = hold(&db, held);
+            // In the EXCLUSIVE arm the holder has committed since the page's read: a save
+            // is refused for that already, so the read is taken again.
+            let (_bytes, generation) = read_regular_file_bounded(&db, None).unwrap();
+            record_generation(&state, &db, Some(generation));
+            let refused = write_over_database(&state, &db, &image).expect_err(name);
+            assert!(refused.starts_with(&format!("ERR_DATABASE_LOCKED: Another program is writing \"{name}\"")), "{refused}");
+            assert!(refused.contains("Your unsaved changes remain available") && refused.contains("Export Database"), "{refused}");
+            finish(holder, then);
+            assert_eq!(rows(&db), want, "{name}");
+        }
+
+        // A program that commits while the image is being written: refused as changed.
+        let (db, state) = opened("meanwhile.db");
+        let committed = db.clone();
+        let refused = with_write_hook(
+            move |step, _tmp| {
+                if step == WriteStep::Written {
+                    let out = Command::new("sqlite3").arg(&committed).arg("INSERT INTO t VALUES ('theirs');").output().unwrap();
+                    assert!(out.status.success());
+                }
+            },
+            || write_over_database(&state, &db, &image),
+        )
+        .expect_err("a commit during the write");
+        assert!(refused.starts_with("ERR_FILE_CHANGED: "), "{refused}");
+        assert_eq!(rows(&db), "one,theirs");
+
+        // Controls: a program that only reads, or has the file open, does not stop a save.
+        for (name, held) in [("reading.db", "BEGIN; SELECT count(*) FROM t;"), ("open.db", "SELECT count(*) FROM t;")] {
+            let (db, state) = opened(name);
+            let holder = hold(&db, held);
+            write_over_database(&state, &db, &image).expect(name);
+            finish(holder, "");
+            assert_eq!(rows(&db), "one,mine", "{name}");
+        }
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().contains(".tmp-")).collect();
+        assert!(left.is_empty(), "a refused save leaves no temp file: {left:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// EXCLUSIVE locking mode set before WAL keeps the wal-index in the
     /// connection's own memory: no -shm, so no lock on one to see, and after a
     /// TRUNCATE checkpoint an empty -wal, or none yet if nothing was read since
@@ -6082,7 +6262,7 @@ mod tests {
         let save = &save[..save.find("async fn save_file_as").expect("save_file_as follows")];
         let guard = save.find("assert_generation_current").expect("the stale-image guard");
         let checked = save.find("snapshot_refusal").expect("the save checks for a log");
-        let write = save.find("write_published(").expect("the write");
+        let write = save.find("write_over_database(").expect("the write");
         assert!(guard < checked && checked < write, "order: generation, log, write");
     }
 
@@ -6277,7 +6457,7 @@ mod tests {
         let tmp = temp_path_for(&target);
         symlink(&victim, &tmp).unwrap();
 
-        let err = write_atomically_to(&target, &tmp, b"attacker payload").unwrap_err();
+        let err = write_atomically_to(&target, &tmp, b"attacker payload", &|| Ok(())).unwrap_err();
         assert!(
             err.contains("could not create temp file"),
             "expected the exclusive create to fail, got: {err}"
@@ -6720,7 +6900,7 @@ mod tests {
                     symlink(&link_to, tmp).unwrap();
                 }
             },
-            || write_atomically_to(&target, &tmp, b"new"),
+            || write_atomically_to(&target, &tmp, b"new", &|| Ok(())),
         );
         let mode = mode_of(&victim);
         let content = fs::read(&victim).unwrap();
@@ -10427,7 +10607,7 @@ mod tests {
         let save = &save[..save.find("async fn save_file_as").expect("save_file_as follows")];
         let allowlisted = save.find("assert_allowlisted").expect("layer 1");
         let guard = save.find("assert_generation_current").expect("the stale-image guard");
-        let write = save.find("write_published(").expect("the write");
+        let write = save.find("write_over_database(").expect("the write");
         let rerecord = save.find("record_written").expect("re-record after the rename");
         assert!(allowlisted < guard && guard < write && write < rerecord, "order: allowlist, guard, write, re-record");
         assert!(save.contains("crate::blocking("), "the guard and the write share one blocking body");
@@ -10516,7 +10696,7 @@ mod tests {
         let save = &save[..save.find("async fn save_file_as").expect("save_file_as follows")];
         let log = save.find("snapshot_refusal(").expect("the log check");
         let asked = save.find("read_only_refusal(").expect("the read-only check");
-        assert!(log < asked && asked < save.find("write_published(").expect("the write"));
+        assert!(log < asked && asked < save.find("write_over_database(").expect("the write"));
     }
 
     /// `database_unchanged` (its body, `database_still_read`) refuses every file the

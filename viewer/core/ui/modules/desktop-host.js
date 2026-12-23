@@ -304,7 +304,7 @@ const isShellError = (error, code) => {
     return text === code || text.startsWith(`${code}:`);
 };
 /** A save the shell refused with the edits kept, as its sentence alone, which names the remedies; any other error as it came. */
-const saveError = (error) => (isShellError(error, 'ERR_FILE_CHANGED') || isShellError(error, 'ERR_FILE_READ_ONLY')
+const saveError = (error) => (['ERR_FILE_CHANGED', 'ERR_FILE_READ_ONLY', 'ERR_DATABASE_LOCKED'].some(code => isShellError(error, code))
     ? new Error(shellErrorText(error), { cause: error })
     : error);
 /** Why a WebAssembly database is open read-only when the shell says so (writeAccess); the native engine words its own (worker.js classifyWriteRefusal). */

@@ -475,7 +475,16 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   itself cannot answer is different: a failed `F_GETLK`, or a `LockFileEx` try that fails
   with anything but a lock violation (logged on stderr), reads as "no lock held", because
   SQLite needs those same locks to run a connection there, so no WAL-mode or EXCLUSIVE
-  connection can be holding one.
+  connection can be holding one. A save asks more than a read: a program inside a
+  transaction that writes, or one that keeps a rollback-journal file in EXCLUSIVE locking
+  mode, leaves a file that can be read, but the save puts a new file at the name and what
+  that program commits goes to the old one. So right before the rename, with the image
+  written and flushed, the save looks for any write lock on SQLite's lock bytes (RESERVED,
+  PENDING, EXCLUSIVE; `write_lock_refusal`, `ERR_DATABASE_LOCKED`; Windows leaves PENDING
+  out, which a reader takes for a moment) and then at the generation once more
+  (`write_over_database`), for a program that committed meanwhile. It holds no lock itself,
+  so a write begun between that look and the rename is not seen. Export and Save As still
+  go ahead. `a_save_is_refused_while_another_program_writes_the_file` holds this.
 
 - **A file this process may not write opens read-only on both engines.** The native engine
   finds out from SQLite. For WebAssembly, which holds a copy, the page asks the shell beside
