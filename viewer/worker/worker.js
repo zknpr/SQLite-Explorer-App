@@ -4174,9 +4174,16 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
   // as a co-routine, a row at a time), so every mention reads the value that
   // was tested. The filter stays inside: it names the table's own identity
   // columns, which need not be selected.
-  const cellsFrom = (select, whereSql) => select !== null
-    ? `FROM (SELECT ${select.join(', ')} FROM ${escapeMainIdentifier(table)}${whereSql} LIMIT -1 OFFSET 0)`
-    : `FROM ${escapeMainIdentifier(table)}${whereSql}`;
+  const cellsFrom = (select, whereSql, uncollated) => {
+    // namesUnknownCollation: the columns under COLLATE BINARY, by their own names.
+    const source = `${uncollated
+      ? `(SELECT ${selectedColumns.map(column => `${escapeColumnReference(column)} COLLATE BINARY AS ${escapeIdentifier(column)}`).join(', ')} ` +
+        `FROM ${escapeMainIdentifier(table)}${whereSql})`
+      : `${escapeMainIdentifier(table)}${whereSql}`}`;
+    return select !== null
+      ? `FROM (SELECT ${select.join(', ')} FROM ${source} LIMIT -1 OFFSET 0)`
+      : `FROM ${source}`;
+  };
   const projectionOf = (line) =>
     `${utf8Chunks ? 'CAST(' : ''}${line}${utf8Chunks ? ' AS BLOB)' : ''} ` +
     `AS ${escapeIdentifier('__export_line')}`;
@@ -4204,10 +4211,21 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
     // connection can change the schema (the native engine).
     readOnce = exportColumnsReadOnce(table, selectedColumns);
     const { select, line } = lineRead();
-    for (const predicate of predicateChunks) {
+    let uncollated = false;
+    const readLines = (predicate) => {
       const whereSql = predicate.sql ? ` WHERE ${predicate.sql}` : '';
-      const sql = `SELECT ${projectionOf(line)} ${cellsFrom(select, whereSql)}`;
-      const results = readRefusingWrites(() => db.exec(sql, predicate.params));
+      const sql = `SELECT ${projectionOf(line)} ${cellsFrom(select, whereSql, uncollated)}`;
+      return readRefusingWrites(() => db.exec(sql, predicate.params));
+    };
+    for (const predicate of predicateChunks) {
+      let results;
+      try {
+        results = readLines(predicate);
+      } catch (error) {
+        if (uncollated || !namesUnknownCollation(error)) throw error;
+        uncollated = true;
+        results = readLines(predicate);
+      }
       // One push per row: spreading a chunk's rows made them the arguments
       // of one call, which V8 refuses past about 125,000 and the native
       // runtime past 65,535.
@@ -5239,15 +5257,34 @@ function filteredSortOverIndex(table, key, plan, offset, limit, whereClauses, fi
 async function fetchTableData(table, options = {}) {
   if (!db) throw new Error('No database initialized');
 
-  const snapshot = { open: false };
+  const read = async (uncollated) => {
+    const snapshot = { open: false };
+    try {
+      return await readTablePage(table, options, snapshot, uncollated);
+    } finally {
+      // It wrote nothing: this ends the read, as a statement's own end does.
+      if (snapshot.open && connectionInTransaction()) db.exec('COMMIT');
+    }
+  };
   try {
-    return await readTablePage(table, options, snapshot);
+    return await read(false);
   } catch (error) {
-    throw withUnreadableNameReason(error);
-  } finally {
-    // It wrote nothing: this ends the read, as a statement's own end does.
-    if (snapshot.open && connectionInTransaction()) db.exec('COMMIT');
+    if (!namesUnknownCollation(error)) throw withUnreadableNameReason(error);
+    return read(true);
   }
+}
+
+/**
+ * SQLite's refusal of a collation this connection does not have. A program can
+ * register its own (Android's LOCALIZED) and declare columns with it: SQLite
+ * reads such a column, but refuses to pass it on through a subquery or to
+ * compare it. The page and the export then read their columns once more under
+ * COLLATE BINARY, which changes no value. No stand-in is registered: a write
+ * would put rows in the wrong place in that program's indexes. What orders by
+ * such a column stays refused, with this error.
+ */
+function namesUnknownCollation(error) {
+  return /no such collation sequence: /.test(getErrorMessage(error));
 }
 
 /**
@@ -5263,8 +5300,11 @@ function withUnreadableNameReason(error) {
   );
 }
 
-/** fetchTableData's read, in the transaction filteredSortOverIndex may begin (snapshot). */
-async function readTablePage(table, options, snapshot) {
+/**
+ * fetchTableData's read, in the transaction filteredSortOverIndex may begin
+ * (snapshot), its columns under COLLATE BINARY where `uncollated` (namesUnknownCollation).
+ */
+async function readTablePage(table, options, snapshot, uncollated) {
   options = normalizeTablePageOptions(options, 1000);
 
   const {
@@ -5331,6 +5371,8 @@ async function readTablePage(table, options, snapshot) {
     ? projectionColumns.slice(1)
     : projectionColumns;
 
+  const valueColumn = (reference, column) =>
+    uncollated ? `${reference} COLLATE BINARY AS ${escapeIdentifier(column)}` : reference;
   // Build column list - if columns specified, use them; otherwise SELECT *
   let columnList;
   if (valueProjectionColumns && valueProjectionColumns.length > 0) {
@@ -5340,7 +5382,7 @@ async function readTablePage(table, options, snapshot) {
     columnList = valueProjectionColumns.map((column, index) =>
       isRowIdTable && index === 0 && column.toLowerCase() === 'rowid'
         ? `${escapeColumnReference(column)} AS ${escapeIdentifier('rowid')}`
-        : escapeColumnReference(column)
+        : valueColumn(escapeColumnReference(column), column)
     ).join(', ');
   } else {
     columnList = '*';
@@ -5427,7 +5469,7 @@ async function readTablePage(table, options, snapshot) {
     : columnList === '*' ? `${ROW_ID_LOOKUP_ROW}.*`
       : valueProjectionColumns.map((column, index) => index === 0 && column.toLowerCase() === 'rowid'
         ? `${lookupColumn(column)} AS ${escapeIdentifier('rowid')}`
-        : lookupColumn(column)
+        : valueColumn(lookupColumn(column), column)
       ).join(', ');
   const { sql, params: pageParams } = buildPageQuery(columnList, lookupColumnList);
   params = pageParams;
@@ -5439,6 +5481,9 @@ async function readTablePage(table, options, snapshot) {
   const valueHeaders = sourceStatement.getColumnNames();
   const headers = splitSyntheticRowId ? ['rowid', ...valueHeaders] : valueHeaders;
   sourceStatement.free();
+  // The native shim reads the names through a view, and has none where SQLite
+  // refuses the view: read as the page is, the statement fails with the reason.
+  if (valueHeaders.length === 0) db.prepare(`SELECT * FROM (${sql})`).free();
   const requestedCellLimit = Number.isSafeInteger(options.maxInlineCellBytes)
     && options.maxInlineCellBytes > 0
     ? options.maxInlineCellBytes

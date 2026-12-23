@@ -268,6 +268,57 @@ const COUNT_CASES = [
 ].map((kase) => ({ schema: TABLE_COUNT_SCHEMA, ...kase }));
 
 /**
+ * Columns that declare a collation only their own program registers, as
+ * Android's LOCALIZED: what the app reads of them, against the same rows under
+ * a collation SQLite has.
+ */
+const COLLATION_SCHEMA = ['known', 'own'].map((name) =>
+  `CREATE TABLE ${name} (id INTEGER PRIMARY KEY, name TEXT COLLATE RTRIM, n INTEGER, big);` +
+  `INSERT INTO ${name} VALUES (1, 'zoë', 5, 9007199254740993), (2, 'Abe', 7, 1.5), (3, NULL, 6, x'01'), (4, 7, 5, 'it''s');` +
+  `CREATE INDEX ${name}_name ON ${name}(name); CREATE INDEX ${name}_n ON ${name}(n);` +
+  `CREATE TABLE ${name}_key (k TEXT COLLATE RTRIM PRIMARY KEY, v) WITHOUT ROWID; INSERT INTO ${name}_key VALUES ('a', 1), ('b', 2);`).join('') +
+  "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET sql = replace(sql, 'RTRIM', 'LOCALIZED') WHERE tbl_name LIKE 'own%'; PRAGMA writable_schema = OFF;";
+const COLLATION_CASES = [
+  {
+    name: 'a table with a column under a collation of its own program is shown page by page',
+    schema: COLLATION_SCHEMA,
+    async run(engine) {
+      const columns = ['id', 'name', 'n', 'big'];
+      const requests = [
+        {}, { orderBy: 'n', orderDir: 'DESC' }, { limit: 2, offset: 2 }, { filters: [{ column: 'n', value: '5' }] },
+        { filters: [{ column: 'name', value: 'b' }] }, { globalFilter: 'zoë' }, { orderBy: 'n', filters: [{ column: 'name', value: 'e' }] }
+      ];
+      for (const pageTransport of engine.transports) {
+        const read = (table, names, options) => engine.page(table, request(names, { limit: 10, offset: 0, pageTransport, ...options }));
+        for (const options of requests) {
+          const [known, own] = [await read('known', columns, options), await read('own', columns, options)];
+          expect(own.rows.length > 0 && show([own.headers, own.rows]) === show([known.headers, known.rows]), `${show(options)} answers ${show(own.rows)}`);
+        }
+        // What would order by the collation says which one it lacks.
+        expect(/no such collation sequence: LOCALIZED/.test(await refusalOf(read('own', columns, { orderBy: 'name' }))), 'a sort by the column is not refused with the reason');
+        expect(/no such collation sequence: LOCALIZED/.test(await refusalOf(read('own_key', ['k', 'v'], {}))), 'a key under the collation is not refused with the reason');
+      }
+    }
+  },
+  {
+    name: 'a table with a column under a collation of its own program is exported',
+    schema: COLLATION_SCHEMA,
+    async run(engine) {
+      for (const format of ['csv', 'json', 'sql', 'excel']) {
+        for (const utf8Chunks of [false, true]) {
+          for (const rowIds of [null, [1, 4]]) {
+            const text = async (table) => (await engine.invoke('exportTable', { table }, ['id', 'name', 'n', 'big'], {}, {}, { format, utf8Chunks, rowIds }))
+              .contentChunks.map((chunk) => (typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk))).join('').replaceAll(`"${table}"`, 'table');
+            const [known, own] = [await text('known'), await text('own')];
+            expect(own === known && own.includes('zoë') && own.includes('9007199254740993'), `${format} writes ${show(own)}`);
+          }
+        }
+      }
+    }
+  }
+];
+
+/**
  * Text whose line ends or NULs a reader of a SQL script would change, with few
  * and with many of them: the sqlite3 command line drops the CR of a CR LF.
  */
@@ -397,6 +448,7 @@ export const TABLE_READ_CASES = [
   },
   ...COUNT_CASES,
   ...COLUMN_NAME_CASES,
+  ...COLLATION_CASES,
   ...LINE_END_CASES,
   consoleIntegerCase('UTF-8'),
   consoleIntegerCase('UTF-16le')

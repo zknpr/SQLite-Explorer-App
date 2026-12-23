@@ -381,6 +381,14 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
 
 ## Table pages
 
+- **A collation SQLite does not have.** A program can declare a column under a collation it registers itself
+  (Android's LOCALIZED). SQLite reads the column but refuses to pass it on through a subquery, as a page
+  does, or to compare it, as an export's line does. A page or an export that fails with "no such collation
+  sequence" is therefore read once more with its columns under COLLATE BINARY (`worker.js`
+  `namesUnknownCollation`), which changes no value; every other table keeps its statement. A sort by the
+  column, a key under it and a view that passes it on stay refused with SQLite's sentence, and SQLite reads
+  no WITHOUT ROWID table that has such a column. No stand-in is registered: a write would misplace rows in
+  that program's indexes.
 - **A column's name in a read.** SQLite takes a double-quoted name that no column has for a string, so a
   column another program renamed or dropped showed its own name in every row, a filter compared with that
   name, and an export wrote it. Every statement that reads a column the page names (a page, its filters and
