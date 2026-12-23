@@ -231,7 +231,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   `initializeDatabase` answer. macOS shares because the page is cross-origin isolated, Linux because the shell turns
   on JavaScriptCore's SharedArrayBuffer (both below). A run past the query timeout shows a live
   "still running" line.
-  `runConsole` has no client deadline (`rpc-constants.js`): a write may outlive any.
+  `runConsole` has no client deadline (`rpc-constants.js`) and none of the shell's (`native.rs`
+  `has_no_limit`; every other call is given up after `RPC_TIMEOUT`, 10 minutes): a write may outlive any.
+  Its wait ends with its answer or its sidecar.
 
 - **A stale snapshot reads the key order before its refusal.** A change whose lock
   (`lockBeforeKeyOrderScan`) is refused because its transaction's snapshot is older than

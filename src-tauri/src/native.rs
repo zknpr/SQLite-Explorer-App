@@ -181,7 +181,8 @@ const HANDSHAKE_MESSAGE_ID: &str = "__shell_init_ping";
 /// (`bind_frame`) and opens nothing before it.
 const UNBOUND_ARGUMENT: &str = "--unbound";
 
-/// Shell-side backstop on ONE `native_rpc` await (`rpc_awaited`).
+/// Shell-side backstop on ONE `native_rpc` await (`rpc_awaited`), but a
+/// `runConsole`'s: that one is awaited until the sidecar answers or ends.
 ///
 /// The shell used to rely on a single bound here — "the sidecar's own query
 /// deadline stops runaway SQL" — and that deadline is read out of the
@@ -196,7 +197,18 @@ const UNBOUND_ARGUMENT: &str = "--unbound";
 /// chewing — but it unregisters the pending entry (a late reply then routes
 /// nowhere and is logged) and hands the page a structured error instead of a
 /// promise that never settles.
+///
+/// A console run has no such limit (`has_no_limit`). The sidecar's deadline does
+/// not cover a console write inside the session's transaction (interrupting it
+/// would roll every unsaved edit back), so a healthy one can run past any limit
+/// here; giving it up took the page's Stop away and ended in the page closing a
+/// sidecar that was still at work, unsaved edits included. Its wait ends with the
+/// sidecar (`fail_all`: death, close, window teardown), the page's Stop reaches it
+/// for as long as it runs, and it costs a oneshot and no thread. A page that wants
+/// to keep its own sidecar busy could always send the run again.
 const RPC_TIMEOUT: Duration = Duration::from_secs(600);
+/// The method `RPC_TIMEOUT` does not cover.
+const CONSOLE_METHOD: &str = "runConsole";
 
 /// Ceiling the gate enforces on a webview-supplied `initializeDatabase`
 /// `config.queryTimeout` (milliseconds). The shipped sidecar arms its query
@@ -4440,15 +4452,36 @@ fn rpc_prepare(
 ///
 /// Hang-freedom still comes primarily from `fail_all` — every sidecar death
 /// resolves every pending request — with `RPC_TIMEOUT` as the shell's own
-/// backstop for a sidecar that neither answers nor dies.
+/// backstop for a sidecar that neither answers nor dies (a console run aside).
 async fn rpc_awaited(
     manager: &NativeSidecar,
     db_id: &str,
     envelope: &str,
 ) -> Result<String, String> {
+    rpc_awaited_within(manager, db_id, envelope, RPC_TIMEOUT).await
+}
+
+/// Whether a request the gate admitted is one `RPC_TIMEOUT` does not cover.
+fn has_no_limit(envelope: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(envelope)
+        .is_ok_and(|e| e.pointer("/content/targetMethod").and_then(|v| v.as_str()) == Some(CONSOLE_METHOD))
+}
+
+/// `rpc_awaited` with its limit a parameter for the tests.
+async fn rpc_awaited_within(
+    manager: &NativeSidecar,
+    db_id: &str,
+    envelope: &str,
+    limit: Duration,
+) -> Result<String, String> {
     let (core, key) = rpc_prepare(manager, db_id, envelope)?;
-    let rx = core.submit_awaited(key.clone(), envelope)?;
-    match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+    let mut rx = core.submit_awaited(key.clone(), envelope)?;
+    let waited = match tokio::time::timeout(limit, &mut rx).await {
+        // Asked once the limit has passed, so no ordinary call pays for the parse.
+        Err(_elapsed) if has_no_limit(envelope) => Ok(rx.await),
+        waited => waited,
+    };
+    match waited {
         // Post-check: a replacement that landed DURING the statement makes the
         // refusal the actionable answer, whatever the sidecar said.
         Ok(Ok(outcome)) => {
@@ -4469,7 +4502,7 @@ async fn rpc_awaited(
             core.cancel(&key);
             Err(format!(
                 "ERR_NATIVE_RPC_TIMEOUT: the sidecar did not answer within {}s; the request was abandoned",
-                RPC_TIMEOUT.as_secs()
+                limit.as_secs()
             ))
         }
     }
@@ -9882,6 +9915,48 @@ mod tests {
             &invoke("runQuery", serde_json::json!(["SELECT 2"])),
         ))
         .unwrap_err();
+        assert!(err.contains("ERR_NATIVE_SIDECAR_EXITED"), "{err}");
+
+        close_all_inner(&manager, "test over");
+    }
+
+    /// A console write may run longer than any limit: its request stays pending, so the
+    /// page's Stop still reaches it, and it is answered when the run ends. Every other
+    /// call is given up at the limit, and a sidecar's end ends the console's wait too.
+    #[test]
+    fn a_console_run_is_awaited_past_the_limit_of_every_other_call() {
+        let limit = Duration::from_millis(50);
+        let manager = Arc::new(NativeSidecar::default());
+        let (id, core, rx) = fake_entry(&manager, BOUND_A);
+        let waiting = |method: &str| {
+            let (manager, id) = (Arc::clone(&manager), id.clone());
+            let envelope = invoke(method, serde_json::json!(["UPDATE t SET v = 1"]));
+            tauri::async_runtime::spawn(async move { rpc_awaited_within(&manager, &id, &envelope, limit).await })
+        };
+
+        let err = tauri::async_runtime::block_on(waiting("runQuery")).unwrap().unwrap_err();
+        assert!(err.contains("ERR_NATIVE_RPC_TIMEOUT"), "{err}");
+        assert!(core.pending.lock().unwrap().is_empty(), "a call given up is unregistered");
+        rx.recv_timeout(Duration::from_secs(5)).expect("the query was sent");
+
+        let run = waiting("runConsole");
+        let sent = rx.recv_timeout(Duration::from_secs(5)).expect("the run was sent");
+        std::thread::sleep(limit * 6);
+        assert_eq!(core.pending.lock().unwrap().len(), 1, "a Stop finds the run by its pending request");
+        let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+        let answer = serde_json::json!({
+            "channel": "rpc",
+            "content": { "kind": "response", "messageId": sent.pointer("/content/messageId").unwrap(), "success": true, "data": "done" }
+        });
+        route_payload(&core, answer.to_string().into_bytes());
+        let answered = tauri::async_runtime::block_on(run).unwrap().expect("the late answer is the run's");
+        assert!(answered.contains("done"), "{answered}");
+
+        let run = waiting("runConsole");
+        rx.recv_timeout(Duration::from_secs(5)).expect("the run was sent");
+        std::thread::sleep(limit * 3);
+        core.fail_all("ERR_NATIVE_SIDECAR_EXITED: the sidecar died");
+        let err = tauri::async_runtime::block_on(run).unwrap().unwrap_err();
         assert!(err.contains("ERR_NATIVE_SIDECAR_EXITED"), "{err}");
 
         close_all_inner(&manager, "test over");

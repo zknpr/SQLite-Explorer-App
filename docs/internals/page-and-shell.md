@@ -130,7 +130,8 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   `crate::blocking` (tokio's blocking pool); `save_settings` flushes its small file on the
   main thread, where a page's saves keep their order (each carries every setting) and are
   answered after the write (a page takes a refused setting back); `native_rpc` and
-  `native_read_page` await, because their wait is the unbounded one (`native_read_page` runs its gate and both identity `stat`s on the blocking pool first);
+  `native_read_page` await, because their wait is the unbounded one (`RPC_TIMEOUT` ends it after
+  10 minutes, a console run's never while its sidecar lives; `native_read_page` runs its gate and both identity `stat`s on the blocking pool first);
   `native_stop_console` awaits its answer too, bounded by `STOP_TIMEOUT`, and blocks on nothing.
   `no_command_body_blocks_the_main_thread_or_a_shared_runtime_worker` holds this.
 
