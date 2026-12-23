@@ -82,6 +82,9 @@ function startSession(binary, script, dbPath, mode) {
     };
 }
 
+/** An answer as text; an INTEGER past 2^53 in it is a BigInt. */
+const shown = (content) => JSON.stringify(content, (_key, value) => (typeof value === 'bigint' ? `${value}n` : value));
+
 /** An answer's bytes as the page receives them, with its duration (wall clock) set aside. */
 const comparable = (raw) => raw.toString('utf8').replace(/"durationMs":\d+/g, '"durationMs":0');
 
@@ -198,8 +201,8 @@ export async function runConsoleLinesCase(binary, scratch, note) {
                         // where there is no row for the runtime to refuse.
                         const expected = encoding === 'utf-16' && read === 'lines' && !NO_ROWS.has(label) ? 'declined' : read;
                         if (expected !== null) {
-                            const declined = /console lines declined/.test(JSON.stringify(probe.message.content));
-                            check(declined === (expected === 'declined'), name(`read-by-${expected}`), JSON.stringify(probe.message.content).slice(0, 300));
+                            const declined = /console lines declined/.test(shown(probe.message.content));
+                            check(declined === (expected === 'declined'), name(`read-by-${expected}`), shown(probe.message.content).slice(0, 300));
                         }
                     } finally {
                         for (const { session, file } of sessions) {
