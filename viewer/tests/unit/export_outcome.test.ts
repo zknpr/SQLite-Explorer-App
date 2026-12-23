@@ -60,8 +60,8 @@ describe('the outcome of a table export', () => {
 
     beforeEach(() => {
         originalExportTable = backendApi.exportTable;
-        originalName = backendApi.getActiveDatabaseName;
-        backendApi.getActiveDatabaseName = () => (state.dbId === 'a' ? 'sales.db' : 'other.db');
+        originalName = backendApi.databaseName;
+        backendApi.databaseName = (dbId: string) => (dbId === 'a' ? 'sales.db' : 'other.db');
         consoleError = mock.method(console, 'error', () => {});
         dom.activeElement = null;
         Object.assign(state, {
@@ -75,7 +75,7 @@ describe('the outcome of a table export', () => {
         const close = dialog()?.close;
         if (close) dom.dispatchClick(close);
         backendApi.exportTable = originalExportTable;
-        backendApi.getActiveDatabaseName = originalName;
+        backendApi.databaseName = originalName;
         consoleError.mock.restore();
     });
 

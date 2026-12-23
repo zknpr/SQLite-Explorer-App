@@ -21,7 +21,7 @@ function snapshotExportSession() {
         table: state.selectedTable,
         tableType: state.selectedTableType,
         dbId: state.dbId,
-        databaseName: backendApi.getActiveDatabaseName?.() ?? '',
+        databaseName: backendApi.databaseName?.(state.dbId) ?? '',
         connectionGeneration: state.connectionGeneration,
         contentGeneration: state.contentGeneration,
         columns: state.tableColumns.map(column => column.name),

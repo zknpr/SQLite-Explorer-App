@@ -4804,10 +4804,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         currentFilename: () => activeEntry()?.currentName ?? null
     };
     const { invoke } = host;
-    host.invoke = async (method, args) => {
-        const entry = activeEntry();
+    host.invoke = async (method, args, dbId = null) => {
+        const entry = dbId === null ? activeEntry() : databases.get(dbId) ?? null;
         try {
-            return await invoke(method, args);
+            return await invoke(method, args, dbId);
         } catch (error) {
             const warning = damageWarning(entry, error?.message);
             if (warning === null) throw error;
