@@ -3788,8 +3788,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // when none is open, the engine's transaction state after
                     // the run in place of the probe, and the COMMIT of a run
                     // that changed nothing, which were three more round trips
-                    // each. `begin` is beganForThisRun, the condition both of
-                    // them were sent on.
+                    // each. `begin` is always asked: only the frame, at its turn,
+                    // knows whether one is open. nativeTxnOpen is still true while
+                    // a Save's COMMIT is on its way.
                     const inFrame = bracketed && entry.engine === 'native' && isPlainRunOptions(args[1] ?? {});
                     if (bracketed && !inFrame) await ensureSessionTxn(entry);
                     let session;
@@ -3806,7 +3807,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         : null;
                     try {
                         const call = callWorker(entry, method, inFrame
-                            ? [runArgs[0], { ...(runArgs[1] ?? {}), nativeSession: { begin: beganForThisRun } }, ...runArgs.slice(2)]
+                            ? [runArgs[0], { ...(runArgs[1] ?? {}), nativeSession: { begin: true } }, ...runArgs.slice(2)]
                             : runArgs, {
                             ...(inFrame ? { nativeContent: (content) => { session = content.nativeSession; } } : {}),
                             onMessageId: (id) => { run.messageId = id; },

@@ -8,7 +8,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   edits pending until Save; natively in one session transaction, which a change's own frame
   asks the sidecar to open when none is open (`inSession`, `native-host.js` `dispatchFrame`), so a
   console ROLLBACK, Stop and discard or a Save's COMMIT queued ahead of it cannot put it on the file
-  before Save, and a console frame commits only a transaction it began. The session begins with
+  before Save, and a console frame opens one the same way (`runConsoleInFrame`; the page always asks, since it takes the
+  session for open until a Save's COMMIT is answered) and commits only a transaction it began. The session begins with
   a deferred `BEGIN`, the page's (`desktop-host.js` `ensureSessionTxn`) or the frame's, as on
   0.4.1: what the page sends, and when, is 0.4.1's. A write by key on a WITHOUT ROWID table first
   reads the table's key order (`worker.js` `primaryKeyOrder`) unless that is kept (below): one

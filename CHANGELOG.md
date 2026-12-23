@@ -64,6 +64,8 @@ such tables.
 - Save includes the value you are still typing in a cell. Before, the app could
   say "Saved" without it. If the database refuses the value, nothing is saved
   and the message says why.
+- On the native engine, a change made in the console while a Save is still
+  running stays pending until the next Save. Before, it was in the file at once.
 - With several databases open, a cell edit stays in the database you made it in
   when you change to another one right after it. Before, in the moment before
   the edit was stored, it could go to the same row of a table with the same name
