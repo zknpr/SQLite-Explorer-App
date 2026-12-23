@@ -41,7 +41,7 @@ import { runSessionLockCase } from './native-session-lock-lane.mjs';
 import { runConsoleStopCase } from './native-console-stop-lane.mjs';
 import { encodeCellEdits, encodeRowIds } from '../../src/core/history-codec.ts';
 import { runPackedPageCase } from './native-page-lane.mjs';
-import { runConsoleInFrameCase } from './native-console-frame-lane.mjs';
+import { runConsoleInFrameCase, runRefusalSessionStateCase } from './native-console-frame-lane.mjs';
 import { runConsoleLinesCase } from './native-console-lines-lane.mjs';
 import { runProbeAnswerCase } from './native-probe-answer-lane.mjs';
 import { runPragmaShadowCase } from './native-pragma-shadow-lane.mjs';
@@ -1140,6 +1140,7 @@ export async function runSidecarLane({ binary, scratch, note }) {
     checks += await runViewPreviewFrameCase(binary, scratch, note);
     checks += await runPackedPageCase(binary, scratch, note);
     checks += await runConsoleInFrameCase(binary, scratch, note);
+    checks += await runRefusalSessionStateCase(binary, scratch, note);
     checks += await runConsoleLinesCase(binary, scratch, note);
     checks += await runProbeAnswerCase(binary, scratch, note);
     checks += await runPragmaShadowCase(binary, scratch, note);

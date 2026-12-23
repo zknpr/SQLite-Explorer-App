@@ -15,7 +15,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createFrameReader, encodeFrame, encodeFrameValue } from '../../core/native/frame-codec.js';
 import { SIDECAR_LOADER } from './native-image.mjs';
-import { BUNDLE_PATH, boundArguments, imageOnlyEnv } from './native-sidecar-lane.mjs';
+import { BUNDLE_PATH, boundArguments, cellEditArgs, imageOnlyEnv } from './native-sidecar-lane.mjs';
 
 /** "Already in a transaction" as the host's BEGIN tolerance reads it (desktop-host.js BEGIN_ALREADY_IN_TXN). */
 const BEGIN_ALREADY_IN_TXN = /within a transaction|SQL logic error/i;
@@ -38,11 +38,11 @@ function startSession(binary, dbPath) {
     let id = 0;
     return {
         get stderr() { return stderr; },
-        invoke(targetMethod, payload) {
+        invoke(targetMethod, payload, more = {}) {
             const messageId = `console_frame_${++id}`;
             return new Promise((resolve, reject) => {
                 waiter = { resolve, reject };
-                child.stdin.write(Buffer.from(encodeFrame({ channel: 'rpc', content: { kind: 'invoke', messageId, targetMethod, payload } })));
+                child.stdin.write(Buffer.from(encodeFrame({ channel: 'rpc', content: { kind: 'invoke', messageId, targetMethod, payload, ...more } })));
             });
         },
         async close() {
@@ -225,6 +225,58 @@ export async function runConsoleInFrameCase(binary, scratch, note) {
             'sidecar/console-in-frame/read-only-refused-before-running', JSON.stringify(refused));
     } finally {
         await readOnly.close();
+    }
+    return checks;
+}
+
+/**
+ * A refused COMMIT and a refused change in the session say in their own answer
+ * whether the session transaction is still open (native-host.js
+ * refusalNamesSession): the host goes by that, since the next frame may open
+ * another one. Nothing else says it, an answer that succeeded included.
+ */
+export async function runRefusalSessionStateCase(binary, scratch, note) {
+    let checks = 0;
+    const check = (ok, label, detail) => { note(ok, `sidecar/refusal-session-state/${label}`, detail); checks++; };
+    const file = path.join(scratch, 'refusal-session-state.sqlite');
+    fs.rmSync(file, { force: true });
+    const db = new DatabaseSync(file);
+    db.exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT);
+        INSERT INTO t (name) VALUES ('alpha'), ('beta');
+        CREATE TABLE p (id INTEGER PRIMARY KEY);
+        CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);`);
+    db.close();
+    const session = startSession(binary, file);
+    const send = async (...args) => (await session.invoke(...args)).message.content;
+    const edit = (column, value) => send('updateCellBatch', cellEditArgs('t', [{ rowId: 1, column, value }]), { inSession: true });
+    const said = (content) => JSON.stringify({ success: content.success, session: content.nativeSession });
+    try {
+        const init = await send('initializeDatabase', [path.basename(file), { path: file, readOnlyMode: false, queryTimeout: 30000 }]);
+        check(init.success === true, 'opens', JSON.stringify(init).slice(0, 300));
+        const none = await send('runQuery', ['COMMIT']);
+        check(said(none) === '{"success":false,"session":{"open":false}}', 'a-commit-with-none-open', said(none));
+        const made = await edit('name', 'one');
+        check(said(made) === '{"success":true}', 'a-change-that-worked-says-nothing', said(made));
+        const refused = await edit('name', null);
+        check(said(refused) === '{"success":false,"session":{"open":true}}', 'a-refused-change-leaves-it-open', said(refused));
+        // The file may not grow, and a write of one cell that cannot fail halfway keeps
+        // no statement journal: SQLite ends the transaction with SQLITE_FULL.
+        await send('runQuery', ['PRAGMA max_page_count = 1']);
+        const ended = await edit('note', 'x'.repeat(900000));
+        check(said(ended) === '{"success":false,"session":{"open":false}}', 'a-change-that-ended-it', said(ended));
+        const rows = await send('runQuery', ['SELECT name FROM t ORDER BY id']);
+        check(JSON.stringify(rows.data?.[0]?.rows) === '[["alpha"],["beta"]]', 'the-edit-before-it-went-with-it', JSON.stringify(rows.data));
+        await send('runQuery', ['PRAGMA foreign_keys = ON']);
+        await send('runQuery', ['BEGIN']);
+        await send('runQuery', ['INSERT INTO c (p) VALUES (7)']);
+        const kept = await send('runQuery', ['COMMIT']);
+        check(said(kept) === '{"success":false,"session":{"open":true}}', 'a-commit-that-kept-it', said(kept));
+        const other = await send('runQuery', ['SELECT * FROM nope']);
+        check(said(other) === '{"success":false}', 'any-other-refusal-says-nothing', said(other));
+        const rolledBack = await send('runQuery', ['ROLLBACK']);
+        check(said(rolledBack) === '{"success":true}', 'rolls-back', said(rolledBack));
+    } finally {
+        await session.close();
     }
     return checks;
 }

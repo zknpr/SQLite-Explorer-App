@@ -9,7 +9,13 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   asks the sidecar to open when none is open (`inSession`, `native-host.js` `dispatchFrame`), so a
   console ROLLBACK, Stop and discard or a Save's COMMIT queued ahead of it cannot put it on the file
   before Save, and a console frame opens one the same way (`runConsoleInFrame`; the page always asks, since it takes the
-  session for open until a Save's COMMIT is answered) and commits only a transaction it began. The session begins with
+  session for open until a Save's COMMIT is answered) and commits only a transaction it began. SQLite ends the whole
+  transaction with some failures (`SQLITE_FULL`, `SQLITE_IOERR`), so a refused change and a refused
+  `COMMIT` say in their own answer whether one is still open (`refusalNamesSession`): asked after it,
+  the engine could answer for the one a change queued behind had opened. A Save whose transaction ended
+  without committing takes the history back to the last Save at once (`commitEndedTransaction`), and a
+  `COMMIT` that finds none open while the history holds unsaved changes is a failed Save, never "Saved".
+  The session begins with
   a deferred `BEGIN`, the page's (`desktop-host.js` `ensureSessionTxn`) or the frame's, as on
   0.4.1: what the page sends, and when, is 0.4.1's. A write by key on a WITHOUT ROWID table first
   reads the table's key order (`worker.js` `primaryKeyOrder`) unless that is kept (below): one

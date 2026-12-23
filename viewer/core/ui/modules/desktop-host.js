@@ -103,7 +103,8 @@ class ConsoleOutcomeUnknownError extends Error {
             `The console run got no usable answer (${cause?.message ?? cause}), so its statements may have changed the database. `
             + (keptOpen
                 ? 'Any change is kept as unsaved: Save keeps it, File > Refresh discards it.'
-                : 'No transaction is open any more, so any change is already in the file.'),
+                : 'No transaction is open any more: its changes, and any made before it and not saved, are in the file or were '
+                    + 'rolled back. The table now shows what the file holds.'),
             { cause }
         );
         this.name = 'ConsoleOutcomeUnknownError';
@@ -1494,6 +1495,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * message claims neither.
      */
     async function commitEndedTransaction(entry, cause) {
+        // Nothing is left to commit, so the history goes back to the last Save
+        // with the engine, before anything can be recorded after it. Left as it
+        // was, the next Save found no transaction, called that saved, and none
+        // of these changes was in the file.
+        entry.tracker.revertToCheckpoint();
+        updateTitle();
         let next = 'The table now shows what the file holds: check it before you go on.';
         try {
             await refreshUi(entry);
@@ -1508,37 +1515,51 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return ended;
     }
 
-    /** @param {'COMMIT' | 'ROLLBACK'} statement */
+    /**
+     * Ends the session transaction. A COMMIT succeeds only by ending one, or
+     * where the history holds nothing unsaved: with unsaved changes it is sent
+     * whatever the flag says, and "no transaction is active" then means the
+     * engine ended theirs some other way, which is no Save.
+     *
+     * @param {'COMMIT' | 'ROLLBACK'} statement
+     */
     async function endSessionTxn(entry, statement) {
-        if (entry.engine !== 'native' || !entry.nativeTxnOpen) return;
+        if (entry.engine !== 'native') return;
+        const unsaved = () => statement === 'COMMIT' && entry.tracker.hasUncommittedChanges();
+        if (!entry.nativeTxnOpen && !unsaved()) return;
+        let session;
         try {
-            await callWorker(entry, 'runQuery', [statement]);
+            await callWorker(entry, 'runQuery', [statement], { nativeContent: (content) => { session = content.nativeSession; } });
         } catch (error) {
             // Three failure families share this catch and MUST diverge: "no
-            // transaction is active" (a console script already closed the
-            // session underneath — tolerate, nothing left to end); a genuine
-            // failure with the transaction KEPT open (SQLite's default —
-            // flag stays true so the user can retry); and a genuine COMMIT
-            // failure where the engine ROLLED THE TRANSACTION BACK itself
-            // (documented for SQLITE_FULL/IOERR/NOMEM/INTERRUPT — and
-            // autocommit-after-a-failed-COMMIT is the documented way to
-            // DETECT it). Classic engines separate the first by message; for
-            // the rest the ENGINE state decides: probe says open ⇒ retryable
-            // genuine failure; probe says autocommit ⇒ depends on intent.
-            if (!/no transaction is active/i.test(error?.message ?? '')) {
-                if (await probeTxnOpen(entry)) throw error;
-                if (statement === 'COMMIT') {
-                    // The engine ended the transaction while failing the
-                    // save, most often by rolling the pending changes back.
-                    // Reporting success here (checkpoint, clean title) could
-                    // silently lose them — the save must fail loudly, and
-                    // the grid must show what the file holds.
-                    entry.nativeTxnOpen = false;   // nothing left to commit against
-                    throw await commitEndedTransaction(entry, error);
-                }
-                // ROLLBACK: the discard intent was fulfilled by the engine's
-                // own rollback — tolerate and fall through.
+            // transaction is active" (nothing left to end: tolerated when
+            // nothing is unsaved either); a genuine failure with the
+            // transaction KEPT open (SQLite's default — flag stays true so
+            // the user can retry); and a genuine COMMIT failure where the
+            // engine ROLLED THE TRANSACTION BACK itself (documented for
+            // SQLITE_FULL/IOERR/NOMEM/INTERRUPT — and autocommit after a
+            // failed COMMIT is the documented way to DETECT it). The ENGINE
+            // state decides, as the COMMIT's own frame reports it
+            // (native-host.js refusalNamesSession). Probed only when no
+            // answer said: a change queued behind the COMMIT opens a
+            // transaction of its own, which a probe would take for this one.
+            const none = /no transaction is active/i.test(error?.message ?? '');
+            const open = isNativeSessionState(session) ? session.open : !none && await probeTxnOpen(entry);
+            if (open) {
+                entry.nativeTxnOpen = true;
+                throw error;
             }
+            if (statement === 'COMMIT' && (!none || unsaved())) {
+                // The engine ended the transaction while failing the
+                // save, most often by rolling the pending changes back.
+                // Reporting success here (checkpoint, clean title) could
+                // silently lose them — the save must fail loudly, and
+                // the grid must show what the file holds.
+                entry.nativeTxnOpen = false;   // nothing left to commit against
+                throw await commitEndedTransaction(entry, error);
+            }
+            // ROLLBACK: the discard intent was fulfilled by the engine's
+            // own rollback — tolerate and fall through.
         }
         entry.nativeTxnOpen = false;
     }
@@ -2500,7 +2521,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             throw await retireUnanswered(entry, probeError, issuedTo);
         }
         entry.nativeTxnOpen = keptOpen;
-        await recordUnknownOutcome(entry, 'runConsole');
+        await recordUnknownOutcome(entry, 'runConsole', { inFile: !keptOpen });
         throw new ConsoleOutcomeUnknownError(error, keptOpen);
     }
 
@@ -2526,17 +2547,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     /**
-     * A call of unknown outcome whose session is still open, recorded as a
-     * barrier: the history cannot replay across whatever it did, the file is
-     * marked unsaved, and the page re-reads the database.
+     * A call of unknown outcome, recorded as a barrier: the history cannot
+     * replay across whatever it did, the file is marked unsaved, and the page
+     * re-reads the database. `inFile`: it left no transaction open, so the
+     * database is the file and nothing is left to save.
      */
-    async function recordUnknownOutcome(entry, label) {
+    async function recordUnknownOutcome(entry, label, { inFile = false } = {}) {
         entry.tracker.record({
             label,
             description: label,
             modificationType: label,
             undoPolicy: 'barrier'
         });
+        if (inFile) await entry.tracker.createCheckpoint();
         updateTitle();
         try {
             await refreshUi(entry);

@@ -1623,7 +1623,16 @@ type NativeLog = {
  */
 function makeNativeBridgeMembers(
   handlers: Record<string, (args: unknown[], dbId: string) => unknown>,
-  opts: { available?: boolean; openError?: string } = {}
+  opts: {
+    available?: boolean; openError?: string;
+    /**
+     * The sidecar's session transaction (core/native/native-host.js
+     * dispatchFrame): a change sent inSession opens one when none is open, and
+     * a refused change or COMMIT says whether one is open after it. Without
+     * it the answers say nothing, as a lost one does, and the host probes.
+     */
+    session?: { isOpen: () => boolean; begin: () => unknown };
+  } = {}
 ) {
   const log: NativeLog = {
     opens: [], openedIds: [], closes: 0, closedIds: [],
@@ -1655,11 +1664,18 @@ function makeNativeBridgeMembers(
       const respond = (success: boolean, data: unknown, errorMessage?: string, more?: Record<string, unknown>) =>
         JSON.stringify({ channel: 'rpc', content: { kind: 'response', messageId, success, data, errorMessage, ...more } });
       if (!handler) return respond(false, undefined, `no native fake for ${targetMethod}`);
+      const { session } = opts;
+      const inSession = (envelope.content as { inSession?: boolean }).inSession === true;
+      const saysSession = session !== undefined && (inSession || (targetMethod === 'runQuery' && payload[0] === 'COMMIT'));
       try {
+        if (session && inSession && !session.isOpen()) session.begin();
         const answer = handler(payload, dbId);
         return answer instanceof WithContent ? respond(true, answer.data, undefined, answer.more) : respond(true, answer);
       } catch (error) {
-        return respond(false, undefined, error instanceof Error ? error.message : String(error), (error as { more?: Record<string, unknown> })?.more);
+        return respond(false, undefined, error instanceof Error ? error.message : String(error), {
+          ...(error as { more?: Record<string, unknown> })?.more,
+          ...(saysSession ? { nativeSession: { open: session!.isOpen() } } : {})
+        });
       }
     },
     // Deliberately NOT idempotent, matching the shell: a second close of the
@@ -1833,10 +1849,10 @@ function makeNativeHost(
   nativeHandlers: Record<string, (args: unknown[]) => unknown> = {},
   workerHandlers: Record<string, (args: unknown[]) => unknown> = {},
   bridgeOverrides: Record<string, unknown> = {},
-  nativeOpts: { available?: boolean; openError?: string; txnFlavor?: 'classic' | 'fork' } = {},
+  nativeOpts: { available?: boolean; openError?: string; txnFlavor?: 'classic' | 'fork'; reportsSession?: boolean } = {},
   hostOptions: Record<string, unknown> = {}
 ) {
-  const { txn, exec } = makeTxnFake(nativeOpts.txnFlavor);
+  const { txn, exec, mutate } = makeTxnFake(nativeOpts.txnFlavor);
   const handlers: Record<string, (args: unknown[], dbId: string) => unknown> = {
     // Re-init opens a fresh engine session: any transaction is implicitly gone.
     initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
@@ -1847,9 +1863,10 @@ function makeNativeHost(
   // The frame runs its BEGIN and COMMIT as the statements runQuery runs, so a
   // test's runQuery fake (a failing COMMIT) answers them too.
   if (handlers.runConsole) handlers.runConsole = inFrameConsole(handlers.runConsole, txn, (sql) => handlers.runQuery([sql], ''));
-  const { members, log } = makeNativeBridgeMembers(handlers, nativeOpts);
+  const { members, log } = makeNativeBridgeMembers(handlers, nativeOpts.reportsSession
+    ? { ...nativeOpts, session: { isOpen: () => txn.open, begin: () => exec('BEGIN') } } : nativeOpts);
   const made = makeHost(workerHandlers, { ...members, ...bridgeOverrides }, hostOptions);
-  return { ...made, nativeLog: log, txn, execTxnSql: exec };
+  return { ...made, nativeLog: log, txn, execTxnSql: exec, mutateTxn: mutate };
 }
 
 /** targetMethods of everything sent over the native transport, in order. */
@@ -2446,21 +2463,31 @@ test('BEGIN tolerance: a console-opened transaction is adopted instead of failin
   assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'COMMIT']);         // adopted, then committed
 });
 
-test('COMMIT tolerance: a console-committed transaction still saves cleanly', async () => {
+test('a COMMIT that finds no transaction saves nothing: tolerated with nothing unsaved, a failure with unsaved edits', async () => {
+  let commits = 0;
   const { host } = makeNativeHost({
     runQuery: (args) => {
-      if (args[0] === 'COMMIT') throw new Error('cannot commit - no transaction is active');
-      return [];
+      if (args[0] !== 'COMMIT') return [];
+      commits += 1;
+      throw new Error('cannot commit - no transaction is active');
     },
-    updateCell: () => 1
+    updateCell: () => 1,
+    undoModification: () => ({ success: true })
   });
   await host.start();
   host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
   await host.openFromShellPath('/tmp/y.db');
+  // Nothing unsaved: an edit and its undo, whose transaction the engine ended.
   await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
-  const ok = await host.saveToDisk();
-  assert.equal(ok.success, true);
+  await host.invoke('triggerUndo', []);
+  assert.equal((await host.saveToDisk()).success, true);
+  assert.equal(commits, 1);
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  await assert.rejects(() => host.saveToDisk(), COMMIT_ENDED);
+  assert.equal(commits, 2);
+  // The table shows the file again, and so does the history: nothing is left to save or undo.
   assert.equal(host.hasUnsavedChanges(), false);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
 });
 
 test('a genuine BEGIN failure fails the mutation before it executes', async () => {
@@ -3352,7 +3379,10 @@ test('an auto-rolled-back COMMIT is a loud failure, not a fake save (fork messag
 
   txn.autoRollbackNextCommit = true;
   await assert.rejects(() => host.saveToDisk(), COMMIT_ENDED);
-  assert.equal(host.hasUnsavedChanges(), true);          // checkpoint never ran — no fake "saved"
+  // The edit is gone from the engine, so it is neither unsaved nor undoable:
+  // left "Edited", the next Save had nothing to commit and said "Saved".
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
   assert.equal(txn.open, false);                          // engine really is in autocommit
   assert.equal(refreshes, 1);                             // grid told to reload the engine truth
   // Edit txn, the engine's auto-rollback, then the classifying probe's own
@@ -3365,6 +3395,75 @@ test('an auto-rolled-back COMMIT is a loud failure, not a fake save (fork messag
   const ok = await host.saveToDisk();
   assert.equal(ok.success, true);
   assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+});
+
+test('a failed Save takes the history back to the last one: earlier edits stay undoable, an undone one is applied again', async () => {
+  const undone: unknown[] = [];
+  const { host, txn } = makeNativeHost({
+    updateCell: () => 1,
+    undoModification: (args) => { undone.push(args[0]); return { success: true }; }
+  }, {}, {}, { reportsSession: true });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  for (const value of ['saved 1', 'saved 2']) await host.invoke('updateCell', ['t', 1, 'c', value, 'o', 1048576]);
+  await host.saveToDisk();
+  await host.invoke('triggerUndo', []);
+  await host.invoke('updateCell', ['t', 1, 'c', 'lost', 'o', 1048576]);
+  txn.autoRollbackNextCommit = true;
+  await assert.rejects(() => host.saveToDisk(), COMMIT_ENDED);
+  assert.equal(host.hasUnsavedChanges(), false);
+  // The second saved edit is in the file, so it is the next one undone.
+  await host.invoke('triggerUndo', []);
+  assert.deepEqual(undone, [2, 2]);
+  assert.equal(host.hasUnsavedChanges(), true);
+});
+
+test('an edit made while a Save fails is kept unsaved, and only the lost ones leave the history', async () => {
+  const { host, txn } = makeNativeHost({ updateCell: () => 1 }, {}, {}, { reportsSession: true });
+  await host.start();
+  let refreshes = 0;
+  host.setWebviewMethods({ refreshContent: async () => { refreshes++; return { success: true }; } });
+  await host.openFromShellPath('/tmp/y.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'lost', 'o', 1048576]);
+  refreshes = 0;
+  txn.autoRollbackNextCommit = true;
+  const save = host.saveToDisk().then(() => null, (error: Error) => error);
+  // Queued behind the COMMIT, in a transaction its own frame opens.
+  const edit = host.invoke('updateCell', ['t', 2, 'c', 'late', 'o', 1048576]);
+  COMMIT_ENDED((await save)!);
+  await edit;
+  assert.equal(refreshes, 1);
+  // No question of the host's own ran between: the COMMIT's answer said it.
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN']);
+  assert.equal(host.hasUnsavedChanges(), true);
+  assert.equal((await host.saveToDisk()).success, true);
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  assert.equal(host.hasUnsavedChanges(), false);
+});
+
+test('a Save whose failure cannot be read is not saved by the next one', async () => {
+  // The COMMIT rolled the changes back, and the question after it failed too
+  // (a file with a damaged page, a disk that went away).
+  let broken = false;
+  const { host, txn, execTxnSql } = makeNativeHost({
+    updateCell: () => 1,
+    runQuery: (args) => {
+      if (broken && args[0] === 'BEGIN') { broken = false; throw new Error('disk I/O error'); }
+      return execTxnSql(args[0]);
+    }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  txn.autoRollbackNextCommit = true;
+  broken = true;
+  await assert.rejects(() => host.saveToDisk(), /disk I\/O error/);
+  assert.equal(host.hasUnsavedChanges(), true);
+  await assert.rejects(() => host.saveToDisk(), COMMIT_ENDED);
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.equal(txn.applied.includes('COMMIT'), false);
 });
 
 test('an auto-rolled-back ROLLBACK stays tolerated: the discard intent was fulfilled', async () => {
@@ -5663,6 +5762,23 @@ for (const [label, answer, causeMessage] of [
     assert.equal(host.hasUnsavedChanges(), false);
   });
 }
+
+test('a console run of unknown outcome that left no transaction open leaves nothing to save', async () => {
+  const { host, txn, shell } = makeConsoleOutcomeHost();
+  await host.start();
+  await host.openFromShellPath('/tmp/a.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  // The script committed, or rolled back, and its answer was lost.
+  shell.next = { ran: true, answer: () => { txn.open = false; return refusedBy(RPC_TIMEOUT_REFUSAL)(); } };
+  await assert.rejects(() => host.invoke('runConsole', ['INSERT INTO t DEFAULT VALUES; COMMIT', {}]), (error: Error) => {
+    assert.equal((error as { code?: string }).code, 'ERR_CONSOLE_OUTCOME_UNKNOWN');
+    assert.match(error.message, /are in the file or were rolled back\. The table now shows what the file holds\.$/);
+    return true;
+  });
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'runConsole' });
+  assert.equal((await host.saveToDisk()).success, true);
+});
 
 for (const [label, refusal] of [
   ['the probe is abandoned too', RPC_TIMEOUT_REFUSAL],
