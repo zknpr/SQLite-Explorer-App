@@ -66,6 +66,8 @@ another program has open in WAL mode.
 - Confirmations show line breaks, hidden characters and long runs of blanks in
   a name as codes such as `\n`. A very long name scrolls in its own box, so
   the question and its buttons stay in view.
+- The native engine stores, finds and exports text that contains the invisible
+  character U+FEFF exactly as it is. Before, it could leave the character out.
 
 ### Copy, export and console
 
