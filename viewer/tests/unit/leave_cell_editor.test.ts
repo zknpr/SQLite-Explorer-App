@@ -27,8 +27,12 @@ describe('leaving a cell editor', () => {
 
     const element = () => {
         const classes = new Set<string>(['hidden']);
+        let text = '';
         return {
-            style: {}, dataset: {}, title: '', value: '', textContent: '', innerHTML: '', className: '', disabled: false, readOnly: false,
+            // A text field hands CRLF and CR back as LF (the HTML standard's API value).
+            get value() { return text; },
+            set value(next: string) { text = next.replace(/\r\n?/g, '\n'); },
+            style: {}, dataset: {}, title: '', textContent: '', innerHTML: '', className: '', disabled: false, readOnly: false,
             isConnected: true, focused: 0,
             classList: {
                 add: (name: string) => classes.add(name), remove: (name: string) => classes.delete(name),
@@ -153,6 +157,45 @@ describe('leaving a cell editor', () => {
         await editor.onCellInputKeydown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
         assert.equal(editor.leaveCellEdit(), null);
         assert.deepEqual(writes, []);
+    });
+
+    it('leaves a text with CRLF or CR line breaks as it is when nothing was typed', async () => {
+        const stored = ['one\r\ntwo', 'one\rtwo', 'a\r\nb\nc\rd', 'one\ntwo'];
+        for (const text of stored) {
+            state.gridData = [[1, text], [2, 'two']];
+            editor.startCellEdit(0, 0, 1);
+            assert.equal(state.activeCellInput.value, text.replace(/\r\n?/g, '\n'));
+            assert.equal(editor.leaveCellEdit(), null);
+            assert.equal(await editor.saveCellEdit(), true);
+            assert.equal(state.editingCellInfo, null);
+        }
+        assert.deepEqual(writes, []);
+    });
+
+    it('stores an edit with the line breaks the text had', async () => {
+        for (const [text, typed, expected] of [
+            ['one\r\ntwo', 'one\ntwo!', 'one\r\ntwo!'],
+            ['one\rtwo', 'one!\ntwo', 'one!\rtwo'],
+            ['one\ntwo', 'one\ntwo!', 'one\ntwo!'],
+            // Each line of a text with several kinds keeps its own.
+            ['a\r\nb\nc\rd', 'a\nb\nC\nd', 'a\r\nb\nC\rd'],
+            ['a\r\nb\nc\rd', 'a\nb\nnew\nc\nd', 'a\r\nb\nnew\nc\rd'],
+            ['a\r\nb\nc\rd', 'a\nc\nd', 'a\r\nc\rd'],
+            ['a\r\nb', 'a\nb\nc\n', 'a\r\nb\r\nc\r\n'],
+            ['a\r\nb', 'one line', 'one line']
+        ]) {
+            writes = [];
+            state.gridData = [[1, text], [2, 'two']];
+            editor.startCellEdit(0, 0, 1);
+            state.activeCellInput.value = typed;
+            assert.equal(await editor.saveCellEdit(), true);
+            state.gridData = [[1, text], [2, 'two']];
+            editor.openCellPreview(0, 0, 1);
+            elements.get('cellPreviewTextarea').value = typed;
+            state.cellPreviewInfo.dirty = true;
+            assert.equal(await editor.saveCellPreview(), true);
+            assert.deepEqual(writes.map(write => write[3]), [expected, expected], JSON.stringify(text));
+        }
     });
 
     it('goes to another database after a second when this one is busy, and tells a late refusal with the text', async () => {

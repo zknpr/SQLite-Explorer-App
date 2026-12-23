@@ -179,6 +179,25 @@ export function pasteWithoutTrailingLineBreak(event) {
     field.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+/**
+ * `text` as a textarea hands it back, with the line breaks of the `original` it
+ * was opened on: the field makes an LF of each CRLF and CR. Lines ahead of the
+ * first change and lines after it keep their own breaks; a line added at the
+ * change breaks as the one before it.
+ */
+export function keepLineBreaks(text, original) {
+    if (typeof original !== 'string' || !original.includes('\r')) return text;
+    const breaks = original.match(/\r\n|\r|\n/g);
+    const before = original.split(/\r\n|\r|\n/);
+    const lines = text.split('\n');
+    const last = lines.length - 1;
+    let same = 0;
+    while (same < last && lines[same] === before[same]) same++;
+    const moved = breaks.length - last;
+    return lines.map((line, i) => (i === last ? line
+        : line + (breaks[i < same ? i : i + moved] ?? breaks[0]))).join('');
+}
+
 /** Delete [from, to) of a field as an undoable edit where the browser has one. */
 function deleteRange(field, from, to) {
     field.setSelectionRange(from, to);

@@ -24,7 +24,7 @@ import {
     getOrderedRowIndices
 } from './data-utils.js';
 import { BlobInspector } from './blob-inspector.js';
-import { handleTextareaTab, resetTextareaTabFocusEscape } from './text-editor.js';
+import { handleTextareaTab, keepLineBreaks, resetTextareaTabFocusEscape } from './text-editor.js';
 import { revealGridCell } from './grid-reveal.js';
 import { resetMatchNav } from './match-nav.js';
 import { ensureGridCellMaterialized, scheduleVirtualGridUpdate } from './grid-render.js';
@@ -179,6 +179,9 @@ export function startCellEdit(rowIdx, colIdx, rowId) {
     input.className = 'cell-input';
     input.ariaLabel = `Edit ${column.name}`;
     input.value = currentText;
+    // The field changes the line breaks of some texts (keepLineBreaks), which
+    // is no edit: what it shows is what the user has not changed.
+    state.editingCellInfo.originalText = input.value;
     input.spellcheck = false;
 
     cellEl.appendChild(input);
@@ -362,9 +365,8 @@ async function saveCellEditOnce() {
         originalValue, table: targetTable
     } = editSession;
     const input = state.activeCellInput;
-    const newValue = input.value;
 
-    if (newValue === originalTextOf(editSession)) {
+    if (input.value === originalTextOf(editSession)) {
         cancelCellEdit();
         state.selectedCells = [];
         state.lastSelectedCell = null;
@@ -372,6 +374,7 @@ async function saveCellEditOnce() {
         return true;
     }
 
+    const newValue = keepLineBreaks(input.value, originalValue);
     let valueToSave;
     if (newValue === '') {
         // Empty TEXT and SQL NULL have different query, constraint, trigger,
@@ -969,7 +972,7 @@ async function saveCellPreviewOnce() {
     const targetTable = previewSession.table ?? state.selectedTable;
     const { rowIdx, colIdx, rowId, columnName, originalValue, originalText } = previewSession;
     const textarea = document.getElementById('cellPreviewTextarea');
-    const newValue = textarea.value;
+    const newValue = keepLineBreaks(textarea.value, originalValue);
 
     const origStr = originalText ?? (originalValue === null ? '' : String(originalValue));
     const valueMode = previewSession.valueMode ?? 'value';

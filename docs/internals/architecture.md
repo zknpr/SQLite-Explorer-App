@@ -98,6 +98,8 @@ I/O via the bridge.
   text. The commit a blur starts waits for the pointer to come up, since a stored value draws the
   database tabs anew under the press. A refresh leaves a typed text in its editor
   (`releaseCellEdit`); when its table or the connection is gone, the status line tells the text.
+  A text field turns CRLF and CR into LF, so what it shows of a stored text is what an edit is
+  compared with, and an edit is stored with the breaks the text had (`keepLineBreaks`).
   An answer changes the page only if its database is still in front: compare `state.dbId`, never the
   table's name alone, for another database can have a table of that name with the same row ids. An
   answer that comes after a switch says in the status line which database it is about.
