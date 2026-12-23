@@ -7723,6 +7723,20 @@ describe('web demo worker engine defects', () => {
         );
     });
 
+    it('rejects a schema change that breaks a trigger on a table named begin', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery',
+            'CREATE TABLE rows_of (id INTEGER); CREATE TABLE log (id INTEGER); CREATE TABLE begin (event_id INTEGER); ' +
+            'CREATE VIEW one AS SELECT id FROM rows_of; CREATE VIEW two AS SELECT id FROM rows_of; ' +
+            'CREATE TRIGGER on_bare AFTER INSERT ON begin BEGIN INSERT INTO log SELECT id FROM one; END; ' +
+            'CREATE TRIGGER on_qualified AFTER DELETE ON main.begin BEGIN INSERT INTO log SELECT id FROM two; END');
+        await assert.rejects(worker.invoke('dropView', 'one'), /would break existing trigger.*on_bare/is);
+        await assert.rejects(worker.invoke('dropView', 'two'), /would break existing trigger.*on_qualified/is);
+        // The control: with its trigger gone the same drop goes through.
+        await worker.invoke('runQuery', 'DROP TRIGGER on_bare');
+        await worker.invoke('dropView', 'one');
+    });
+
     it('rejects demo column additions that activate broken UPDATE OF triggers', async () => {
         const worker = await createWorkerHarness();
         await worker.invoke(
