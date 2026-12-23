@@ -644,6 +644,7 @@ export async function applyBatchUpdate() {
     isApplyingBatchUpdate = true;
     const applyButton = document.getElementById('btnApplyBatchUpdate');
     if (applyButton) applyButton.disabled = true;
+    let applied = false;
 
     try {
         const cellCountLabel = `${updates.length} cell${updates.length === 1 ? '' : 's'}`;
@@ -661,6 +662,7 @@ export async function applyBatchUpdate() {
         }));
 
         const outcomes = await backendApi.updateCellBatch(targetTable, backendUpdates, label);
+        applied = true;
         // The edit landed in the database it was issued against and lives in
         // that database's undo history; only this page's bookkeeping is left,
         // and none of it belongs to the database now on screen. Its own grid
@@ -750,7 +752,13 @@ export async function applyBatchUpdate() {
             : `Batch update failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}: ${getErrorMessage(err)}`);
     } finally {
         isApplyingBatchUpdate = false;
-        updateBatchSidebar();
+        // Refused, failed or cancelled: nothing was written, and the fields
+        // keep what was typed so it can be corrected. Only Apply comes back.
+        if (applied) updateBatchSidebar();
+        else if (applyButton) {
+            applyButton.disabled = !!getBatchMutationBlockReason()
+                || getBatchSelectionEligibility().cells.length === 0;
+        }
     }
 }
 
