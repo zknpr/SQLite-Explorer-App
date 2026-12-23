@@ -73,8 +73,11 @@ import { setupGlobalShortcuts } from './modules/global-shortcuts.js';
 // Desktop-only. This is the ONLY file allowed to import the console modules:
 // console.js bundles CodeMirror 6, and an import from any shared module would
 // drag it into the VS Code webview and web-demo bundles too. Pinned by
-// tests/unit/console_desktop_wiring.test.ts.
-import { createConsole, sanitizeHistory } from './modules/console.js';
+// tests/unit/console_desktop_wiring.test.ts. console.js itself is imported in
+// openConsole: the bundle holds it either way, but its modules, CodeMirror's
+// among them, are then evaluated at the first open and not in every window's
+// start.
+import { sanitizeHistory } from './modules/console-history.js';
 import { renderConsoleResults } from './modules/console-results.js';
 // The CSV writer dev's SQL workspace uses for its result documents, reused
 // verbatim so a console export and an extension export of the same rows are
@@ -296,6 +299,9 @@ async function openConsole() {
     if (!panel || !container || !host) return;
 
     await consoleHistoryReady;
+    // Before the check below, with nothing awaited after it: two opens in
+    // flight together build one console.
+    const { createConsole } = await import('./modules/console.js');
     sqlConsole ??= createConsole({
         container: host,
         runSql: runConsoleSql,

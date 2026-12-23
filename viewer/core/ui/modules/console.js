@@ -14,6 +14,7 @@ import { sql, SQLite, schemaCompletionSource } from '@codemirror/lang-sql';
 import { autocompletion, insertCompletionText, pickedCompletion } from '@codemirror/autocomplete';
 import { modLabel } from './platform.js';
 import { parseQueryParameters } from '../../../src/core/sql-workspace.ts';
+import { HISTORY_CAP, HISTORY_ENTRY_MAX, sanitizeHistory } from './console-history.js';
 import { consoleRunReducer, consoleRunView, initialConsoleRunState, stopConfirmation } from './console-run.js';
 
 /**
@@ -23,8 +24,7 @@ import { consoleRunReducer, consoleRunView, initialConsoleRunState, stopConfirma
  */
 const OVERDUE_GRACE_MS = 1000;
 
-export const HISTORY_CAP = 50;
-export const HISTORY_ENTRY_MAX = 4096;
+export { HISTORY_CAP, HISTORY_ENTRY_MAX, sanitizeHistory };
 
 /**
  * Row cap the worker's runConsole applies per result set when the caller
@@ -75,28 +75,6 @@ export function parseConsoleParameters(text) {
     // Digits alone come back as a BigInt (an exact INTEGER), a fraction or an
     // exponent as a number (a REAL); the worker binds each as that type.
     return parseQueryParameters(trimmed);
-}
-
-/**
- * Filters a persisted history list down to what the console can actually use:
- * strings, no longer than an entry this module would itself have recorded, and
- * no more of them than it would itself have kept.
- *
- * This is a trust boundary, not tidiness. The list arrives from settings.json,
- * which a user (or anything else on the machine) can edit by hand: a single
- * `null` in there used to reach `entry.length` inside the dropdown builder and
- * throw during construction, which left `createConsole` half-finished and the
- * console unopenable for the rest of the session.
- *
- * Returns the SAME `list` reference when every entry already passes and the
- * length is within cap, mirroring {@link pushHistory}'s convention so callers
- * can keep reference-comparing to detect "nothing changed".
- */
-export function sanitizeHistory(list) {
-    if (!Array.isArray(list)) return [];
-    const usable = list.filter(entry => typeof entry === 'string' && entry.length <= HISTORY_ENTRY_MAX);
-    if (usable.length === list.length && list.length <= HISTORY_CAP) return list;
-    return usable.slice(0, HISTORY_CAP);
 }
 
 /**

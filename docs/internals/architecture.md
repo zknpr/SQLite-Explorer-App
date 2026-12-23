@@ -45,6 +45,12 @@ What the parts are, every command with its details, and how the repository came 
   own parts (its completion list) take the palette's variables in `console.js` `consoleTheme`;
   `test:gui` checks their contrast in every palette.
 
+- The console's editor (`console.js`, CodeMirror) is in the page's one script, but its modules are
+  evaluated at the first `openConsole` (`await import`), not in every window's start: about a
+  quarter of what running that script cost. Nothing the start runs may import it statically
+  (`console_desktop_wiring.test.ts`); the history's shape check is apart for that reason
+  (`console-history.js`).
+
 The UI's only backend seam is `viewer/core/ui/modules/api.js`; the build swaps in
 `desktop-api.js` (esbuild `onResolve`), which calls an in-page `desktop-host.js` that owns
 the worker, the `ModificationTracker` undo/redo history (handles to the engine's), and file
