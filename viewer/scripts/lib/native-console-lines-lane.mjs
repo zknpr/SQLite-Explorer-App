@@ -129,6 +129,7 @@ const CASES = [
     // usual read answers with its own error.
     ['a read that fails while it runs', 'SELECT v, abs(-9223372036854775808) FROM e', {}, 'declined'],
     ['plain text at the UTF-8 boundaries', "SELECT char(128), char(2047), char(2048), char(55295), char(57344), char(65533), 'a' || char(65279) || 'b', char(65536), char(1114111), char(128, 2047, 2048, 65533, 65536, 1114111) || '~'", {}, 'lines'],
+    ['BLOBs beside plain text', "SELECT id, 'a' || char(65279) || 'b\u00e9', X'', X'00FF7F80', NULL, zeroblob(70000), CAST(printf('%.*c', 40001, '~') AS BLOB), 2.5 FROM e WHERE id < 4", {}, 'lines'],
     ['a body naming the line read’s CTE', 'SELECT * FROM e WHERE id IN (SELECT id FROM "__sqlx_console_rows")', {}, 'declined'],
     ['an answer over the frame', "WITH r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 24) SELECT i, printf('%.*c', 900000, 'x') FROM r", {}, 'lines'],
     ['EXPLAIN', 'SELECT v FROM e WHERE id = 1', { explain: true }, null],

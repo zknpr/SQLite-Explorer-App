@@ -214,6 +214,54 @@ function markedValue(kind, payload, texts) {
   return undefined;
 }
 
+/** The codec's text of a BLOB, before and after its base64. */
+const [BLOB_TEXT_HEAD, BLOB_TEXT_TAIL] = JSON.stringify(encodeFrameValue(new Uint8Array(1))).split('AA==').map((text) => UTF8_ENCODER.encode(text));
+/** 'a' to 'f': digits fromHex takes and SQLite's hex() never writes. */
+const LOWER_HEX_LETTERS = [0x61, 0x62, 0x63, 0x64, 0x65, 0x66];
+
+/**
+ * A line of bytes whose only marks are BLOBs, with each replaced as
+ * resolveConsoleJsonRows replaces it, by the runtime's own hex and base64: a
+ * megabyte of BLOB read as a string and matched by a pattern cost the
+ * interpreter hundreds of millions of instructions. Undefined for a line that
+ * holds anything else, or in a runtime without them: that line is read as
+ * text, which resolves or refuses it.
+ */
+function blobMarksResolved(line) {
+  if (typeof Uint8Array.fromHex !== 'function' || typeof Uint8Array.prototype.toBase64 !== 'function') return undefined;
+  if (line[0] !== 0x5b) return undefined;
+  const parts = [];
+  let from = 0;
+  try {
+    for (;;) {
+      const start = line.indexOf(1, from);
+      const end = line.indexOf(2, from);
+      const between = line.subarray(from, start < 0 ? line.length : start);
+      UTF8_DECODER.decode(between);
+      parts.push(between);
+      if (start < 0 && end < 0) break;
+      if (start < 0 || end < start + 2 || line[start + 1] !== 0x62) return undefined;
+      const hex = line.subarray(start + 2, end);
+      if (LOWER_HEX_LETTERS.some((letter) => hex.indexOf(letter) >= 0)) return undefined;
+      parts.push(BLOB_TEXT_HEAD, UTF8_ENCODER.encode(Uint8Array.fromHex(UTF8_DECODER.decode(hex)).toBase64()), BLOB_TEXT_TAIL);
+      from = end + 1;
+    }
+  } catch {
+    return undefined;
+  }
+  return concatBytes(parts);
+}
+
+function concatBytes(parts) {
+  const joined = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    joined.set(part, offset);
+    offset += part.length;
+  }
+  return joined;
+}
+
 /**
  * Each line with its marks replaced by the codec's text for the values they
  * stand for (JSON.stringify of encodeFrameValue, as the frame writes a value
@@ -227,11 +275,13 @@ export function resolveConsoleJsonRows(lines, decodeTexts) {
   // resolved: the binding decodes all of them in one call.
   const sources = new Map();
   const textBytes = [];
+  const resolved = new Array(lines.length);
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     const bytes = line instanceof Uint8Array;
     if (!bytes && typeof line !== 'string') return null;
     if (bytes ? line.indexOf(1) < 0 && line.indexOf(2) < 0 : line.charCodeAt(0) !== 1) continue;
+    if (bytes && (resolved[index] = blobMarksResolved(line)) !== undefined) continue;
     let source;
     try {
       source = bytes ? UTF8_DECODER.decode(line) : line.slice(1);
@@ -251,8 +301,8 @@ export function resolveConsoleJsonRows(lines, decodeTexts) {
     if (!Array.isArray(decoded) || decoded.length !== textBytes.length) return null;
     texts = decoded[Symbol.iterator]();
   }
-  const resolved = new Array(lines.length);
   for (let index = 0; index < lines.length; index++) {
+    if (resolved[index] !== undefined) continue;
     const line = lines[index];
     // A line with neither mark character is the row's text as it is: bytes
     // say so through their own indexOf, a text line by SQLite's leading

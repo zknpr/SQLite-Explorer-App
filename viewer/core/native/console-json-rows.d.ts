@@ -3,8 +3,15 @@
 /** The statement that reads `body` as at most `limit` JSON lines of `columnCount` cells. */
 export function consoleJsonRowSql(body: string, columnCount: number, limit: number, options?: { bytes?: boolean }): string;
 
-/** The lines with their marked cells written as the codec writes them, or null when they must be read the usual way. */
-export function resolveConsoleJsonRows(lines: readonly unknown[]): Array<string | Uint8Array> | null;
+/**
+ * The lines with their marked cells written as the codec writes them, or null
+ * when they must be read the usual way; `decodeTexts` gives the strings the
+ * binding makes of the TEXT marks' bytes.
+ */
+export function resolveConsoleJsonRows(
+  lines: readonly unknown[],
+  decodeTexts?: (bytes: Uint8Array[]) => unknown[] | null
+): Array<string | Uint8Array> | null;
 
 /** The database readConsoleJsonLines reads through: the shim's one-column reads. */
 type ConsoleLinesDatabase = {

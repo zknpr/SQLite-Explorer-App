@@ -248,6 +248,62 @@ describe('console JSON line marks', () => {
     assert.equal(resolveConsoleJsonRows([new Uint8Array([0x5b, 1, 0x62, 2, 0xc3, 0x5d])]), null);
   });
 
+  it('answers a line of bytes the same with the runtime\u2019s hex and base64 as without them', () => {
+    const { prototype } = Uint8Array;
+    const added: Array<[object, string, (this: any, ...args: any[]) => unknown]> = [
+      [Uint8Array, 'fromHex', (hex: string) => {
+        if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) throw new SyntaxError('not hex');
+        return new Uint8Array(Buffer.from(hex, 'hex'));
+      }],
+      [prototype, 'toBase64', function () {
+        encoded++;
+        return Buffer.from(this.buffer, this.byteOffset, this.byteLength).toString('base64');
+      }]
+    ];
+    let encoded = 0;
+    const withEncoders = <T>(present: boolean, run: () => T): T => {
+      const before = added.map(([owner, name]) => Object.getOwnPropertyDescriptor(owner, name));
+      try {
+        for (const [owner, name, value] of added) Object.defineProperty(owner, name, { configurable: true, writable: true, value: present ? value : undefined });
+        return run();
+      } finally {
+        added.forEach(([owner, name], index) => {
+          if (before[index]) Object.defineProperty(owner, name, before[index]!);
+          else delete (owner as Record<string, unknown>)[name];
+        });
+      }
+    };
+    const encoder = new TextEncoder();
+    const long = Buffer.from(Uint8Array.from({ length: 70_001 }, (_, index) => (index * 13 + (index >>> 8)) & 255)).toString('hex').toUpperCase();
+    const pieces: Array<string | Uint8Array> = [
+      '[', ']', ',', 'null', '12', '"\u00e9\u{1F600}"', '"\\u0001\\u0002"', '\u0001b\u0002', '\u0001b00FF7F80\u0002', `\u0001b${long}\u0002`,
+      '\u0001i9007199254740993\u0002', '\u0001t41FF\u0002', '\u0001', '\u0002', '\u0001b', '\u0001bff\u0002', '\u0001b0\u0002', '\u0001bzz\u0002',
+      '\u0001x00\u0002', '\u0001b00\u000100\u0002', '\u0001b0\u00e9\u0002', new Uint8Array([0xc3]), new Uint8Array([0xef, 0xbb, 0xbf])
+    ];
+    let seed = 11;
+    const pick = (count: number) => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) % count;
+    const lines = [[encoder.encode(`[1,\u0001b00FF\u0002,"\u00e9",\u0001b\u0002,\u0001b${long}\u0002]`)], [encoder.encode('[1]'), encoder.encode('[\u0001b01\u0002]'), encoder.encode('[\u0001t41\u0002]')]];
+    for (let index = 0; index < 4000; index++) {
+      // Mostly lines that read: the pieces from '\u0001' on break one.
+      lines.push(Array.from({ length: 1 + pick(2) }, () => Buffer.concat(Array.from({ length: 1 + pick(5) }, () => {
+        const piece = pieces[pick(3) === 0 ? pick(pieces.length) : pick(12)];
+        return typeof piece === 'string' ? encoder.encode(piece) : piece;
+      }))).map((line) => new Uint8Array(line)));
+    }
+    const decode = (list: Uint8Array[]) => list.map((bytes) => `<${bytes.length}>`);
+    let answered = 0;
+    for (const group of lines) {
+      const text = withEncoders(false, () => resolveConsoleJsonRows(group, decode));
+      const bytes = withEncoders(true, () => resolveConsoleJsonRows(group, decode));
+      assert.equal(bytes === null, text === null);
+      if (text === null) continue;
+      answered++;
+      assert.deepEqual(bytes!.map((line) => Buffer.from(line as Uint8Array).toString('hex')), text.map((line) => Buffer.from(line as Uint8Array).toString('hex')));
+    }
+    assert.ok(answered > 500 && answered < lines.length - 500, `${answered} of ${lines.length} read`);
+    assert.ok(encoded > 500, 'BLOBs went through the encoders');
+  });
+
   it('refuses a line whose marks do not read, and TEXT that is not plain UTF-8', () => {
     for (const line of [
       `[\u0001x\u0002]`, `[\u0001b0\u0002]`, `[\u0001b0g\u0002]`, `[\u0001bff\u0002]`, `[\u0001i1.5\u0002]`, `[\u0001i\u0002]`,
