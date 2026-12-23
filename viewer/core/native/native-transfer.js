@@ -395,6 +395,13 @@ export async function exchangeNativeCall({ method, messageId, args, envelopeJson
                     ...(inSession ? { inSession: true } : {})
                 }
             }));
+        } else if (method === 'replaceOversizedCell') {
+            // One frame, and an edit of a value of ordinary size may take more:
+            // so a small value first makes room for this one.
+            throw new Error(
+                'The native engine takes at most 16 MiB of encoded data, about 12 MiB of a file, to replace a value '
+                + 'this large. Nothing was changed. Replace it with a small file first, then with this one.'
+            );
         }
         // Any other method keeps today's answer: the shell refuses the frame.
     }

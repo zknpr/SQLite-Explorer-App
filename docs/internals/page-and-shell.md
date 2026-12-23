@@ -305,7 +305,8 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   the engine's own history. `REQUEST_TRANSFER_METHODS` is exactly `updateCellBatch`,
   `deleteRows`, `insertRowWithHistory` and `importRows`, in `native.rs` and
   `native-transfer.js` alike (build-viewer pins them); undo and redo no longer cross in
-  pieces. History memory sits in the worker or the sidecar, bounded by `admitEntry` and
+  pieces. `replaceOversizedCell` takes one frame: the page refuses a larger one before it is sent
+  (`exchangeNativeCall`) and names the way through, a small value first and then an ordinary edit. History memory sits in the worker or the sidecar, bounded by `admitEntry` and
   `maxUndoMemory`, not in the page.
 
 - **The page's word that a table is about to be edited carries one name** (`startKeyOrderRead`,
