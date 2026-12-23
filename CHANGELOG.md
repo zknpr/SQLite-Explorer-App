@@ -6,6 +6,11 @@ On macOS and Linux, restart the app after updating from 0.4.1. Until then,
 databases you open can use the WebAssembly engine, which refuses one that
 another program has open in WAL mode.
 
+If two tables, or two text keys in a `WITHOUT ROWID` table, differed only by the
+invisible character U+FEFF, the native engine in 0.4.1 could edit or delete the
+wrong one. Updating does not repair data that was changed this way, so check
+such tables.
+
 ### Speed
 
 - A database opens on the native engine in about half the time: 12 ms against
