@@ -152,6 +152,8 @@ export const backendApi = {
     // before it ever reached the host.
     saveSidebarState: (side, position) => sendRpcRequest('saveSidebarState', [side, position]),
     exportDb: (filename) => sendRpcRequest('exportDb', [filename]),
+    /** The file name of the database on screen, for a message read after a switch. */
+    getActiveDatabaseName: () => host?.currentFilename?.() ?? '',
     refreshFile: () => sendRpcRequest('refreshFile', []),
     exportTable: (dbParams, columns, dbOptions, tableStore, exportOptions, extras) =>
         sendRpcRequest('exportTable', [dbParams, columns, dbOptions, tableStore, exportOptions, extras]),

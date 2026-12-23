@@ -525,6 +525,21 @@
         </div>
     </div>
 
+    <!-- A message that stays until it is closed (modals.js showNotice) -->
+    <div class="modal-overlay confirm-modal-overlay hidden" id="noticeModal" role="alertdialog" aria-modal="true"
+        aria-labelledby="noticeModalTitle" aria-describedby="noticeModalBody">
+        <div class="modal-dialog">
+            <div class="modal-header">
+                <span class="modal-title" id="noticeModalTitle"></span>
+                <button type="button" class="modal-close" data-modal="noticeModal" aria-label="Close message">&times;</button>
+            </div>
+            <div class="modal-body" id="noticeModalBody"></div>
+            <div class="modal-footer">
+                <button type="button" class="btn-secondary modal-cancel" data-modal="noticeModal">Close</button>
+            </div>
+        </div>
+    </div>
+
     <script nonce="<!--NONCE-->">
 <!--SCRIPTS-->
     </script>
