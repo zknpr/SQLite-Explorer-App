@@ -2038,9 +2038,9 @@ const FRAME_ARMS = [
 
     // A change frame (inSession, with no page BEGIN: the session its own frame
     // opens) refused for another program's lock keeps the key order the
-    // connection kept: the change after the next COMMIT reads none (under a
-    // quarter of the first change, which read it), and the refused one left
-    // its row as it was. ms is reported, not compared.
+    // connection kept: the next change reads none (under a quarter of the first
+    // change, which read it), and the refused one left its row as it was and no
+    // session open. ms is reported, not compared.
     ...['WAL', 'DELETE'].map((journal) => ['a-change-frame-refused-for-another-programs-lock-keeps-the-key-order-' + journal.toLowerCase(), journal, async (send, dbPath) => {
         const change = async (i, value) => {
             const t0 = performance.now();
@@ -2050,16 +2050,16 @@ const FRAME_ARMS = [
         const first = await change(30, 'a');
         const commit = answerOf(await send('runQuery', ['COMMIT']));
         const refused = await underAnotherProgramsLock(dbPath, () => change(31, 'x'), 'ROLLBACK');
-        const end = answerOf(await send('runQuery', ['COMMIT']));
+        const free = outsideCanTakeTheLock(dbPath);
         const next = await change(32, 'b');
         const save = answerOf(await send('runQuery', ['COMMIT']));
         return {
-            first: first.answer, commit, refused: BUSY.test(refused.answer) || refused.answer, end, next: next.answer, save,
+            first: first.answer, commit, refused: BUSY.test(refused.answer) || refused.answer, free, next: next.answer, save,
             kept: next.ms < first.ms / 4 ? true : next.ms > first.ms / 2 ? false : 'between',
             file: fileValues(dbPath, "SELECT v FROM t WHERE k IN ('k00000030', 'k00000031', 'k00000032') ORDER BY k"),
             ms: { first: Math.round(first.ms), refused: Math.round(refused.ms), next: Math.round(next.ms) }
         };
-    }, { first: 'ok', commit: 'ok', refused: true, end: 'ok', next: 'ok', save: 'ok', kept: true, file: ['a', 'v31', 'b'] }])
+    }, { first: 'ok', commit: 'ok', refused: true, free: true, next: 'ok', save: 'ok', kept: true, file: ['a', 'v31', 'b'] }])
 ];
 
 /**

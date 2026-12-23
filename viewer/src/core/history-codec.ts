@@ -187,9 +187,6 @@ export interface EncodedCellEdits extends EncodedRowIdentities {
   shown?: unknown[];
 }
 
-/** The code of the answer to an edit refused because its cell no longer holds `shown` (worker.js cellChangeCheck). */
-export const CHANGED_CELL_CODE = 'ERR_CHANGED_CELL';
-
 /**
  * The value an edited cell was shown with, for the engine to hold against the
  * stored one where another program has committed since (worker.js

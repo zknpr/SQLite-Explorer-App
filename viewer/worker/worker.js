@@ -279,7 +279,7 @@ import {
   isEncodedImport
 } from '../src/core/import-request.ts';
 import { estimateUndoMemoryBytes } from '../src/core/undo-history.ts';
-import { CHANGED_CELL_CODE, encodeRowIds, HISTORY_VALUE_TAG, isShownValue, pushKeyMemberValue } from '../src/core/history-codec.ts';
+import { encodeRowIds, HISTORY_VALUE_TAG, isShownValue, pushKeyMemberValue } from '../src/core/history-codec.ts';
 import { assertHistoryId, createEngineHistory, hasNumericAffinity, HistoryEntryGoneError, negativeZeroSql } from './engine-history.js';
 
 // ============================================================================
@@ -9652,17 +9652,11 @@ function keyOrderAfterFailure(entry, handler, payload, error, openAtStart) {
  * core/native/native-host.js runWithReplyTransfer, after a failed write's
  * reply savepoint rolled back (ROLLBACK TO and RELEASE both went through): the
  * key order the write found on entry holds again, when the write failed at
- * statement level. True when kept. After an edit refused for a changed cell the
- * session's transaction ends here instead (endEmptyTransaction): not sooner,
- * or the host would find no reply savepoint to go back to.
+ * statement level. True when kept.
  */
 function keyOrderAfterSavepointRollback() {
   const entry = keyOrderBeforeFailure;
   keyOrderBeforeFailure = null;
-  if (changedCellRefused) {
-    endEmptyTransaction();
-    return false;
-  }
   return entry !== null && keepKeyOrderFrom(entry);
 }
 
@@ -10964,9 +10958,6 @@ function aliasedKeyProjection(identity, alias) {
   ].join(', ');
 }
 
-/** Whether the running message, or the one that just ran, is an edit refused by cellChangeCheck. */
-let changedCellRefused = false;
-
 /**
  * The check of a one-cell edit against the value the page showed, for
  * engine-history.js editCells; undefined where none is made. Another program
@@ -10986,7 +10977,6 @@ function cellChangeCheck(table, request, textEncoding) {
   const shown = decodeHistoryValueForJs(request.shown, 0, textEncoding);
   return (readPrior) => {
     if (db.dataVersion() === readAt || isShownValue(readPrior(), shown)) return;
-    changedCellRefused = true;
     throw new Error(
       'Another program changed this row after it was read: "' + request.columns[0] + '" no longer holds the value shown. ' +
       'Nothing was changed. Select the table again to reload it, then edit the cell.'
@@ -10995,20 +10985,31 @@ function cellChangeCheck(table, request, textEncoding) {
 }
 
 /**
- * Ends the session transaction an edit refused for a changed cell was sent in.
- * It holds no work (cellChangeCheck), but it would keep reading the file as it
- * was, the table read again included, and under a rollback journal keep other
- * programs from committing. The answer's CHANGED_CELL_CODE tells the host that
- * nothing went with it.
+ * Ends the session transaction a refused change was sent in, when it holds
+ * nothing: core/native/native-host.js withSessionState, as the refusal is sent
+ * and past the reply savepoint. Left open, it would keep reading the file as it
+ * was, keep a lock the refused statement took, and under a rollback journal keep
+ * other programs from committing, with nothing for the user to save. True when
+ * ended, which the answer tells the host: nothing went with it. Never the
+ * transaction of a cell read session, which its close ends.
  */
 function endEmptyTransaction() {
-  if (connectionInTransaction() !== true || transactionMayHoldMore) return;
+  if (connectionInTransaction() !== true || transactionHoldsWork || transactionMayHoldMore || activeCellReadSession) return false;
+  // Nothing was written in it, so the key order kept so far holds after it, as after a COMMIT.
+  const keyOrder = keyOrderOnEntry(updateCellBatch);
   try {
     db.run('ROLLBACK');
-    settleHistoryDrops('endEmptyTransaction');
   } catch (error) {
     console.error('[Worker] Could not end the empty session transaction:', getErrorMessage(error));
+    return false;
   }
+  if (keyOrder !== null) keepKeyOrderFrom(keyOrder, false);
+  settleHistoryDrops('endEmptyTransaction');
+  return true;
+}
+
+if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
+  self.__sqliteExplorerEndEmptyTransaction = endEmptyTransaction;
 }
 
 async function updateCellBatchWithEngineHistory(table, request, maxEditValueBytes, maxUndoSnapshotBytes) {
@@ -11615,7 +11616,6 @@ self.onmessage = async (event) => {
   // A console run keeps it too when none of its statements drops it.
   const consoleDropsAtStart = keyOrderConsoleDrops;
   const openAtStart = connectionInTransaction() === true;
-  changedCellRefused = false;
   // What a failure of this message may keep (keyOrderAfterFailure).
   const keyOrderAtEntry = keyOrderOnEntry(handler, payload);
   if (!openAtStart) transactionHoldsWork = transactionMayHoldMore = false;
@@ -11679,7 +11679,7 @@ self.onmessage = async (event) => {
 
     let errorData;
     try {
-      errorData = changedCellRefused ? { code: CHANGED_CELL_CODE } : toCellEditRpcErrorData(error);
+      errorData = toCellEditRpcErrorData(error);
     } catch {
       // Hostile rejection objects are reported as bounded scalar errors only.
     }

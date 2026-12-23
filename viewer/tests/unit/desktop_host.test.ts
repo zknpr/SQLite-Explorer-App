@@ -1735,10 +1735,11 @@ function makeNativeBridgeMembers(
     /**
      * The sidecar's session transaction (core/native/native-host.js
      * dispatchFrame): a change sent inSession opens one when none is open, and
-     * a refused change or COMMIT says whether one is open after it. Without
-     * it the answers say nothing, as a lost one does, and the host probes.
+     * a refused change or COMMIT says whether one is open after it. A refused
+     * change ends a transaction that holds nothing and says so. Without it the
+     * answers say nothing, as a lost one does, and the host probes.
      */
-    session?: { isOpen: () => boolean; begin: () => unknown };
+    session?: { isOpen: () => boolean; begin: () => unknown; rollback: () => unknown };
   } = {}
 ) {
   const log: NativeLog = {
@@ -1747,6 +1748,8 @@ function makeNativeBridgeMembers(
   };
   const live = new Set<string>();
   let idSeq = 0;
+  /** Whether the session transaction may hold something (worker.js transactionHoldsWork, transactionMayHoldMore). */
+  let holds = false;
   const requireLive = (dbId: string) => {
     if (!live.has(dbId)) throw new Error(`ERR_NATIVE_UNKNOWN_DB: ${String(dbId)}`);
   };
@@ -1775,14 +1778,19 @@ function makeNativeBridgeMembers(
       const inSession = (envelope.content as { inSession?: boolean }).inSession === true;
       const saysSession = session !== undefined && (inSession || (targetMethod === 'runQuery' && payload[0] === 'COMMIT'));
       try {
+        if (session && !session.isOpen()) holds = false;
         if (session && inSession && !session.isOpen()) session.begin();
+        if (targetMethod === 'runConsole' || targetMethod === 'setPragma') holds = true;
         const given = handler(payload, dbId);
         const answer = given instanceof Promise ? await given : given;
+        if (inSession) holds = true;
         return answer instanceof WithContent ? respond(true, answer.data, undefined, answer.more) : respond(true, answer);
       } catch (error) {
+        const heldNothing = saysSession && inSession && !holds && session!.isOpen();
+        if (heldNothing) session!.rollback();
         return respond(false, undefined, error instanceof Error ? error.message : String(error), {
           ...(error as { more?: Record<string, unknown> })?.more,
-          ...(saysSession ? { nativeSession: { open: session!.isOpen() } } : {})
+          ...(saysSession ? { nativeSession: { open: session!.isOpen(), ...(heldNothing ? { heldNothing } : {}) } } : {})
         });
       }
     },
@@ -1982,7 +1990,7 @@ function makeNativeHost(
   // test's runQuery fake (a failing COMMIT) answers them too.
   if (handlers.runConsole) handlers.runConsole = inFrameConsole(handlers.runConsole, txn, (sql) => handlers.runQuery([sql], ''));
   const { members, log } = makeNativeBridgeMembers(handlers, nativeOpts.reportsSession
-    ? { ...nativeOpts, session: { isOpen: () => txn.open, begin: () => exec('BEGIN') } } : nativeOpts);
+    ? { ...nativeOpts, session: { isOpen: () => txn.open, begin: () => exec('BEGIN'), rollback: () => exec('ROLLBACK') } } : nativeOpts);
   const made = makeHost(workerHandlers, { ...members, ...bridgeOverrides }, hostOptions);
   return { ...made, nativeLog: log, txn, execTxnSql: exec, mutateTxn: mutate };
 }
@@ -2410,6 +2418,30 @@ async function changesAndRuns(engine: 'native' | 'wasm') {
   const tick = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
   return { host: made.host, sent, tick, edit: () => made.host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]) };
 }
+
+test('a refused change the sidecar ended the empty session of keeps the history, and the next change opens one', async () => {
+  let refuse = false;
+  let refreshes = 0;
+  const { host, txn } = makeNativeHost({
+    updateCell: () => { if (refuse) throw new Error('UNIQUE constraint failed: t.c'); return 1; },
+    undoModification: () => ({ success: true })
+  }, {}, {}, { reportsSession: true });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => { refreshes += 1; return { success: true }; } });
+  await host.openFromShellPath('/tmp/y.db');
+  const edit = () => host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  await edit();
+  await host.saveToDisk();
+  refuse = true;
+  const refreshed = refreshes;
+  await assert.rejects(edit(), { message: 'UNIQUE constraint failed: t.c' });
+  assert.deepEqual([txn.open, host.hasUnsavedChanges(), refreshes], [false, false, refreshed]);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+  assert.deepEqual([txn.open, host.hasUnsavedChanges()], [true, true]);
+  // Now there is unsaved work, which a refused change leaves where it is.
+  await assert.rejects(edit(), /UNIQUE/);
+  assert.deepEqual([txn.open, host.hasUnsavedChanges()], [true, true]);
+});
 
 for (const engine of ['native', 'wasm'] as const) {
   test(`a console run (${engine}) runs after the change the page was about to ask for`, async () => {

@@ -810,10 +810,20 @@ export function nameEngineFailure(error) {
  * reconcileTxnAfterMutationFailure).
  */
 let refusalNamesSession = false;
-const withSessionState = (message) => (refusalNamesSession && message?.channel === 'rpc'
-  && message.content?.kind === 'response' && message.content.success === false
-  ? { ...message, content: { ...message.content, nativeSession: { open: activeDb?.inTransaction === true } } }
-  : message);
+/** Whether the frame being served is a change run in the session transaction (dispatchFrame). */
+let servesSessionChange = false;
+/**
+ * A refusal with that word. A refused change in a transaction that holds nothing
+ * leaves none open (worker.js endEmptyTransaction), and `heldNothing` tells the
+ * host that SQLite rolled no work back.
+ */
+const withSessionState = (message) => {
+  if (!refusalNamesSession || message?.channel !== 'rpc'
+    || message.content?.kind !== 'response' || message.content.success !== false) return message;
+  const heldNothing = servesSessionChange && globalThis.__sqliteExplorerEndEmptyTransaction?.() === true;
+  const nativeSession = { open: activeDb?.inTransaction === true, ...(heldNothing ? { heldNothing } : {}) };
+  return { ...message, content: { ...message.content, nativeSession } };
+};
 
 /** The key of worker.js's offer to contain a page answer again (offerFrameContainment). */
 const CONTAIN_AGAIN = Symbol.for('sqlite-explorer.contain-again');
@@ -1753,7 +1763,7 @@ const isPlainOptions = (value) => value !== null && typeof value === 'object' &&
 // transport.start().
 async function dispatchFrame(event) {
   const envelope = event?.data;
-  refusalNamesSession = false;
+  refusalNamesSession = servesSessionChange = false;
   try {
     // A sidecar started unbound reads the shell's bind first, and once: any
     // other first frame, or a second bind, is a shell bug and ends the process
@@ -1811,8 +1821,9 @@ async function dispatchFrame(event) {
     if (content?.kind === 'invoke' && content.targetMethod === 'startKeyOrderRead' && content.inSession !== undefined) {
       throw new Error('startKeyOrderRead never runs in the session transaction');
     }
-    refusalNamesSession = activeDb !== null && content?.kind === 'invoke' && (content.inSession === true
-      || (content.targetMethod === 'runQuery' && content.payload?.[0] === 'COMMIT'));
+    servesSessionChange = activeDb !== null && content?.kind === 'invoke' && content.inSession === true;
+    refusalNamesSession = servesSessionChange || (activeDb !== null && content?.kind === 'invoke'
+      && content.targetMethod === 'runQuery' && content.payload?.[0] === 'COMMIT');
     // A change the page runs inside its session transaction (desktop-host.js
     // callMutationGuarded) opens one when none is open, here in its own frame:
     // a console run or a Save the page queued before it may have ended the

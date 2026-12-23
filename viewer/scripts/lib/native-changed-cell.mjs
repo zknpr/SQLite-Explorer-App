@@ -93,14 +93,11 @@ const CASES = [
         }
     },
     {
-        name: 'a refused edit keeps what the console left in the open transaction',
+        name: 'a refused edit keeps what the console made',
         ddl: KEYED + PEOPLE,
         async run({ host, page, edit, save, other }) {
             const rows = await page('p', ['rowid', 'name', 'phone']);
             other.exec("UPDATE p SET phone = '334' WHERE name = 'carol'");
-            // Refused by the engine itself: the session's transaction stays open.
-            const missing = await edit('p', 77, 'phone', '1', undefined);
-            if (missing === 'ok') throw new Error('edited a row that is not there');
             const console = async (sql) => {
                 const answer = await host.invoke('runConsole', [sql, { maxRows: 10 }]);
                 if (answer.error) throw new Error(sql + ': ' + JSON.stringify(answer.error));

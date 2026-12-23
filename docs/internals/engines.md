@@ -12,7 +12,12 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   session for open until a Save's COMMIT is answered) and commits only a transaction it began. SQLite ends the whole
   transaction with some failures (`SQLITE_FULL`, `SQLITE_IOERR`), so a refused change and a refused
   `COMMIT` say in their own answer whether one is still open (`refusalNamesSession`): asked after it,
-  the engine could answer for the one a change queued behind had opened. A change whose failure ended the
+  the engine could answer for the one a change queued behind had opened. A refused change in a transaction
+  that holds nothing leaves none open: the sidecar ends it as it answers (`withSessionState`, `worker.js`
+  `endEmptyTransaction`) and says that nothing went with it (`heldNothing`, on which the host keeps its
+  history), so nothing is held against other programs with nothing for the user to save, and the next
+  change starts from the file as it is. It stays open where a change made in it holds work (one undone since
+  included, which redo needs), or a console run or a pragma change ran in it. A change whose failure ended the
   transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). A
   statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
   refuses its writes and rolls it back at the `COMMIT`: with unsaved changes, that statement's error
@@ -55,7 +60,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   UBSan, `key_order_aggregate.test.ts` in the shipped WebAssembly build. The read waits for the change's first write to main (`keyOrderBeforeWrite`,
   which every such write calls first: worker.js's own and engine-history.js's `beforeMainWrite`),
   so a change refused before it writes (a trigger guard, an oversized cell, a missing row, the undo
-  budget) holds what it held on 0.4.1. An ordered write that moves keys makes the TEMP table it
+  budget) takes no write lock. An ordered write that moves keys makes the TEMP table it
   follows its rows in after that call, which ends a read still part way through on WebAssembly
   (SQLite drops no table beside one): of what can refuse such a change before its first write, only
   a TEMP object a console gave that table's own name (`__sqlx_at`) does so after the lock. At that first write, in a transaction that holds no write
@@ -182,7 +187,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   the same four writes, `KEY_ORDER_REFUSAL_KEEPS`, keeps it at once when SQLite kept the transaction through it: the code and the transaction state
   are read where sql.js reports the failure, `recordSqlJsFailures`, since its errors carry neither). Every
   rollback drops it, but a cell read session's, which takes back only its own reads (its close
-  ends the transaction its `SAVEPOINT` began: `cellReadSessionEndedItsTransaction`). A sidecar ends on stdin EOF, else on its orphan watchdog
+  ends the transaction its `SAVEPOINT` began: `cellReadSessionEndedItsTransaction`), and the one that
+  ends a refused change's transaction, in which nothing was written (`endEmptyTransaction`). A sidecar ends on stdin EOF, else on its orphan watchdog
   (`parent-watch.js`). Before it exits it interrupts what runs on the thread pool and takes an unsaved
   change back (`native-host.js` `closeDatabaseForExit`): under a rollback journal the close rolls the
   open transaction back, so the main file, which holds part of a change larger than the page cache
@@ -288,11 +294,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   integer past 2^53, text that did not decode, bytes). The first change of a session compares it with
   the stored value, in the write's own transaction, when `data_version` is no longer the one the
   table's last page was read under (`pageDataVersions`, `cellChangeCheck`), and refuses the edit where
-  they differ (`ERR_CHANGED_CELL`). A moved `data_version` refuses nothing by itself: any commit in any
-  table moves it. The refused edit's transaction held no work and is ended (`endEmptyTransaction`), so
-  the table chosen again reads the file as it is and other programs can commit; the code tells the host
-  to keep its history (`reconcileTxnAfterMutationFailure`). It stays open where a console run or a
-  pragma change ran in it. Not compared: a batch, a row delete, an undo, and a row that holds the same
+  they differ. A moved `data_version` refuses nothing by itself: any commit in any
+  table moves it. The refused edit's transaction is ended like any refused change's
+  (`endEmptyTransaction`), so the table chosen again reads the file as it is. Not compared: a batch, a row delete, an undo, and a row that holds the same
   value in that column. The reading of `data_version` adds about 0.1 M instructions to a page
   (December 23, 2026).
 - **The schema answer.** Natively SQLite writes `fetchSchema`'s answer as the JSON its frame carries
