@@ -63,12 +63,28 @@ const CASES = [
         }
     })),
     {
+        name: 'refused: a later edit of a page read before the other program renumbered its rows',
+        ddl: PLAIN + PEOPLE,
+        async run({ page, edit, save, other }) {
+            const rows = await page('p', ['rowid', 'name', 'phone']);
+            other.exec("DELETE FROM p WHERE name = 'bob'; VACUUM;");
+            // The first row did not move, so its edit holds the file from here on.
+            const outcomes = [await edit('p', rows[0][0], 'phone', '1', '111'), await edit('p', rows[2][0], 'phone', '999', '333')];
+            if (outcomes[0] !== 'ok' || !REFUSED.test(outcomes[1])) throw new Error(JSON.stringify(outcomes));
+            // The page read again names the row as it is now, and the first edit is still there.
+            const carol = (await page('p', ['rowid', 'name', 'phone'])).find(row => row[1] === 'carol');
+            const again = await edit('p', carol[0], 'phone', '999', carol[2]);
+            await save();
+            if (again !== 'ok' || phones(other) !== 'alice:1 carol:999 dave:444 erin:555') throw new Error(again + ': ' + phones(other));
+        }
+    },
+    {
         name: 'made: a second edit of the row, once the first holds the file',
         ddl: KEYED + PEOPLE,
         async run({ page, edit, save, other }) {
             const [id] = (await page('p', ['rowid', 'name', 'phone'])).find(row => row[1] === 'carol');
             other.exec("INSERT INTO p(name, phone) VALUES ('frank', '666')");
-            for (const [value, shown] of [['1', '333'], ['2', 'not what the cell holds']]) {
+            for (const [value, shown] of [['1', '333'], ['2', '1']]) {
                 const outcome = await edit('p', id, 'phone', value, shown);
                 if (outcome !== 'ok') throw new Error(outcome);
             }

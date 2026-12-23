@@ -10964,14 +10964,15 @@ function aliasedKeyProjection(identity, alias) {
  * can delete, reload or renumber rows while a page is on screen (VACUUM gives
  * the rows of a table with no index new rowids, and a deleted last rowid is
  * given out again), and the identity the edit names is then another row, or
- * the cell has a newer value. Only the first change of a session can meet
- * that: from then on the write lock keeps other programs out. And only where
- * data_version has moved since the page was read; that alone refuses nothing,
- * as any other program's commit, in any table, moves it. Never on WebAssembly,
- * which edits its own copy of the file.
+ * the cell has a newer value. That can be so for every edit of a page read
+ * before such a commit, not for a session's first alone, though the write lock
+ * keeps other programs out from there on. Only where data_version has moved
+ * since the page was read; that alone refuses nothing, as any other program's
+ * commit, in any table, moves it. Never on WebAssembly, which edits its own
+ * copy of the file.
  */
 function cellChangeCheck(table, request, textEncoding) {
-  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || transactionHoldsWork || request.n !== 1 || !Array.isArray(request.shown)) return undefined;
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || request.n !== 1 || !Array.isArray(request.shown)) return undefined;
   const readAt = pageDataVersions.get(table);
   if (readAt === undefined) return undefined;
   const shown = decodeHistoryValueForJs(request.shown, 0, textEncoding);

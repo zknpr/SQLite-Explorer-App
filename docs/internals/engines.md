@@ -299,10 +299,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   with no key and no index new rowids, and a deleted last rowid is given out again. So an edit of one
   cell (an editor's, not a batch) carries the value its editor opened on (`history-codec.ts`
   `encodeShownValue`; nothing where the page may not hold the stored value: a file put in the cell, an
-  integer past 2^53, text that did not decode, bytes). The first change of a session compares it with
+  integer past 2^53, text that did not decode, bytes). The edit compares it with
   the stored value, in the write's own transaction, when `data_version` is no longer the one the
-  table's last page was read under (`pageDataVersions`, `cellChangeCheck`), and refuses the edit where
-  they differ. A moved `data_version` refuses nothing by itself: any commit in any
+  table's last page was read under (`pageDataVersions`, `cellChangeCheck`), and is refused where
+  they differ: every edit of such a page, since a session's first may meet a row that did not move. A moved `data_version` refuses nothing by itself: any commit in any
   table moves it. The refused edit's transaction is ended like any refused change's
   (`endEmptyTransaction`), so the table chosen again reads the file as it is. Not compared: a batch, a row delete, an undo, and a row that holds the same
   value in that column. The reading of `data_version` adds about 0.1 M instructions to a page
