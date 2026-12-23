@@ -59,6 +59,10 @@ another program has open in WAL mode.
 - Save includes the value you are still typing in a cell. Before, the app could
   say "Saved" without it. If the database refuses the value, nothing is saved
   and the message says why.
+- With several databases open, a cell edit stays in the database you made it in
+  when you change to another one right after it. Before, in the moment before
+  the edit was stored, it could go to the same row of a table with the same name
+  in the other database.
 - Windows: Ctrl+S and Ctrl+O also work while you type in the SQL editor or
   another text field.
 - Editing by key is refused in a damaged `WITHOUT ROWID` table whose keys are

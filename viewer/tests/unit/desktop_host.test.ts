@@ -519,6 +519,25 @@ test('a refused read leaves the spare as it was; a spare that failed is not take
   assert.equal(workers.length, 3);
 });
 
+test('a call and a Save that name their database go there, whichever one is active', async () => {
+  const { host, saved } = makeHost({ updateCell: () => 1, exportDatabase: (args) => new Uint8Array([args[0] === 'a.db' ? 1 : 2]) });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/a.db');
+  const a = host.activeDatabaseId()!;
+  await host.openFromShellPath('/tmp/b.db');
+  const dirty = () => host.listDatabases().filter(entry => entry.isDirty).map(entry => entry.name);
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576], a);
+  assert.deepEqual(dirty(), ['a.db']);
+  assert.deepEqual(await host.saveToDisk(a), { success: true, savedAs: 'a.db' });
+  assert.deepEqual([saved.path, saved.bytes, dirty()], ['/tmp/a.db', new Uint8Array([1]), []]);
+  await host.closeDatabase(a);
+  // Closed: refused by name, never run on the active one.
+  await assert.rejects(host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576], a), /was closed before the change was made/);
+  assert.deepEqual(await host.saveToDisk(a), { success: false, reason: 'no-database' });
+  assert.deepEqual(dirty(), []);
+});
+
 test('a boot placeholder kept as a tab is not taken by an open made from another database', async () => {
   // Edited, so the first open keeps it; its edit undone, so it is clean again;
   // another database active, so the open's commit does not replace it.

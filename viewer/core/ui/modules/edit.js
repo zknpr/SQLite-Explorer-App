@@ -236,6 +236,7 @@ export async function finishCellEdit() {
 }
 
 async function saveCellEditOnce() {
+    const database = state.dbId;
     const editSession = state.editingCellInfo;
     // Target and typing rules come from the snapshot taken at edit start, not
     // from live selection state: a deferred blur commit may run after the user
@@ -287,6 +288,9 @@ async function saveCellEditOnce() {
         // The edited value may enter/leave an active filter's match set, so
         // the table's cached filtered counts are no longer trustworthy.
         noteCellValuesChanged(targetTable);
+        // The value is in the database it was typed in. Another one is on screen
+        // now, and its rows are not this edit's, whatever table they are of.
+        if (state.dbId !== database) return true;
 
         // A broadcast refresh can reorder gridData before this RPC resolves.
         // Resolve by stable identity only if the original table is still
@@ -829,6 +833,7 @@ export async function saveCellPreview() {
 
 /** False when the value was refused, with the reason in the preview. */
 async function saveCellPreviewOnce() {
+    const database = state.dbId;
     const previewSession = state.cellPreviewInfo;
     if (!previewSession) return true;
     showModalError('cellPreviewModal', '');
@@ -898,6 +903,9 @@ async function saveCellPreviewOnce() {
         // The edited value may enter/leave an active filter's match set, so
         // the table's cached filtered counts are no longer trustworthy.
         noteCellValuesChanged(targetTable);
+        // The value is in the database it was typed in. Another one is on screen
+        // now, and its rows are not this edit's, whatever table they are of.
+        if (state.dbId !== database) return true;
 
         // A broadcast refresh can reorder both rows and columns while the RPC is
         // pending. Resolve the preview target from its stable database identity

@@ -41,7 +41,7 @@ CREATE TABLE bulk(id INTEGER PRIMARY KEY, value TEXT);
 WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1100)
 INSERT INTO bulk SELECT x,'row '||x FROM n;
 `);
-sqlite(secondaryDb, "CREATE TABLE people(id INTEGER PRIMARY KEY,name TEXT); INSERT INTO people VALUES(9,'Second database');");
+sqlite(secondaryDb, "CREATE TABLE people(id INTEGER PRIMARY KEY,name TEXT); INSERT INTO people VALUES(1,'Its own row one'),(9,'Second database');");
 // Names a file can give its columns and indexes, for the confirmations: sixty
 // indexes named in U+FDFD, one of the widest glyphs, a column named in 3,000
 // characters with two hundred indexes, and an ordinary column with one
@@ -647,22 +647,29 @@ try {
         await page.locator('.cell-input').fill('Pending tab close');
         await page.locator('.cell-input').press('Enter');
         await page.waitForFunction(() => document.querySelector('.db-tab-dirty'));
-        // Save asked for the other database, which is left before its cell is written:
-        // neither file is written, and this one keeps its edit pending.
-        await page.locator('.db-tab-select').filter({ hasText: 'primary.sqlite' }).click();
-        await cell(1, 1).dblclick();
-        await page.locator('.cell-input').fill('Not for the second database');
-        const written = saves.length;
-        await page.evaluate(() => {
-            const save = window.__QA_MENU__('save-db');
+        // An edit, and a Save with a value still in the editor, stay with the database
+        // they were made in when another one is opened before they are done: row 1 of
+        // people is in both.
+        const switchAfter = (act) => page.evaluate((act) => {
+            const done = act === 'enter'
+                ? document.querySelector('.cell-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+                : window.__QA_MENU__('save-db');
             [...document.querySelectorAll('.db-tab-select')].find(tab => tab.textContent.includes('secondary.sqlite')).click();
-            return save;
-        });
-        await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Pending tab close'));
-        assert.equal(saves.length, written);
-        assert.equal(sqlite(secondaryDb, 'SELECT group_concat(name) FROM people;'), 'Second database');
-        assert.ok(errors.every(error => /Nothing was changed/.test(error)), errors.join('\n'));
-        errors.length = 0;
+            return done;
+        }, act);
+        for (const act of ['enter', 'save']) {
+            await page.locator('.db-tab-select').filter({ hasText: 'primary.sqlite' }).click();
+            await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Alice'));
+            await cell(1, 1).dblclick();
+            await page.locator('.cell-input').fill(`Alice, then ${act}`);
+            const written = saves.length;
+            await switchAfter(act);
+            await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Pending tab close'));
+            assert.equal(await cell(1, 1).innerText(), 'Its own row one');
+            assert.deepEqual(saves.slice(written).map(save => save.path), act === 'save' ? [primaryDb] : []);
+            assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=1;'), act === 'save' ? 'Alice, then save' : 'Alice edited');
+        }
+        assert.equal(sqlite(secondaryDb, 'SELECT group_concat(name) FROM people;'), 'Its own row one,Second database');
         await page.keyboard.press('ControlOrMeta+w');
         const prompt = page.locator('#destructiveConfirmModal');
         await prompt.waitFor({ state: 'visible' });
@@ -674,7 +681,7 @@ try {
         await prompt.getByRole('button', { name: 'Close without saving', exact: true }).click();
         await page.waitForFunction(() => document.querySelectorAll('.db-tab-select').length === 1);
         assert.equal(sqlite(secondaryDb, 'SELECT name FROM people WHERE id=9;'), 'Second database');
-        assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=1;'), 'Alice edited');
+        assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=1;'), 'Alice, then save');
     });
     await step('a file marked read-only opens read-only with the reason, and edits and saves once it is writable', async () => {
         const saveKey = process.platform === 'darwin' ? 'Meta+s' : 'Control+s';

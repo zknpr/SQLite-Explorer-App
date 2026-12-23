@@ -56,10 +56,10 @@ function withoutTrailingUndefined(args) {
     return end === args.length ? args : args.slice(0, end);
 }
 
-export async function sendRpcRequest(method, args) {
+export async function sendRpcRequest(method, args, dbId) {
     if (!host) throw new Error('Desktop host not initialized');
     const timeoutMs = getRpcTimeoutMs(method);
-    const invocation = host.invoke(method, withoutTrailingUndefined(args));
+    const invocation = host.invoke(method, withoutTrailingUndefined(args), dbId);
     if (timeoutMs === undefined) return invocation;
     // The Promise executor below runs synchronously on construction, so
     // timeoutId is already assigned before Promise.race is even evaluated —
@@ -80,6 +80,16 @@ export async function sendRpcRequest(method, args) {
     } finally {
         clearTimeout(timeoutId);
     }
+}
+
+/**
+ * The requests of one action that takes several, all for the database that is
+ * active now. A request alone goes to the one active when it is sent, so a
+ * switch between two would make the change in a database the user did not mean.
+ */
+function requestsForThisDatabase() {
+    const dbId = host?.activeDatabaseId?.() ?? undefined;
+    return (method, args) => sendRpcRequest(method, args, dbId);
 }
 
 // Import-parity no-ops: the desktop build has no message channel.
@@ -123,20 +133,11 @@ export const backendApi = {
 
     // Database operations
     updateCell: async (table, rowId, column, value, originalValue) => {
-        // Each request goes to the database that is active when it is sent, and
-        // the write is sent after an answer: a switch in between would write the
-        // value to a row of the other database.
-        const database = host?.activeDatabaseId?.();
-        const write = (method, args) => {
-            if (host.activeDatabaseId?.() !== database) {
-                throw new Error('Another database was opened before the cell was written. Nothing was changed.');
-            }
-            return sendRpcRequest(method, args);
-        };
+        const send = requestsForThisDatabase();
         // Bounded like web-api.js: a prior that keeps changing under the
         // confirmation is reported, not chased forever.
         for (let attempt = 1; attempt <= MAX_OVERSIZED_CELL_REPLACEMENT_ATTEMPTS; attempt++) {
-            const metadata = await sendRpcRequest('getCellMetadata', [{
+            const metadata = await send('getCellMetadata', [{
                 table,
                 rowId,
                 column
@@ -154,7 +155,7 @@ export const backendApi = {
                     throw new Error('Oversized cell replacement cancelled');
                 }
                 try {
-                    return await write('replaceOversizedCell', [
+                    return await send('replaceOversizedCell', [
                         table,
                         rowId,
                         column,
@@ -176,7 +177,7 @@ export const backendApi = {
                 }
             }
             try {
-                return await write('updateCell', [
+                return await send('updateCell', [
                     table,
                     rowId,
                     column,
@@ -237,7 +238,8 @@ export const backendApi = {
      * engine, whose message alone is "SQL logic error".
      */
     deleteColumns: async (table, columns) => {
-        const dependentIndexes = await sendRpcRequest('findDependentIndexes', [table, columns]);
+        const send = requestsForThisDatabase();
+        const dependentIndexes = await send('findDependentIndexes', [table, columns]);
         if (!Array.isArray(dependentIndexes)) {
             throw new Error('Invalid dependent-index response from the worker');
         }
@@ -280,7 +282,7 @@ export const backendApi = {
         // validator rightly refuses as "not an array". `sendRpcRequest` also
         // truncates trailing holes, but building the list correctly is what
         // makes the intent legible here.
-        return sendRpcRequest(
+        return send(
             'deleteColumns',
             dependentIndexes.length > 0 ? [table, columns, dependentIndexes] : [table, columns]
         );
@@ -296,9 +298,10 @@ export const backendApi = {
         sendRpcRequest('previewViewDefinition', [view, selectSql, limit, intent]),
     createView: (view, selectSql) => sendRpcRequest('createView', [view, selectSql]),
     editView: async (view, selectSql, preserveTriggers, expectedSql, expectedTriggers) => {
+        const send = requestsForThisDatabase();
         let triggerSnapshot = expectedTriggers;
         if (!preserveTriggers) {
-            const current = await sendRpcRequest('getViewDefinition', [view]);
+            const current = await send('getViewDefinition', [view]);
             // Bind the mutation to the exact trigger set shown in this dialog;
             // the worker rechecks it atomically inside the edit savepoint.
             triggerSnapshot ??= current.triggers ?? [];
@@ -317,7 +320,7 @@ export const backendApi = {
                 }
             }
         }
-        return sendRpcRequest('editView', [
+        return send('editView', [
             view,
             selectSql,
             preserveTriggers,
@@ -326,7 +329,8 @@ export const backendApi = {
         ]);
     },
     dropView: async (view) => {
-        const current = await sendRpcRequest('getViewDefinition', [view]);
+        const send = requestsForThisDatabase();
+        const current = await send('getViewDefinition', [view]);
         const triggerSnapshot = current.triggers ?? [];
         const triggerNames = triggerSnapshot.map(trigger => trigger.identifier);
         const message = triggerNames.length > 0
@@ -341,7 +345,7 @@ export const backendApi = {
         if (!approved) {
             return { cancelled: true };
         }
-        return sendRpcRequest('dropView', [view, current.sql, triggerSnapshot]);
+        return send('dropView', [view, current.sql, triggerSnapshot]);
     },
     updateCellBatch: (table, updates, label) => sendRpcRequest(
         'updateCellBatch',

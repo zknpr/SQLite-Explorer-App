@@ -395,6 +395,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return entry;
     }
 
+    /** The open database with this id, which need not be the active one. */
+    function requireOpenEntry(dbId) {
+        const entry = databases.get(dbId);
+        if (!entry) throw new Error('The database was closed before the change was made. Nothing was changed.');
+        return entry;
+    }
+
     /**
      * @param {object} init
      * @returns {object} a DbEntry — the complete per-database state.
@@ -3725,11 +3732,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             restorePerDbState(entry.uiState);
             updateTitle();
         },
-        async invoke(method, args) {
+        /** Runs on the active database, or on `dbId` when the caller names one. */
+        async invoke(method, args, dbId = null) {
             const global = globalMethods[method];
             if (global) return global(...args);
 
-            const entry = requireActiveEntry();
+            const entry = dbId === null ? requireActiveEntry() : requireOpenEntry(dbId);
             if (entry.invalidatedError && !RETIRED_ENTRY_METHODS.has(method)) {
                 // The engine is gone. Every engine-bound method answers with
                 // the reason — the VS Code host throws its invalidated error
@@ -4162,8 +4170,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // exportTable / saveFile so the page has one shape to report, plus a
         // `reason` for the two ways nothing gets written. `success:false` is
         // never a failure — a genuine failure REJECTS.
-        async saveToDisk() {
-            const entry = activeEntry();
+        // `dbId` names the database Save was asked for, which a switch since then
+        // does not change; without it, the active one.
+        async saveToDisk(dbId = null) {
+            const entry = dbId === null ? activeEntry() : databases.get(dbId) ?? null;
             if (!entry) return { success: false, reason: 'no-database' };
             // A database with no file on disk yet (the boot placeholder, a
             // dropped file) goes to the save dialog instead of quietly doing

@@ -103,23 +103,35 @@ test('backendApi methods route through host.invoke with the web-api payload shap
   assert.equal(update.args.length, 6); // table,rowId,column,value,original,DEFAULT_MAX_CELL_EDIT_BYTES
 });
 
-test('a cell is not written when another database became active before its write was sent', async () => {
-  for (const switches of [false, true]) {
-    const sent: string[] = [];
-    let active = 'db-1';
+test('an action that takes several requests stays with the database it was started in', async () => {
+  const actions: Array<[string, () => Promise<unknown>]> = [
+    ['updateCell', () => backendApi.updateCell('people', 1, 'name', 'x', 'y')],
+    ['deleteColumns', () => backendApi.deleteColumns('people', ['name'])],
+    ['editView', () => backendApi.editView('v', 'SELECT 1', false, 'CREATE VIEW v AS SELECT 2')],
+    ['dropView', () => backendApi.dropView('v')]
+  ];
+  for (const [last, start] of actions) {
+    let active = 'db#1';
+    const sent: Array<[string, unknown]> = [];
     initDesktopApi({
       activeDatabaseId: () => active,
-      invoke: async (method: string) => {
-        sent.push(method + ' ' + active);
-        if (method !== 'getCellMetadata') return 1;
-        if (switches) active = 'db-2';
-        return { storageClass: 'text', byteLength: 10 };
+      invoke: async (method: string, _args: unknown[], dbId?: string) => {
+        sent.push([method, dbId]);
+        active = 'db#2';
+        if (method === 'getCellMetadata') return { storageClass: 'text', byteLength: 10 };
+        if (method === 'findDependentIndexes') return [];
+        if (method === 'getViewDefinition') return { sql: 'CREATE VIEW v AS SELECT 2', triggers: [] };
+        return 1;
       }
     } as never);
-    const edit = backendApi.updateCell('people', 1, 'name', 'x', 'y');
-    if (switches) await assert.rejects(edit, /Nothing was changed/);
-    else assert.equal(await edit, 1);
-    assert.deepEqual(sent, switches ? ['getCellMetadata db-1'] : ['getCellMetadata db-1', 'updateCell db-1']);
+    const action = start();
+    if (last === 'deleteColumns' || last === 'dropView') {
+      await presentedConfirmation();
+      answerConfirmation(true);
+    }
+    await action;
+    assert.equal(sent.at(-1)![0], last);
+    assert.deepEqual(sent.map(([, dbId]) => dbId), ['db#1', 'db#1'], last);
   }
 });
 

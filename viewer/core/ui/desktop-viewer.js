@@ -782,17 +782,11 @@ if (!bridge) {
         // ⌘S / File > Save. A database with no file yet routes to Save As
         // inside the host, so this one call covers both. A value still in a cell
         // editor is written first; refused, it stops the save and its own message
-        // stays. host.saveToDisk saves the active database, so a switch while the
-        // value was written saves nothing: the user asked for the other one.
+        // stays. A switch meanwhile does not change which database is saved.
         const saveActiveDatabase = async () => {
             const database = host.activeDatabaseId();
             try {
-                if (!await finishCellEdit()) return;
-                if (host.activeDatabaseId() !== database) {
-                    updateStatus('Not saved: another database was opened first. Switch back and save again.');
-                    return;
-                }
-                reportSave(await host.saveToDisk());
+                if (await finishCellEdit()) reportSave(await host.saveToDisk(database));
             } catch (error) {
                 surface('Save failed')(error);
             }

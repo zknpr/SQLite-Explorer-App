@@ -14,7 +14,9 @@ import type { RecordId, CellValue, ColumnMetadata } from '../../../src/core/type
 /** Minimal host surface desktop-api.js depends on (see DesktopHost in desktop-host.d.ts). */
 export interface DesktopApiHost {
     readonly writesCopies?: boolean;
-    invoke(method: string, args: unknown[]): Promise<unknown>;
+    activeDatabaseId?(): string | null;
+    /** On the active database, or on `dbId`. */
+    invoke(method: string, args: unknown[], dbId?: string): Promise<unknown>;
 }
 
 export const RPC_TIMEOUT_MS: number;
