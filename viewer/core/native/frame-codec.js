@@ -92,7 +92,9 @@ export const NATIVE_FRAME_DESYNC = 'ERR_NATIVE_FRAME_DESYNC';
 const TEXT_ENCODER = new TextEncoder();
 // Fatal: a truncated or invalid UTF-8 payload must surface as an error frame.
 // The lenient default would hand the method layer silently corrupted SQL.
-const TEXT_DECODER = new TextDecoder('utf-8', { fatal: true });
+// ignoreBOM: txiki's decoder without it leaves out every U+FEFF, wherever it
+// stands, and a value or a name must arrive as it was sent.
+const TEXT_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** Only a canonical decimal integer is accepted back as a BigInt. */
 const DECIMAL_INTEGER = /^-?(?:0|[1-9][0-9]*)$/;

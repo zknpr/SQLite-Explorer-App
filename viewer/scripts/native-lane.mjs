@@ -47,6 +47,7 @@ import { runFixtures, normalize } from './lib/native-lane-fixtures.mjs';
 import { runFrameLane } from './lib/native-frame-lane.mjs';
 import { runSidecarLane } from './lib/native-sidecar-lane.mjs';
 import { runMethodSweep } from './lib/native-method-sweep.mjs';
+import { runTextFidelityCases } from './lib/native-text-fidelity.mjs';
 import { runStorageLockstepCase } from './lib/native-storage-lockstep.mjs';
 import { runHistoryOracleCase } from './lib/native-history-oracle.mjs';
 import { runHistoryLifetimeCase } from './lib/native-history-lifetime.mjs';
@@ -154,6 +155,7 @@ let failures = 0;
 let frameChecks = 0;
 let sidecarChecks = 0;
 let sweepChecks = 0;
+let textChecks = 0;
 let lockstepChecks = 0;
 let oracleChecks = 0;
 let lifetimeChecks = 0;
@@ -221,6 +223,9 @@ try {
         console.log('\n-- per-method sweep (every dispatch-table method, happy + failure) --');
         sweepChecks = await runMethodSweep({ binary, scratch, note });
 
+        console.log('\n-- text keeps every character on its way in and out --');
+        textChecks = await runTextFidelityCases({ binary, scratch, note });
+
         console.log('\n-- WebAssembly and native store the same classes for the same calls --');
         lockstepChecks = await runStorageLockstepCase({ binary, scratch, note });
 
@@ -243,7 +248,7 @@ try {
             `\n${failures === 0 ? 'native lane PASSED' : `native lane FAILED (${failures} check(s))`}` +
             ` -- ${native.fixtures.length} shared fixtures, ${native.errnoChecks.length} errno checks, ` +
             `${native.forkOnly.length} fork-only checks, ${frameChecks} transport checks, ` +
-            `${sidecarChecks} sidecar checks, ${sweepChecks} method-sweep checks, ` +
+            `${sidecarChecks} sidecar checks, ${sweepChecks} method-sweep checks, ${textChecks} text checks, ` +
             `${lockstepChecks} engine lockstep checks, ${oracleChecks} history oracle checks, ` +
             `${lifetimeChecks} history lifetime checks, ${zeroSignChecks} history zero-sign checks, ` +
             `${jsonShadowChecks} history json-shadow checks, ${keyTwinChecks} key-order checks`
