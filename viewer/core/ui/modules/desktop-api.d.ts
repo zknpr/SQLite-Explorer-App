@@ -17,6 +17,7 @@ export interface DesktopApiHost {
     activeDatabaseId?(): string | null;
     /** On the active database, or on `dbId`. */
     invoke(method: string, args: unknown[], dbId?: string): Promise<unknown>;
+    changeComing?(): () => void;
 }
 
 export const RPC_TIMEOUT_MS: number;

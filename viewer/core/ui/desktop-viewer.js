@@ -820,7 +820,8 @@ if (!bridge) {
         const saveActiveDatabase = async () => {
             const database = host.activeDatabaseId();
             try {
-                if (await finishCellEdit()) reportSave(await host.saveToDisk(database));
+                if (await finishCellEdit()) reportSave(await host.saveToDisk(database,
+                    () => updateStatus('Saving when the running change or query ends')));
             } catch (error) {
                 surface('Save failed')(error);
             }

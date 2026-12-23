@@ -18,10 +18,12 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   A WebAssembly Save writes the image the worker exports, and marks as saved the history as it stood when
   that image was taken (`exportForSave`): a change made while the file is written, or while the user
   picks one, stays unsaved. One image is written at a time (`fileWrite`), so the newest ends in the file.
-  Undo and redo step through the history, which gets a change only once the engine has answered it, so
-  they wait for the changes and Saves asked for before them, and what is asked for after them waits for
-  them (`desktop-host.js` `takeTurn`, per database). What waited is refused if the database was closed,
-  retired or reloaded meanwhile.
+  The history gets a change only once the engine has answered it, so undo, redo and a Save the user asks
+  for wait for the changes and Saves asked for before them, a console run included, and what is asked for
+  after an undo or redo waits for it (`desktop-host.js` `takeTurn`, per database). A grid edit reads its
+  cell before it asks for the change, and says so first (`host.changeComing`), so they wait for it too.
+  What waited is refused if the database was closed, retired or reloaded meanwhile. A Save on every change
+  is part of that change and waits for no other.
   The session begins with
   a deferred `BEGIN`, the page's (`desktop-host.js` `ensureSessionTxn`) or the frame's, as on
   0.4.1: what the page sends, and when, is 0.4.1's. A write by key on a WITHOUT ROWID table first

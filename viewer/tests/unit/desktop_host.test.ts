@@ -2,6 +2,7 @@ import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createDeferred } from './helpers/deferred';
 import { createDesktopHost, MAX_OPEN_DATABASES } from '../../core/ui/modules/desktop-host.js';
+import { backendApi, initDesktopApi } from '../../core/ui/modules/desktop-api.js';
 import { estimateUndoMemoryBytes as estimateEntryBytes } from '../../src/core/undo-history.ts';
 import { MAX_FRAME_BYTES as FRAME_CAP, encodeFrameValue as encodeWire, decodeFrameValue as decodeWire } from '../../core/native/frame-codec.js';
 import { encodeTransferText as transferText, sliceTransferText as slicePieces } from '../../core/native/native-transfer.js';
@@ -1926,8 +1927,23 @@ function inFrameConsole(
     const session = options?.nativeSession as { begin: boolean } | undefined;
     if (session === undefined) return run(args, dbId);
     const { nativeSession: _session, ...runOptions } = options!;
-    let data: unknown;
+    const refuse = (error: unknown): never => {
+      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { more: { nativeSession: { open: txn.open } } });
+    };
     let began = false;
+    const finish = (data: unknown) => {
+      let state: Record<string, unknown> = { open: txn.open };
+      if (began && !(data as { mutated?: boolean } | undefined)?.mutated && txn.open) {
+        try {
+          exec('COMMIT');
+          state = { open: txn.open };
+        } catch (error) {
+          state = { open: txn.open, commitError: { name: 'Error', message: (error as Error).message } };
+        }
+      }
+      return new WithContent(data, { nativeSession: state });
+    };
+    let data: unknown;
     try {
       if (session.begin && !txn.open) {
         exec('BEGIN');
@@ -1935,23 +1951,18 @@ function inFrameConsole(
       }
       data = run([args[0], runOptions, ...args.slice(2)], dbId);
     } catch (error) {
-      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { more: { nativeSession: { open: txn.open } } });
+      return refuse(error);
     }
-    let state: Record<string, unknown> = { open: txn.open };
-    if (began && !(data as { mutated?: boolean } | undefined)?.mutated && txn.open) {
-      try {
-        exec('COMMIT');
-        state = { open: txn.open };
-      } catch (error) {
-        state = { open: txn.open, commitError: { name: 'Error', message: (error as Error).message } };
-      }
-    }
-    return new WithContent(data, { nativeSession: state });
+    return data instanceof Promise ? data.then(finish, refuse) : finish(data);
   };
 }
 
+/** A native host's handlers, or what makes them from the transaction fake's `exec`. */
+type NativeHandlers = Record<string, (args: unknown[]) => unknown>
+  | ((exec: (sql: unknown) => unknown) => Record<string, (args: unknown[]) => unknown>);
+
 function makeNativeHost(
-  nativeHandlers: Record<string, (args: unknown[]) => unknown> = {},
+  nativeHandlers: NativeHandlers = {},
   workerHandlers: Record<string, (args: unknown[]) => unknown> = {},
   bridgeOverrides: Record<string, unknown> = {},
   nativeOpts: { available?: boolean; openError?: string; txnFlavor?: 'classic' | 'fork'; reportsSession?: boolean } = {},
@@ -1963,7 +1974,7 @@ function makeNativeHost(
     initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
     runQuery: (args) => exec(args[0]),
     ping: () => true,
-    ...nativeHandlers
+    ...(typeof nativeHandlers === 'function' ? nativeHandlers(exec) : nativeHandlers)
   };
   // The frame runs its BEGIN and COMMIT as the statements runQuery runs, so a
   // test's runQuery fake (a failing COMMIT) answers them too.
@@ -7351,13 +7362,13 @@ test('edits past the 100-entry history send dropHistoryEntries with exactly the 
 /** A host with /tmp/a.db open on the named engine, over the same handlers on both. */
 async function hostOn(
   engine: 'native' | 'wasm',
-  handlers: Record<string, (args: unknown[]) => unknown>,
+  handlers: NativeHandlers,
   bridgeOverrides: Record<string, unknown> = {},
   hostOptions: Record<string, unknown> = {}
 ) {
   const made = engine === 'native'
     ? makeNativeHost(handlers, {}, bridgeOverrides, {}, hostOptions)
-    : { ...makeHost(handlers, bridgeOverrides, hostOptions), nativeLog: null, txn: null };
+    : { ...makeHost(typeof handlers === 'function' ? handlers(() => []) : handlers, bridgeOverrides, hostOptions), nativeLog: null, txn: null };
   await made.host.start();
   made.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
   await made.host.openFromShellPath('/tmp/a.db');
@@ -7368,16 +7379,15 @@ const ENGINES = ['native', 'wasm'] as const;
 
 /**
  * A host over one cell on the named engine, with a history, a file that only
- * a Save changes, and calls a test can hold back: `hold` stops the next edit,
- * undo, redo or save before it does anything and returns what lets it go on, or
- * fail. An engine takes one call after another, so what is sent behind a held
+ * a Save changes, and calls a test can hold back: `hold` stops the next one of
+ * its kind before it does anything and returns what lets it go on, or fail. An engine takes one call after another, so what is sent behind a held
  * call waits for it.
  */
 async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, unknown> = {}) {
   const cell = { value: 'original' as unknown, file: 'original' as unknown };
   const history = new Map<number, { before: unknown; after: unknown }>();
   const held = new Map<string, Promise<void>>();
-  const hold = (call: 'edit' | 'undo' | 'redo' | 'save') => {
+  const hold = (call: 'edit' | 'undo' | 'redo' | 'save' | 'metadata' | 'console') => {
     let release!: (error?: Error) => void;
     held.set(call, new Promise<void>((resolve, reject) => { release = (error) => (error ? reject(error) : resolve()); }));
     return release;
@@ -7393,8 +7403,8 @@ async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, u
     cell.value = entry[to];
     return { success: true };
   };
-  const { exec } = makeTxnFake();
-  const made = await hostOn(engine, {
+  const made = await hostOn(engine, (exec) => ({
+    getCellMetadata: () => gated('metadata', () => ({ storageClass: 'text', byteLength: 5 })),
     updateCellBatch: (args) => gated('edit', () => {
       const [edit] = decodeCellEditsForTest(args[1] as Parameters<typeof decodeCellEditsForTest>[0]);
       const id = history.size + 1;
@@ -7404,14 +7414,18 @@ async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, u
     }),
     undoHistoryEntry: ([id]) => gated('undo', () => move(id, 'after', 'before')),
     redoHistoryEntry: ([id]) => gated('redo', () => move(id, 'before', 'after')),
-    runConsole: () => ({ results: [], mutated: false, rolledBack: false }),
+    // A console run writes its script's text into the cell.
+    runConsole: ([sql]) => gated('console', () => {
+      cell.value = sql;
+      return { results: [], mutated: true, rolledBack: false, changes: 1 };
+    }),
     exportDatabase: () => new TextEncoder().encode(JSON.stringify(cell.value)),
     ...(engine === 'native' ? {
       runQuery: ([sql]: unknown[]) => (sql === 'COMMIT'
         ? gated('save', () => { exec(sql); cell.file = cell.value; return []; })
         : exec(sql))
     } : {})
-  }, {
+  }), {
     saveDatabase: async (_path: string, bytes: Uint8Array) => {
       await gated('save', () => { cell.file = JSON.parse(new TextDecoder().decode(bytes)); });
     },
@@ -7507,6 +7521,58 @@ for (const engine of ENGINES) {
     await host.closeDatabase(host.activeDatabaseId()!);
     await Promise.all(waiting);
     assert.deepEqual([cell.file, cell.value], ['original', 'first']);
+  });
+}
+
+for (const engine of ENGINES) {
+  test(`a Save waits for the changes asked for before it, and saves them (${engine})`, async () => {
+    const { host, cell, hold, tick, editTo, isDirty } = await cellHost(engine);
+    const savedAfter = async (call: Parameters<typeof hold>[0], change: () => Promise<unknown>) => {
+      const release = hold(call);
+      const changed = change();
+      let waiting = 0;
+      let answered = false;
+      const save = host.saveToDisk(null, () => { waiting += 1; }).then(result => { answered = true; return result; });
+      await tick();
+      assert.deepEqual([answered, waiting > 0], [false, true]);
+      release();
+      await changed;
+      assert.equal((await save).success, true);
+      return [cell.file, isDirty()];
+    };
+    // The first change since the last Save: nothing is unsaved until it is answered.
+    assert.deepEqual(await savedAfter('edit', () => editTo('first')), ['first', false]);
+    assert.deepEqual(await savedAfter('console', () => host.invoke('runConsole', ['written by a script'])), ['written by a script', false]);
+    // As the grid edits a cell: it reads the cell's size before it asks for the change.
+    initDesktopApi(host);
+    const gridEdit = () => backendApi.updateCell('t', 1, 'c', 'typed', null);
+    assert.deepEqual(await savedAfter('metadata', gridEdit), ['typed', false]);
+    // Nothing to wait for: it says nothing.
+    await editTo('last');
+    await host.saveToDisk(null, () => assert.fail('no change is on its way'));
+    assert.deepEqual([cell.file, isDirty()], ['last', false]);
+  });
+
+  test(`a change that is refused holds up neither a Save nor undo (${engine})`, async () => {
+    const { host, cell, hold, tick, editTo, undo, isDirty } = await cellHost(engine);
+    initDesktopApi(host);
+    await editTo('first');
+    const refuseEdit = hold('edit');
+    const refusedEdit = assert.rejects(editTo('second'), /no space/);
+    const save = host.saveToDisk();
+    await tick();
+    refuseEdit(new Error('no space'));
+    await refusedEdit;
+    await save;
+    assert.deepEqual([cell.file, isDirty()], ['first', false]);
+    const refuseRead = hold('metadata');
+    const refusedRead = assert.rejects(backendApi.updateCell('t', 1, 'c', 'typed', null), /no such row/);
+    const step = undo();
+    await tick();
+    refuseRead(new Error('no such row'));
+    await refusedRead;
+    assert.deepEqual(await step, { performed: true });
+    assert.deepEqual([cell.value, isDirty()], ['original', true]);
   });
 }
 

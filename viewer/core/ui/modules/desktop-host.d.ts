@@ -360,9 +360,16 @@ export interface DesktopHost {
      * Saves the active database, or `dbId`, routing one with no file on disk yet (the boot
      * placeholder, a dropped file) to a Save As dialog and adopting the chosen
      * path. Never a silent no-op: a genuine failure REJECTS, and
-     * `success: false` always carries the `reason` the page reports.
+     * `success: false` always carries the `reason` the page reports. It waits
+     * for the changes asked for before it; `onWaiting` is called when it has to.
      */
-    saveToDisk(dbId?: string | null): Promise<SaveResult>;
+    saveToDisk(dbId?: string | null, onWaiting?: () => void): Promise<SaveResult>;
+    /**
+     * The page is about to ask for a change of the ACTIVE database, after a read:
+     * a Save, undo or redo waits until the returned function is called, then for
+     * the change.
+     */
+    changeComing(): () => void;
     /**
      * Re-reads the ACTIVE database from disk, discarding pending edits. With
      * any, it asks first (`confirmAction`); declined, nothing changes and it

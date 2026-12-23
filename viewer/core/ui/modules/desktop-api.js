@@ -136,16 +136,26 @@ export const backendApi = {
         const send = requestsForThisDatabase();
         // Bounded like web-api.js: a prior that keeps changing under the
         // confirmation is reported, not chased forever.
+        // The change is asked for once the read below is answered: a Save, undo
+        // or redo pressed meanwhile waits for it, but not for the user's answer.
+        const asked = host?.changeComing?.() ?? (() => {});
         for (let attempt = 1; attempt <= MAX_OVERSIZED_CELL_REPLACEMENT_ATTEMPTS; attempt++) {
-            const metadata = await send('getCellMetadata', [{
-                table,
-                rowId,
-                column
-            }]);
+            let metadata;
+            try {
+                metadata = await send('getCellMetadata', [{
+                    table,
+                    rowId,
+                    column
+                }]);
+            } catch (error) {
+                asked();
+                throw error;
+            }
             if (
                 (metadata.storageClass === 'text' || metadata.storageClass === 'blob')
                 && metadata.byteLength > DEFAULT_MAX_CELL_EDIT_BYTES
             ) {
+                asked();
                 const approved = await confirmDestructiveAction({
                     title: 'Replace oversized value',
                     message: [formatOversizedCellReplacementWarning(table, column, metadata)],
@@ -177,7 +187,7 @@ export const backendApi = {
                 }
             }
             try {
-                return await send('updateCell', [
+                const change = send('updateCell', [
                     table,
                     rowId,
                     column,
@@ -185,6 +195,8 @@ export const backendApi = {
                     originalValue,
                     DEFAULT_MAX_CELL_EDIT_BYTES
                 ]);
+                asked();
+                return await change;
             } catch (error) {
                 // The prior grew past the limit between the metadata read and
                 // the write (a console script, another window): back through

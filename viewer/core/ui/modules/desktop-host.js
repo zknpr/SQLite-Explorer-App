@@ -570,6 +570,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             fileWrite: null,
             // The changes, undo and redo steps and Saves asked for and not ended (takeTurn).
             turns: new Set(),
+            // The changes the page is about to ask for (host.changeComing).
+            comingChanges: new Set(),
             // Replica of the worker dispatch's cell-read-session guard, tracked
             // here because the sidecar serves exportDatabase ABOVE that guard:
             // the host refuses native exports while a session is open, with the
@@ -758,10 +760,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * import, a console run), a 'step' (an undo or a redo) or a 'save'. A step
      * takes the newest change the history holds, and a change or a Save on its
      * way is not in it yet: undo would take back the change before it, or have
-     * its result called saved. So a step waits for everything asked for before
-     * it to end, and what is asked for after a step waits for that step. Changes
-     * and Saves do not wait for each other, and begin in the order they were
-     * asked for.
+     * its result called saved. A Save that did not wait for such a change would
+     * find nothing unsaved and answer "Saved". So a step and a Save wait for
+     * everything asked for before them to end, and what is asked for after a
+     * step waits for that step. Changes do not wait for each other, nor for a
+     * Save that has begun, and begin in the order they were asked for.
      *
      * `ready` is null when nothing is waited for, and otherwise rejects when
      * the database was closed, retired or reloaded meanwhile: the operation was
@@ -772,7 +775,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      */
     function takeTurn(entry, kind, method) {
         const waits = [...entry.turns]
-            .map(turn => (kind === 'step' || turn.kind === 'step' ? turn.ended : turn.waiting))
+            .map(turn => (kind !== 'change' || turn.kind === 'step' ? turn.ended : turn.waiting))
             .filter(wait => wait !== null);
         const generation = entry.connectionGeneration;
         let begun = () => {};
@@ -784,14 +787,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         };
         entry.turns.add(turn);
         return {
-            ready: waits.length === 0 ? null : Promise.all(waits).then(() => {
-                // A Save says itself what a retired database means for it.
-                if (entry.invalidatedError && kind !== 'save') throw entry.invalidatedError;
-                if (databases.get(entry.dbId) !== entry) throw closedEntryError(entry, method);
-                if (entry.connectionGeneration !== generation && !entry.invalidatedError) {
-                    throw new Error(`Cannot run ${method}: the database "${entry.currentName}" was reloaded meanwhile`);
-                }
-            }),
+            ready: waits.length === 0 ? null
+                : Promise.all(waits).then(() => assertSameConnection(entry, generation, kind, method)),
             begun() {
                 turn.waiting = null;
                 begun();
@@ -804,11 +801,35 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         };
     }
 
-    /** `run` in its turn (takeTurn): called at once when nothing is waited for. */
-    async function inTurn(entry, kind, method, run) {
+    /** After a wait: throws unless entry still is the connection it was at `generation`. */
+    function assertSameConnection(entry, generation, kind, method) {
+        // A Save says itself what a retired database means for it.
+        if (entry.invalidatedError && kind !== 'save') throw entry.invalidatedError;
+        if (databases.get(entry.dbId) !== entry) throw closedEntryError(entry, method);
+        if (entry.connectionGeneration !== generation && !entry.invalidatedError) {
+            throw new Error(`Cannot run ${method}: the database "${entry.currentName}" was reloaded meanwhile`);
+        }
+    }
+
+    /**
+     * `run` in its turn (takeTurn): called at once when nothing is waited for,
+     * and `onWaiting` when something is. A step and a Save first wait for the
+     * changes the page is about to ask for (host.changeComing), which take
+     * their turns before them.
+     */
+    async function inTurn(entry, kind, method, run, onWaiting) {
+        if (kind !== 'change' && entry.comingChanges.size > 0) {
+            onWaiting?.();
+            const generation = entry.connectionGeneration;
+            await Promise.all(entry.comingChanges);
+            assertSameConnection(entry, generation, kind, method);
+        }
         const turn = takeTurn(entry, kind, method);
         try {
-            if (turn.ready) await turn.ready;
+            if (turn.ready) {
+                onWaiting?.();
+                await turn.ready;
+            }
             const running = run();
             turn.begun();
             return await running;
@@ -4595,9 +4616,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // exportTable / saveFile so the page has one shape to report, plus a
         // `reason` for the two ways nothing gets written. `success:false` is
         // never a failure — a genuine failure REJECTS.
-        // `dbId` names the database Save was asked for, which a switch since then
-        // does not change; without it, the active one.
-        async saveToDisk(dbId = null) {
+        //
+        // The changes asked for before it are part of what the user saves, so
+        // it waits for them, a console run included. `onWaiting` is called when
+        // it has to. `dbId` names the database Save was asked for, which a switch
+        // since then does not change; without it, the active one.
+        async saveToDisk(dbId = null, onWaiting = undefined) {
             const entry = dbId === null ? activeEntry() : databases.get(dbId) ?? null;
             if (!entry) return { success: false, reason: 'no-database' };
             return inTurn(entry, 'save', 'Save', async () => {
@@ -4636,7 +4660,24 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 }
                 await saveToDisk(entry);
                 return { success: true, savedAs: entry.currentName };
-            });
+            }, onWaiting);
+        },
+        /**
+         * The page is about to ask for a change of the active database, once a
+         * read it needs first is answered (backendApi.updateCell): a Save, undo
+         * or redo asked for meanwhile waits for it. The page calls the function
+         * this returns as soon as it has asked for the change, or will not.
+         */
+        changeComing() {
+            const entry = activeEntry();
+            if (!entry) return () => {};
+            let asked;
+            const coming = new Promise(resolve => { asked = resolve; });
+            entry.comingChanges.add(coming);
+            return () => {
+                entry.comingChanges.delete(coming);
+                asked();
+            };
         },
         async refreshFromDisk() {
             const entry = activeEntry();
