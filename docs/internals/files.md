@@ -264,6 +264,16 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   are `viewer_ready` — no arguments, its sole effect is flushing a path the OS already
   delivered — and `opens_waiting`, which takes none, changes nothing and answers one bit:
   whether `viewer_ready` will release an open for the calling window.
+  A page sends `save_settings` only what it changed (a value, or null for a setting back at
+  its default), and the shell puts that into the file as it is now (`merge_settings`): every
+  window holds a copy of the settings, and one that wrote its whole copy would write back
+  what another window, or the user in the file by hand, had changed. Only the keys of the
+  page's `DEFAULT_SETTINGS` are taken (`SETTINGS_KEYS`); any other key in the file stays.
+  A file that is no JSON object starts the app with the defaults, without a word, and is
+  renamed to `settings-unreadable-<n>.json` beside it before the first change replaces it,
+  never over an earlier one; one that cannot be read at all refuses the change. Two
+  processes of the app share the file without a lock, so of two saves in the same instant
+  one can be lost.
 
 - **`recents.json` and `window-state.json` are written by a thread of their own**
   (`state_writer.rs`, `StateWriter`), still through `write_atomically` with both its

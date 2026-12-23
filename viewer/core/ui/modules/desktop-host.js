@@ -371,6 +371,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     // one pending-call map. Anything that belongs to a single open database
     // lives on its DbEntry instead.
     let settings = { ...DEFAULT_SETTINGS };
+    // Read again when another window changed one (readSettingsAgain): the
+    // saves this window sent, how many, and the reads, one after the other.
+    let settingsSaved = Promise.resolve();
+    let settingsSaves = 0;
+    let settingsRead = Promise.resolve();
     let webviewMethods = {};
 
     let messageCounter = 0;
@@ -2799,6 +2804,30 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     /**
+     * Another window saved a setting (bridge.onSettingsChanged): this one goes by
+     * it from here on, auto-commit above all, which would otherwise go on
+     * writing into the file after the user turned it off. What was read is
+     * taken only if this window sent no save of its own meanwhile and had none
+     * unanswered, since it may not hold that one yet. Never saves. The console's
+     * history stays each window's own until the next launch.
+     */
+    async function readSettingsAgain() {
+        let stored;
+        let sent;
+        do {
+            sent = settingsSaves;
+            await settingsSaved;
+            stored = await bridge.loadSettings();
+        } while (sent !== settingsSaves);
+        const before = settings;
+        settings = { ...DEFAULT_SETTINGS, ...stored };
+        if (settings.doubleClickBehavior !== before.doubleClickBehavior) {
+            await notifyWebview('updateCellEditBehavior', [settings.doubleClickBehavior]);
+        }
+        if (settings.theme !== before.theme) await notifyWebview('updateTheme', [settings.theme]);
+    }
+
+    /**
      * Whether the shell holds a file for this window's page
      * (bridge.opensWaiting): a launch from the file manager. Any other answer,
      * a failure or a shell without the question included, is no, and the
@@ -3788,39 +3817,37 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             };
         },
         async updateExtensionSetting(key, value) {
-            // Snapshot BEFORE the change: every write below replaces `settings`
-            // with a fresh object rather than mutating it, so holding the old
-            // reference is a complete rollback point.
-            const previous = settings;
             // Same key translation the VS Code host performs, and the same push:
             // there, a doubleClickBehavior config change fans out
             // updateCellEditBehavior to every webview (editorController.ts).
-            if (key === 'autoCommit') {
-                settings = { ...settings, instantCommit: value ? 'always' : 'never' };
-            } else {
-                settings = { ...settings, [key]: value };
-            }
-            if (key === 'doubleClickBehavior') {
-                await notifyWebview('updateCellEditBehavior', [value]);
-            }
-            // Persist only deviations from defaults to keep the file readable.
+            const stored = key === 'autoCommit' ? 'instantCommit' : key;
+            const next = key === 'autoCommit' ? (value ? 'always' : 'never') : value;
+            const previous = settings;
+            settings = { ...settings, [stored]: next };
+            settingsSaves += 1;
+            // Persist only what changed, and only deviations from defaults, to
+            // keep the file readable: null takes the key out. This window's
+            // other settings stay out of the save, since another window, or the
+            // user in the file itself, may have changed them since it read them.
             // The comparison is by reference, so an object-valued setting
             // (consoleHistory) always persists once written — including an
             // empty array, which is not the frozen default array. Harmless:
             // `"consoleHistory": []` in the file round-trips identically.
-            const delta = {};
-            for (const [k, v] of Object.entries(settings)) {
-                if (DEFAULT_SETTINGS[k] !== v) delta[k] = v;
-            }
+            const save = (async () => {
+                if (key === 'doubleClickBehavior') await notifyWebview('updateCellEditBehavior', [value]);
+                await bridge.saveSettings({ [stored]: next === DEFAULT_SETTINGS[stored] ? null : next });
+            })();
+            settingsSaved = Promise.allSettled([settingsSaved, save]);
             try {
-                await bridge.saveSettings(delta);
+                await save;
             } catch (error) {
                 // Fail CLOSED: a setting the shell refused to persist must not
                 // stay live. Left applied, `autoCommit` is the dangerous one —
                 // the user sees the error, yet every later edit really would
                 // commit straight into their file with no ⌘S, and the next
-                // launch would silently revert to manual.
-                settings = previous;
+                // launch would silently revert to manual. Only this key goes
+                // back: another may have been saved meanwhile.
+                settings = { ...settings, [stored]: previous[stored] };
                 if (key === 'doubleClickBehavior') {
                     // Undo the push too, or the page keeps the rejected
                     // behaviour while the host has the old one. Secondary
@@ -3921,8 +3948,16 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         /** Whether the shell adds a grid copy's HTML (globalMethods.copyTicket, writeCopy). */
         writesCopies: typeof bridge.copyTicket === 'function' && typeof bridge.writeCopy === 'function',
         async start() {
-            const [loaded, waiting] = await Promise.all([bridge.loadSettings(), opensWaiting()]);
-            settings = { ...DEFAULT_SETTINGS, ...loaded };
+            bridge.onSettingsChanged?.(() => {
+                settingsRead = settingsRead.then(readSettingsAgain).catch(error => {
+                    console.error('Reading the settings another window changed failed:', error);
+                });
+            });
+            const loaded = bridge.loadSettings().then(stored => {
+                settings = { ...DEFAULT_SETTINGS, ...stored };
+            });
+            settingsRead = loaded.catch(() => {}); // start() itself reports it
+            const [, waiting] = await Promise.all([loaded, opensWaiting()]);
             // VS Code seeds the webview's initial cell-edit behavior through the
             // HTML template env (editorController.ts VSCODE_ENV); the desktop has
             // no template pass, so push it the way config changes arrive.

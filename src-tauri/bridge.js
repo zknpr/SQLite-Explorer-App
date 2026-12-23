@@ -128,7 +128,13 @@
       );
     },
     loadSettings: () => invoke('load_settings'),
-    saveSettings: (settings) => invoke('save_settings', { settings }),
+    // Only what the page changed: a value, or null for one back at its default.
+    // The shell puts it into the file and tells the other windows
+    // (onSettingsChanged), so no window writes back what another one changed.
+    saveSettings: (changes) => invoke('save_settings', { changes }),
+    onSettingsChanged(handler) {
+      listenBeforeReady('desktop-settings', () => handler());
+    },
     onMenu(handler) {
       listenBeforeReady('desktop-menu', (event) => handler(event.payload));
     },

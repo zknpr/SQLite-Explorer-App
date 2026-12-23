@@ -641,6 +641,12 @@ const webviewMethods = {
         state.cellEditBehavior = value;
         return { success: true };
     },
+
+    /** Another window's Configuration changed the theme. */
+    async updateTheme(value) {
+        applyTheme(value);
+        return { success: true };
+    },
 };
 
 // ============================================================================

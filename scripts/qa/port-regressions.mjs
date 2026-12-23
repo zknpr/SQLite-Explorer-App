@@ -175,7 +175,9 @@ try {
             saveFileAs: (name, bytes) => window.__qaSave('export', '', name, Array.from(bytes)),
             saveDatabaseAs: (name, bytes) => window.__qaSave('export', '', name, Array.from(bytes)),
             loadSettings: async () => settings,
-            saveSettings: async next => { settings = { ...settings, ...next }; },
+            saveSettings: async changes => {
+                settings = Object.fromEntries(Object.entries({ ...settings, ...changes }).filter(([, value]) => value !== null));
+            },
             onMenu: handler => { menuHandler = handler; },
             onOpenFile() {},
             setTitle: async title => { document.title = title; },

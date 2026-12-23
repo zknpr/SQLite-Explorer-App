@@ -64,7 +64,10 @@ export interface DesktopHostBridge {
      */
     saveDatabaseAs?(defaultName: string, bytes: Uint8Array): Promise<string | null>;
     loadSettings(): Promise<Record<string, unknown>>;
-    saveSettings(settings: Record<string, unknown>): Promise<void>;
+    /** Only what changed: a value, or null for a setting back at its default. */
+    saveSettings(changes: Record<string, unknown>): Promise<void>;
+    /** Another window saved a setting. Optional like {@link onOpenFile}. */
+    onSettingsChanged?(handler: () => void): void;
     /**
      * CSV/JSON import source: a native open dialog filtered to `.csv`/`.json`.
      * The picked path joins the shell's IMPORT allowlist only — a read-only

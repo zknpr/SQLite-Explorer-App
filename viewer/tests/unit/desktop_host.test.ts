@@ -692,9 +692,117 @@ test('updateExtensionSetting translates autoCommit onto instantCommit', async ()
   let settings = await host.invoke('getExtensionSettings', []) as Record<string, unknown>;
   assert.equal(settings.autoCommit, true);
   await host.invoke('updateExtensionSetting', ['autoCommit', false]);
-  assert.deepEqual(saved.settings, {});   // back to default → empty delta
+  assert.deepEqual(saved.settings, { instantCommit: null });   // back to its default: out of the file
   settings = await host.invoke('getExtensionSettings', []) as Record<string, unknown>;
   assert.equal(settings.autoCommit, false);
+});
+
+/**
+ * Two windows of one app over one settings.json: `file` is what the shell's
+ * save_settings and load_settings make of it (lib.rs merge_settings), and a
+ * window hears of another's save, never of its own.
+ */
+function twoWindows(file: Record<string, unknown>) {
+  const listeners: Array<(() => void) | undefined> = [];
+  const saves: Array<Record<string, unknown>[]> = [[], []];
+  const themes: unknown[][] = [[], []];
+  const windows = [0, 1].map(at => {
+    const { host, saved } = makeHost({ updateCell: () => 1, exportDatabase: () => new Uint8Array([9]) }, {
+      loadSettings: async () => ({ ...file }),
+      saveSettings: async (changes: Record<string, unknown>) => {
+        saves[at].push(changes);
+        for (const [key, value] of Object.entries(changes)) {
+          if (value === null) delete file[key];
+          else file[key] = value;
+        }
+        listeners[1 - at]?.();
+      },
+      onSettingsChanged: (handler: () => void) => { listeners[at] = handler; }
+    });
+    host.setWebviewMethods({
+      refreshContent: async () => ({ success: true }),
+      updateTheme: async (value: unknown) => { themes[at].push(value); }
+    });
+    return { host, saved };
+  });
+  return { windows, saves, themes };
+}
+const settled = () => new Promise(resolve => setTimeout(resolve, 5));
+
+test('auto-commit turned off in one window is off in the other one, and stays off', async () => {
+  const file: Record<string, unknown> = { instantCommit: 'always', maxFileSize: 0 };
+  const { windows: [a, b], saves, themes } = twoWindows(file);
+  await a.host.start();
+  await b.host.start();
+  await b.host.openFromShellPath('/tmp/b.db');
+
+  await a.host.invoke('updateExtensionSetting', ['autoCommit', false]);
+  await settled();
+  // The other window stops writing each edit into its file.
+  await b.host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  assert.equal(b.saved.path, undefined, 'the edit waits for a save');
+  assert.equal(b.host.hasUnsavedChanges(), true);
+  assert.deepEqual(saves[1], [], 'hearing of a setting saves nothing');
+
+  // What it saves for itself afterwards brings nothing back, and takes out
+  // nothing the user put into the file by hand.
+  await b.host.invoke('updateExtensionSetting', ['consoleHistory', ['SELECT 1']]);
+  await b.host.invoke('updateExtensionSetting', ['theme', 'nord']);
+  await settled();
+  assert.deepEqual(file, { maxFileSize: 0, consoleHistory: ['SELECT 1'], theme: 'nord' });
+  assert.deepEqual(themes, [['nord'], []]);
+});
+
+test('a setting read while this window saves its own change does not take it back', async () => {
+  const answers: Array<() => void> = [];
+  let file: Record<string, unknown> = {};
+  let changed = () => {};
+  const { host, saved } = makeHost({ updateCell: () => 1, exportDatabase: () => new Uint8Array([9]) }, {
+    loadSettings: async () => {
+      const read = { ...file };
+      if (answers.length > 0 || Object.keys(file).length > 0) await new Promise<void>(answer => answers.push(answer));
+      return read;
+    },
+    saveSettings: async (changes: Record<string, unknown>) => { file = { ...file, ...changes }; },
+    onSettingsChanged: (handler: () => void) => { changed = handler; }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/w.db');
+
+  // Another window turned auto-commit on; this window turns it off while it
+  // still waits for the answer that says so.
+  file = { instantCommit: 'always' };
+  changed();
+  await settled();
+  await host.invoke('updateExtensionSetting', ['autoCommit', false]);
+  answers[0]?.();
+  await settled();
+  answers[1]?.();
+  await settled();
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  assert.equal(saved.path, undefined, 'the edit waits for a save');
+  assert.equal(answers.length, 2, 'the settings were read once more');
+});
+
+test('a refused setting goes back alone', async () => {
+  const answers: Array<(error?: Error) => void> = [];
+  const { host } = makeHost({}, {
+    saveSettings: () => new Promise<void>((resolve, reject) => {
+      answers.push(error => error ? reject(error) : resolve());
+    })
+  });
+  await host.start();
+  const refused = host.invoke('updateExtensionSetting', ['autoCommit', true]);
+  const taken = host.invoke('updateExtensionSetting', ['theme', 'nord']);
+  await settled();
+  answers[1]();
+  await taken;
+  answers[0](new Error('disk full'));
+  await assert.rejects(refused, /disk full/);
+  const settings = await host.invoke('getExtensionSettings', []) as Record<string, unknown>;
+  assert.equal(settings.autoCommit, false);
+  assert.equal(settings.theme, 'nord');
 });
 
 test('cell-edit behavior is pushed to the webview at start and on change', async () => {

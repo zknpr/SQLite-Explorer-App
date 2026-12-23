@@ -127,9 +127,12 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   tokio runtime, which is only `available_parallelism()` deep — fewer than the 16 sidecars
   one window may open, so blocking bodies there froze every command in every window. Every
   blocking body but `save_settings` is now an `async fn` that hands its body to
-  `crate::blocking` (tokio's blocking pool); `save_settings` flushes its small file on the
-  main thread, where a page's saves keep their order (each carries every setting) and are
-  answered after the write (a page takes a refused setting back); `native_rpc` and
+  `crate::blocking` (tokio's blocking pool); `save_settings` reads, changes and
+  flushes its small file on the main thread, where the saves of all windows are made one after
+  the other, a page's own in the order it sent them, and are answered after the write (a page
+  takes a refused setting back). A save that changed the file tells each other window
+  (`desktop-settings`, which carries nothing); its page reads the settings again
+  (`desktop-host.js` `readSettingsAgain`), so auto-commit turned off in one window stops in all; `native_rpc` and
   `native_read_page` await, because their wait is the unbounded one (`RPC_TIMEOUT` ends it after
   10 minutes, a console run's never while its sidecar lives; `native_read_page` runs its gate and both identity `stat`s on the blocking pool first);
   `native_stop_console` awaits its answer too, bounded by `STOP_TIMEOUT`, and blocks on nothing.

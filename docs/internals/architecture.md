@@ -45,7 +45,8 @@ What the parts are, every command with its details, and how the repository came 
 - Theming: the viewer ships 5 palettes (`data-theme` blocks; `system` resolves to
   dark/light from the OS). Two pickers drive one state: the View>Theme CheckMenuItems
   (shell) and the Configuration modal select (viewer); the shell re-syncs checkmarks
-  inside `save_settings` after each successful write. Menu **accelerators are resolved by
+  inside `save_settings` from what the file then holds, and a window told of a change made in
+  another one repaints (`updateTheme`). Menu **accelerators are resolved by
   AppKit against the active keyboard layout and fail silently** — verify them by
   keypress, never by menu click (that is why Zoom In ships `CmdOrCtrl+Shift+Equal`,
   which AppKit renders as ⌘+; bare `=` is unreachable on some layouts). The console editor's

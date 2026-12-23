@@ -503,9 +503,8 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
 
 /// Mirrors `settings_path`, but for state the shell owns exclusively.
 ///
-/// Zoom deliberately does *not* live in `settings.json`: that file is written wholesale
-/// by the webview through `save_settings`, so a shell write and a webview write racing
-/// on one file would silently drop whichever landed first.
+/// Zoom deliberately does *not* live in `settings.json`: that file holds what the pages
+/// may change (`save_settings`), and nothing in it is the shell's own state.
 fn window_state_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -3104,11 +3103,85 @@ async fn database_writable(app: AppHandle, path: String) -> Result<bool, String>
 /// `load_settings` returns a value, not a `Result`, so the IPC promise can only ever
 /// resolve.
 fn parse_settings(bytes: &[u8]) -> serde_json::Value {
-    let text = String::from_utf8_lossy(bytes);
-    match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(value) if value.is_object() => value,
-        _ => serde_json::json!({}),
+    settings_object(bytes).unwrap_or_default().into()
+}
+
+/// The settings a file's bytes hold, or None for bytes that are no JSON object.
+fn settings_object(bytes: &[u8]) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match serde_json::from_str(&String::from_utf8_lossy(bytes)) {
+        Ok(serde_json::Value::Object(settings)) => Some(settings),
+        _ => None,
     }
+}
+
+/// The settings a page may change: the keys of `DEFAULT_SETTINGS` in desktop-host.js
+/// (`the_shell_takes_the_settings_the_page_has`).
+const SETTINGS_KEYS: [&str; 11] = [
+    "maxFileSize",
+    "defaultPageSize",
+    "instantCommit",
+    "doubleClickBehavior",
+    "fileOperations",
+    "queryTimeout",
+    "maxInlineCellBytes",
+    "sidebarWidth",
+    "maxUndoMemory",
+    "theme",
+    "consoleHistory",
+];
+
+/// Puts what a page changed into the settings file, null taking a key out, and answers
+/// the settings the file then holds and whether that changed them. Everything else in the
+/// file stays: what another window saved, and what the user wrote there by hand.
+fn merge_settings(
+    path: &Path,
+    changes: serde_json::Map<String, serde_json::Value>,
+) -> Result<(serde_json::Value, bool), String> {
+    if let Some(key) = changes.keys().find(|key| !SETTINGS_KEYS.contains(&key.as_str())) {
+        return Err(format!("ERR_SETTING_UNKNOWN: {key:?} is not a setting of SQLite Explorer"));
+    }
+    let held = match fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // Any other failure refuses the change: the file may hold settings that a new one
+        // would take away.
+        _ => Some(read_regular_file(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?),
+    };
+    let parsed = held.as_deref().map(settings_object);
+    let before = parsed.clone().flatten().unwrap_or_default();
+    let mut settings = before.clone();
+    for (key, value) in changes {
+        if value.is_null() {
+            settings.remove(&key);
+        } else {
+            settings.insert(key, value);
+        }
+    }
+    if settings == before {
+        return Ok((settings.into(), false));
+    }
+    if parsed == Some(None) {
+        set_settings_aside(path)?;
+    }
+    let settings = settings.into();
+    let content = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    // Atomic, because a crash partway through a plain write is precisely what produces
+    // a file that `parse_settings` then has to silently discard. Unlike loading, a failed
+    // save is surfaced: losing a setting silently is worse than an error.
+    write_atomically(path, content.as_bytes())?;
+    Ok((settings, true))
+}
+
+/// Renames a settings file that does not parse, most likely edited by hand with a slip
+/// in it, before a new one takes its place: beside it, and never over an earlier one.
+fn set_settings_aside(path: &Path) -> Result<(), String> {
+    let aside = (1..)
+        .map(|n| path.with_file_name(format!("settings-unreadable-{n}.json")))
+        .find(|aside| fs::symlink_metadata(aside).is_err())
+        .ok_or("no name is free")?;
+    fs::rename(path, &aside)
+        .map_err(|e| format!("Could not rename {} to {}: {e}", path.display(), aside.display()))?;
+    eprintln!("{} is not valid JSON; it is now {}", path.display(), aside.display());
+    Ok(())
 }
 
 #[tauri::command]
@@ -3128,24 +3201,32 @@ fn load_settings(app: AppHandle) -> serde_json::Value {
     }
 }
 
-/// Sync, so the file is written and flushed on the main thread, where the saves of a page
-/// arrive in the order it sent them. Each carries every setting, so an `async fn`, which
-/// tauri runs as a task of its own, could leave the older of two quick saves in the file;
-/// and the page takes a setting back when its save is refused, so the answer has to wait
-/// for the write (`StateWriter` answers nobody).
+/// Sync, so the file is read, changed and flushed on the main thread, one save after the
+/// other, where the saves of a page arrive in the order it sent them. An `async fn`, which
+/// tauri runs as a task of its own, could leave the older of two quick saves in the file, or
+/// write back what another window's save had just changed; and the page takes a setting back
+/// when its save is refused, so the answer has to wait for the write (`StateWriter` answers
+/// nobody).
 #[tauri::command]
-fn save_settings(app: AppHandle, settings: serde_json::Value) -> Result<(), String> {
-    let path = settings_path(&app)?;
-    let content = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    // Atomic, because a crash partway through a plain write is precisely what produces
-    // the corrupt file that `parse_settings` then has to silently discard. Unlike
-    // loading, a failed save is surfaced: losing a setting silently is worse than an error.
-    write_atomically(&path, content.as_bytes())?;
+fn save_settings(
+    app: AppHandle,
+    window: tauri::Window,
+    changes: serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let (settings, changed) = merge_settings(&settings_path(&app)?, changes)?;
     // The theme can also be changed from the viewer's settings modal, which never routes
-    // through the menu. This write replaces settings.json wholesale, so the theme the
-    // menu should now show is exactly the one in the payload we just persisted — including
-    // the case where the key is absent and the effective theme falls back to "system".
+    // through the menu. The theme the menu should now show is the one the file holds, not
+    // the one in `changes`, which most saves do not name.
     sync_theme_checkmarks(&app, theme_id_of(&settings));
+    if changed {
+        // The other windows read the file again. The event carries nothing: an answer to
+        // `load_settings` is the state after every save so far, whatever arrives first.
+        for label in app.webview_windows().into_keys().filter(|label| label != window.label()) {
+            if let Err(e) = app.emit_to(&label, "desktop-settings", ()) {
+                eprintln!("could not tell {label} about a changed setting: {e}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -7332,6 +7413,100 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A window saves only what it changed, so what another window saved, and what the
+    /// user wrote into the file by hand, is still there afterwards.
+    #[test]
+    fn a_saved_setting_leaves_the_other_ones_in_the_file() {
+        let dir = scratch_dir("settings-merge");
+        let path = dir.join("settings.json");
+        let changes = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let save = |value| merge_settings(&path, changes(value));
+        let held = || parse_settings(&fs::read(&path).unwrap());
+
+        // No file yet: a setting back at its default makes none.
+        assert_eq!(save(serde_json::json!({"instantCommit": null})).unwrap(), (serde_json::json!({}), false));
+        assert!(!path.exists());
+
+        // One window turns auto-commit on and another one off, a hand edit between them.
+        assert!(save(serde_json::json!({"instantCommit": "always"})).unwrap().1);
+        fs::write(&path, br#"{ "instantCommit": "always", "maxFileSize": 0, "note": "mine", "theme": "nord" }"#).unwrap();
+        let (merged, changed) = save(serde_json::json!({"instantCommit": null})).unwrap();
+        assert!(changed);
+        assert_eq!(merged, serde_json::json!({"maxFileSize": 0, "note": "mine", "theme": "nord"}));
+        assert_eq!(held(), merged);
+        // The menu goes by what the file holds, also when the save was about something else.
+        let (merged, _) = save(serde_json::json!({"sidebarWidth": 330})).unwrap();
+        assert_eq!(theme_id_of(&merged), "nord");
+
+        // The same again is no change: nothing is written and no window told.
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(!save(serde_json::json!({"sidebarWidth": 330})).unwrap().1);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+
+        // A key the page does not have refuses the whole save.
+        let refused = save(serde_json::json!({"theme": "dark", "note": "theirs"})).unwrap_err();
+        assert!(refused.contains("\"note\" is not a setting"), "{refused}");
+        assert_eq!(theme_id_of(&held()), "nord");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing beside the file");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A settings file that does not parse is kept under another name when the first
+    /// change replaces it.
+    #[test]
+    fn a_settings_file_that_does_not_parse_is_kept_beside_the_new_one() {
+        let dir = scratch_dir("settings-aside");
+        let path = dir.join("settings.json");
+        let theme = |id: &str| serde_json::json!({ "theme": id }).as_object().unwrap().clone();
+        for (n, slip) in [&br#"{"theme": "dark", "maxFileSize": 0,}"#[..], b"[1]"].into_iter().enumerate() {
+            fs::write(&path, slip).unwrap();
+            // Nothing to put into it: it stays where it is.
+            assert!(!merge_settings(&path, serde_json::json!({"theme": null}).as_object().unwrap().clone()).unwrap().1);
+            assert_eq!(fs::read(&path).unwrap(), slip);
+            assert!(merge_settings(&path, theme("nord")).unwrap().1);
+            assert_eq!(parse_settings(&fs::read(&path).unwrap()), serde_json::json!({"theme": "nord"}));
+            let aside = dir.join(format!("settings-unreadable-{}.json", n + 1));
+            assert_eq!(fs::read(&aside).unwrap(), slip, "each one is kept");
+        }
+        // What cannot be read at all is not replaced.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let refused = merge_settings(&path, theme("dark")).unwrap_err();
+        assert!(refused.starts_with("Could not read "), "{refused}");
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+
+        // A link goes aside itself; the file it names stays as it is.
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&path).unwrap();
+            let linked = dir.join("linked.json");
+            fs::write(&linked, b"{slip").unwrap();
+            std::os::unix::fs::symlink(&linked, &path).unwrap();
+            assert!(merge_settings(&path, theme("light")).unwrap().1);
+            assert_eq!(fs::read(&linked).unwrap(), b"{slip");
+            assert_eq!(fs::read_link(dir.join("settings-unreadable-3.json")).unwrap(), linked);
+            assert!(!fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `SETTINGS_KEYS` against the page's own list, in the source it is built from: a
+    /// setting missing here could not be saved.
+    #[test]
+    fn the_shell_takes_the_settings_the_page_has() {
+        let host = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../viewer/core/ui/modules/desktop-host.js")).unwrap();
+        let defaults = host.split("const DEFAULT_SETTINGS = Object.freeze({").nth(1).expect("the page's defaults");
+        let defaults = &defaults[..defaults.find("\n});").expect("their end")];
+        let keys: Vec<&str> = defaults
+            .lines()
+            .filter_map(|line| line.strip_prefix("    ")?.split_once(':'))
+            .map(|(key, _)| key)
+            .filter(|key| key.chars().all(|c| c.is_ascii_alphabetic()))
+            .collect();
+        assert_eq!(keys, SETTINGS_KEYS);
+    }
+
     #[test]
     fn theme_read_tolerates_garbage() {
         assert_eq!(theme_id_of(&serde_json::json!({"theme": "nord"})), "nord");
@@ -8140,7 +8315,7 @@ mod tests {
         // to "Desktop bridge missing" until a real launch caught it. The parentheses
         // are therefore part of what this gate pins: a future edit that hoists the
         // call back out of the accessor reintroduces a dead app.
-        for event in ["desktop-menu", "desktop-open-file", "desktop-drag-drop"] {
+        for event in ["desktop-menu", "desktop-open-file", "desktop-drag-drop", "desktop-settings"] {
             assert!(
                 bridge.contains(&format!("listenBeforeReady('{event}'")),
                 "{event} must be listened for on this window, not globally"
