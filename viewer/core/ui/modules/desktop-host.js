@@ -506,7 +506,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         else if (old) dropEngineHistory(entry, old.allEntries(), { now: true });
     }
 
-    function createEntry({ engine, nativeDbId, nativeBoundPath, currentPath, currentName, isScratch }) {
+    function createEntry({ engine, nativeDbId, nativeBoundPath, canonicalPath, currentPath, currentName, isScratch }) {
         const dbId = nextDbId();
         const created = {
             dbId,
@@ -530,6 +530,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // boundPath — layer 3 and the sidecar compare exact strings, so
             // reopen/refresh must reuse this spelling, never the user's).
             nativeBoundPath: nativeBoundPath ?? null,
+            // The same path, kept once the sidecar is closed: how the file is
+            // found again under another spelling (findEntryByPath). Null when
+            // the shell never bound one.
+            canonicalPath: canonicalPath ?? nativeBoundPath ?? null,
             tracker: null,
             // The row count asked for and not answered yet (countRows), or null.
             count: null,
@@ -2974,16 +2978,16 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
 
     /**
      * Is this file already open? Both spellings are compared: the path the
-     * caller handed us and, for native entries, the canonical path the shell
-     * bound the sidecar to — one file reached through two spellings must still
-     * resolve to one entry.
+     * caller handed us and the canonical path the shell bound its sidecar to,
+     * also once the database moved to WebAssembly — one file reached through
+     * two spellings must still resolve to one entry.
      */
     function findEntryByPath(path) {
         if (path === null || path === undefined) return null;
         const key = databasePathKey(path);
         for (const entry of databases.values()) {
             if (databasePathKey(entry.currentPath) === key
-                || databasePathKey(entry.nativeBoundPath) === key) return entry;
+                || databasePathKey(entry.canonicalPath) === key) return entry;
         }
         return null;
     }
@@ -3340,7 +3344,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             console.warn(`"${name}" stays on the native engine (${why}); these tables cannot be read there: ${tables}`);
             return null;
         };
-        const entry = createEntry({ engine: 'wasm', currentPath: path, currentName: name });
+        const entry = createEntry({ engine: 'wasm', canonicalPath: nativeEntry.canonicalPath, currentPath: path, currentName: name });
         if (idlePlaceholder() === null && (spareWorker === null || spareWorker.failed)) bootWorkerFor(entry);
         let bytes;
         try {
@@ -3551,7 +3555,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             entry.engine = 'native';
             entry.worker = null;
             entry.nativeDbId = again.dbId;
-            entry.nativeBoundPath = again.boundPath;
+            entry.nativeBoundPath = entry.canonicalPath = again.boundPath;
             try {
                 await initializeWorkerDatabase(entry, name, { path: again.boundPath, readOnlyMode: false });
             } catch (initError) {
@@ -3571,7 +3575,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 entry.engine = 'native';
                 entry.worker = null;
                 entry.nativeDbId = opened.dbId;
-                entry.nativeBoundPath = opened.boundPath;
+                entry.nativeBoundPath = entry.canonicalPath = opened.boundPath;
                 let initialized = false;
                 try {
                     await initializeWorkerDatabase(entry, name, { path: opened.boundPath, readOnlyMode: false });
@@ -3589,7 +3593,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const [bytes, access] = await Promise.all([readDatabaseBytes(path), writeAccess(path)]);
         entry.engine = 'wasm';
         entry.nativeDbId = null;
-        entry.nativeBoundPath = null;
+        entry.nativeBoundPath = entry.canonicalPath = null;
         bootWorkerFor(entry);
         try {
             await initializeWorkerDatabase(entry, name, { content: bytes, ...access });

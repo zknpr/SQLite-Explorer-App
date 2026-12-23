@@ -18,13 +18,17 @@ import { createDesktopHost } from '../../core/ui/modules/desktop-host.js';
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const FTS = new Set(['/tmp/handover-a.db', '/tmp/handover-b.db', '/tmp/handover-bad.db']);
 
-/** The native side: every file opens; the FTS ones have a table the native engine cannot read. */
+/**
+ * The native side: every file opens; the FTS ones have a table the native engine
+ * cannot read. /tmp/link is a link to /tmp, which the bound path resolves.
+ */
 function nativeMembers(log: string[]) {
     let ids = 0;
     const paths = new Map<string, string>();
     return {
         nativeAvailable: async () => true,
-        nativeOpen: async (filePath: string) => {
+        nativeOpen: async (requested: string) => {
+            const filePath = requested.replace('/tmp/link/', '/tmp/');
             const dbId = 'db_' + (ids++);
             paths.set(dbId, filePath);
             log.push('native open ' + filePath);
@@ -123,6 +127,21 @@ describe('the FTS3/FTS4 handover to WebAssembly', () => {
         assert.deepEqual(engines(), [['plain.db', 'native'], ['handover-a.db', 'wasm']]);
         assert.ok(log.indexOf('worker 1 made') < log.indexOf('read /tmp/handover-a.db'), log.join('\n'));
         assert.ok(log.includes('worker 1 opens handover-a.db'), log.join('\n'));
+    });
+
+    it('is found again under another spelling of its path, also after a reload', async () => {
+        const { host, engines } = handoverHost();
+        await host.start();
+        await host.openFromShellPath('/tmp/link/handover-a.db');
+        const opened = host.activeDatabaseId();
+        await host.openFromShellPath('/tmp/plain.db');
+        await host.openFromShellPath('/tmp/handover-a.db');
+        assert.deepEqual(engines(), [['handover-a.db', 'wasm'], ['plain.db', 'native']]);
+        assert.equal(host.activeDatabaseId(), opened);
+        await host.refreshFromDisk();
+        await host.openFromShellPath('/tmp/plain.db');
+        await host.openFromShellPath('/tmp/handover-a.db');
+        assert.deepEqual(engines(), [['handover-a.db', 'wasm'], ['plain.db', 'native']]);
     });
 
     it('is what a change to WAL mode is asked about: only such a database would lose tables here', async () => {

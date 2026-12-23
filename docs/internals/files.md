@@ -199,7 +199,9 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   meet keep the path-based code's messages.
 
 - **One editable copy per file, app-wide, on EVERY engine** (`native::OpenFiles`).
-  Per-window registries and the page-side host both dedupe within one window only; two
+  Per-window registries and the page-side host both dedupe within one window only (the host by the
+  path as asked for and by the canonical one the shell bound a sidecar to, kept on a database that then
+  moved to WebAssembly: `findEntryByPath`); two
   windows opening one file is silent data loss. One app-global registry, canonical path →
   owning window, fed by two kinds of evidence: the shell OBSERVES the native open/close
   pair, so `native_open` takes a `NativeHold` released by `Drop` on the sidecar handle (no
