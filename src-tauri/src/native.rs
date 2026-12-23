@@ -100,7 +100,14 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Grace period between asking a sidecar to exit (stdin EOF) and SIGKILL.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
-const EXIT_POLL: Duration = Duration::from_millis(25);
+/// The pauses between two looks at a sidecar that was asked to exit: short at first,
+/// since one asked right after its last answer is gone in about a millisecond and a
+/// close is awaited (the next tab is shown after it), then each twice the one before,
+/// up to a pause cheap enough to repeat for all of `SHUTDOWN_WAIT`.
+fn exit_polls() -> impl Iterator<Item = Duration> {
+    const LONGEST: Duration = Duration::from_millis(25);
+    std::iter::successors(Some(Duration::from_millis(1)), |pause| Some((*pause * 2).min(LONGEST)))
+}
 
 /// Spawn env allowlist, VERBATIM from the extension's `buildSpawnEnv`
 /// (src/nativeWorker.ts): the child env is REPLACED, not
@@ -1659,14 +1666,14 @@ fn describe_status(status: std::process::ExitStatus) -> String {
 fn wait_or_kill(child: &Mutex<Child>, grace: Duration, force_now: bool) -> String {
     let mut child = child.lock().unwrap();
     let deadline = Instant::now() + if force_now { Duration::ZERO } else { grace };
-    loop {
+    for pause in exit_polls() {
         match child.try_wait() {
             Ok(Some(status)) => return describe_status(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     break;
                 }
-                std::thread::sleep(EXIT_POLL);
+                std::thread::sleep(pause);
             }
             Err(e) => return format!("wait failed: {e}"),
         }
@@ -8657,6 +8664,37 @@ mod tests {
         }
         // Reaped, not zombied (status cached by the shutdown's wait).
         assert!(child.lock().unwrap().try_wait().expect("wait").is_some());
+    }
+
+    /// The shell looks for a closing sidecar's exit again after a short pause, then ever
+    /// less often: a close waits for the exit, not for a fixed pause. The second half
+    /// closes real children that exit two milliseconds after their stdin ends, so the
+    /// first look finds each alive, and takes the quickest of them: a busy machine can
+    /// make any one of them slow, never quicker than the pauses allow.
+    #[cfg(unix)]
+    #[test]
+    fn a_closing_sidecar_is_looked_for_after_short_pauses_first() {
+        let pauses: Vec<u128> = exit_polls().take(8).map(|pause| pause.as_millis()).collect();
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 25, 25, 25]);
+
+        let mut quickest = Duration::MAX;
+        for _ in 0..20 {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "cat >/dev/null; sleep 0.002; exit 7"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("spawn a child that exits on EOF");
+            let stdin = child.stdin.take();
+            let child = Mutex::new(child);
+            // Past its start, which takes longer than its exit.
+            std::thread::sleep(Duration::from_millis(20));
+            drop(stdin);
+            let asked = Instant::now();
+            let status = wait_or_kill(&child, SHUTDOWN_WAIT, false);
+            quickest = quickest.min(asked.elapsed());
+            assert!(status.contains("exit code 7"), "reaped with its own status: {status}");
+        }
+        assert!(quickest < Duration::from_millis(20), "the quickest close waited {quickest:?}");
     }
 
     /// The hostile half-close interleave: the child closes ONLY its stdin
