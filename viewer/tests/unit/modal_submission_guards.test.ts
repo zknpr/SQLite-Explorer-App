@@ -17,6 +17,7 @@ const exportModulePath = '../../core/ui/modules/export.js';
 const editModulePath = '../../core/ui/modules/edit.js';
 const modalsModulePath = '../../core/ui/modules/modals.js';
 const blobInspectorModulePath = '../../core/ui/modules/blob-inspector.js';
+const platformModulePath = '../../core/ui/modules/platform.js';
 
 function createClassList(initial: string[] = []) {
     const classes = new Set(initial);
@@ -217,6 +218,27 @@ describe('modal submission re-entry guards', () => {
         await prepareSubmissionState();
         const { saveCellPreview } = await import(editModulePath);
         await assertOneInFlightRpc('updateCell', saveCellPreview);
+    });
+
+    it('reports a cell edit from the preview as pending, with the save key', async () => {
+        installSubmissionDocument();
+        const { getElementById } = (globalThis as any).document;
+        const status = { textContent: '' };
+        const shown: string[] = [];
+        (globalThis as any).document.getElementById = (id: string) => (id === 'statusText' ? status : getElementById(id));
+        await prepareSubmissionState();
+        const { backendApi } = await import(apiModulePath);
+        const { saveCellPreview } = await import(editModulePath);
+        const { saveHint } = await import(platformModulePath);
+        const originalUpdateCell = backendApi.updateCell;
+        backendApi.updateCell = async () => { shown.push(status.textContent); return undefined; };
+        try {
+            await saveCellPreview();
+        } finally {
+            backendApi.updateCell = originalUpdateCell;
+        }
+        shown.push(status.textContent);
+        assert.deepStrictEqual(shown, ['Updating cell...', `Cell updated - ${saveHint()}`]);
     });
 
     it('traps Tab inside the active modal and restores the opener on close', async () => {
@@ -537,7 +559,6 @@ describe('modal submission re-entry guards', () => {
     it('reports Create Table completion after its host refresh and expires it on Undo', async () => {
         const state = await prepareSubmissionState();
         const { backendApi } = await import(apiModulePath);
-        const platformModulePath = '../../core/ui/modules/platform.js';
         const { saveHint } = await import(platformModulePath);
         const rpcModulePath = '../../core/ui/modules/rpc.js';
         const { refreshContent } = await import(rpcModulePath);

@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, writeFile, stat } from 'node:fs/promises';
+import { access, chmod, constants, mkdtemp, readFile, writeFile, stat } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
@@ -53,7 +53,10 @@ INSERT INTO wide VALUES(1, 'a', 'b', 'c');
 CREATE INDEX idx_wide_o ON wide(o);
 ${wideIndexes.map(name => `CREATE INDEX "${name}" ON wide(w);`).join('\n')}
 ${longIndexes.map(name => `CREATE INDEX ${name} ON wide("${longColumn}");`).join('\n')}`);
-const allowed = new Set([primaryDb, secondaryDb, dialogsDb]);
+const readOnlyDb = join(evidence, 'read-only.sqlite');
+sqlite(readOnlyDb, "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES(1,'as it was');");
+await chmod(readOnlyDb, 0o444);
+const allowed = new Set([primaryDb, secondaryDb, dialogsDb, readOnlyDb]);
 const artifacts = Object.fromEntries(await Promise.all(['viewer.html', 'worker.js', 'sql-wasm.js', 'sql-wasm.wasm'].map(async name => [name, createHash('sha256').update(await readFile(join(viewerDir, name))).digest('hex')])));
 const saves = [];
 const errors = [];
@@ -132,6 +135,7 @@ try {
         assert.ok(allowed.has(path), 'Only fixture paths may be read');
         return (await readFile(path)).toString('base64');
     });
+    await page.exposeFunction('__qaWritable', path => access(path, constants.W_OK).then(() => true, () => false));
     await page.exposeFunction('__qaSave', async (kind, path, name, bytes) => {
         const target = kind === 'database' ? path : join(evidence, `export-${saves.length}-${name.replace(/[^a-zA-Z0-9._-]/g, '_')}`);
         if (kind === 'database') assert.ok(allowed.has(target), 'Only fixture paths may be overwritten');
@@ -148,6 +152,7 @@ try {
             pickImportSource: () => window.__qaImportPick(),
             readImportText: path => window.__qaImportRead(path),
             readDatabaseBytes: async path => Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)),
+            databaseWritable: path => window.__qaWritable(path),
             saveDatabase: (path, bytes) => window.__qaSave('database', path, '', Array.from(bytes)),
             saveFileAs: (name, bytes) => window.__qaSave('export', '', name, Array.from(bytes)),
             saveDatabaseAs: (name, bytes) => window.__qaSave('export', '', name, Array.from(bytes)),
@@ -252,6 +257,71 @@ try {
         await menu('sql-console');
         assert.equal(await page.locator('.cm-content').innerText(), draft,
             'Toggling SQL while editing must preserve the draft, never delete its current line');
+        await menu('sql-console');
+    });
+    await step('a pending cell edit names the save key, which saves from the SQL editor and from a text field too', async () => {
+        const saveKey = process.platform === 'darwin' ? 'Meta+s' : 'Control+s';
+        const rename = async (name) => {
+            await cell(2, 1).dblclick();
+            await page.locator('.cell-input').fill(name);
+            await page.locator('.cell-input').press('Enter');
+            await page.waitForFunction(() => /^Cell updated - (⌘|Ctrl\+)S to save$/.test(document.querySelector('#statusText')?.textContent ?? ''));
+            assert.match(await page.title(), /Edited/);
+        };
+        const saved = async (name) => {
+            await page.waitForFunction(() => document.querySelector('#statusText')?.textContent === 'Saved primary.sqlite');
+            assert.doesNotMatch(await page.title(), /Edited/);
+            assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=2;'), name);
+        };
+        await table('people');
+        await rename('Bob edited');
+        await menu('sql-console');
+        await page.locator('.cm-content').fill('SELECT 1 AS draft');
+        assert.ok(await page.evaluate(() => document.activeElement?.closest('.cm-editor') !== null), 'the SQL editor has the focus');
+        await page.keyboard.press(saveKey);
+        await saved('Bob edited');
+        assert.equal(await page.locator('.cm-content').innerText(), 'SELECT 1 AS draft');
+        await menu('sql-console');
+        await rename('Bob');
+        await page.locator('#filterInput').focus();
+        await page.keyboard.press(saveKey);
+        await saved('Bob');
+        assert.equal(await page.locator('#filterInput').inputValue(), '');
+    });
+    await step('the console\'s completion list is readable in every theme', async () => {
+        await menu('sql-console');
+        try {
+            for (const theme of ['dark', 'light', 'high-contrast', 'solarized', 'nord']) {
+                await menu(`theme:${theme}`);
+                await page.locator('.cm-content').fill('');
+                await page.keyboard.type('SELECT p');
+                await page.locator('.cm-tooltip-autocomplete li[aria-selected]').waitFor();
+                const ratios = await page.evaluate(() => {
+                    const channels = (color) => {
+                        const [r, g, b, a = 1] = color.match(/[\d.]+/g).map(Number);
+                        if (a !== 1) throw new Error(`not opaque: ${color}`);
+                        return [r, g, b].map(v => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; });
+                    };
+                    const light = (color) => { const [r, g, b] = channels(color); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+                    const contrast = (a, b) => { const [hi, lo] = [light(a), light(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05); };
+                    const list = getComputedStyle(document.querySelector('.cm-tooltip-autocomplete'));
+                    const plain = getComputedStyle(document.querySelector('.cm-tooltip-autocomplete li:not([aria-selected])'));
+                    const selected = getComputedStyle(document.querySelector('.cm-tooltip-autocomplete li[aria-selected]'));
+                    return {
+                        plain: contrast(plain.color, list.backgroundColor),
+                        selected: contrast(selected.color, selected.backgroundColor),
+                        surfaces: contrast(selected.backgroundColor, list.backgroundColor)
+                    };
+                });
+                // The floors of tests/unit/desktop_theme_contrast.test.ts.
+                assert.ok(ratios.plain >= 4.5 && ratios.selected >= 4.5 && ratios.surfaces >= 1.05, `${theme}: ${JSON.stringify(ratios)}`);
+                await page.screenshot({ path: join(evidence, `02-completion-${theme}.png`) });
+                await page.keyboard.press('Escape');
+            }
+        } finally {
+            await menu('theme:dark');
+        }
+        await page.locator('.cm-content').fill('');
         await menu('sql-console');
     });
     await step('a copy of text selected with the mouse marks a cell that could be a formula, and leaves any other alone', async () => {
@@ -524,6 +594,33 @@ try {
         await page.waitForFunction(() => document.querySelectorAll('.db-tab-select').length === 1);
         assert.equal(sqlite(secondaryDb, 'SELECT name FROM people WHERE id=9;'), 'Second database');
         assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=1;'), 'Alice edited');
+    });
+    await step('a file marked read-only opens read-only with the reason, and edits and saves once it is writable', async () => {
+        const saveKey = process.platform === 'darwin' ? 'Meta+s' : 'Control+s';
+        const reason = 'This database file cannot be written by this process, so it is open read-only.';
+        nextPick = readOnlyDb;
+        await menu('open-db');
+        await table('notes');
+        assert.equal(await page.locator('#btnImportData').isDisabled(), true);
+        await cell(1, 1).dblclick();
+        assert.equal(await page.locator('.cell-input').count(), 0, 'no editor opens on a read-only database');
+        const before = saves.length;
+        await page.locator('#statusText').click();
+        await page.keyboard.press(saveKey);
+        await page.waitForFunction(reason => document.querySelector('#statusText')?.textContent === reason, reason);
+        await page.screenshot({ path: join(evidence, '08-read-only.png') });
+        assert.equal(saves.length, before);
+        await chmod(readOnlyDb, 0o644);
+        await menu('refresh-db');
+        await page.waitForFunction(() => document.querySelector('#btnImportData')?.disabled === false);
+        await cell(1, 1).dblclick();
+        await page.locator('.cell-input').fill('edited');
+        await page.locator('.cell-input').press('Enter');
+        await page.waitForFunction(() => document.title.includes('Edited'));
+        await saveDb();
+        assert.equal(sqlite(readOnlyDb, 'SELECT body FROM notes;'), 'edited');
+        await page.keyboard.press('ControlOrMeta+w');
+        await page.waitForFunction(() => document.querySelectorAll('.db-tab-select').length <= 1);
     });
     await step('a name of any length or width leaves a confirmation\'s words and buttons in view; an ordinary one reads as 0.4.1 drew it', async () => {
         // What the user sees of a confirmation: each paragraph's text and

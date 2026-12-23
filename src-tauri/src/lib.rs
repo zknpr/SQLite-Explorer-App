@@ -1177,18 +1177,21 @@ fn regular_read_options() -> fs::OpenOptions {
 /// - Windows: the path the volume gives for the handle (GetFinalPathNameByHandleW, the
 ///   call `fs::canonicalize` makes) must be `path` but for case (`reached_at`); a
 ///   junction or link on the way, the file's own included, would have changed it.
-pub(crate) fn open_unlinked(path: &Path) -> std::io::Result<Option<File>> {
+///
+/// `write` opens it for writing as well, which changes nothing in it (`cannot_be_written`).
+pub(crate) fn open_unlinked(path: &Path, write: bool) -> std::io::Result<Option<File>> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::OpenOptionsExt;
         let opened = fs::OpenOptions::new()
             .read(true)
+            .write(write)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY)
             .open(path);
         match opened {
             Ok(file) => Ok(Some(file)),
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Ok(None),
-            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => regular_read_options().open(path).map(Some),
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => regular_read_options().write(write).open(path).map(Some),
             Err(e) => Err(e),
         }
     }
@@ -1197,13 +1200,15 @@ pub(crate) fn open_unlinked(path: &Path) -> std::io::Result<Option<File>> {
         use std::os::unix::fs::OpenOptionsExt;
         #[cfg(target_os = "linux")]
         {
-            match open_no_symlinks(path, libc::O_RDONLY | libc::O_NONBLOCK) {
+            let access = if write { libc::O_RDWR } else { libc::O_RDONLY };
+            match open_no_symlinks(path, access | libc::O_NONBLOCK) {
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EPERM)) => {}
                 found => return found,
             }
         }
         let opened = fs::OpenOptions::new()
             .read(true)
+            .write(write)
             .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
             .open(path);
         match opened {
@@ -1214,7 +1219,7 @@ pub(crate) fn open_unlinked(path: &Path) -> std::io::Result<Option<File>> {
     }
     #[cfg(windows)]
     {
-        let file = regular_read_options().open(path)?;
+        let file = regular_read_options().write(write).open(path)?;
         Ok(reached_at(&file, path)?.then_some(file))
     }
 }
@@ -1546,7 +1551,7 @@ fn open_database_at(
     max_bytes: Option<u64>,
     picked: Option<native::FileIdentity>,
 ) -> Result<(File, WasmGeneration), String> {
-    let file = open_unlinked(location)
+    let file = open_unlinked(location, false)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| linked_since_picked(path))?;
     let (file, generation) = bounded_descriptor(path, file, max_bytes)?;
@@ -2710,6 +2715,11 @@ async fn save_database(
         if let Some(refusal) = snapshot_refusal(&path) {
             return Err(refusal);
         }
+        // The write puts a new file at the name, which a file marked read-only does
+        // not stop on every system; the native engine writes no such file.
+        if let Some(refusal) = read_only_refusal(&path) {
+            return Err(refusal);
+        }
         let published = write_published(&path, &bytes)?;
         // The rename made a new inode at the path: what is there NOW is what this
         // window's image describes. An unverifiable post-write stat drops the record, so
@@ -2810,6 +2820,12 @@ fn adoption_refusal(dest: &Path) -> Option<String> {
     };
     match resolved {
         Resolved::Unresolvable(sentence) => Some(sentence),
+        // Kept there, the database could not be saved again (`read_only_refusal`).
+        Resolved::Canonical(file) if cannot_be_written(&file) => Some(format!(
+            "ERR_FILE_READ_ONLY: \"{}\" is read-only, so a database kept there could not be saved again, and \
+             nothing was written. Your unsaved changes remain available: save them under another name.",
+            name.to_string_lossy()
+        )),
         Resolved::Canonical(_) | Resolved::Missing => None,
     }
 }
@@ -2939,6 +2955,50 @@ async fn database_unchanged(
         database_still_read(&app.state::<SessionAllowlist>(), &app.state::<OpenFiles>(), &state, &label, &path, max_bytes)
     })
     .await
+}
+
+/// Whether this process may not write the database file at `location` (canonical),
+/// asked as SQLite asks: by opening it for writing, which changes nothing in it. Only a
+/// refusal for want of permission counts (a mode, an access list, the read-only attribute
+/// or flag, a read-only volume). Any other failure (a program that shares the file with no
+/// writer for now, a file that is gone, a link on the way) does not say the file is
+/// read-only, and is left to the read or the write to report.
+fn cannot_be_written(location: &Path) -> bool {
+    use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    open_unlinked(location, true).is_err_and(|e| matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem))
+}
+
+/// Why an in-place WebAssembly save must not replace the file at `path`: this process may
+/// not write it. The page opens such a file read-only (`database_writable`), so this
+/// answers for one that became read-only while it was open.
+fn read_only_refusal(path: &Path) -> Option<String> {
+    let location = fs::canonicalize(path).ok()?;
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    cannot_be_written(&location).then(|| {
+        format!(
+            "ERR_FILE_READ_ONLY: \"{name}\" is read-only now, so it was not saved. Your unsaved changes remain \
+             available: make the file writable and save again, or use File > Export Database to save them to a \
+             different file."
+        )
+    })
+}
+
+/// `database_writable`'s body: the allowlist, then the file where the read opens it
+/// (`picked_location`).
+fn database_is_writable(allowlist: &SessionAllowlist, requested: &str) -> Result<bool, String> {
+    let path = PathBuf::from(requested);
+    assert_allowlisted(allowlist, &path)?;
+    let location = picked_location(allowlist, &path)?.unwrap_or(path);
+    Ok(!cannot_be_written(&location))
+}
+
+/// Whether this process may write the database file at `path`. The page asks beside every
+/// read of a file for the WebAssembly engine, and opens one it may not write read-only, as
+/// the native engine does by itself. One bit about a file the session already opened: a
+/// save there would tell the page the same.
+#[tauri::command]
+async fn database_writable(app: AppHandle, path: String) -> Result<bool, String> {
+    crate::blocking(move || database_is_writable(&app.state::<SessionAllowlist>(), &path)).await
 }
 
 /// Settings parsing is total: unreadable, non-UTF-8, malformed, or valid-but-not-an-object
@@ -4729,6 +4789,7 @@ fn app_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static
         pick_database,
         read_database_bytes,
         database_unchanged,
+        database_writable,
         pick_import_source,
         read_import_text,
         save_database,
@@ -9097,7 +9158,7 @@ mod tests {
         }
         // Every command in `generate_handler!` is accounted for; a new one
         // added without an annotation would drop this count.
-        assert_eq!(seen, 23, "the command surface changed size");
+        assert_eq!(seen, 24, "the command surface changed size");
         assert_eq!(bench, 3, "the bench build's command surface changed size");
 
         // …and the file-I/O commands, the import read included.
@@ -9105,6 +9166,7 @@ mod tests {
         for command in [
             "async fn read_database_bytes",
             "async fn database_unchanged",
+            "async fn database_writable",
             "async fn save_database",
             "async fn read_import_text",
         ] {
@@ -9220,6 +9282,12 @@ mod tests {
     fn the_bridge_asks_whether_a_database_is_unchanged_by_name() {
         let bridge = include_str!("../bridge.js");
         assert!(bridge.contains("invoke('database_unchanged', {\n        path,"), "{bridge}");
+    }
+
+    #[test]
+    fn the_bridge_asks_whether_a_database_is_writable_by_name() {
+        let bridge = include_str!("../bridge.js");
+        assert!(bridge.contains("invoke('database_writable', { path })"), "{bridge}");
     }
 
     #[test]
@@ -9397,7 +9465,7 @@ mod tests {
             "order: allowlist, then the cross-window guard, then the read"
         );
         let unchanged = source.split("async fn database_unchanged").nth(1).expect("database_unchanged");
-        let unchanged = &unchanged[..unchanged.find("fn parse_settings").expect("parse_settings follows")];
+        let unchanged = &unchanged[..unchanged.find("fn cannot_be_written").expect("cannot_be_written follows")];
         for (name, command) in [("read_database_bytes", body), ("database_unchanged", unchanged)] {
             assert!(
                 command.contains("window.label()"),
@@ -10183,6 +10251,82 @@ mod tests {
         let save_as = &save_as[..save_as.find("fn urlencoding_decode").expect("decoder follows")];
         let adopt = save_as.find("if adopt {").expect("the adoption branch");
         assert!(save_as[adopt..].contains("record_written"), "an adopted path must be saveable in place");
+    }
+
+    /// A file this process may not write is answered so, and neither an in-place save nor
+    /// a Save As that keeps the database there replaces it. Asking changes nothing in the
+    /// file, and only a refusal of permission counts.
+    #[test]
+    fn a_read_only_file_is_known_before_an_edit_and_never_replaced_in_place() {
+        let dir = scratch_dir("read-only-file");
+        let (locked, open, missing) = (dir.join("locked.db"), dir.join("open.db"), dir.join("missing.db"));
+        for file in [&locked, &open] {
+            fs::write(file, b"SQLite format 3\0").unwrap();
+        }
+        let set_read_only = |path: &Path, on: bool| {
+            let mut permissions = fs::metadata(path).unwrap().permissions();
+            permissions.set_readonly(on);
+            fs::set_permissions(path, permissions).unwrap();
+        };
+        let before = |path: &Path| {
+            let meta = fs::metadata(path).unwrap();
+            (meta.modified().unwrap(), meta.len(), fs::read(path).unwrap())
+        };
+        set_read_only(&locked, true);
+        let (locked_before, open_before) = (before(&locked), before(&open));
+
+        let allowlist = SessionAllowlist::default();
+        let ask = |path: &Path| database_is_writable(&allowlist, path.to_str().unwrap());
+        let unpicked = ask(&open);
+        for file in [&locked, &open, &missing] {
+            allowlist.add_picked(file.clone());
+        }
+        let answers = (ask(&locked), ask(&open), ask(&missing));
+        // Another program that lets no one else write for now has not made it read-only.
+        #[cfg(windows)]
+        let busy = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _held = fs::OpenOptions::new().read(true).share_mode(0).open(&open).unwrap();
+            ask(&open)
+        };
+        let save = (read_only_refusal(&locked), read_only_refusal(&open));
+        let adopt = (adoption_refusal(&locked), adoption_refusal(&open), adoption_refusal(&missing));
+        // A Save As replaces a link and leaves the file it names alone.
+        #[cfg(unix)]
+        let through_a_link = {
+            let link = dir.join("link.db");
+            std::os::unix::fs::symlink(&locked, &link).unwrap();
+            allowlist.add_picked(link.clone());
+            (ask(&link), read_only_refusal(&link).is_some(), adoption_refusal(&link))
+        };
+        let (locked_after, open_after) = (before(&locked), before(&open));
+        set_read_only(&locked, false);
+        let writable_again = ask(&locked);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(unpicked.unwrap_err().starts_with("path not allowlisted: "));
+        assert_eq!(answers, (Ok(false), Ok(true), Ok(true)));
+        #[cfg(windows)]
+        assert_eq!(busy, Ok(true));
+        let refused = save.0.expect("an in-place save is refused");
+        assert!(refused.starts_with("ERR_FILE_READ_ONLY: \"locked.db\" is read-only"), "{refused}");
+        assert!(refused.contains("Your unsaved changes remain available") && refused.contains("Export Database"), "{refused}");
+        assert_eq!(save.1, None);
+        assert!(adopt.0.is_some_and(|e| e.starts_with("ERR_FILE_READ_ONLY: \"locked.db\" is read-only")));
+        assert_eq!((adopt.1, adopt.2), (None, None));
+        #[cfg(unix)]
+        assert_eq!(through_a_link, (Ok(false), true, None));
+        assert_eq!((locked_after, open_after), (locked_before, open_before), "asking changed a file");
+        assert_eq!(writable_again, Ok(true));
+
+        // Wired in, on the source: the save asks after the checks that name a change to
+        // the file, and before the write.
+        let source = include_str!("lib.rs");
+        let save = source.split("async fn save_database").nth(1).expect("save_database");
+        let save = &save[..save.find("async fn save_file_as").expect("save_file_as follows")];
+        let log = save.find("snapshot_refusal(").expect("the log check");
+        let asked = save.find("read_only_refusal(").expect("the read-only check");
+        assert!(log < asked && asked < save.find("write_published(").expect("the write"));
     }
 
     /// `database_unchanged` (its body, `database_still_read`) refuses every file the

@@ -118,7 +118,18 @@ const consoleTheme = EditorView.theme({
     '.cm-gutters': { backgroundColor: 'var(--bg-secondary)', color: 'var(--text-secondary)', border: 'none' },
     '.cm-activeLine': { backgroundColor: 'var(--hover-bg)' },
     '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': { backgroundColor: 'var(--active-bg)' },
-    '.cm-cursor': { borderLeftColor: 'var(--text-primary)' }
+    '.cm-cursor': { borderLeftColor: 'var(--text-primary)' },
+    // CodeMirror's own list colors are for a light or a dark editor, fixed when
+    // the theme is made; these follow the palette as the rest does. The marked
+    // option is --bg-tertiary under --text-primary, a pair every palette keeps
+    // readable (tests/unit/desktop_theme_contrast.test.ts), with the accent
+    // around it: --active-bg under --active-text is 3.5:1 in Nord.
+    '.cm-tooltip': {
+        backgroundColor: 'var(--bg-secondary)', color: 'var(--text-primary)', border: '1px solid var(--border-color)'
+    },
+    '.cm-tooltip-autocomplete ul li[aria-selected]': {
+        backgroundColor: 'var(--bg-tertiary)', color: 'var(--text-primary)', boxShadow: 'inset 0 0 0 1px var(--accent-color)'
+    }
 });
 
 /**

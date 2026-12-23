@@ -5190,7 +5190,7 @@ test('a sidecar that exits during an open\'s initializeDatabase still falls back
   assert.deepEqual(log.closedIds, ['db_0']);
 });
 
-test('a sidecar that exits during a reload\'s initializeDatabase still falls back to WebAssembly', async () => {
+test('a sidecar that exits during a reload\'s initializeDatabase still falls back to WebAssembly, read-only where the file is', async () => {
   const shell = { initExits: false };
   const { members, log } = makeNativeBridgeMembers({
     initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }),
@@ -5198,10 +5198,11 @@ test('a sidecar that exits during a reload\'s initializeDatabase still falls bac
     ping: () => true
   });
   const { host } = makeHost({
-    initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }),
+    initializeDatabase: (args) => ({ isReadOnly: (args[1] as Record<string, unknown>)?.readOnlyMode === true, storage: 'memory' }),
     fetchSchema: () => ({ tables: [], views: [], indexes: [] })
   }, {
     ...members,
+    databaseWritable: async () => false,
     nativeRpc: async (dbId: string, json: string) => {
       const method = (JSON.parse(json) as Envelope).content.targetMethod;
       if (shell.initExits && method === 'initializeDatabase') throw new Error('ERR_NATIVE_SIDECAR_EXITED: exited with code 1');
@@ -5218,6 +5219,7 @@ test('a sidecar that exits during a reload\'s initializeDatabase still falls bac
   const info = await host.invoke('initialize', []) as Record<string, unknown>;
   assert.equal(info.engine, 'wasm');
   assert.equal(info.reloadRequiredReason, undefined);
+  assert.equal(info.isReadOnly, true);
   assert.deepEqual(log.openedIds, ['db_0', 'db_1']);
 });
 

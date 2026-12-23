@@ -186,6 +186,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   native builds only; `scripts/test-runtime-sanitizers.mjs` fuzzes it against the SQL expression it
   replaced), with the cells it cannot write marked and resolved in JavaScript; any other encoding is
   read the usual way.
+  SQLite applies a pragma that sets a flag while it compiles the statement, under EXPLAIN as
+  well, so a run refuses an EXPLAIN of any pragma that is not known to only read
+  (`worker.js` `explainsSettingPragma`, `pragmaOnlyReads`) before the statement is compiled.
   A console write that runs inside an open transaction is not under the query deadline
   (`executeWithProgressHandler`'s `suspendDeadline`): SQLite rolls the whole transaction back
   when such a write is interrupted, and with it every unsaved edit of the session. Reads keep

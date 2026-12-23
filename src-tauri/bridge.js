@@ -81,6 +81,11 @@
         ...(Number.isFinite(maxBytes) && maxBytes >= 0 ? { maxBytes: Math.floor(maxBytes) } : {})
       })) === true;
     },
+    // Whether this process may write the file at `path`: the page opens one it may
+    // not write read-only on the WebAssembly engine, as the native engine does.
+    async databaseWritable(path) {
+      return (await invoke('database_writable', { path })) !== false;
+    },
     // In-place save of a WASM image. The shell REFUSES (ERR_FILE_CHANGED) when the
     // file's generation is not the one this window last read or wrote there —
     // writing the image back would discard another writer's changes — and the

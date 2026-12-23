@@ -2846,13 +2846,23 @@ function consoleStatementKeepsKeyOrder(sql, writableSchemaOn, from = 0) {
   }
   if (KEY_ORDER_CONSOLE_READS.has(first) || KEY_ORDER_CONSOLE_TRANSACTION.has(first)) return true;
   if (KEY_ORDER_CONSOLE_ROW_WRITES.has(first)) return writableSchemaOn() === false;
-  if (first !== 'PRAGMA') return false;
-  let name = word();
-  if (name !== null && sql[index] === '.') {
-    index = skipSqlTrivia(sql, index + 1);
-    name = word();
-  }
-  const pragma = name?.toLowerCase();
+  return first === 'PRAGMA' && pragmaOnlyReads(sql, index);
+}
+
+/** The word at `index`, and where the text goes on past the whitespace and comments after it; null when none is there. */
+function sqlWordAt(sql, index) {
+  KEY_ORDER_WORD.lastIndex = index;
+  const match = KEY_ORDER_WORD.exec(sql);
+  return match === null ? null : { text: match[0], next: skipSqlTrivia(sql, index + match[0].length) };
+}
+
+/** Whether a pragma only reads (KEY_ORDER_READ_PRAGMAS and the set beside it), from its text past the word PRAGMA. */
+function pragmaOnlyReads(sql, from) {
+  let name = sqlWordAt(sql, from);
+  if (name !== null && sql[name.next] === '.') name = sqlWordAt(sql, skipSqlTrivia(sql, name.next + 1));
+  if (name === null) return false;
+  let index = name.next;
+  const pragma = name.text.toLowerCase();
   if (KEY_ORDER_ARGUMENT_READ_PRAGMAS.has(pragma)) {
     if (sql[index] === '(') {
       index = skipSqlTrivia(sql, index + 1);
@@ -2867,6 +2877,20 @@ function consoleStatementKeepsKeyOrder(sql, writableSchemaOn, from = 0) {
     return false;
   }
   return index === sql.length || sql[index] === ';';
+}
+
+/**
+ * Whether the statement at `from` (statementStart) is an EXPLAIN of a pragma that
+ * may set something. SQLite applies a flag pragma while it compiles it, so such an
+ * EXPLAIN would set what it is only asked to list.
+ */
+function explainsSettingPragma(sql, from) {
+  let word = sqlWordAt(sql, skipSqlTrivia(sql, statementStart(sql, from) + 'EXPLAIN'.length));
+  if (word?.text.toUpperCase() === 'QUERY') {
+    const plan = sqlWordAt(sql, word.next);
+    word = plan === null ? null : sqlWordAt(sql, plan.next);
+  }
+  return word?.text.toUpperCase() === 'PRAGMA' && !pragmaOnlyReads(sql, word.next);
 }
 
 /**
@@ -3551,6 +3575,12 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           if (keyword !== '' && !READ_STATEMENT_KEYWORDS.has(keyword?.toUpperCase())) {
             throw readOnlyConsoleRefusal(keyword);
           }
+        }
+        if (nextKeyword?.toUpperCase() === 'EXPLAIN' && explainsSettingPragma(script, scriptAt)) {
+          throw new Error(
+            'EXPLAIN is not available for a PRAGMA that can change a setting: SQLite would change it '
+            + 'while compiling the statement. Run the PRAGMA without EXPLAIN to change it.'
+          );
         }
         const step = iterator.next();
         if (step.done) break;

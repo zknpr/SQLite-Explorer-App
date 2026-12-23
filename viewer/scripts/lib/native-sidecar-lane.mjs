@@ -671,7 +671,6 @@ export async function runSidecarLane({ binary, scratch, note }) {
         const proxyTarget = path.join(scratch, 'proxy-target', 'missing', 'lockfile');
         for (const sql of [
             `PRAGMA temp_store_directory = '${os.tmpdir()}'`,
-            `EXPLAIN PRAGMA main."temp_store_directory" = '${os.tmpdir()}'`,
             `SELECT 1; PRAGMA data_store_directory = '${os.tmpdir()}'`,
             `PRAGMA lock_proxy_file = '${proxyTarget}'`
         ]) {
@@ -679,6 +678,22 @@ export async function runSidecarLane({ binary, scratch, note }) {
             check(refused.content?.success === true && /PRAGMA \w+ is blocked on the native engine/i.test(refused.content?.data?.error ?? ''),
                 'sidecar/path-pragma-blocked', `${sql} -> ${JSON.stringify(refused.content?.data)}`);
         }
+        // The console refuses an EXPLAIN of any pragma that can set something
+        // before the shim sees it, so this spelling reaches the shim by runQuery.
+        const explained = await rw.invoke('runQuery', [`EXPLAIN PRAGMA main."temp_store_directory" = '${os.tmpdir()}'`]);
+        check(/PRAGMA \w+ is blocked on the native engine/i.test(JSON.stringify(explained.content)),
+            'sidecar/path-pragma-blocked-under-explain', JSON.stringify(explained.content));
+        for (const sql of ['EXPLAIN QUERY PLAN PRAGMA query_only=ON', 'explain /* a */ pragma query_only(1)']) {
+            const answer = await rw.invoke('runConsole', [sql]);
+            const queryOnly = await rw.invoke('runConsole', ['PRAGMA query_only']);
+            check(/^statement 1: EXPLAIN is not available for a PRAGMA/.test(answer.content?.data?.error ?? '')
+                && answer.content?.data?.mutated === false
+                && JSON.stringify(queryOnly.content?.data?.results?.[0]?.rows) === '[[0]]',
+                'sidecar/console-explain-of-a-pragma-sets-nothing', JSON.stringify([sql, answer.content?.data, queryOnly.content?.data]));
+        }
+        const pragmaListing = await rw.invoke('runConsole', ['EXPLAIN PRAGMA table_info(t)']);
+        check(pragmaListing.content?.data?.error === undefined && pragmaListing.content?.data?.results?.[0]?.rows?.length > 0,
+            'sidecar/console-explains-a-pragma-that-reads', JSON.stringify(pragmaListing.content?.data).slice(0, 400));
         const afterProxy = await rw.invoke('runConsole', ['SELECT count(*) FROM t']);
         const conch = path.join(scratch, `.${path.basename(dbPath)}-conch`);
         check(afterProxy.content?.success === true

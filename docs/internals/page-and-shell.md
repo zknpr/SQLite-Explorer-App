@@ -87,7 +87,9 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   the browser process, so no menu accelerator fires. WebView2's `AcceleratorKeyPressed`
   takes the ones the viewer's own keydown handler does not (Quit, New Window, Refresh,
   SQL Console, Minimize) and swallows the browser's reload keys. It sees real key
-  presses only, so the page gains nothing it can call.
+  presses only, so the page gains nothing it can call. The viewer's handler takes Save and
+  Open while the user types too (`desktop-viewer.js`, `isMenuKey`): there no menu would.
+  Undo and redo stay the text field's own.
 
 - **Windows request pin** (`request_pin.rs`): WebView2 SENDS a refused navigation's request.
   `NavigationStarting` is cancelled synchronously and the page stays, but `location.href`,

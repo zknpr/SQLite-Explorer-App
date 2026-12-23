@@ -8035,6 +8035,36 @@ describe('web demo worker SQL console query plans and parameters', () => {
         assert.strictEqual(write.mutated, true);
     });
 
+    it('Run does not compile an EXPLAIN of a pragma that can set something; one that only reads, and the pragma itself, run', async () => {
+        const worker = await createWorkerHarness();
+        for (const sql of [
+            'EXPLAIN QUERY PLAN PRAGMA query_only=ON',
+            'explain /* a */ pragma -- b\n query_only = 1;',
+            'EXPLAIN PRAGMA main.query_only(1)',
+            ';; EXPLAIN QUERY /* c */ PLAN PRAGMA "query_only" = 1'
+        ]) {
+            const result = await worker.invoke('runConsole', sql, {});
+            assert.match(result.error, /^statement 1: EXPLAIN is not available for a PRAGMA that can change a setting/, sql);
+            assert.strictEqual(result.mutated, false, sql);
+            assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0, sql);
+        }
+        // In a script: what ran before it stays, and nothing after it runs.
+        const script = await worker.invoke('runConsole',
+            'CREATE TABLE before_it (id INTEGER); EXPLAIN QUERY PLAN PRAGMA query_only = ON; CREATE TABLE after_it (id INTEGER)', {});
+        assert.match(script.error, /^statement 2: EXPLAIN is not available/);
+        assert.strictEqual(await workerScalar(worker, "SELECT group_concat(name) FROM sqlite_schema WHERE name IN ('before_it', 'after_it')"), 'before_it');
+        const write = await worker.invoke('runConsole', 'INSERT INTO before_it VALUES (1)', {});
+        assert.strictEqual(write.error, undefined);
+
+        for (const sql of ['EXPLAIN PRAGMA table_info(before_it)', 'EXPLAIN PRAGMA query_only', 'EXPLAIN SELECT * FROM before_it']) {
+            const listed = await worker.invoke('runConsole', sql, {});
+            assert.strictEqual(listed.error, undefined, sql);
+            assert.ok(listed.results[0].rows.length > 0, sql);
+        }
+        assert.strictEqual((await worker.invoke('runConsole', 'PRAGMA query_only = ON', {})).error, undefined);
+        assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 1);
+    });
+
     it('reports a parameter-count mismatch from the reader in its own words', async () => {
         const worker = await createWorkerHarness();
 

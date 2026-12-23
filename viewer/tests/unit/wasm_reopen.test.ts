@@ -65,6 +65,7 @@ function makeShell() {
     const files = new Map<string, { bytes: Uint8Array; generation: number }>();
     const records = new Map<string, { generation: number; readAs: string | null }>();
     const log = { reads: [] as string[], asks: [] as string[], saves: [] as string[] };
+    const readOnly = new Set<string>();
     let generations = 0;
     const write = (filePath: string, bytes: Uint8Array) => { files.set(filePath, { bytes: bytes.slice(), generation: ++generations }); };
     const bridge: any = {
@@ -84,19 +85,22 @@ function makeShell() {
             const record = records.get(filePath);
             return file !== undefined && record?.readAs === filePath && record.generation === file.generation;
         },
+        databaseWritable: async (filePath: string) => !readOnly.has(filePath),
         saveDatabase: async (filePath: string, bytes: Uint8Array) => {
+            if (readOnly.has(filePath)) throw 'ERR_FILE_READ_ONLY: "reopen-a.db" is read-only now, so it was not saved.';
             log.saves.push(filePath);
             write(filePath, bytes);
             records.set(filePath, { generation: files.get(filePath)!.generation, readAs: null });
         },
         saveDatabaseAs: async (_name: string, bytes: Uint8Array) => {
+            if (readOnly.has('/tmp/reopen-as.db')) throw 'ERR_FILE_READ_ONLY: "reopen-as.db" is read-only, and nothing was written.';
             log.saves.push('/tmp/reopen-as.db');
             write('/tmp/reopen-as.db', bytes);
             records.set('/tmp/reopen-as.db', { generation: files.get('/tmp/reopen-as.db')!.generation, readAs: null });
             return '/tmp/reopen-as.db';
         }
     };
-    return { files, records, log, write, bridge };
+    return { files, records, readOnly, log, write, bridge };
 }
 
 async function makeHost(shell: ReturnType<typeof makeShell>, options: Record<string, unknown> = {}) {
@@ -113,6 +117,110 @@ async function makeHost(shell: ReturnType<typeof makeShell>, options: Record<str
 }
 
 const A = '/tmp/reopen-a.db';
+
+describe('a file the shell says this process cannot write', () => {
+    const REASON = 'This database file cannot be written by this process, so it is open read-only.';
+    const edit = (host: any, value: string) =>
+        host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'v', value }], 'Edit 1 cell', 1048576]);
+    const access = async (host: any) => {
+        const { isReadOnly } = await host.invoke('initialize', []);
+        const save = await host.saveToDisk();
+        return [isReadOnly, save.reason ?? 'saved', save.message];
+    };
+
+    it('opens read-only with the reason: it reads, refuses an edit, and a Save writes nothing', async () => {
+        const shell = makeShell();
+        shell.write(A, await imageOf(SEED));
+        shell.readOnly.add(A);
+        const { host } = await makeHost(shell);
+        await host.openFromShellPath(A);
+        assert.deepEqual(await access(host), [true, 'read-only', REASON]);
+        await assert.rejects(edit(host, 'x'), /read-only/);
+        const { rows } = await host.invoke('executeReadQuery', ['SELECT v FROM t WHERE id = 1', '[]']);
+        assert.equal(rows[0][0], 'a');
+        assert.equal(host.hasUnsavedChanges(), false);
+        assert.deepEqual(shell.log.saves, []);
+    });
+
+    it('is asked again by a reopen that reads nothing, and by Refresh From Disk', async () => {
+        const shell = makeShell();
+        shell.write(A, await imageOf(SEED));
+        const { host, close } = await makeHost(shell);
+        await host.openFromShellPath(A);
+        assert.equal((await access(host))[0], false);
+        await close();
+        // The Save read nothing back, so this open reads; the next one takes what it kept.
+        await host.openFromShellPath(A);
+        await close();
+        const { length: read } = shell.log.reads;
+        shell.readOnly.add(A);
+        await host.openFromShellPath(A);
+        assert.equal(shell.log.reads.length, read, 'the kept image, not the file');
+        assert.deepEqual(await access(host), [true, 'read-only', REASON]);
+        shell.readOnly.delete(A);
+        await host.refreshFromDisk();
+        await edit(host, 'writable again');
+        assert.deepEqual((await access(host)).slice(0, 2), [false, 'saved']);
+        shell.readOnly.add(A);
+        await host.refreshFromDisk();
+        assert.deepEqual(await access(host), [true, 'read-only', REASON]);
+    });
+
+    it('that became so after the open keeps the edits, and the Save says why in words', async () => {
+        const shell = makeShell();
+        shell.write(A, await imageOf(SEED));
+        const { host, scalar } = await makeHost(shell);
+        await host.openFromShellPath(A);
+        await edit(host, 'kept');
+        shell.readOnly.add(A);
+        await assert.rejects(host.saveToDisk(), { message: '"reopen-a.db" is read-only now, so it was not saved.' });
+        assert.equal(host.hasUnsavedChanges(), true);
+        assert.equal(await scalar('SELECT v FROM t WHERE id = 1'), 'kept');
+    });
+
+    it('is not taken by a Save As, which says why in words and keeps the new database', async () => {
+        const shell = makeShell();
+        shell.readOnly.add('/tmp/reopen-as.db');
+        const { host, active } = await makeHost(shell);
+        const made = await host.invoke('runConsole', ["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'new')", {}]);
+        assert.equal(made.error, undefined);
+        await assert.rejects(host.saveToDisk(), { message: '"reopen-as.db" is read-only, and nothing was written.' });
+        assert.equal(active().name, 'untitled.db');
+        assert.equal(host.hasUnsavedChanges(), true);
+        shell.readOnly.clear();
+        assert.deepEqual(await host.saveToDisk(), { success: true, savedAs: 'reopen-as.db' });
+    });
+
+    it('still answers a read in the console, and names what it refuses', async () => {
+        const shell = makeShell();
+        shell.write(A, await imageOf(SEED));
+        shell.readOnly.add(A);
+        const { host } = await makeHost(shell);
+        await host.openFromShellPath(A);
+        const read = await host.invoke('runConsole', ['SELECT v FROM t ORDER BY id', {}]);
+        assert.deepEqual(read.results[0].rows, [['a'], ['b']]);
+        const write = await host.invoke('runConsole', ["UPDATE t SET v = 'x'", {}]);
+        assert.match(write.error, /^statement 1: UPDATE is unavailable because the database is read-only/);
+    });
+
+    it('is asked while the read runs, not after it, and no answer leaves the database writable', async () => {
+        const shell = makeShell();
+        shell.write(A, await imageOf(SEED));
+        const order: string[] = [];
+        const { readDatabaseBytes } = shell.bridge;
+        shell.bridge.readDatabaseBytes = async (filePath: string) => {
+            await sleep(20);
+            order.push('read answered');
+            return readDatabaseBytes(filePath);
+        };
+        shell.bridge.databaseWritable = async () => { order.push('asked'); throw new Error('no answer'); };
+        const { host } = await makeHost(shell);
+        await host.openFromShellPath(A);
+        assert.deepEqual(order, ['asked', 'read answered']);
+        await edit(host, 'x');
+        assert.deepEqual((await access(host)).slice(0, 2), [false, 'saved']);
+    });
+});
 
 describe('a WebAssembly reopen of an unchanged file', () => {
     it('opens the image the clean close kept, in a new connection that holds nothing of the old one', async () => {

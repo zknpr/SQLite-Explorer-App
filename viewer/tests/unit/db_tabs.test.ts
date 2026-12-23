@@ -665,8 +665,8 @@ test('the desktop entry re-renders the chrome from both host hooks and wires the
     // on `inEditor` would close the WINDOW (with every open database in it)
     // whenever the filter box happened to have focus.
     const shortcutAt = source.indexOf('handleDatabaseShortcut(event)');
-    const editorGuardAt = source.indexOf('if (inEditor) return;');
-    assert.notEqual(editorGuardAt, -1, 'the desktop keydown handler no longer has a standalone inEditor guard');
+    const editorGuardAt = source.indexOf('if (inEditor && !isMenuKey(');
+    assert.notEqual(editorGuardAt, -1, 'the desktop keydown handler no longer has its inEditor guard');
     assert.equal(shortcutAt < editorGuardAt, true,
         'the database shortcuts must be consulted before the "user is typing" guard');
 });

@@ -41,7 +41,9 @@ What the parts are, every command with its details, and how the repository came 
   inside `save_settings` after each successful write. Menu **accelerators are resolved by
   AppKit against the active keyboard layout and fail silently** — verify them by
   keypress, never by menu click (that is why Zoom In ships `CmdOrCtrl+Shift+Equal`,
-  which AppKit renders as ⌘+; bare `=` is unreachable on some layouts).
+  which AppKit renders as ⌘+; bare `=` is unreachable on some layouts). The console editor's
+  own parts (its completion list) take the palette's variables in `console.js` `consoleTheme`;
+  `test:gui` checks their contrast in every palette.
 
 The UI's only backend seam is `viewer/core/ui/modules/api.js`; the build swaps in
 `desktop-api.js` (esbuild `onResolve`), which calls an in-page `desktop-host.js` that owns

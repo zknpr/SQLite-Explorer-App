@@ -282,6 +282,12 @@ const isShellError = (error, code) => {
     const text = errorText(error);
     return text === code || text.startsWith(`${code}:`);
 };
+/** A save the shell refused with the edits kept, as its sentence alone, which names the remedies; any other error as it came. */
+const saveError = (error) => (isShellError(error, 'ERR_FILE_CHANGED') || isShellError(error, 'ERR_FILE_READ_ONLY')
+    ? new Error(shellErrorText(error), { cause: error })
+    : error);
+/** Why a WebAssembly database is open read-only when the shell says so (writeAccess); the native engine words its own (worker.js classifyWriteRefusal). */
+const FILE_READ_ONLY_REASON = 'This database file cannot be written by this process, so it is open read-only.';
 /** The configured maxFileSize refusal, with the shell's sentence and a stable code for callers. */
 const sizeRefusal = (error) => Object.assign(
     new Error(shellErrorText(error), { cause: error }),
@@ -893,6 +899,25 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
     }
 
+    /**
+     * What opening the file at `path` on the WebAssembly engine adds when this
+     * process cannot write it (bridge.databaseWritable): a read-only session, as
+     * the native engine opens such a file by itself. That engine finds out by
+     * writing; this one holds a copy, so the shell is asked, beside every read
+     * and every reopen of a kept image, never after it. No answer adds nothing:
+     * the shell checks again at a Save.
+     */
+    async function writeAccess(path) {
+        if (typeof bridge.databaseWritable !== 'function') return {};
+        try {
+            if (await bridge.databaseWritable(path) !== false) return {};
+        } catch (error) {
+            console.warn(`Whether ${path} can be written is not known:`, error);
+            return {};
+        }
+        return { readOnlyMode: true, readOnlyReason: FILE_READ_ONLY_REASON };
+    }
+
     /** Every WebAssembly read of a database file: what was kept for the path is not the file any more once it is read again. */
     function readFile(path, maxBytes) {
         dropKeptImage(path);
@@ -1166,7 +1191,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         });
     }
 
-    async function initializeWorkerDatabase(entry, name, config) {
+    /** `readOnlyReason`: why the caller opens it read-only, for the page; the engine's own reason goes first. */
+    async function initializeWorkerDatabase(entry, name, { readOnlyReason, ...config }) {
         // A new connection replaces the image the old one kept.
         releaseImage(entry);
         const keepImage = config.content instanceof Uint8Array && typeof entry.currentPath === 'string'
@@ -1203,7 +1229,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             releaseImage(entry);
             throw error;
         }
-        entry.connectionInfo = { isReadOnly: result?.isReadOnly === true, readOnlyReason: result?.readOnlyReason };
+        const isReadOnly = result?.isReadOnly === true;
+        entry.connectionInfo = { isReadOnly, readOnlyReason: result?.readOnlyReason ?? (isReadOnly ? readOnlyReason : undefined) };
         // Natively, how many tables of the file might use a module only the
         // WebAssembly engine has (worker.js countModuleCandidates); null when
         // the engine did not say.
@@ -2385,11 +2412,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // image predates another writer's changes, and writing it back
             // would silently discard them. The image and its history are
             // intact; only the write was refused, and the sentence names
-            // both remedies (export a copy, or reload).
-            if (isShellError(error, 'ERR_FILE_CHANGED')) {
-                throw new Error(shellErrorText(error), { cause: error });
-            }
-            throw error;
+            // both remedies (export a copy, or reload). A file that became
+            // read-only since it was opened is refused the same way.
+            throw saveError(error);
         }
         await entry.tracker.createCheckpoint();
         updateTitle();
@@ -2432,7 +2457,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
         dropWorkerImage(entry);
         const bytes = await callWorker(entry, 'exportDatabase', [entry.currentName]);
-        const target = await bridge.saveDatabaseAs(entry.currentName, bytes);
+        let target;
+        try {
+            target = await bridge.saveDatabaseAs(entry.currentName, bytes);
+        } catch (error) {
+            throw saveError(error);
+        }
         if (target === null || target === undefined) return { success: false, reason: 'cancelled' };
         // The picked file now holds this image, not whatever was kept for it.
         dropKeptImage(target);
@@ -2801,7 +2831,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             if (entry.workerFailure) throw entry.workerFailure;
             await initializeWorkerDatabase(entry, name, {
                 content: bytes,
-                ...(nativeEntry.connectionInfo?.isReadOnly ? { readOnlyMode: true } : {})
+                ...(nativeEntry.connectionInfo?.isReadOnly
+                    ? { readOnlyMode: true, readOnlyReason: nativeEntry.connectionInfo.readOnlyReason } : {})
             });
             await callWorker(entry, 'executeReadQuery', [SCHEMA_PROBE_SQL, '[]']);
         } catch (error) {
@@ -2965,13 +2996,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     async function reopenOnWasmForMissingModules(entry, path, name) {
         const tables = await wasmOnlyTables(entry, name);
         if (tables === null) return;
-        const readOnly = entry.connectionInfo?.isReadOnly === true;
+        const { isReadOnly: readOnly, readOnlyReason } = entry.connectionInfo ?? {};
         await disposeEntryTransport(entry);
         try {
             const bytes = await readFile(path, wasmSwitchBound());
             entry.engine = 'wasm';
             bootWorkerFor(entry);
-            await initializeWorkerDatabase(entry, name, { content: bytes, ...(readOnly ? { readOnlyMode: true } : {}) });
+            await initializeWorkerDatabase(entry, name, { content: bytes, ...(readOnly === true ? { readOnlyMode: true, readOnlyReason } : {}) });
             await callWorker(entry, 'executeReadQuery', [SCHEMA_PROBE_SQL, '[]']);
             console.info(`"${name}" opened with the WebAssembly engine, which can read these tables: ${tables}`);
         } catch (error) {
@@ -3017,13 +3048,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 }
             }
         }
-        const bytes = await readDatabaseBytes(path);
+        const [bytes, access] = await Promise.all([readDatabaseBytes(path), writeAccess(path)]);
         entry.engine = 'wasm';
         entry.nativeDbId = null;
         entry.nativeBoundPath = null;
         bootWorkerFor(entry);
         try {
-            await initializeWorkerDatabase(entry, name, { content: bytes });
+            await initializeWorkerDatabase(entry, name, { content: bytes, ...access });
         } catch (error) {
             await disposeEntryTransport(entry);
             throw error;
@@ -3171,10 +3202,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const entry = createEntry({ engine: 'wasm', currentPath: path, currentName: name });
         if (idlePlaceholder() === null && (spareWorker === null || spareWorker.failed)) bootWorkerFor(entry);
         let bytes;
+        let access;
         try {
+            const asked = writeAccess(path);
             // The image a clean close kept, when the file is still exactly what
             // its read took; else the file, read as always.
             bytes = kept !== null && await keptImageStillCurrent(path, maxFileSizeBytes()) ? kept : await readDatabaseBytes(path);
+            access = await asked;
         } catch (error) {
             await disposeEntryTransport(entry);
             throw error;
@@ -3191,7 +3225,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // A worker that failed during the read: the open fails as when
             // the failure reached its first call.
             if (entry.workerFailure) throw entry.workerFailure;
-            await initializeWorkerDatabase(entry, name, { content: bytes });
+            await initializeWorkerDatabase(entry, name, { content: bytes, ...access });
         } catch (error) {
             await disposeEntryTransport(entry);
             if (placeholder) await restorePlaceholder(placeholder);
@@ -3397,8 +3431,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // maxFileSize like every other WebAssembly read (readDatabaseBytes):
             // the file may have grown or been replaced since it was opened, and
             // the shell refuses a larger one before it allocates.
-            const bytes = await readDatabaseBytes(entry.currentPath);
-            await reinitializeOrClose(entry, { content: bytes });
+            const [bytes, access] = await Promise.all([readDatabaseBytes(entry.currentPath), writeAccess(entry.currentPath)]);
+            await reinitializeOrClose(entry, { content: bytes, ...access });
             updateTitle();
             return connectionResult();
         },

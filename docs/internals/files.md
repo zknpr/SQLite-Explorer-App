@@ -459,6 +459,24 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   SQLite needs those same locks to run a connection there, so no WAL-mode or EXCLUSIVE
   connection can be holding one.
 
+- **A file this process may not write opens read-only on both engines.** The native engine
+  finds out from SQLite. For WebAssembly, which holds a copy, the page asks the shell beside
+  every read, and beside every reopen from a kept image, which reads nothing
+  (`database_writable`, bridge `databaseWritable`; `desktop-host.js` `writeAccess`): never
+  after the read, so it adds no wait. The command checks the session allowlist, then opens the
+  file where the read does (`picked_location`, `open_unlinked`) for writing, which changes
+  nothing in it (`cannot_be_written`). Only a refusal of permission or a read-only volume
+  counts; a sharing violation or any other failure answers "writable" and is left to the read
+  or the save to report, and so are a bridge without the method and a failed call. The same
+  check runs in `save_database` before the write (`read_only_refusal`: the file became
+  read-only while it was open; the edits stay), and in a Save As that would keep the database
+  at an existing read-only file (`adoption_refusal`), both as `ERR_FILE_READ_ONLY`. A plain
+  export over such a file is not checked: the user picked it in the system's dialog and the
+  database does not stay there. A folder that cannot be written is found only by the save,
+  which then writes nothing.
+  `a_read_only_file_is_known_before_an_edit_and_never_replaced_in_place` and
+  `wasm_reopen.test.ts` hold this.
+
 - **A WebAssembly reopen of an unchanged file opens the bytes its read took**
   (`database_unchanged`, bridge `databaseUnchanged`; desktop-host.js `keptImages`,
   `src/core/file-image.ts`). The worker keeps the bytes `read_database_bytes` handed the open

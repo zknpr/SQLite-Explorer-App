@@ -40,6 +40,10 @@ another program has open in WAL mode.
   refused as changed on disk.
 - In the WebAssembly engine, Refresh From Disk now applies the maximum file
   size.
+- The WebAssembly engine opens a file that you may not write as read-only and
+  says so, as the native engine does. If the file becomes read-only while it is
+  open, Save leaves it as it is and keeps your changes. Saving a new database
+  over a read-only file is refused in the same way.
 - When a save on the native engine fails at its last step, the message says
   that the changes may or may not be in the file, and the table is loaded from
   the file again.
@@ -50,6 +54,10 @@ another program has open in WAL mode.
 
 ### Editing
 
+- After a cell edit the status bar says that the change is not saved yet, and
+  names the key that saves it.
+- Windows: Ctrl+S and Ctrl+O also work while you type in the SQL editor or
+  another text field.
 - Editing by key is refused in a damaged `WITHOUT ROWID` table whose keys are
   out of order, and rows that a damaged index lists but the table does not
   hold are shown read-only.
@@ -70,6 +78,9 @@ another program has open in WAL mode.
 - CSV export quotes values that hold a semicolon or a tab.
 - Completing a table or column name in the console inserts exactly that name,
   also when it contains a quote.
+- The console's completion list uses the theme's colors.
+- The console refuses `EXPLAIN` of a `PRAGMA` that can change a setting, because
+  SQLite would change it. `EXPLAIN` of one that only reads still runs.
 
 ### Updates
 
