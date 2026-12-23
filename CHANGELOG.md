@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.5.1
+
+### Speed
+
+- Importing CSV or JSON on the native engine takes about a quarter of the time:
+  100,000 rows in 0.35 s against 1.4 s in 0.5.0 (Apple Silicon Mac).
+- Single edits, with their undo and redo, take about half the time on the
+  native engine. The first change after a Save is faster too, most of all in
+  tables with many columns.
+- The grid does about half the work in a fast scroll, and clicking a table,
+  undo and redo no longer rebuild the list of tables.
+- On the native engine, tables with BLOBs or integers past 2^53 open and scroll
+  as fast as others.
+- Paging through a sorted table with an `INTEGER PRIMARY KEY` no longer slows
+  down with the page number.
+- On the native engine, a filter with few matches is found faster in a large
+  table sorted by an indexed column. Some other filtered pages take a few
+  milliseconds longer.
+- On a later page of a large table, Refresh From Disk, undo and console changes
+  show the rows before the table is counted. Going back to an unchanged table
+  no longer counts its rows again.
+- Undoing a large edit of a table with unique, check or foreign key rules is
+  several times faster, and clearing a large selection no longer freezes the
+  grid.
+- Saving a large cell to a file takes a fraction of the time.
+- Table exports to CSV, JSON and SQL take less processor time on both engines.
+- The check of the key order before the first edit in a very large
+  `WITHOUT ROWID` table takes about a quarter less processor time than in
+  0.5.0. Viewing such a table with indexes no longer keeps a processor core
+  busy in the background.
+- Databases with thousands of tables open and refresh faster, and creating or
+  changing tables and views is faster where there are many triggers.
+- Closing a tab and opening a file no longer wait for a fixed pause or for the
+  list of recent files to reach the disk.
+
+### Editing
+
+- A long scroll jump while a cell has the focus stays where you put it.
+- An edit of several columns can still be undone after a `UNIQUE` index was
+  made on its table.
+- A JSON import stores whole numbers past 2,147,483,647 as integers. Before,
+  3000000000 became 3000000000.0 in a column without a type and in a `TEXT`
+  column.
+- A sorted page shows row ids past 2^53 exactly.
+- The WebAssembly engine, too, now keeps the invisible character U+FEFF at the
+  start of a text or a name.
+
 ## 0.5.0
 
 On macOS and Linux, restart the app after updating from 0.4.1. Until then,
