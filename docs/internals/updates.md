@@ -83,5 +83,19 @@ Who may update the app, what is trusted, and what is checked before a release.
   refuses an older release (`not_older_than_installed`); the same version installs
   again. Development builds never check.
 
+- **The Windows installer and uninstaller wait for an open app**
+  (`src-tauri/windows/installer-hooks.nsh`, named by `installerHooks` in
+  `tauri.windows.conf.json`). Tauri's own check offers to end the app, unsaved edits
+  included, so `WaitUntilAppIsClosed` asks first: save, close the app, Retry; Cancel stops
+  and changes nothing. It asks at the start (`MUI_CUSTOMFUNCTION_GUIINIT`: the page that
+  removes an older version runs that version's own uninstaller, which can have only Tauri's
+  question), before files are copied (`NSIS_HOOK_PREINSTALL`) and before they are removed
+  (`NSIS_HOOK_PREUNINSTALL`). It finds the app as Tauri does, through the Restart Manager on
+  the installed executable, and Tauri's check still runs after it. An update the app starts
+  (`/P /UPDATE`) is not asked: the app asked about unsaved work and is exiting. A silent run
+  (`/S`) is not asked either and ends the app, as Tauri's does. The template includes the
+  file before it sets its names, so the executable's name is written out there;
+  `the_windows_installer_waits_for_an_open_app_to_be_closed` holds it to the package's.
+
 - Viewer artifacts are sha256-manifested — run `node scripts/build-viewer.mjs --verify` and
   `npm run check:viewer` before building a release.

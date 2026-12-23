@@ -89,6 +89,9 @@ another program has open in WAL mode.
 - Linux: the administrator prompt runs a small helper that checks the package
   again before it installs it. The first update to use it is the one after
   0.5.0.
+- Windows: if the app is open when you run the installer or the uninstaller
+  yourself, it asks you to save your changes and close the app, and waits.
+  Before, it offered to end the app, and unsaved changes were lost.
 
 ### Native engine
 

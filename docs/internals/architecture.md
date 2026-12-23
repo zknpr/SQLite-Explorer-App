@@ -105,7 +105,7 @@ I/O via the bridge.
   refuses any synthetic event while another app is frontmost, `wait-idle.sh` + `winid.swift`
   + `islocked.swift` gate a scripted batch on the human being away and capture the app window
   by CGWindowID only, `smoke-checklist.md` is the macOS pass) — must fully pass
-  before a release. Steps 21-22, 57-67, 69 and 80 need a **bundled app**
+  before a release. Step 81 is the Windows installer. Steps 21-22, 57-67, 69 and 80 need a **bundled app**
   (`npm run tauri build -- --debug`): LaunchServices only registers `.app` bundles, never the
   bare `cargo run` binary — and stale registrations from raw dev binaries can intercept
   Finder opens with a "(null)" permission error (`lsregister -f <the .app>` to clean).
