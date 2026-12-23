@@ -16,7 +16,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { EditorState } from '@codemirror/state';
+import { Compartment, EditorState } from '@codemirror/state';
 import { CompletionContext, insertCompletionText, pickedCompletion, type Completion, type CompletionResult } from '@codemirror/autocomplete';
 import { sql, SQLite } from '@codemirror/lang-sql';
 import initSqlJs from '../../vendor/sql.js/sql-wasm.js';
@@ -281,4 +281,28 @@ test('inside a comment or a string, a name is offered as 0.4.1 offered it, unles
     // Outside a comment or a string a name holding ';' is still offered, in its quotes.
     assert.deepStrictEqual(offered(mine, 'SELECT * FROM ').filter(({ label }) => label.includes(';')).map((option) => option.doc),
         ['SELECT * FROM `sales;2024`', 'SELECT * FROM `a;b c`']);
+});
+
+test('a schema is read at the first completion, once, and a refreshed one replaces it', () => {
+    const reads: string[] = [];
+    const watched = (name: string, schema: Schema) => new Proxy(schema, {
+        ownKeys: (target) => { reads.push(name); return Reflect.ownKeys(target); }
+    });
+    const compartment = new Compartment();
+    let state = EditorState.create({ doc: 'SELECT * FROM ', extensions: [compartment.of(consoleLanguage(watched('first', { users: ['id'] })) as any)] });
+    const labels = () => state.languageDataAt<any>('autocomplete', state.doc.length)
+        .flatMap((source) => source(new CompletionContext(state, state.doc.length, true))?.options ?? [])
+        .map((option: Completion) => option.label).filter((label: string) => ['users', 'orders', 'items'].includes(label));
+    const refresh = (name: string, schema: Schema) => {
+        state = state.update({ effects: compartment.reconfigure(consoleLanguage(watched(name, schema)) as any) }).state;
+    };
+    refresh('second', { users: ['id'], orders: ['id'] });
+    refresh('third', { orders: ['id'], items: ['id'] });
+    state = state.update({ changes: { from: state.doc.length, insert: ' ' } }).state;
+    assert.deepStrictEqual(reads, []);
+    assert.deepStrictEqual(labels().sort(), ['items', 'orders']);
+    const built = reads.length;
+    assert.ok(built > 0 && reads.every((name) => name === 'third'), reads.join());
+    assert.deepStrictEqual(labels().sort(), ['items', 'orders']);
+    assert.strictEqual(reads.length, built);
 });

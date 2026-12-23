@@ -182,9 +182,12 @@ export function consoleLanguage(schema) {
 
 /** lang-sql's own schema completion, each option checked and given its escaped text (consoleLanguage). */
 function consoleSchemaCompletion(schema) {
-    const complete = schemaCompletionSource({ dialect: SQLite, schema });
+    // Built at the first completion: every refresh of the sidebar makes a new
+    // schema, and lang-sql's list takes time with the square of its names.
+    let complete = null;
     const checkedOptions = [new WeakMap(), new WeakMap(), new WeakMap()];
     return (context) => {
+        complete ??= schemaCompletionSource({ dialect: SQLite, schema });
         const result = complete(context);
         if (!result) return result;
         const { state } = context;
