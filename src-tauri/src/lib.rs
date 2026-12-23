@@ -14,6 +14,19 @@ use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem,
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 
+/// `eprintln!` for the whole shell. The standard one panics when the line cannot be written,
+/// which is so once the terminal the app was started from has been closed, and on the main
+/// thread that ends the app with every unsaved edit. Here such a line is lost and nothing
+/// else. Defined before every `mod`, so it takes the standard macro's place in all of them;
+/// the tests keep the standard one, whose output their harness captures.
+#[cfg(not(test))]
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)*);
+    }};
+}
+
 #[cfg(unix)]
 mod folder;
 mod native;
@@ -8294,6 +8307,19 @@ mod tests {
             OpenAdmission::Parked,
             "a fresh window has not signalled ready"
         );
+    }
+
+    /// The shell's own `eprintln!`, which does not panic when stderr is gone, reaches the
+    /// modules declared after it and no other. On the source: the tests are built with the
+    /// standard one.
+    #[test]
+    fn every_module_writes_its_log_lines_with_the_macro_that_cannot_panic() {
+        let source = include_str!("lib.rs");
+        let defined = source.find("\n#[cfg(not(test))]\nmacro_rules! eprintln {").expect("the shell's eprintln");
+        let first = source.find("\nmod ").expect("a module");
+        assert!(defined < first, "a module declared before the macro uses the standard one");
+        let body = &source[defined..first];
+        assert!(body.contains("let _ = writeln!(std::io::stderr()"), "{body}");
     }
 
     /// Every window-scoped delivery must name its window. The theme is the ONE
