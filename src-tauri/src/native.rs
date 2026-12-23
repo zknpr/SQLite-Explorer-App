@@ -6927,8 +6927,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Monotonic counter for the shell's stop messageIds (`__shell_stop_<n>`).
 static STOP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// The page's name for the console run to stop: the messageId of its
-/// `runConsole` envelope. Held to what the sidecar registers a run under
+/// The page's name for the run to stop: the messageId of its `runConsole`
+/// envelope, or of a row count that gives way (`fetchTableCount`). Held to what the sidecar registers a run under
 /// (native-host.js isWorkerMessageId: a string of 1 to 256 UTF-16 units) and,
 /// like every webview messageId (`gate_envelope`), never in the shell's own
 /// `__shell` namespace, so a stop can only ever name a page's request.
@@ -6975,10 +6975,11 @@ fn parse_stop_result(text: &str) -> Result<String, String> {
 /// `native_rpc` resolves it, so a page can stop only its own window's
 /// statements. The page supplies three values and the envelope is built here
 /// from them, never spliced: the DbId (routing only), the run's messageId
-/// (`check_stop_run`; compared by the sidecar with the console runs it holds,
-/// never executed or opened) and `force`. No path, no SQL, no method name:
-/// a stop can only interrupt a console statement the same page started, which
-/// it could equally end by closing the database.
+/// (`check_stop_run`; compared by the sidecar with the console runs and the
+/// row counts it holds, never executed or opened) and `force`. No path, no
+/// SQL, no method name: a stop can only interrupt a console statement or a
+/// count the same page started, which it could equally end by closing the
+/// database.
 ///
 /// IDEMPOTENT AND LATE-SAFE. A run that has no request pending here has
 /// ended (its answer was routed) or was never sent: nothing is sent and the
@@ -7027,8 +7028,9 @@ async fn stop_console_awaited(
     }
 }
 
-/// Stops the SQL console's run in flight on one database (bridge.js
-/// `nativeStopConsole`; desktop-host.js stopConsoleRun), out of band: a
+/// Stops the SQL console's run, or a row count that gives way, in flight on
+/// one database (bridge.js `nativeStopConsole`; desktop-host.js
+/// stopConsoleRun and stopCount), out of band: a
 /// `native_rpc` would wait behind the very statement it is meant to stop, at
 /// the page (one call per database in flight), and at the sidecar (one frame
 /// at a time). `force` false stops unless the running statement is a write
