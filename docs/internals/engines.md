@@ -344,6 +344,16 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   `Database#mainFileIdentity`, `mapFolderFlush`/`unmapFolderFlush` and
   `Database#vacuumIntoFolder`.
 
+## Table pages
+
+- **Sorted pages.** A page of an ordinary rowid table under a sort is read in two steps
+  (`keyset-pagination.ts` `buildRowIdLookupSelect`): an inner query finds the page's sort keys and
+  rowids, and a join reads those rows by rowid, so a sort without an index holds keys and never whole
+  rows. Next, Prev, Last and a reload seek from an anchor, the key of a row the page before it held
+  (`mintKeysetAnchors`), so a page's cost does not grow with its number. The anchors, and an exact
+  rowid past 2^53, need the identity column headed `rowid`; SQLite heads a bare rowid with the name of an
+  INTEGER PRIMARY KEY, so every select list names it.
+
 ## Undo history
 
 - Undo history: the ENGINE keeps it (`viewer/worker/engine-history.js`, the same code on

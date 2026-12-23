@@ -5288,9 +5288,15 @@ async function fetchTableData(table, options = {}) {
   // A virtual table need not serve rowid IN without a scan.
   const rowIdLookup = isRowIdTable && rowIdTableType !== 'virtual';
   const lookupColumn = column => `${ROW_ID_LOOKUP_ROW}.${escapeIdentifier(column)}`;
+  // The identity slot is named "rowid" here too, as in columnList: SQLite
+  // names a bare one after an INTEGER PRIMARY KEY, and a page whose header has
+  // no "rowid" mints no keyset anchor and keeps no rowid past 2^53 exact.
   const lookupColumnList = !rowIdLookup ? undefined
     : columnList === '*' ? `${ROW_ID_LOOKUP_ROW}.*`
-      : valueProjectionColumns.map(lookupColumn).join(', ');
+      : valueProjectionColumns.map((column, index) => index === 0 && column.toLowerCase() === 'rowid'
+        ? `${lookupColumn(column)} AS ${escapeIdentifier('rowid')}`
+        : lookupColumn(column)
+      ).join(', ');
   const { sql, params: pageParams } = buildPageQuery(columnList, lookupColumnList);
   params = pageParams;
   const rowIdQuery = splitSyntheticRowId
