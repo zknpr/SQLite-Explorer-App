@@ -2000,6 +2000,35 @@ mod tests {
         assert!(windows["bundle"]["targets"].is_array(), "tauri.windows.conf.json names the Windows targets");
     }
 
+    /// Tauri's installer and uninstaller offer to end a running app, its unsaved
+    /// edits included. Ours ask the user to close it first, and wait: at the start,
+    /// before an older version's own uninstaller runs, and again before files change.
+    #[test]
+    fn the_windows_installer_waits_for_an_open_app_to_be_closed() {
+        let config = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap() };
+        let windows = config(include_str!("../tauri.windows.conf.json"));
+        assert_eq!(windows["bundle"]["windows"]["nsis"]["installerHooks"], "windows/installer-hooks.nsh");
+        let hooks = include_str!("../windows/installer-hooks.nsh");
+        for step in [
+            "!define MUI_CUSTOMFUNCTION_GUIINIT WaitUntilAppIsClosedAtStart\nFunction WaitUntilAppIsClosedAtStart\n",
+            "!macro NSIS_HOOK_PREINSTALL\n",
+            "!macro NSIS_HOOK_PREUNINSTALL\n",
+        ] {
+            assert!(hooks.contains(&format!("{step}  !insertmacro WaitUntilAppIsClosed ")), "{step}");
+        }
+        // The names the template has not set yet where it includes the hooks.
+        let app = config(include_str!("../tauri.conf.json"));
+        assert!(app["mainBinaryName"].is_null() && windows["mainBinaryName"].is_null(), "the executable has the package's name");
+        assert!(hooks.contains(concat!("!define APP_EXECUTABLE \"", env!("CARGO_PKG_NAME"), ".exe\"\n")));
+        assert!(hooks.contains(&format!("\"{} is open.", app["productName"].as_str().unwrap())));
+        // An update the app starts asks about unsaved work itself: the plugin passes
+        // /P in this mode, and /UPDATE always.
+        assert_eq!(app["plugins"]["updater"]["windows"]["installMode"], "passive");
+        for option in ["/P", "/UPDATE"] {
+            assert!(hooks.contains(&format!("${{GetOptions}} $CMDLINE \"{option}\" ")), "{option}");
+        }
+    }
+
     /// pkexec starts the update helper's root side with no path at all, and root
     /// installs only bytes it read itself and verified first.
     #[test]
