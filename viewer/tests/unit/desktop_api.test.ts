@@ -669,3 +669,40 @@ test('copyTicket and writeCopy are there only where the shell writes copies, and
   await backendApi.writeCopy!(body, 7);
   assert.deepEqual(writing.calls.at(-1), { method: 'writeCopy', args: [body, 7] });
 });
+
+test('a cancelled file chooser answers that nothing was chosen, also after the input left the page', async () => {
+  for (const afterRemoval of [false, true]) {
+    const timers: Array<() => void> = [];
+    const originalSetTimeout = globalThis.setTimeout;
+    (globalThis as any).setTimeout = (callback: () => void) => { timers.push(callback); return 0; };
+    let chooser: any;
+    const createElement = dom.createElement.bind(dom);
+    dom.createElement = ((tag: string) => {
+      const element: any = createElement(tag);
+      if (tag === 'input') {
+        element.style = {};
+        element.click = () => { chooser = element; };
+      }
+      return element;
+    }) as typeof dom.createElement;
+    (dom.body as any).removeChild = (child: FakeElement) => {
+      dom.body.children.splice(dom.body.children.indexOf(child), 1);
+      child.parentNode = null;
+    };
+    let answer: unknown = 'pending';
+    try {
+      void backendApi.selectFile().then((file: unknown) => { answer = file; });
+      assert.ok(chooser, 'the chooser opened');
+      if (afterRemoval) timers.forEach(run => run());
+      assert.equal(chooser.parentNode === null, afterRemoval);
+      chooser.oncancel?.();
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+      dom.createElement = createElement as typeof dom.createElement;
+      delete (dom.body as any).removeChild;
+    }
+    await flush();
+    assert.equal(answer, undefined);
+    assert.equal(chooser.parentNode, null, 'the input is removed once');
+  }
+});

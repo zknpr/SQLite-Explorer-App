@@ -559,6 +559,10 @@ export const backendApi = {
                     cleanup();
                 }
             };
+            input.oncancel = () => {
+                cleanup();
+                resolve(undefined);
+            };
             parent.appendChild(input);
             input.click();
             setTimeout(cleanup, 1000);
