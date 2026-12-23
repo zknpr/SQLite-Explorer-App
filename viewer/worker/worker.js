@@ -4278,9 +4278,10 @@ function exportLimitError(capBytes) {
     );
   }
   const mebibytes = capBytes / (1024 * 1024);
+  // The same on both engines: each gathers the whole export under this cap.
   return new Error(
-    `Export exceeds the ${mebibytes} MiB (${capBytes} bytes) limit; the worker assembles ` +
-    'the whole file in memory, so larger exports need the native engine.'
+    `This export is too large: it can need more than the ${mebibytes} MiB (${capBytes} bytes) ` +
+    'an export may hold in memory. Choose fewer columns, or export a view that selects part of the rows.'
   );
 }
 

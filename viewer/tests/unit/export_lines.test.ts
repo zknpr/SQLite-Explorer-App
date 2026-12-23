@@ -367,7 +367,7 @@ describe('table exports written by SQLite match the per-cell encoders', () => {
             const run = (maxExportBytes: number) =>
                 invoke('exportTable', { table: 'sized' }, ['t', 'b', 'n', 'r'], {}, {}, { format, maxExportBytes });
             await run(cap);
-            await assert.rejects(run(cap - 1), new RegExp(`\\(${cap - 1} bytes\\) limit`), format);
+            await assert.rejects(run(cap - 1), new RegExp(`\\(${cap - 1} bytes\\) an export may hold`), format);
         }
     });
 

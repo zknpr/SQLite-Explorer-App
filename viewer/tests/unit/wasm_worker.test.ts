@@ -1161,6 +1161,8 @@ describe('WASM worker views', () => {
             ),
             (error: Error) => {
                 assert.match(error.message, /1024 bytes/);
+                assert.match(error.message, /Choose fewer columns, or export a view/);
+                assert.doesNotMatch(error.message, /native engine/i);
                 assert.doesNotMatch(error.message, /web demo/i);
                 assert.doesNotMatch(error.message, /desktop extension/i);
                 return true;
