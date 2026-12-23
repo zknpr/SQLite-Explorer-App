@@ -12416,6 +12416,27 @@ describe('engine-side history: the schema facts it keeps between operations', ()
         assert.deepEqual(await factReads(() => round(worker, 1)), []);
     });
 
+    it('reads them once across the BEGIN and the COMMIT of a session, and again after a ROLLBACK or a COMMIT that failed', async () => {
+        const { worker, factReads } = await watchedWorker();
+        const edit = (value: string) => editCells(worker, 't', [{ rowId: 1, column: 'v', value }]);
+        await worker.invoke('runQuery', 'PRAGMA foreign_keys = ON');
+        await worker.invoke('runQuery', 'CREATE TABLE child (p REFERENCES t (id) DEFERRABLE INITIALLY DEFERRED)');
+        await worker.invoke('runQuery', 'BEGIN');
+        await edit('first');
+        assert.deepEqual(await factReads(async () => {
+            await worker.invoke('runQuery', 'COMMIT');
+            await worker.invoke('runQuery', 'BEGIN');
+            await edit('after a Save');
+        }), []);
+        await worker.invoke('runQuery', 'ROLLBACK');
+        assert.ok((await factReads(() => edit('after a rollback'))).length > 0);
+        await worker.invoke('runQuery', 'BEGIN');
+        await worker.invoke('runQuery', 'INSERT INTO child VALUES (99)');
+        await edit('before the failure');
+        await assert.rejects(worker.invoke('runQuery', 'COMMIT'), /FOREIGN KEY constraint failed/);
+        assert.ok((await factReads(() => edit('after the failure'))).length > 0);
+    });
+
     it('reads them again after any other message', async () => {
         const { worker, factReads } = await watchedWorker();
         await round(worker, 0);

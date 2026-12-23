@@ -378,8 +378,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   connection; every pragma and table on these paths names `main`. What an operation reads
   about its table (identity, rowid alias, declared types, insertable columns, encoding, the
   compiled UPDATE/INSERT/DELETE program checks) is kept per connection (`schemaFactsFor`) and
-  dropped at the end of every message outside `SCHEMA_STABLE_METHODS` (nothing is kept while
-  one runs), on any failed message, on the native shim's `schemaGeneration` (a ROLLBACK, a
+  dropped at the end of every message outside `SCHEMA_STABLE_METHODS` but the host's `BEGIN` and
+  Save's `COMMIT` (by those exact texts: an edit after a Save finds them kept), with nothing kept while
+  one runs, on any failed message, on the native shim's `schemaGeneration` (a ROLLBACK, a
   schema_version or writable_schema write, a failed run) and, where another connection can
   open the file, on the main schema cookie; a refusal is never kept. The SQL texts an edit and a
   row's image are written with are kept too, the last ones only (`editTexts`, `rowTexts`): for

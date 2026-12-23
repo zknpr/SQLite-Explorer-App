@@ -8956,7 +8956,13 @@ function assertNoTempShadow(table) {
  *     a time; this holds if one ever does). That is how a console run, a DDL method, setPragma
  *     (foreign_keys changes the compiled programs), a TEMP trigger on a table
  *     or a TEMP object of its name (neither moves main's cookie), a
- *     schema_version written back, and any method added later drop them;
+ *     schema_version written back, and any method added later drop them. Not
+ *     the host's BEGIN and Save's COMMIT, by those exact texts: neither
+ *     changes a schema or a TEMP object, a schema another connection changed
+ *     between the two moves the cookie below, and the one pragma a COMMIT
+ *     sets, defer_foreign_keys off, changes no answer of the compiled
+ *     programs' checks (it turns a foreign key's RESTRICT action, which
+ *     writes nothing, and its counters on and off);
  *   - a failed message, whose failure may have rolled the session transaction
  *     back, and with it a schema change whose cookie number a different
  *     schema can then reach again;
@@ -11211,12 +11217,12 @@ self.onmessage = async (event) => {
   // schema facts read keeps any from being kept while it runs and drops them
   // when it ends; so does any failure (schemaFactsFor).
   schemaFactsMessage += 1;
-  const keepsSchemaFacts = SCHEMA_STABLE_METHODS.has(handler);
+  // The host's BEGIN and Save's COMMIT change no schema, pragma or row a fact reads.
+  const sessionEdge = handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT');
+  const keepsSchemaFacts = sessionEdge || SCHEMA_STABLE_METHODS.has(handler);
   if (!keepsSchemaFacts) schemaFactsUnsafe += 1;
-  // The same for the key order the writes by key rely on (keyOrderTables);
-  // the host's BEGIN and Save's COMMIT change no row.
-  const keepsKeyOrder = KEY_ORDER_STABLE_METHODS.has(handler)
-    || (handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT'));
+  // The same for the key order the writes by key rely on (keyOrderTables).
+  const keepsKeyOrder = sessionEdge || KEY_ORDER_STABLE_METHODS.has(handler);
   if (!keepsKeyOrder) keyOrderUnsafe += 1;
   // A console run keeps it too when none of its statements drops it.
   const consoleDropsAtStart = keyOrderConsoleDrops;
