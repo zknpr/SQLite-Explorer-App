@@ -11,6 +11,7 @@ import { getActiveFilterValue } from '../../../src/core/filter-utils.ts';
 import { getErrorMessage } from './utils.js';
 import {
     buildCountIdentity,
+    currentRowOrder,
     getCachedCount,
     normalizeCountResult,
     prepareCountStore
@@ -135,6 +136,11 @@ export function getGridReloadOwner() {
  * embedded query tag, which also names the page size, so sort/filter
  * staleness needs no tracking here.
  *
+ * A reload seeks from the page's own first row only while no change is known
+ * after which that row can stand at another place (count-cache.js
+ * currentRowOrder): a full page read from there would show its rows under
+ * wrong numbers. Next and Prev go on from the rows on screen all the same.
+ *
  * `recordCount`/`pageCount` are undefined for the speculative data query a
  * cache miss fires in parallel with its count; anchor-based modes never need
  * them, and 'last' (whose remainder derives from the count) is unreachable
@@ -160,10 +166,23 @@ function buildKeysetRequest(nav, pageIndex, pageCount, recordCount, countIsExact
         // same load resolved (cached, or fetched moments ago).
         return { mode: 'last', lastPageRowCount: recordCount - pageIndex * pageSize };
     }
-    if (nav === 'refetch' && usable && anchors.pageIndex === pageIndex && anchors.first) {
+    if (nav === 'refetch' && usable && anchors.pageIndex === pageIndex && anchors.first
+        && anchors.rowOrder === currentRowOrder()) {
         return { mode: 'atOrAfter', anchor: anchors.first };
     }
     return undefined;
+}
+
+/**
+ * Whether an edit of one cell of `table` left every row of the page in its
+ * place: the row kept its key, and neither the sort nor a filter reads the
+ * column, nor a generated column that could.
+ */
+export function editKeepsRowOrder(table, columnName, rowId, newRowId) {
+    if (state.selectedTable !== table || getActiveFilterValue(state.filterQuery) !== undefined) return false;
+    if (newRowId !== undefined && String(newRowId) !== String(rowId)) return false;
+    const isRead = ({ name }) => name === state.sortedColumn || getActiveFilterValue(state.columnFilters[name]) !== undefined;
+    return !state.tableColumns.some(column => isRead(column) && (column.isGenerated || column.name === columnName));
 }
 
 /**
@@ -411,6 +430,7 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
     // (and so always equal) in the VS Code webview and the web demo.
     const requestedDbId = state.dbId;
     const requestedColumnFilters = createSafeColumnState(state.columnFilters);
+    const requestedRowOrder = currentRowOrder();
     let keepExistingGridOnError = false;
     state.lastGridLoadError = null;
     // This load is superseded if a newer load has started (token bumped) OR the
@@ -449,6 +469,7 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             table: requestedTable,
             pageIndex: currentPageIndex,
             pageSize,
+            rowOrder: requestedRowOrder,
             first: dataResult.keysetAnchors?.first ?? null,
             last: dataResult.keysetAnchors?.last ?? null
         };

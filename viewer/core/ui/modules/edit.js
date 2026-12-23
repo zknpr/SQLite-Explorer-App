@@ -6,7 +6,7 @@ import { backendApi } from './api.js';
 import { getErrorMessage, validateRowId, formatCellValueAsText, parseGridInputValue } from './utils.js';
 import { updateStatus } from './ui.js';
 import { updateSelectionStates, clearSelection } from './grid-selection.js';
-import { loadTableData, ownEditGenerationBaseline } from './grid-data.js';
+import { editKeepsRowOrder, loadTableData, ownEditGenerationBaseline } from './grid-data.js';
 import { noteCellValuesChanged } from './count-cache.js';
 import {
     getRowDataOffset,
@@ -404,7 +404,7 @@ async function saveCellEditOnce() {
         );
         // The edited value may enter/leave an active filter's match set, so
         // the table's cached filtered counts are no longer trustworthy.
-        noteCellValuesChanged(targetTable);
+        noteCellValuesChanged(targetTable, database.isCurrent() && editKeepsRowOrder(targetTable, columnName, rowId, updatedRowId));
         // The value is in the database it was typed in. Another one is on screen
         // now, and its rows are not this edit's, whatever table they are of.
         if (!database.isCurrent()) {
@@ -1021,7 +1021,7 @@ async function saveCellPreviewOnce() {
         );
         // The edited value may enter/leave an active filter's match set, so
         // the table's cached filtered counts are no longer trustworthy.
-        noteCellValuesChanged(targetTable);
+        noteCellValuesChanged(targetTable, database.isCurrent() && editKeepsRowOrder(targetTable, columnName, rowId, updatedRowId));
         // The value is in the database it was typed in. Another one is on screen
         // now, and its rows are not this edit's, whatever table they are of.
         if (!database.isCurrent()) {

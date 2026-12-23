@@ -12,6 +12,8 @@ import assert from 'node:assert';
 const PAGE = 5;
 const elements: Record<string, any> = {};
 
+const countCacheModulePath = '../../core/ui/modules/count-cache.js';
+
 async function harness() {
     // Variable specifiers keep tsc from demanding declarations for the plain-JS modules.
     const load = (name: string) => import(`../../core/ui/modules/${name}.js`);
@@ -136,8 +138,9 @@ describe('a page read before its count', () => {
             calls = [];
             total = remaining;
             state.currentPageIndex = 2;
-            state.keysetAnchors = { ...anchors };
             (await harness()).invalidateAllCounts();
+            // Another program's write, which nothing told the page of.
+            state.keysetAnchors = { ...anchors, rowOrder: (await import(countCacheModulePath)).currentRowOrder() };
             pageAnswer = (options) => Array.from(
                 { length: options.keyset ? seekRows : total - options.offset }, (_, row) => [(options.keyset ? 100 : options.offset) + row + 1, 'v']
             );
@@ -309,5 +312,113 @@ describe('a page read before its count', () => {
         await settle();
         assert.strictEqual(elements.statusText.textContent, 'Copied 1 cell');
         assert.strictEqual(elements.pageIndicator.textContent, '3 / 10');
+    });
+
+    describe('the row a reload starts at', () => {
+        /** The table in its order, which every answer reads. */
+        let rows: number[];
+        let counts: any;
+        const shown = () => state.gridData.map((row: any[]) => row[0]);
+        const place = () => rows.slice(state.currentPageIndex * PAGE, (state.currentPageIndex + 1) * PAGE);
+
+        beforeEach(async () => {
+            counts = await import(countCacheModulePath);
+            rows = Array.from({ length: 48 }, (_, row) => 100 + row);
+            countAnswer = async () => ({ count: rows.length, isExact: true });
+            pageAnswer = ({ keyset, offset, limit }) => {
+                const [anchor] = keyset?.anchor ?? [];
+                const at = rows.findIndex(row => row >= anchor);
+                const start = keyset === undefined ? offset : { first: 0, after: at + 1, before: at - PAGE, atOrAfter: at }[keyset.mode as string]!;
+                return rows.slice(start, start + limit).map(row => [row, 'v']);
+            };
+            assert.strictEqual(await loadTableData(false), true);
+            await settle();
+            calls = [];
+        });
+
+        it('is its own first row while nothing changed', async () => {
+            assert.strictEqual(await loadTableData(false), true);
+            assert.deepStrictEqual(calls, ['atOrAfter 10']);
+            assert.deepStrictEqual(shown(), place());
+        });
+
+        for (const [change, note] of [
+            // Undo and redo of a delete, a console write, an import, a value that sorts elsewhere: what each tells the page's counts.
+            ['a refresh', () => counts.invalidateAllCounts()],
+            ['the refresh after an undone cell edit', () => counts.keepTableRowCounts(['items'])],
+            ['rows added or deleted', () => counts.noteRowCountChanged('items', 3)],
+            ['edited values', () => counts.noteCellValuesChanged('items')]
+        ] as const) {
+            it(`is read by its place after ${change} moved rows ahead of the page`, async () => {
+                rows = [1, 2, 3, ...rows];
+                note();
+                assert.strictEqual(await loadTableData(false), true);
+                await settle();
+                assert.ok(calls.includes('offset 10') && !calls.includes('atOrAfter 10'), calls.join());
+                assert.deepStrictEqual(shown(), place());
+                // Back to the first page: every row is on one of the pages.
+                const seen = [...shown()];
+                const { goToPage } = await harness();
+                for (const page of [1, 0]) {
+                    goToPage(page, 'prev');
+                    await settle();
+                    seen.unshift(...shown());
+                }
+                assert.deepStrictEqual(seen, rows.slice(0, 3 * PAGE));
+                assert.ok(calls.includes('before 5'), 'a step back still seeks');
+            });
+        }
+
+        it('is read by its place when rows moved while the page was read', async () => {
+            const answer = pageAnswer;
+            pageAnswer = async (options) => {
+                const read = await answer(options);
+                rows = [1, 2, 3, ...rows];
+                counts.noteCellValuesChanged('items');
+                return read;
+            };
+            await loadTableData(false);
+            pageAnswer = answer;
+            calls = [];
+            await loadTableData(false);
+            await settle();
+            assert.ok(calls.includes('offset 10'), calls.join());
+            assert.deepStrictEqual(shown(), place());
+        });
+
+        it('is its own first row after an edit no order or filter of the page reads', async () => {
+            const { saveCellEdit } = await import('../../core/ui/modules/edit.js' as string);
+            const { updateCell } = backendApi;
+            /** The first request of the reload after an edit of column `name` that answers `newRowId`. */
+            const reloadAfterEdit = async (name: string, page: Record<string, unknown> = {}, newRowId: unknown = 110) => {
+                Object.assign(state, {
+                    tableColumns: [{ name: 'v', type: 'TEXT' }, { name: 'w', type: 'TEXT' }, { name: 'g', type: 'TEXT', isGenerated: true }],
+                    sortedColumn: null, columnFilters: {}, filterQuery: '', ...page
+                });
+                counts.invalidateAllCounts();
+                await loadTableData(false);
+                await settle();
+                state.editingCellInfo = { rowIdx: 0, colIdx: 0, rowId: 110, columnName: name, originalValue: 'v', originalText: 'v', table: 'items' };
+                state.activeCellInput = { value: 'typed', isConnected: true, removeEventListener() {} };
+                backendApi.updateCell = async () => newRowId;
+                assert.strictEqual(await saveCellEdit(), true);
+                calls = [];
+                await loadTableData(false);
+                await settle();
+                return calls[0];
+            };
+            try {
+                for (const page of [{}, { sortedColumn: 'v' }, { columnFilters: { v: 'x', w: '' } }]) {
+                    assert.strictEqual(await reloadAfterEdit('w', page), 'atOrAfter 10', JSON.stringify(page));
+                }
+                for (const page of [{ sortedColumn: 'w' }, { columnFilters: { w: 'x' } }, { filterQuery: 'x' }, { sortedColumn: 'g' }]) {
+                    assert.strictEqual(await reloadAfterEdit('w', page), 'offset 10', JSON.stringify(page));
+                }
+                assert.strictEqual(await reloadAfterEdit('w', {}, 7), 'offset 10', 'the row has another key');
+            } finally {
+                backendApi.updateCell = updateCell;
+                state.activeCellInput = null;
+            }
+        });
     });
 });

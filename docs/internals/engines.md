@@ -384,7 +384,14 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   (`keyset-pagination.ts` `buildRowIdLookupSelect`): an inner query finds the page's sort keys and
   rowids, and a join reads those rows by rowid, so a sort without an index holds keys and never whole
   rows. Next, Prev, Last and a reload seek from an anchor, the key of a row the page before it held
-  (`mintKeysetAnchors`), so a page's cost does not grow with its number. The anchors, and an exact
+  (`mintKeysetAnchors`), so a page's cost does not grow with its number. A reload seeks from the
+  page's own first row, and only while the page knows of no change after which that row can stand at
+  another place (`currentRowOrder`, `count-cache.js`; stamped on the anchors as the load starts): a
+  full page read from there would number its rows wrongly, which its length cannot show. Every
+  refresh, tab switches included, and every edit counts as such a change, but one cell's edit in the
+  grid whose column no sort or filter reads (`editKeepsRowOrder`); the next reload then reads by
+  OFFSET and takes new anchors. A trigger's writes and another program's are not known, so a page a
+  seek read is still checked against the count (`keysetResultNeedsOffsetRetry`). The anchors, and an exact
   rowid past 2^53, need the identity column headed `rowid`; SQLite heads a bare rowid with the name of an
   INTEGER PRIMARY KEY, so every select list names it.
 - **NULLs on the way of a seek.** A walk down an order (Next under DESC, Prev under ASC) has the
