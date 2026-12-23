@@ -14,8 +14,9 @@ import {
     getOversizedCellMetadata,
     getPageSize,
     getRowDataOffset,
-    remapDisplayedRowIdentity,
-    resolveDisplayedCell
+    getRowId,
+    clearExactIntegerText,
+    clearOversizedCellMetadata
 } from './data-utils.js';
 import { validateRowId, escapeIdentifier, getErrorMessage } from './utils.js';
 import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-change-guard.js';
@@ -935,6 +936,46 @@ export async function copySelectedRowsToClipboard() {
     }
 }
 
+/**
+ * Show a clear on the page before its reload: the cleared values, and the new
+ * identity of each row whose key a cleared column was part of. The live cells
+ * are found by identity: a sort or reload may have moved both indices while the
+ * mutation was pending. Each lookup is built once, since a selection can hold
+ * every cell of the page.
+ */
+function showClearedCells(updates, outcomes) {
+    const movedRows = new Map();
+    for (const { rowId, newRowId } of outcomes) {
+        if (newRowId !== undefined && newRowId !== rowId) movedRows.set(rowId, newRowId);
+    }
+    const rowIndexes = new Map(state.gridData.map((row, index) => [getRowId(row, index), index]));
+    const columnIndexes = new Map(state.tableColumns.map((column, index) => [column.name, index]));
+    for (const update of updates) {
+        // Under its new identity where the page was reloaded meanwhile.
+        const rowIdx = rowIndexes.get(update.rowId) ?? rowIndexes.get(movedRows.get(update.rowId));
+        const colIdx = columnIndexes.get(update.column);
+        if (rowIdx === undefined || colIdx === undefined) continue;
+        state.gridData[rowIdx][colIdx + getRowDataOffset()] = update.value;
+        clearExactIntegerText(rowIdx, colIdx);
+        clearOversizedCellMetadata(rowIdx, colIdx);
+    }
+
+    if (movedRows.size === 0) return;
+    for (const [rowId, newRowId] of movedRows) {
+        const rowIdx = rowIndexes.get(rowId);
+        if (rowIdx !== undefined && state.selectedTableType === 'table') state.gridData[rowIdx][0] = newRowId;
+    }
+    for (const rowIds of [state.selectedRowIds, state.pinnedRowIds]) {
+        // Every old identity out before any new one goes in: a row may have
+        // taken the identity another gave up.
+        const held = [...movedRows].filter(([rowId]) => rowIds.delete(rowId));
+        for (const [, newRowId] of held) rowIds.add(newRowId);
+    }
+    for (const cell of state.selectedCells) {
+        cell.rowId = movedRows.get(cell.rowId) ?? cell.rowId;
+    }
+}
+
 export async function clearSelectedCellValues() {
     if (isClearingSelectedCellValues || state.selectedCells.length === 0) return;
     if (state.isReadOnly || state.selectedTableType !== 'table') {
@@ -981,33 +1022,7 @@ export async function clearSelectedCellValues() {
         // table's cached filtered counts are no longer trustworthy.
         noteCellValuesChanged(targetTable);
         const stillOnTargetTable = state.selectedTable === targetTable;
-        for (const outcome of stillOnTargetTable ? outcomes ?? [] : []) {
-            const currentCell = resolveDisplayedCell(
-                targetTable,
-                outcome.rowId,
-                outcome.columnName
-            ) ?? (outcome.newRowId !== undefined
-                ? resolveDisplayedCell(
-                    targetTable,
-                    outcome.newRowId,
-                    outcome.columnName
-                )
-                : null);
-            remapDisplayedRowIdentity(
-                targetTable,
-                outcome.rowId,
-                outcome.newRowId,
-                currentCell
-            );
-        }
-
-        // Resolve the live cell by identity: a sort or reload may have moved
-        // both indices while the mutation was pending.
-        for (const update of stillOnTargetTable ? updates : []) {
-            const currentCell = resolveDisplayedCell(targetTable, update.rowId, update.column);
-            if (!currentCell) continue;
-            state.gridData[currentCell.rowIdx][currentCell.colIdx + getRowDataOffset()] = update.value;
-        }
+        if (stillOnTargetTable) showClearedCells(updates, outcomes ?? []);
 
         if (stillOnTargetTable && cellSelectionSignature() === targetSelectionSignature) {
             state.selectedCells = [];
