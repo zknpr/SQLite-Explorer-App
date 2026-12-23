@@ -1019,3 +1019,109 @@ it('sends the shell the body its fixture holds, and writes the HTML it holds (sr
     if (process.env.SQLX_WRITE_COPY_HTML_FIXTURE === '1') writeFileSync(COPY_HTML_FIXTURE, text);
     assert.strictEqual(readFileSync(COPY_HTML_FIXTURE, 'utf8'), text);
 });
+
+/** A copy the browser is about to make of the text selected in the page (guardSelectedTextCopy). */
+function selectedTextCopy(selected: string, { field = false, handled = false } = {}) {
+    (globalThis as any).document.getSelection = () => ({ toString: () => selected });
+    const data: Record<string, string> = {};
+    const event = {
+        defaultPrevented: handled,
+        clipboardData: { setData(type: string, value: string) { data[type] = value; } },
+        target: { closest: (selector: string) => (field && /input|textarea|contenteditable/.test(selector) ? {} : null) },
+        preventDefault() { event.defaultPrevented = true; }
+    };
+    return { event, data };
+}
+
+it('writes a copy of text selected with the mouse as the grid writes its own, when a piece of it could be a formula', async () => {
+    await captureClipboard();
+    const { guardSelectedTextCopy } = await import(clipboardModulePath);
+
+    // From the second cell of a row to the first of the next: the browser puts
+    // a tab between cells and a line break between rows, and the rows differ in length.
+    const across = selectedTextCopy('=1+1\tb\n2\tx\ty');
+    guardSelectedTextCopy(across.event);
+    assert.strictEqual(across.event.defaultPrevented, true);
+    assert.strictEqual(across.data['text/plain'], '=1+1\tb\t\n2\tx\ty');
+    assert.strictEqual(across.data['text/html'], '<meta charset="utf-8"><table>' +
+        `<tr>${TEXT}=1+1</td><td>b</td><td></td></tr><tr><td>2</td><td>x</td><td>y</td></tr></table>`);
+
+    const one = selectedTextCopy('=HYPERLINK("http://203.0.113.9/","x")');
+    guardSelectedTextCopy(one.event);
+    assert.strictEqual(one.data['text/plain'], '=HYPERLINK("http://203.0.113.9/","x")');
+    assert.ok(one.data['text/html'].includes(`${TEXT}=HYPERLINK(`), one.data['text/html']);
+});
+
+it('leaves any other copy to the browser: ordinary text, a text field or editor, one already handled', async () => {
+    await captureClipboard();
+    const { guardSelectedTextCopy } = await import(clipboardModulePath);
+    for (const [selected, options] of [
+        ['Alice\t-5\n-12.50\t1.5', {}],
+        ['', {}],
+        ['=1+1', { field: true }]
+    ] as const) {
+        const copy = selectedTextCopy(selected, options);
+        guardSelectedTextCopy(copy.event);
+        assert.strictEqual(copy.event.defaultPrevented, false, selected);
+        assert.deepStrictEqual(copy.data, {}, selected);
+    }
+    const handled = selectedTextCopy('=1+1', { handled: true });
+    guardSelectedTextCopy(handled.event);
+    assert.deepStrictEqual(handled.data, {});
+});
+
+it('sends the shell the cells of a copy of selected text, as the grid\'s own copy does', async () => {
+    const clipboard = await captureClipboard();
+    const { guardSelectedTextCopy } = await import(clipboardModulePath);
+    const { backendApi } = await import(apiModulePath);
+    const bodies: Uint8Array[] = [];
+    backendApi.copyTicket = async () => 7;
+    backendApi.writeCopy = async (body: Uint8Array, number: number) => { assert.strictEqual(number, 7); bodies.push(body); return true; };
+    try {
+        const copy = selectedTextCopy('=1+1\tb\n2');
+        guardSelectedTextCopy(copy.event);
+        // Guarded already by what the event wrote, should the rest be refused.
+        assert.ok(copy.data['text/html'].includes(`${TEXT}=1+1</td>`));
+        for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setTimeout(resolve, 0));
+        assert.deepStrictEqual(clipboard.writes, ['=1+1\tb\n2\t']);
+        assert.strictEqual(bodies.length, 1);
+        const head = new DataView(bodies[0].buffer, bodies[0].byteOffset);
+        assert.deepStrictEqual([head.getUint32(8, true), head.getUint32(12, true)], [2, 2]);
+        assert.deepStrictEqual([0, 1, 2, 3].map(cell => head.getUint32(16 + cell * 4, true)), [4, 1, 1, 0]);
+        assert.strictEqual(bodies[0][32], 1, 'the first cell alone is marked');
+        assert.strictEqual(new TextDecoder().decode(bodies[0].subarray(33)), '=1+1\tb\n2\t');
+    } finally {
+        delete backendApi.copyTicket;
+        delete backendApi.writeCopy;
+    }
+});
+
+it('keeps what the event of a copy of selected text wrote when the shell gives it no ticket, or another copy followed', async () => {
+    const clipboard = await captureClipboard();
+    const { guardSelectedTextCopy } = await import(clipboardModulePath);
+    const { backendApi } = await import(apiModulePath);
+    const bodies: Uint8Array[] = [];
+    backendApi.writeCopy = async (body: Uint8Array) => { bodies.push(body); return true; };
+    const settle = async () => { for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setTimeout(resolve, 0)); };
+    try {
+        backendApi.copyTicket = async () => { throw new Error('no fresh input'); };
+        const refused = selectedTextCopy('=1+1');
+        guardSelectedTextCopy(refused.event);
+        await settle();
+        assert.ok(refused.data['text/html'].includes(`${TEXT}=1+1</td>`));
+        assert.deepStrictEqual(clipboard.writes, []);
+
+        let issue!: (number: number) => void;
+        backendApi.copyTicket = () => new Promise<number>(resolve => { issue = resolve; });
+        guardSelectedTextCopy(selectedTextCopy('=2+2').event);
+        await settle();
+        clipboard.dispatch('copy');
+        issue(8);
+        await settle();
+        assert.deepStrictEqual(clipboard.writes, []);
+        assert.strictEqual(bodies.length, 0);
+    } finally {
+        delete backendApi.copyTicket;
+        delete backendApi.writeCopy;
+    }
+});

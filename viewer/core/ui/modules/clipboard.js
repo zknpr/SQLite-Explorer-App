@@ -458,6 +458,11 @@ function copySplitsIntoCells(text, rowCount, columnCount) {
 let copySequence = 0;
 const countDocumentCopy = () => { copySequence++; };
 
+/** Counts the document's own copies and cuts from here on: once each, the same listener however often it is added. */
+function countDocumentCopies() {
+    for (const type of ['copy', 'cut']) globalThis.document?.addEventListener?.(type, countDocumentCopy, true);
+}
+
 /**
  * Asks the shell for a copy's ticket (backendApi.copyTicket) as the copy
  * starts, from its key press, before any of the copy's work, which runs while
@@ -520,8 +525,7 @@ async function writeCopy(clipboardText, needsMark, htmlOf, shellBodyOf, ticket) 
     if (typeof addHtmlInShell !== 'function' || !ticket) {
         return writeCopyInPage(clipboardText, needsMark() ? htmlOf() : null);
     }
-    // Added once, however often it is asked: the same listener each time.
-    for (const type of ['copy', 'cut']) globalThis.document?.addEventListener?.(type, countDocumentCopy, true);
+    countDocumentCopies();
     await navigator.clipboard.writeText(clipboardText);
     setTimeout(() => {
         addCopyHtml(clipboardText, needsMark, htmlOf, shellBodyOf, addHtmlInShell, ticket, sequence)
@@ -611,6 +615,131 @@ function writeThroughCopyEvent(clipboardText, html) {
         doc.removeEventListener('copy', fill, true);
     }
     return written;
+}
+
+/**
+ * Guards a copy of text selected with the mouse: the grid's cells, console
+ * results or any other text of the page, which the browser copies itself with
+ * HTML of its own. Where a piece of it could start a formula, the copy is
+ * written as the grid writes its own, its cells taken from the table it lies in
+ * (selectedTableRows), otherwise cut at the text's tabs and line breaks, short
+ * rows filled with empty cells. Any other copy is left to the browser, and so is one from a text field or an editor, or
+ * one already handled (the inspector's, which writes its own the same way).
+ * Registered for the document's copy events, which the keyboard and a menu
+ * both cause.
+ */
+export function guardSelectedTextCopy(event) {
+    if (event.defaultPrevented || !event.clipboardData) return;
+    if (event.target?.closest?.('input, textarea, [contenteditable]')) return;
+    const selection = document.getSelection();
+    const selected = selection?.toString() ?? '';
+    if (!needsTextMark(selected)) return;
+
+    const rows = selectedTableRows(selection, selected)
+        ?? cellsOfPlainText(selected);
+    const width = rows.reduce((most, row) => Math.max(most, row.length), 0);
+    for (const row of rows) while (row.length < width) row.push('');
+    writeSelectedTextCopy(event, rows.map(row => row.join('\t')).join('\n'), rows);
+}
+
+/** A text's cells, a row an array, cut at its tabs and line breaks. */
+function cellsOfPlainText(text) {
+    return text.replace(/\r\n?/g, '\n').split('\n').map(line => line.split('\t'));
+}
+
+/**
+ * The selected text's cells, a row an array, where it holds cells of a table:
+ * those as they lie in it, and the text outside it in rows of its own. Null
+ * when it holds none, or not a table's cells in one piece. Read from the table:
+ * the selection's own text has a line break, not a tab, between two of the
+ * grid's cells, whose text is in a block of its own. A tab or line break in a
+ * cell is a space, as in the grid's own copy, so the text splits back into the
+ * cells.
+ */
+function selectedTableRows(selection, selected) {
+    if (selection.rangeCount !== 1) return null;
+    const range = selection.getRangeAt(0);
+    const ancestor = range.commonAncestorContainer;
+    const root = ancestor.nodeType === Node.ELEMENT_NODE ? ancestor : ancestor.parentElement;
+    const ownRow = root?.closest('tr');
+    const tables = new Map();
+    for (const row of ownRow ? [ownRow] : root?.querySelectorAll('tr') ?? []) {
+        // A row that is not shown (a closed console's) is not in the selected text.
+        if (!range.intersectsNode(row) || row.getClientRects().length === 0) continue;
+        const cells = [];
+        for (const cell of row.cells) {
+            if (!range.intersectsNode(cell) || cell.matches('.row-number, .header-cell, .virtual-column-spacer')) continue;
+            const part = document.createRange();
+            part.selectNodeContents(cell);
+            if (range.compareBoundaryPoints(Range.START_TO_START, part) > 0) part.setStart(range.startContainer, range.startOffset);
+            if (range.compareBoundaryPoints(Range.END_TO_END, part) < 0) part.setEnd(range.endContainer, range.endOffset);
+            const text = part.toString();
+            // The selection only touches this cell, at its start or end.
+            if (text === '' && cell.textContent !== '') continue;
+            cells.push(text.replace(/\r\n|[\t\r\n]/g, ' '));
+        }
+        if (cells.length === 0) continue;
+        const table = row.closest('table');
+        if (!tables.has(table)) tables.set(table, []);
+        tables.get(table).push(cells);
+    }
+
+    // Each table's cells are found in the selected text by their characters,
+    // white space aside, which the browser writes its own way.
+    const letters = text => text.replace(/\s+/g, '');
+    const all = letters(selected);
+    let taken = 0;
+    let index = 0;
+    const take = count => {
+        const start = index;
+        for (taken += count; count > 0; index++) if (/\S/.test(selected[index])) count--;
+        return selected.slice(start, index);
+    };
+    const outside = text => (text.trim() === '' ? [] : cellsOfPlainText(text.trim()));
+    const result = [];
+    for (const rows of tables.values()) {
+        const inTable = letters(rows.flat().join(''));
+        const from = all.indexOf(inTable, taken);
+        if (from === -1) return null;
+        result.push(...outside(take(from - taken)), ...rows);
+        take(inTable.length);
+    }
+    return result.length === 0 ? null : [...result, ...outside(selected.slice(index))];
+}
+
+/**
+ * Writes a copy event's text and, where a cell of it needs the text mark, its
+ * cells as HTML. `rows`: its cells, a row an array of one length, which joined
+ * by tabs and line breaks are the text; by default the text is one cell's.
+ */
+export function writeSelectedTextCopy(event, clipboardText, rows = [[clipboardText]]) {
+    event.clipboardData.setData('text/plain', clipboardText);
+    event.preventDefault();
+    if (!needsTextMark(clipboardText)) return;
+    const html = cellsHtml(rows);
+    event.clipboardData.setData('text/html', html);
+
+    // WebKit drops the mark Excel reads from HTML a page writes, so where the
+    // shell adds a copy's HTML the copy then goes that way too.
+    const ticket = requestCopyTicket();
+    if (!ticket) return;
+    countDocumentCopies();
+    const sequence = ++copySequence;
+    // In a task of its own, once this event's flavors are on the clipboard.
+    setTimeout(async () => {
+        try {
+            // writeCopy writes the text alone first. Without a ticket, or after
+            // another copy, the flavors above stay as they are.
+            if (await ticket === null || sequence !== copySequence || !document.hasFocus()) return;
+            await writeCopy(clipboardText, () => true, () => html, () => {
+                const cells = createCopyCells(rows.length * rows[0].length);
+                for (const row of rows) for (const cell of row) noteCopyCell(cells, cell);
+                return shellCopyBody(clipboardText, rows.length, rows[0].length, cells, true);
+            }, ticket);
+        } catch (error) {
+            console.warn('Copy: the selected text was copied by the page alone:', error);
+        }
+    }, 0);
 }
 
 function cellSelectionSignature() {

@@ -31,6 +31,8 @@ PRAGMA encoding='UTF-16le';
 CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, payload BLOB);
 INSERT INTO people VALUES(1,'Alice',30,X'DEADBEEF'),(2,'Bob',20,X'00FF'),(3,'Chärlie',40,NULL);
 CREATE INDEX idx_people_name_with_a_deliberately_long_identifier_for_sidebar_layout ON people(name);
+CREATE TABLE formulas(id INTEGER PRIMARY KEY, a TEXT, b TEXT, c BLOB);
+INSERT INTO formulas VALUES(1,'=1+1','x',X'6E6F74650A3D312B310962'),(2,'p','q',NULL);
 CREATE TABLE cells(id INTEGER PRIMARY KEY, body TEXT, computed TEXT GENERATED ALWAYS AS ('value ' || id) STORED);
 INSERT INTO cells(id,body) VALUES(1,'${longText}');
 CREATE TABLE bulk(id INTEGER PRIMARY KEY, value TEXT);
@@ -251,6 +253,72 @@ try {
         assert.equal(await page.locator('.cm-content').innerText(), draft,
             'Toggling SQL while editing must preserve the draft, never delete its current line');
         await menu('sql-console');
+    });
+    await step('a copy of text selected with the mouse marks a cell that could be a formula, and leaves any other alone', async () => {
+        await menu('sql-console');
+        await sql("SELECT '=1+1' AS a, 'x' AS b UNION ALL SELECT 'y', 'z'", '');
+        // The event is the page's own, so the machine's clipboard is neither
+        // read nor written; its target is where the browser would send it.
+        const copyOfSelection = () => page.evaluate(() => {
+            const clipboardData = new DataTransfer();
+            const selection = document.getSelection();
+            const node = selection.anchorNode;
+            const event = new ClipboardEvent('copy', { clipboardData, bubbles: true, cancelable: true });
+            (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement).dispatchEvent(event);
+            return { selected: selection.toString(), taken: event.defaultPrevented,
+                text: clipboardData.getData('text/plain'), html: clipboardData.getData('text/html') };
+        });
+        // A real drag makes the selection.
+        const copyOfDrag = async (from, to) => {
+            // A press on text already selected would drag it instead.
+            await page.evaluate(() => document.getSelection().removeAllRanges());
+            const [start, end] = [await from.boundingBox(), await to.boundingBox()];
+            await page.mouse.move(start.x + 1, start.y + start.height / 2);
+            await page.mouse.down();
+            await page.mouse.move(end.x + end.width - 2, end.y + end.height / 2, { steps: 8 });
+            await page.mouse.up();
+            return copyOfSelection();
+        };
+        const MARKED = `<td style="mso-number-format:'\\@'" sdnum="1033;0;@">`;
+        const result = text => page.locator('#consoleResults td').filter({ hasText: text }).first();
+        const formula = await copyOfDrag(result('=1+1'), result('z'));
+        assert.equal(formula.taken, true);
+        assert.equal(formula.text, '=1+1\tx\ny\tz');
+        assert.equal(formula.html, `<meta charset="utf-8"><table><tr>${MARKED}=1+1</td><td>x</td></tr><tr><td>y</td><td>z</td></tr></table>`);
+        const plain = await copyOfDrag(result('y'), result('z'));
+        assert.match(plain.selected, /y\s+z/);
+        assert.deepEqual([plain.taken, plain.text, plain.html], [false, '', '']);
+        await page.evaluate(() => document.getSelection().removeAllRanges());
+        await menu('sql-console');
+
+        // The grid: the cells of a row stay in one row, whatever the browser puts
+        // between them in the selection's text, and the row number is left out.
+        await table('formulas');
+        const text = (rowId, col) => cell(rowId, col).locator('.cell-text');
+        const row = await copyOfDrag(text(1, 1), text(1, 2));
+        assert.equal(row.text, '=1+1\tx');
+        assert.equal(row.html, `<meta charset="utf-8"><table><tr>${MARKED}=1+1</td><td>x</td></tr></table>`);
+        const rows = await copyOfDrag(text(1, 1), text(2, 1));
+        assert.match(rows.text, /^=1\+1\tx\t[^\t\n]*\n2\tp\t$/);
+        assert.match(rows.html, /<tr><td style="[^"]*" sdnum="[^"]*">=1\+1<\/td><td>x<\/td>.*<\/tr><tr><td>2<\/td><td>p<\/td><td><\/td><\/tr><\/table>$/);
+        assert.deepEqual((await copyOfDrag(text(2, 1), text(2, 2))).taken, false);
+        // Ended on the status bar: the table's rows stay, its words after them.
+        const past = await copyOfDrag(text(1, 1), page.locator('#statusText'));
+        assert.match(past.selected, /records/);
+        assert.match(past.text, /^=1\+1\tx\t[^\t\n]*\t\n2\tp\tq\tNULL\n[^\n]*records/);
+        assert.match(past.html, /<tr><td style="[^"]*" sdnum="[^"]*">=1\+1<\/td><td>x<\/td><td>[^<]*<\/td><td><\/td><\/tr><tr><td>2<\/td><td>p<\/td><td>q<\/td><td>NULL<\/td><\/tr>/);
+        await page.evaluate(() => document.getSelection().removeAllRanges());
+
+        // The cell inspector: Select All in a preview of one page is the value.
+        await cell(1, 3).dblclick();
+        await page.locator('#blob-inspector-modal').waitFor({ state: 'visible' });
+        await page.locator('#tab-preview pre').click();
+        await page.keyboard.press('Control+a');
+        const value = await copyOfSelection();
+        assert.equal(value.text, 'note\n=1+1\tb');
+        assert.equal(value.html.split('<td').length, 2, 'one cell');
+        await page.keyboard.press('Escape');
+        await page.locator('#blob-inspector-modal').waitFor({ state: 'hidden' });
     });
     await step('create WITHOUT ROWID table with literal default', async () => {
         await page.locator('#btnOpenCreateTable').click();

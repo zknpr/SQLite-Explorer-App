@@ -3,8 +3,8 @@
 ## 0.5.0
 
 On macOS and Linux, restart the app after updating from 0.4.1. Until then,
-databases you open use the WebAssembly engine, and one that another program
-has open in WAL mode is refused.
+databases you open can use the WebAssembly engine, which refuses one that
+another program has open in WAL mode.
 
 ### Speed
 
@@ -38,14 +38,15 @@ has open in WAL mode is refused.
   export under a new name.
 - A WebAssembly save right after another one on a network share is no longer
   refused as changed on disk.
-- Refresh From Disk applies the maximum file size to databases in the
-  WebAssembly engine too.
+- In the WebAssembly engine, Refresh From Disk now applies the maximum file
+  size.
 - When a save on the native engine fails at its last step, the message says
   that the changes may or may not be in the file, and the table is loaded from
   the file again.
 - macOS and Linux: when another program removes or moves the `-wal` or `-shm`
   file of an open WAL database, the native engine can stop with a message. You
-  then reload the database, without its unsaved changes.
+  then reload the database, without its unsaved changes and without changes
+  that were only in the removed file.
 
 ### Editing
 
@@ -61,8 +62,11 @@ has open in WAL mode is refused.
 ### Copy, export and console
 
 - When a copied cell could start a formula, the copy also carries an HTML
-  table, so spreadsheets that read it paste that cell as text. The plain text
-  is as before.
+  table, so spreadsheets that read it paste that cell as text. This covers
+  cells selected in the grid, text selected with the mouse and text selected in
+  the cell inspector.
+- Select All in the cell inspector's text preview selects the text shown there,
+  also when it fits on one page.
 - CSV export quotes values that hold a semicolon or a tab.
 - Completing a table or column name in the console inserts exactly that name,
   also when it contains a quote.

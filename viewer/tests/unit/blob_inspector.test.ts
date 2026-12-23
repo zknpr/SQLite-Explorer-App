@@ -436,6 +436,41 @@ describe('BlobInspector oversized containment', () => {
         assert.strictEqual(prevented, true);
     });
 
+    it('copies selected preview text as one text cell beside its text when a piece of it could be a formula', async () => {
+        const { BlobInspector } = await import(inspectorModulePath);
+        const { inspector, previewContainer } = streamedInspectorHarness(BlobInspector);
+        let selectedPreview: ReturnType<typeof previewElement>;
+        let selected = '';
+        (globalThis as any).document = {
+            createElement: previewElement,
+            getSelection: () => ({
+                rangeCount: 1,
+                anchorNode: selectedPreview.children[0],
+                focusNode: selectedPreview.children[0],
+                getRangeAt: () => ({ cloneContents: () => ({ textContent: selected }) })
+            })
+        };
+        const text = 'note\n=1+1\tb';
+        inspector.renderPreview(new TextEncoder().encode(text), { type: 'text' }, { text });
+        selectedPreview = previewText(previewContainer.children.at(-1));
+        const copy = (value: string) => {
+            selected = value;
+            const copied: Record<string, string> = {};
+            selectedPreview.listeners.get('copy')?.({
+                clipboardData: { setData(type: string, data: string) { copied[type] = data; } },
+                preventDefault() {}
+            });
+            return copied;
+        };
+
+        assert.deepStrictEqual(copy(text), {
+            'text/plain': text,
+            'text/html': '<meta charset="utf-8"><table><tr><td style="mso-number-format:\'\\@\'" sdnum="1033;0;@">note' +
+                '<br style="mso-data-placement:same-cell">=1+1<span style="white-space:pre">&#9;</span>b</td></tr></table>'
+        });
+        assert.deepStrictEqual(copy('note'), { 'text/plain': 'note' });
+    });
+
     it('bounds the long-preview DOM at the complete eight MiB read limit', async () => {
         const { BlobInspector, MAX_OVERSIZED_INSPECTOR_LOAD_BYTES } = await import(inspectorModulePath);
         (globalThis as any).document = { createElement: previewElement };

@@ -208,7 +208,17 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   too were served as the bytes read: every target WebKitGTK offered, its own custom-data target included,
   came back unchanged. The text targets served from the one text were not measured there;
   `live_the_html_is_served_only_while_this_process_still_holds_the_copy` compares them.) Otherwise it adds
-  nothing. Each add puts one line on stderr saying what it did, never the content. The page writes the copy itself, both flavors
+  nothing. Each add puts one line on stderr saying what it did, never the content. A copy of text selected with the mouse (grid cells, console results, any text of the page),
+  which the browser makes itself with HTML of its own, goes the same way when a piece of it needs the mark
+  (`guardSelectedTextCopy`, on the document's `copy` event, from the keyboard or a menu): its cells are the
+  selected cells of the table it lies in (`selectedTableRows`, read from the table: the selection's own text has a line
+  break, not a tab, between two grid cells; row numbers and grid headers are left out), with the selected text outside the
+  table in rows of its own, or, when the selected text does not hold a table's cells in one piece, the text cut at its
+  tabs and line breaks; short rows are filled with empty cells. The cell inspector's
+  copy is the selected text exactly, as one cell. For both, the event writes the two flavors itself
+  (`writeSelectedTextCopy`), and the shell's route is taken only once the shell has issued the ticket, while the page has
+  focus and no other copy or cut was made in it; otherwise the event's flavors stay. Any other such copy is the
+  browser's own, and so is one from a text field or an editor. The page writes the copy itself, both flavors
   as before, when the bridge has no `writeCopy`, when the shell refuses or answers false, or when it
   cannot take the copy (a lone surrogate, which UTF-8 cannot carry, or past the bounds above), or
   when the shell gives the copy no ticket, and then only while the page has focus
