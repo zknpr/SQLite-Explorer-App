@@ -6920,6 +6920,19 @@ function assertWriteAnswerFits(what, answer, hostAddedBytes = 0) {
 }
 
 /**
+ * The placeholder of parameter `number` in a column where an import has met a
+ * whole number past int32, which both engines bind as a double: INTEGER for
+ * such a number, as bindableIntegerValue has an edit store it, and any other
+ * value as it is bound. One text for every value, where bindPlaceholder's CAST
+ * would make a statement for each mix of such numbers and others in a row.
+ */
+function wholeNumberPlaceholder(number) {
+  const x = '?' + number;
+  return `CASE WHEN typeof(${x}) = 'real' AND abs(${x}) BETWEEN 2147483648 AND 9007199254740991 AND ${x} = CAST(${x} AS INTEGER) ` +
+    `THEN CAST(${x} AS INTEGER) ELSE ${x} END`;
+}
+
+/**
  * The import's rows, each its own INSERT: rows of any column sets (a JSON row
  * without a key takes that column's DEFAULT), one statement prepared per
  * column/placeholder signature and bound again per row. Returns the rows'
@@ -6930,6 +6943,9 @@ function importRowsOneAtATime(table, rows, rowColumns, identity) {
   const rowIds = new Array(rows.length);
   const statements = new Map();
   const fold = negativeZeroFold(table);
+  // The columns whose placeholder is wholeNumberPlaceholder, each from the first
+  // row with such a number on: at most one more statement a column.
+  const wholeColumns = new Set();
   // A file's rows name the same columns: the statement key's part for them
   // is made once per run of such rows.
   let keyedColumns = null;
@@ -6942,10 +6958,16 @@ function importRowsOneAtATime(table, rows, rowColumns, identity) {
       const values = new Array(columns.length);
       for (let k = 0; k < columns.length; k++) {
         const value = row[columns[k]];
+        if (typeof value === 'number' && value !== (value | 0) && Number.isSafeInteger(value)) wholeColumns.add(columns[k]);
         // negativeZeroFold's own first test, made here for every value of the file.
         values[k] = (typeof value === 'string' ? value < '.' && value !== '' : value === 0 && 1 / value < 0) ? fold(columns[k], value) : value;
       }
       const placeholders = values.map(bindPlaceholder);
+      if (wholeColumns.size > 0) {
+        for (let k = 0; k < columns.length; k++) {
+          if (placeholders[k] === '?' && wholeColumns.has(columns[k])) placeholders[k] = wholeNumberPlaceholder(k + 1);
+        }
+      }
       let sameColumns = keyedColumns !== null && keyedColumns.length === columns.length;
       for (let k = 0; sameColumns && k < columns.length; k++) sameColumns = keyedColumns[k] === columns[k];
       if (!sameColumns) {
@@ -7049,12 +7071,12 @@ function importRowsInOneStatement(table, request, identity, maxEditValueBytes, s
     place += tagged ? 3 : 1;
     const numeric = () => hasNumericAffinity(factDeclaredColumnTypes(table)(column));
     if (kinds[index] >= IMPORT_COLUMN_SCALED) {
-      // The number as it is bound: whole and within int32 INTEGER, else REAL,
-      // which a numeric affinity makes the same of either.
+      // A whole number INTEGER, any other REAL; a numeric affinity makes the
+      // same of either.
       const scale = String(IMPORT_SCALES[kinds[index] >> IMPORT_SCALE_SHIFT]);
       const real = `${value} / CAST(${scale} AS REAL)`;
       return numeric() ? real
-        : `CASE WHEN ${value} % ${scale} = 0 AND ${value} / ${scale} BETWEEN -2147483648 AND 2147483647 THEN ${value} / ${scale} ELSE ${real} END`;
+        : `CASE WHEN ${value} % ${scale} = 0 THEN ${value} / ${scale} ELSE ${real} END`;
     }
     // negativeZeroFold, by SQLite, only in a column that holds such a value.
     return (kinds[index] & IMPORT_COLUMN_NEGATIVE_ZERO) !== 0 && numeric()

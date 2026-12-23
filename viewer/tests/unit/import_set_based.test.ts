@@ -78,6 +78,21 @@ describe('an import as one statement stores what a row at a time stores (WebAsse
     }
 });
 
+describe('an import a row at a time', () => {
+    it('makes few statements for whole numbers past int32 mixed with others in many columns', async () => {
+        const prepared: string[] = [];
+        const names = Array.from({ length: 10 }, (_, c) => 'c' + c);
+        const { invoke } = await openWorker(`CREATE TABLE t (${names.join(', ')})`, prepared);
+        // Every mix of the two in ten columns.
+        const rows = Array.from({ length: 1024 }, (_, i) => Object.fromEntries(names.map((name, c) => [name, i >> c & 1 ? 3e9 + i : i])));
+        await invoke('importRows', 't', rows, {});
+        const inserts = prepared.filter(sql => /^INSERT OR ABORT INTO .* VALUES \(/s.test(sql));
+        assert.ok(inserts.length >= 1 && inserts.length <= names.length + 1, `${inserts.length} of ${prepared.length}: ${prepared.at(-1)?.slice(0, 80)}`);
+        const sql = `SELECT count(*), ${names.map(name => `sum(typeof(${name}) = 'integer')`).join(', ')} FROM t`;
+        assert.deepStrictEqual(Array.from((await invoke('runQuery', sql))[0].rows[0], Number), Array(11).fill(1024));
+    });
+});
+
 describe('the import request', () => {
     it('gives back the rows it was made from', () => {
         let encoded = 0;
@@ -96,11 +111,13 @@ describe('the import request', () => {
         const kinds = (...values: unknown[]) => { const { kinds, rows } = encodeImportRows(values.map(a => ({ a }))) as EncodedImportRows; return [kinds[0], rows]; };
         const scaled = (scale: number) => 4 | scale << 3;
         assert.deepStrictEqual(kinds(1, 19.99, null, 0.5), [scaled(2), '[[100],[1999],[null],[50]]']);
-        assert.deepStrictEqual(kinds(3e9, 1), [scaled(0), '[[3000000000],[1]]']);
-        assert.deepStrictEqual(kinds(2 ** 50), [scaled(0), '[[1125899906842624]]']);
+        assert.deepStrictEqual(kinds(3e9, 0.5), [scaled(1), '[[30000000000],[5]]']);
+        // Whole numbers JavaScript holds exactly are JSON's own integers.
+        assert.deepStrictEqual(kinds(3e9, 1), [0, '[[3000000000],[1]]']);
+        assert.deepStrictEqual(kinds(2 ** 53 - 1), [0, '[[9007199254740991]]']);
         // Past 2^50 once scaled, no short decimal, a text beside it, or -0.
         assert.strictEqual(kinds(2 ** 50, 0.5)[0], 2);
-        assert.strictEqual(kinds(2 ** 50 + 1)[0], 2);
+        assert.strictEqual(kinds(2 ** 53)[0], 2);
         assert.strictEqual(kinds(1 / 3)[0], 2);
         assert.strictEqual(kinds(0.5, 'x')[0], 2);
         assert.strictEqual(kinds(0.5, -0)[0], 3);

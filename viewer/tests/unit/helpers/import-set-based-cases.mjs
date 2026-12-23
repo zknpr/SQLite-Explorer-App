@@ -13,7 +13,8 @@
  * rows to go in one at a time (checked where the SQL can be watched, on
  * WebAssembly). `unsavedKept`: SQLite ends the transaction, and the unsaved
  * row with it, when the row's own INSERT meets this refusal, and only the
- * statement when the one statement does. Shared by import_set_based.test.ts (WebAssembly) and the
+ * statement when the one statement does. `stored`: the class and quoted value
+ * of each row's first columns, whichever way the rows went in. Shared by import_set_based.test.ts (WebAssembly) and the
  * native lane (scripts/lib/native-import-set-based.mjs).
  */
 const TEXTS = [
@@ -45,6 +46,19 @@ export const IMPORT_CASES = [
   { name: 'texts, numbers and nulls mixed in a column of every affinity', schema: `CREATE TABLE t (${AFFINITIES})`, rows: inEvery([null, ...TEXTS, ...NUMBERS, null]) },
   { name: 'numbers of a few decimals in a column of every affinity', schema: `CREATE TABLE t (${AFFINITIES})`, rows: inEvery(DECIMALS) },
   { name: 'whole numbers past int32 in a column of every affinity', schema: `CREATE TABLE t (${AFFINITIES})`, rows: inEvery([1, 3e9, 2 ** 40, -(2 ** 45), 1700000000000, null, 0]) },
+  {
+    name: 'whole numbers past int32 beside decimals, texts and nulls', schema: 'CREATE TABLE t (u, t TEXT, d, x)',
+    rows: [[3e9, 0.5], [-2147483649, 'x'], [2 ** 53 - 1, null], [2147483648, 1.25], [2147483647, -0], [2 ** 53, 'a\u0000b'], [1e21, 7]]
+      .map(([whole, other]) => ({ u: whole, t: whole, d: other === 'x' ? 4e9 : whole > 2 ** 50 ? 1 : whole + 0.5, x: other === null ? 1700000000000 : other })),
+    stored: [
+      ['integer3000000000', "text'3000000000'", 'real3000000000.5', 'real0.5'],
+      ['integer-2147483649', "text'-2147483649'", 'integer4000000000', "text'x'"],
+      ['integer9007199254740991', "text'9007199254740991'", 'integer1', 'integer1700000000000'],
+      ['integer2147483648', "text'2147483648'", 'real2147483648.5', 'real1.25'],
+      ['integer2147483647', "text'2147483647'", 'real2147483647.5'],
+      ['real9007199254740992.0', "text'9007199254740992.0'", 'integer1']
+    ]
+  },
   { name: 'numbers of up to 15 decimals', schema: 'CREATE TABLE t (' + Array.from({ length: 16 }, (_, k) => 'd' + k).join(', ') + ')', rows: count(400, () => Object.fromEntries(Array.from({ length: 16 }, (_, k) => ['d' + k, decimal(k) + 0]))) },
   { name: 'whole numbers within int32 and nulls', schema: `CREATE TABLE t (${AFFINITIES})`, rows: inEvery([null, 0, 1, -1, 2147483647, -2147483648]) },
   { name: 'only nulls', schema: `CREATE TABLE t (${AFFINITIES})`, rows: inEvery([null, null]) },
@@ -170,6 +184,12 @@ export async function runImportCase(open, kase, encode) {
     }
   }
   if (asRequest.length !== byRow.length) throw new Error(kase.name + ': ' + asRequest.length + ' steps, not ' + byRow.length);
+  for (const [row, cells] of (kase.stored ?? []).entries()) {
+    const line = byRow[0][2].split('\n')[row];
+    for (const cell of cells) {
+      if (!line.includes(' "' + cell + ' ')) throw new Error(kase.name + ': row ' + (row + 1) + ' does not store ' + cell + ': ' + line);
+    }
+  }
   const refused = byRow[0][1].startsWith('"refused: ');
   if (kase.refused === true && !refused) throw new Error(kase.name + ': the import was not refused');
   return { encoded: request !== null, refused, answer: byRow[0][1] };

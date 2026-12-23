@@ -13,7 +13,8 @@
  *
  * A row is an array of its columns' values in the order of `columns`:
  *   - a plain column (no IMPORT_COLUMN_TAGGED) takes one place, the JSON
- *     string, integer or null itself, each of which SQLite reads back exactly;
+ *     string, integer (to 2^53 - 1) or null itself, each of which SQLite reads
+ *     back exactly;
  *   - a scaled one (IMPORT_COLUMN_SCALED), of numbers and nulls with few
  *     decimals, takes one place too: the integer the number is times a power of
  *     ten, the same for the column. SQLite divides it again, and one IEEE
@@ -22,9 +23,9 @@
  *     (engine-history.js decodeTagged): any other column that holds a number
  *     SQLite would not read back as it is bound.
  *
- * NUMBERS follow the engines' binding, not pushHistoryValue: a whole number
- * within int32 is INTEGER, and every other one REAL, also a whole number past
- * int32 (sqljs-shim.js toBindableValue, sql.js bindNumber). -0 has its own tag.
+ * NUMBERS are stored as an edit stores them (pushHistoryValue): a whole number
+ * JavaScript holds exactly is INTEGER, and every other one REAL. -0 has its
+ * own tag.
  *
  * SQLite finds a value by walking its row's array from the start, so rows of
  * many columns whose values take several such walks cost it more than they save
@@ -70,7 +71,7 @@ export interface EncodedImportRows {
 
 type ImportRow = Record<string, CellValue>;
 
-const isInt32 = (value: number): boolean => value === (value | 0) && !Object.is(value, -0);
+const isWhole = (value: number): boolean => Number.isSafeInteger(value) && !Object.is(value, -0);
 
 /** True of every text that may be a negative zero to a numeric column, and of few others: a minus sign, then no number away from zero. */
 const mayBeNegativeZero = (text: string): boolean =>
@@ -117,7 +118,7 @@ export function encodeImportRows(rows: unknown, maxEditValueBytes?: number): Enc
           if (mayBeNegativeZero(value)) kinds[c] |= IMPORT_COLUMN_NEGATIVE_ZERO;
           scales[c] = -1;
         } else if (typeof value === 'number') {
-          if (!isInt32(value)) {
+          if (!isWhole(value)) {
             kinds[c] |= Object.is(value, -0) ? IMPORT_COLUMN_TAGGED | IMPORT_COLUMN_NEGATIVE_ZERO : IMPORT_COLUMN_TAGGED;
             if (scales[c] >= 0) scales[c] = Object.is(value, -0) ? -1 : scaleOf(value, scales[c]);
           }
@@ -156,7 +157,7 @@ export function encodeImportRows(rows: unknown, maxEditValueBytes?: number): Enc
 function pushTagged(out: unknown[], value: CellValue): void {
   if (typeof value === 'string') out.push(TAG.TEXT, value, 0);
   else if (typeof value !== 'number' || Number.isNaN(value)) out.push(TAG.NULL, 0, 0);
-  else if (isInt32(value)) out.push(TAG.INTEGER, value, 0);
+  else if (isWhole(value)) out.push(TAG.INTEGER, value, 0);
   else if (Object.is(value, -0)) out.push(TAG.NEG_ZERO, 0, 0);
   else if (value === Infinity) out.push(TAG.POS_INF, 0, 0);
   else if (value === -Infinity) out.push(TAG.NEG_INF, 0, 0);
@@ -237,7 +238,7 @@ function untagged(tag: unknown, a: unknown, b: unknown): CellValue {
       if (typeof a === 'string') return a;
       break;
     case TAG.INTEGER:
-      if (typeof a === 'number' && isInt32(a)) return a;
+      if (typeof a === 'number' && isWhole(a)) return a;
       break;
     case TAG.REAL:
       if (Number.isSafeInteger(a) && Number.isSafeInteger(b) && (b as number) >= -1074 && (b as number) <= 1023) {

@@ -410,8 +410,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   full disk and a constraint of a table without foreign keys. Rows that name different columns
   cross as objects, and so do rows with so many columns of decimals that SQLite would search
   each row longer than it saves (`MAX_STEPS_A_VALUE`).
-  Numbers follow the engines' binding, not the edit codec's: whole numbers within int32 are
-  INTEGER, all others REAL, each the exact double. A column of short decimals crosses as
+  Numbers are stored as an edit stores them: a whole number JavaScript holds exactly is
+  INTEGER, any other REAL, each the exact double. Both engines bind one past int32 as a double,
+  so a row's own INSERT casts it back (`wholeNumberPlaceholder`). A column of short decimals crosses as
   integers of one power of ten, which SQLite divides; any other as mantissa and exponent.
   Two things differ: `CURRENT_TIMESTAMP` and the other forms of now in a DEFAULT are one moment
   for the whole import, and a full AUTOINCREMENT sequence ends the import alone, where the
