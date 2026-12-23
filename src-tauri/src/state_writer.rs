@@ -1,5 +1,5 @@
-//! The writer of a small file only the shell writes, `recents.json`, on a thread of its
-//! own.
+//! The writer of the small files only the shell writes, `recents.json` and
+//! `window-state.json`, on a thread of its own.
 //!
 //! `write_atomically` flushes the file and then its folder to the disk (on macOS two
 //! full flushes, some 8 ms on an internal disk), and the changes come on the main

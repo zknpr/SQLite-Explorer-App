@@ -532,8 +532,11 @@ fn change_zoom(app: &AppHandle, label: &str, direction: i8) -> Result<(), String
     window.set_zoom(zoom).map_err(|e| e.to_string())?;
     *state.zoom.lock().unwrap() = zoom;
     // The last adjusted window determines the initial zoom for future windows.
-    // This small shell-owned preference uses the same path as the native menu.
-    save_window_state_to(&window_state_path(app)?, zoom)
+    // This small shell-owned preference uses the same path as the native menu. A held
+    // zoom key brings steps faster than a disk flushes, so the writer saves it, and the
+    // last step is the one the file ends with.
+    app.state::<StateWriter>().queue("zoom", window_state_path(app)?, window_state_content(zoom)?);
+    Ok(())
 }
 
 /// Bounded UI operation, scoped to Tauri's caller identity. The page cannot name
@@ -556,11 +559,9 @@ fn load_window_state_from(path: &Path) -> f64 {
         .unwrap_or(ZOOM_DEFAULT)
 }
 
-/// Unlike loading, a failed save is surfaced: see `save_settings`.
-fn save_window_state_to(path: &Path, zoom: f64) -> Result<(), String> {
-    let content = serde_json::to_string_pretty(&serde_json::json!({ "zoomFactor": zoom }))
-        .map_err(|e| e.to_string())?;
-    write_atomically(path, content.as_bytes())
+/// What `window-state.json` holds for this zoom; `load_window_state_from` reads it back.
+fn window_state_content(zoom: f64) -> Result<Vec<u8>, String> {
+    serde_json::to_vec_pretty(&serde_json::json!({ "zoomFactor": zoom })).map_err(|e| e.to_string())
 }
 
 // The allowlist matches on the exact path string captured at pick time. What that path
@@ -3040,6 +3041,11 @@ fn load_settings(app: AppHandle) -> serde_json::Value {
     }
 }
 
+/// Sync, so the file is written and flushed on the main thread, where the saves of a page
+/// arrive in the order it sent them. Each carries every setting, so an `async fn`, which
+/// tauri runs as a task of its own, could leave the older of two quick saves in the file;
+/// and the page takes a setting back when its save is refused, so the answer has to wait
+/// for the write (`StateWriter` answers nobody).
 #[tauri::command]
 fn save_settings(app: AppHandle, settings: serde_json::Value) -> Result<(), String> {
     let path = settings_path(&app)?;
@@ -3691,7 +3697,8 @@ fn close_all_sidecars(app: &AppHandle) {
 /// Waits for the shell's own small files that are still to be written: the process ends
 /// next, and their thread with it. After `close_all_sidecars`, so that a slow disk keeps
 /// no engine from being stopped; the write goes on meanwhile, so there is mostly nothing
-/// left to wait for. Also before the Windows updater's installer starts (`updater`).
+/// left to wait for. Also before the Windows updater's installer starts (`updater`), and
+/// before a new window reads the zoom.
 fn finish_state_writes(app: &AppHandle) {
     app.state::<StateWriter>().wait_until_written();
 }
@@ -3786,7 +3793,9 @@ fn open_new_window(app: &AppHandle) {
     let label = next_window_label();
     // New windows inherit the persisted zoom as their starting point — the same
     // value the main window restores at boot — rather than starting at 1.0 and
-    // ignoring a preference the user already expressed.
+    // ignoring a preference the user already expressed. Read once a zoom step made just
+    // before is saved.
+    finish_state_writes(app);
     let zoom = match window_state_path(app) {
         Ok(path) => load_window_state_from(&path),
         Err(_) => ZOOM_DEFAULT,
@@ -7052,7 +7061,7 @@ mod tests {
     fn window_state_round_trips() {
         let dir = scratch_dir("window-state");
         let path = dir.join("window-state.json");
-        save_window_state_to(&path, 1.3).unwrap();
+        write_atomically(&path, &window_state_content(1.3).unwrap()).unwrap();
         assert!((load_window_state_from(&path) - 1.3).abs() < 1e-9);
         // A missing file is the first-run case, not an error.
         assert_eq!(load_window_state_from(&dir.join("missing.json")), 1.0);
@@ -7227,6 +7236,35 @@ mod tests {
         assert!(!open("/db/c.db"));
         assert_eq!(load_recents_from(&path)[0], PathBuf::from("/db/c.db"), "saved after all");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A held zoom key: every step is applied, none waits for the disk, and the file ends
+    /// with the last. A new window waits for that save before it reads its zoom.
+    #[test]
+    fn a_zoom_step_is_queued_and_a_new_window_reads_the_last() {
+        let dir = scratch_dir("zoom-steps");
+        let path = dir.join("window-state.json");
+        let writer = StateWriter::default();
+        let mut zoom = ZOOM_DEFAULT;
+        for _ in 0..30 {
+            zoom = next_zoom(zoom, 1);
+            writer.queue("zoom", path.clone(), window_state_content(zoom).unwrap());
+        }
+        writer.wait_until_written();
+        assert_eq!(load_window_state_from(&path), ZOOM_MAX);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let source = include_str!("lib.rs");
+        let body = |start: &str| {
+            let rest = source.split(start).nth(1).unwrap_or_else(|| panic!("{start}"));
+            rest[..rest.find("\n}\n").expect("its end")].to_string()
+        };
+        let step = body("fn change_zoom(app: &AppHandle");
+        assert!(step.contains(".queue(\"zoom\", window_state_path(app)?"));
+        assert!(!step.contains("write_atomically"), "a step does not wait for the disk");
+        let window = body("fn open_new_window(app: &AppHandle) {");
+        let saved = window.find("finish_state_writes(app);").expect("waits for the save");
+        assert!(saved < window.find("load_window_state_from(").expect("reads the zoom"));
     }
 
     /// The list has one way to its file, and the process does not end before what is
@@ -9055,7 +9093,8 @@ mod tests {
 
         let state = dir.join("window-state.json");
         symlink(&victim, &state).unwrap();
-        save_window_state_to(&state, 1.5).unwrap();
+        writer.queue("zoom", state.clone(), window_state_content(1.5).unwrap());
+        writer.wait_until_written();
         assert_eq!(fs::read(&victim).unwrap(), b"victim contents");
         assert!(fs::symlink_metadata(&state).unwrap().file_type().is_file());
         assert!((load_window_state_from(&state) - 1.5).abs() < 1e-9);
@@ -9087,7 +9126,7 @@ mod tests {
 
         let state = dir.join("window-state.json");
         fs::create_dir(&state).unwrap();
-        assert!(save_window_state_to(&state, 2.0).is_err());
+        assert!(state_writer::write_if_changed(&state, &window_state_content(2.0).unwrap()).is_err());
         assert_eq!(load_window_state_from(&state), ZOOM_DEFAULT);
 
         let settings = dir.join("settings.json");
@@ -9215,9 +9254,10 @@ mod tests {
             );
         }
 
-        // The commands that MAY stay sync: each one is a bounded, non-blocking
-        // state update, and `viewer_ready` must stay on the main thread
-        // because it reaches `set_menu`. Everything else must be `async fn`.
+        // The commands that MAY stay sync: each one is a bounded state update, and
+        // `viewer_ready` must stay on the main thread because it reaches `set_menu`.
+        // `save_settings` alone writes a file there (see its comment). Everything
+        // else must be `async fn`.
         let allowed_sync = [
             "fn load_settings",
             "fn save_settings",
