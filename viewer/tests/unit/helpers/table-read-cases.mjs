@@ -13,6 +13,7 @@
 import { formatCellValueAsText } from '../../../core/ui/modules/utils.js';
 import { encodeRowIds } from '../../../src/core/history-codec.ts';
 import { resultCsv } from '../../../src/core/sql-workspace.ts';
+import { WIDE_ROW_CASES } from './wide-row-cases.mjs';
 
 const expect = (condition, message) => { if (!condition) throw new Error(message); };
 const show = (value) => String(JSON.stringify(value, (_key, item) => (typeof item === 'bigint' ? `${item}n` : item))).slice(0, 300);
@@ -448,6 +449,7 @@ export const TABLE_READ_CASES = [
   },
   ...COUNT_CASES,
   ...COLUMN_NAME_CASES,
+  ...WIDE_ROW_CASES,
   ...COLLATION_CASES,
   ...LINE_END_CASES,
   consoleIntegerCase('UTF-8'),

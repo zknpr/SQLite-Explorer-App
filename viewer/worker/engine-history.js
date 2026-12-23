@@ -44,7 +44,7 @@
  * Shape names are built from the identity's width, the image column count and
  * whether a key moves, all integers or flags this module derives.
  */
-import { escapeIdentifier, escapeMainIdentifier } from '../src/core/sql-utils.ts';
+import { escapeIdentifier, escapeMainIdentifier, joinExpressionTerms } from '../src/core/sql-utils.ts';
 import { CellHistoryConflictError, CELL_HISTORY_CONFLICT_MESSAGE } from '../src/core/cell-history.ts';
 import { RowHistoryConflictError } from '../src/core/row-history.ts';
 import { HISTORY_VALUE_TAG as TAG } from '../src/core/history-codec.ts';
@@ -336,10 +336,7 @@ export function createEngineHistory(env) {
    * The shared tables an entry of n cells or rows of this shape is kept in,
    * or null for a table of its own: past SMALL_ENTRY_LIMIT, and where the
    * store, which holds the entry's id beside the entry table's columns, would
-   * pass SQLite's column limit. Not reachable today: a table that wide is
-   * refused first by the budget read's expression depth (SQLite's 1,000), as
-   * it was before the shared tables; kept so that the store never makes a
-   * width the entry's own table takes a refusal.
+   * pass SQLite's column limit.
    */
   function smallShape(kind, width, extra, n) {
     if (n > smallEntryLimit) return null;
@@ -1391,10 +1388,16 @@ export function createEngineHistory(env) {
   /** The undo-memory estimate of a row's stored values (delete-history.ts buildDeleteSnapshotSizeQuery). */
   const rowValueBytesSql = (columns, alias) => (columns.length === 0
     ? '0'
-    : columns.map((c) => valueBytesSql(alias + '.' + Q(c))).join(' + '));
+    : joinExpressionTerms(columns.map((c) => valueBytesSql(alias + '.' + Q(c))), '+'));
 
   /** A row-image entry table: the identity as stored, then every insertable column. */
   function createRowTable(st, id, idn, columns) {
+    // Its seq, the identity's members, then the row's columns.
+    const room = MAX_TABLE_COLUMNS - 1 - idn.width;
+    if (columns.length > room) {
+      throw new Error('This table has ' + columns.length + ' columns, and undo can keep at most ' + room + ' of a row. ' +
+        'Add, import or delete its rows in the SQL console.');
+    }
     st.run('CREATE TEMP TABLE "__sqlx_h' + id + '"(' + entryBody('rows', idn.width, columns.length).own, []);
   }
 
@@ -1525,7 +1528,7 @@ export function createEngineHistory(env) {
         throw ctx.missingRows();
       }
       bytes ??= ctx.entryBytes(Number(st.rows('SELECT coalesce(sum(' +
-        (imageColumns(columns).map((c) => valueBytesSql('x.' + c)).join(' + ') || '0') + '), 0) FROM ' + H + ' AS x', [])[0][0]), n);
+        (joinExpressionTerms(imageColumns(columns).map((c) => valueBytesSql('x.' + c)), '+') || '0') + '), 0) FROM ' + H + ' AS x', [])[0][0]), n);
       const meta = { kind: 'rows', op: 'delete', n, identity: identity.kind, width: idn.width, bytes, shared: shape !== null };
       if (shape) storeShared(st, shape, id, n, ctx.missingRows);
       admitEntry(st, id, 'rows', table, rowMetaText(texts, meta), bytes);
@@ -1557,7 +1560,7 @@ export function createEngineHistory(env) {
       // An import's distinct storage-class patterns, as its old answer kept
       // them (each once: 8, and 2 a character of each class name).
       const patternBytes = ctx.countPatterns && columns.length > 0
-        ? Number(st.rows('SELECT coalesce(sum(8 + 2 * (' + columns.map((_, i) => 'length(p' + i + ')').join(' + ') + ')), 0) FROM (SELECT DISTINCT ' +
+        ? Number(st.rows('SELECT coalesce(sum(8 + 2 * (' + joinExpressionTerms(columns.map((_, i) => 'length(p' + i + ')'), '+') + ')), 0) FROM (SELECT DISTINCT ' +
           columns.map((c, i) => 'typeof(t.' + Q(c) + ') AS p' + i).join(', ') + texts.named + ')', [request.ids])[0][0])
         : 0;
       const bytes = ctx.admit ? ctx.admit(valueBytes, count, patternBytes) : ctx.entryBytes(valueBytes, count, patternBytes);
@@ -1607,7 +1610,7 @@ export function createEngineHistory(env) {
       // most of a one-row replay. Many rows: their reads cost more than the
       // compile saves.
       const classes = meta.n <= CLASSED_COMPARE_ROWS && columns.length > 0 ? imageClasses(st, H, images) : null;
-      const same = columns.map((c, i) => exactEqOfClass('t.' + Q(c), 'h.' + images[i], classes?.[i] ?? null)).join(' AND ') || '1';
+      const same = joinExpressionTerms(columns.map((c, i) => exactEqOfClass('t.' + Q(c), 'h.' + images[i], classes?.[i] ?? null)), 'AND') || '1';
       const restore = (meta.op === 'delete') === (phase === 'undo');
       if (restore) {
         env.assertMutationHasNoUntrackedPrograms('INSERT', entry.table, columns);

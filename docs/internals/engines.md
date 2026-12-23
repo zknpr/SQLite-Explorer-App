@@ -497,7 +497,11 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   columns), else two aggregates a column over each run. A replay that has to be ordered where the edit was not (an index
   made since) names the entry's rows first (`nameRows`). The units and their order are the same by
   each: `engine_history_write_order.test.ts` and the native lane's `history-write-order/*` hold
-  every write of each shape, logged by triggers, to the traces of the one query there was before. TEMP is transactional, so the history
+  every write of each shape, logged by triggers, to the traces of the one query there was before.
+  A row entry names every column in one expression, joined in groups (`joinExpressionTerms`: SQLite takes
+  no expression more than 1,000 deep), and its table holds the row's columns beside its order and identity:
+  past 1,998 columns, a delete, an added row and an import are refused before anything is written (`createRowTable`).
+  TEMP is transactional, so the history
   lives with the session: a Save (COMMIT) keeps it; a ROLLBACK takes back the entries made
   since the last Save, and the host follows a console one (`reconcileConsoleRollback`, from
   the worker's `trackConsoleTransaction`, which reads the transaction and the change counters
