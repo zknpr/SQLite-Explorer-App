@@ -3582,6 +3582,34 @@ test('a Save whose failure cannot be read is not saved by the next one', async (
   assert.equal(txn.applied.includes('COMMIT'), false);
 });
 
+test('a Save after one that lost the changes is not "Saved" while the table still shows them', async () => {
+  let unreadable = false;
+  const { host, txn } = makeNativeHost({ updateCell: () => 1 });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => {
+    if (unreadable) throw new Error('disk I/O error');
+    return { success: true };
+  } });
+  await host.openFromShellPath('/tmp/y.db');
+  const edit = () => host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  await edit();
+  txn.autoRollbackNextCommit = true;
+  unreadable = true;
+  await assert.rejects(() => host.saveToDisk(), /disk is full.* Use Refresh From Disk to see what the file holds/);
+  await assert.rejects(() => host.saveToDisk(), /disk is full.* Use Refresh From Disk to see what the file holds/);
+  unreadable = false;
+  await assert.rejects(() => host.saveToDisk(), /disk is full.* The table now shows what the file holds/);
+  assert.equal((await host.saveToDisk()).success, true);
+  // A later change is saved whether or not the table could be reloaded.
+  await edit();
+  txn.autoRollbackNextCommit = true;
+  unreadable = true;
+  await assert.rejects(() => host.saveToDisk(), /disk is full/);
+  await edit();
+  assert.equal((await host.saveToDisk()).success, true);
+  assert.equal(txn.applied.at(-1), 'COMMIT');
+});
+
 test('an auto-rolled-back ROLLBACK stays tolerated: the discard intent was fulfilled', async () => {
   // ROLLBACK that fails non-classically while the engine lands in autocommit:
   // the transaction is gone, which is exactly what refresh wanted — the

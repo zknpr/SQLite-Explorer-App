@@ -18,8 +18,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   refuses its writes and rolls it back at the `COMMIT`: with unsaved changes, that statement's error
   says so (`damageWarning`). A console SELECT still reads the changes, which is why the native column
   probe goes on answering "no columns" there. A Save whose transaction ended
-  without committing takes the history back to the last Save at once (`commitEndedTransaction`), and a
-  `COMMIT` that finds none open while the history holds unsaved changes is a failed Save, never "Saved".
+  without committing takes the history back to the last Save at once (`commitEndedTransaction`); a table
+  that could not be reloaded then still shows the lost changes, so the next Save repeats the failure until
+  it is (`failedCommit`). A `COMMIT` that finds none open while the history holds unsaved changes is a
+  failed Save, never "Saved".
   A WebAssembly Save writes the image the worker exports, and marks as saved the history as it stood when
   that image was taken (`exportForSave`): a change made while the file is written, or while the user
   picks one, stays unsaved. One image is written at a time (`fileWrite`), so the newest ends in the file.

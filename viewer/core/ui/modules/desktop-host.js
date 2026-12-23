@@ -566,6 +566,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // transaction — first mutation BEGINs, Save COMMITs, refresh/close
             // ROLLBACK. WASM gets the same contract from its in-memory image.
             nativeTxnOpen: false,
+            // Native: why a COMMIT failed whose changes the grid still shows
+            // although they are not pending any more (failedCommit), or null.
+            failedCommit: null,
             // WASM: the write of the file under way (saveToDisk), or null.
             fileWrite: null,
             // The changes, undo and redo steps and Saves asked for and not ended (takeTurn).
@@ -1510,6 +1513,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // opens a fresh engine session with no transaction.
         entry.cellReadSessionOpen = false;
         entry.nativeTxnOpen = false;
+        entry.failedCommit = null;
         return result;
     }
 
@@ -1590,10 +1594,21 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // of these changes was in the file.
         entry.tracker.revertToCheckpoint();
         updateTitle();
+        return failedCommit(entry, cause);
+    }
+
+    /**
+     * The error commitEndedTransaction answers, after the grid's reload. While
+     * the grid could not be reloaded it still shows the changes as if they
+     * were there, so the next Save says it again (saveToDisk).
+     */
+    async function failedCommit(entry, cause) {
         let next = 'The table now shows what the file holds: check it before you go on.';
+        entry.failedCommit = null;
         try {
             await refreshUi(entry);
         } catch (uiError) {
+            entry.failedCommit = cause;
             console.warn('UI refresh after a failed COMMIT failed:', uiError);
             next = 'Use Refresh From Disk to see what the file holds.';
         }
@@ -2734,6 +2749,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // Native edits already live in the real file inside the session
             // transaction — Save IS the COMMIT. No byte export, no file
             // rewrite; SQLite's journal makes the commit atomic.
+            if (entry.failedCommit) {
+                // The grid still shows what an earlier COMMIT lost: reload it,
+                // and with nothing else to save, this Save saves nothing.
+                const unsaved = entry.tracker.hasUncommittedChanges();
+                const failure = await failedCommit(entry, entry.failedCommit);
+                if (!unsaved) throw failure;
+            }
             await endSessionTxn(entry, 'COMMIT');
             await entry.tracker.createCheckpoint();
             updateTitle();
