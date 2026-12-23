@@ -34,6 +34,12 @@
   changing tables and views is faster where there are many triggers.
 - Closing a tab and opening a file no longer wait for a fixed pause or for the
   list of recent files to reach the disk.
+- Starting the app by opening a file takes about a third of the processor time
+  it took in 0.5.0, up to the moment the file shows (measured in the page
+  alone, Apple Silicon Mac).
+- You can click, edit and turn pages while the rows of a large table are still
+  being counted.
+- Large results in the SQL console show, scroll and open again faster.
 
 ### Editing
 
@@ -46,6 +52,70 @@
 - A sorted page shows row ids past 2^53 exactly.
 - The WebAssembly engine, too, now keeps the invisible character U+FEFF at the
   start of a text or a name.
+- Text typed in a cell, the inspector, Add Row or Batch Update is stored the way
+  SQLite stores it: leading zeros, a plus sign, hexadecimal and long numbers in
+  a `TEXT` column stay as typed. The line breaks of a text stay as they are.
+- Text typed in a cell is stored when you click elsewhere, and the app asks
+  about it when you close the tab, the window or the app.
+- Format JSON and Compact JSON change white space only.
+- Batch Update keeps what you typed when an update is refused or cancelled, and
+  an emptied field says that it stores an empty string.
+- Replace takes a UTF-16 text file, shows the new value in the grid, and can be
+  tried again after its file chooser is cancelled.
+- An edit is refused, with the reason, when another program changed the cell
+  while it was on your screen (native engine).
+- Undo works for added, imported and deleted rows in tables of up to 1,998
+  columns.
+- A new table, an import, a deleted row or a changed setting is no longer
+  reported as failed after 60 seconds while it is still being made.
+
+### Saving
+
+- Save, undo, redo and the SQL console wait for the changes asked for before
+  them, and "Saved" means that those changes are in the file.
+- A change made while the file is being written stays marked as unsaved, and so
+  does what a console statement writes during a Save.
+- With Auto-Commit on, a change whose save is refused stays in the database as
+  unsaved, and a line at the bottom says why. Undo and redo are saved too.
+- After a failed Save that lost the changes, the next Save no longer says
+  "Saved". Errors say when unsaved changes were discarded with them.
+- A change that the database refuses no longer keeps other programs from
+  writing when nothing is unsaved.
+- Closing a tab, a window or the app asks about a change that is still being
+  made.
+- Closing a database without saving no longer leaves a journal file beside it,
+  except where taking back a very large change does not end in time.
+- On the WebAssembly engine a save is refused, and your edits stay, while
+  another program is writing the file or has just opened it in WAL mode.
+- A long statement in the SQL console is no longer given up after ten minutes.
+
+### Opening files
+
+- A database opened by a symbolic link opens read-only and names the file to
+  open instead.
+- Refresh From Disk opens the new file when the old one was replaced, and finds
+  FTS3 and FTS4 tables that another program added.
+- Configuration asks before it puts a database with FTS3 or FTS4 tables in WAL
+  mode, where they cannot be shown.
+- Tables whose names start with "sqlite", and tables that use another program's
+  own collation, can be opened and exported.
+- A column that another program renamed or removed is reported, instead of
+  shown as its own name in every row.
+
+### Export and SQL console
+
+- The SQL console shows and exports integers past 2^53 exactly.
+- Tables exported as SQL keep Windows line ends.
+- An export of selected rows says so, and an export says how it ended also
+  after you switch to another database.
+
+### Settings
+
+- A setting changed in one window applies in all of them, and saving one no
+  longer puts back an older value of another. A `settings.json` that is not
+  valid JSON is kept beside the new one.
+- Started from a terminal, the app keeps running after the terminal is closed
+  (macOS and Linux).
 
 ## 0.5.0
 
