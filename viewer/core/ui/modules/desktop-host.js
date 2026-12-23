@@ -36,6 +36,7 @@ import { ModificationTracker, estimateUndoMemoryBytes } from '../../../src/core/
 // Batch edits cross to the engine as one JSON text and their history stays
 // there (viewer/worker/engine-history.js): the page keeps a handle.
 import { encodeCellEdits, encodeRowIds } from '../../../src/core/history-codec.ts';
+import { encodeImportRows } from '../../../src/core/import-request.ts';
 import { validateRowId } from '../../../src/core/sql-utils.ts';
 import { isPrimaryKeyRecordId } from '../../../src/core/row-identity.ts';
 // The worker reports its typed cell-edit refusals as structured `error` data
@@ -245,6 +246,10 @@ function exportFileBytes(chunks) {
 // ceiling exactly.
 const NATIVE_TRANSFER_MAX_BINARY_BYTES = Math.floor(MAX_NATIVE_TRANSFER_UNITS / 4) * 3;
 const NATIVE_TRANSFER_MAX_AGGREGATE_BYTES = 2 * MAX_NATIVE_TRANSFER_UNITS;
+// The longest text an import's rows cross as (import-request.ts): JSON inside
+// the request's JSON takes at most twice its length, and the rest of the
+// request is names. Longer rows cross as objects, which one transfer may hold.
+const MAX_IMPORT_TEXT_UNITS = MAX_NATIVE_TRANSFER_UNITS / 2 - 4 * 1024 * 1024;
 
 // Rust canonicalization returns Windows extended paths; native dialogs return
 // ordinary drive/UNC paths. Compare those equivalent spellings without changing
@@ -4129,7 +4134,14 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // The answer carries no row images any more (they stay in the
                 // engine), so no transport budget is asked for.
                 delete importOptions.maxSnapshotTransportBytes;
-                return invokeMutation(entry, 'importRows', [table, rows, importOptions], UNDO_BUDGETED_CALL);
+                // To the sidecar, rows that name the same columns cross as one
+                // JSON text, which SQLite writes with one statement: QuickJS
+                // has no JIT, and a row at a time took four times as long. A
+                // WebAssembly worker's compiled JavaScript is about as fast a
+                // row at a time, and keeps no second copy of the rows' text.
+                const request = entry.engine === 'native' ? encodeImportRows(rows, importOptions.maxEditValueBytes) : null;
+                const encoded = request !== null && request.rows.length <= MAX_IMPORT_TEXT_UNITS;
+                return invokeMutation(entry, 'importRows', [table, encoded ? request : rows, importOptions], UNDO_BUDGETED_CALL);
             }
             if (UNDOABLE_METHODS.has(method)) return invokeMutation(entry, method, args);
             return callWorker(entry, method, args);

@@ -248,7 +248,8 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   as a database. `read_import_text` reads only paths the import dialog returned, at
   most `IMPORT_MAX_BYTES` (64 MiB, checked from the descriptor before allocating),
   UTF-8-validated, through the same `O_NONBLOCK`+`fstat` gate as the database read.
-  The worker method behind it, `importRows`, carries a table name, row objects and
+  The worker method behind it, `importRows`, carries a table name, the rows (as one JSON
+  text with their column names, or as row objects: `import-request.ts`, `engines.md`) and
   byte budgets — no path — which is why layer 3 admits it. `an_import_pick_never_
   widens_the_database_allowlist` and `the_import_cap_matches_the_viewer_parser` hold
   this.

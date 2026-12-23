@@ -408,9 +408,13 @@ const KNOWN_METHODS: [&str; 43] = [
     // NO filesystem path, so layer 3 needs no path check beyond DbId resolution.
     "insertRowWithHistory",
     // Added with the desktop CSV/JSON import (2026-09-07):
-    // `importRows(table, rows, options)` — a table name, an array of
-    // `{column: value}` row objects the page mapped from a parsed CSV/JSON
-    // source, and an options object of three budgets (`maxEditValueBytes`,
+    // `importRows(table, rows, options)` — a table name, the rows the page mapped
+    // from a parsed CSV/JSON source, and an options object of three budgets.
+    // The rows are `{columns, kinds, n, rows}` (src/core/import-request.ts):
+    // column names, a flag for each, a count, and `rows`, one JSON text bound as
+    // a value and expanded by SQLite (jsonb_each), never SQL text; or, where
+    // they do not all name the same columns, an array of `{column: value}` row
+    // objects. The budgets are byte counts (`maxEditValueBytes`,
     // `maxUndoSnapshotBytes`, now the undo limit described at insertRowWithHistory,
     // and `maxSnapshotTransportBytes`). It runs every row
     // inside one savepoint and answers the compact post-image set the host

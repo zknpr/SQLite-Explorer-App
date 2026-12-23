@@ -4955,6 +4955,8 @@ test('importRows on a native database asks for no transport cap and opens the se
   await host.invoke('importRows', ['t', [{ id: 1, name: 'a' }], { maxEditValueBytes: 10 }]);
   const envelope = nativeLog.envelopes.find(e => e.content.targetMethod === 'importRows');
   assert.ok(envelope, 'the import rode the native transport');
+  // The rows as one JSON text (import-request.ts), which one statement writes.
+  assert.deepEqual(envelope!.content.payload.slice(0, 2), ['t', { columns: ['id', 'name'], kinds: [0, 0], n: 1, rows: '[[1,"a"]]' }]);
   const options = envelope!.content.payload[2] as Record<string, unknown>;
   assert.equal(options.maxEditValueBytes, 10);
   assert.equal((options.maxUndoSnapshotBytes as { limitBytes: number }).limitBytes, 50 * 1024 * 1024);
@@ -4966,6 +4968,19 @@ test('importRows on a native database asks for no transport cap and opens the se
   assert.deepEqual(nativeSql(nativeLog), ['BEGIN']);
   assert.equal(txn.open, true);
   assert.equal(host.hasUnsavedChanges(), true);
+});
+
+test('importRows on a native database sends rows that are not alike as objects', async () => {
+  const { host, nativeLog } = makeNativeHost({
+    importRows: () => ({ rowCount: 2, history: { id: 4, bytes: 200, rows: 2 }, rowIds: [1, 2] })
+  });
+  await host.start();
+  await host.openFromShellPath('/tmp/import-target.db');
+  // The second row leaves b to its DEFAULT; and a value over the edit limit is the worker's to refuse.
+  const rows = [[{ a: 1, b: 2 }, { a: 3 }], [{ a: 'x'.repeat(11) }]];
+  for (const sent of rows) await host.invoke('importRows', ['t', sent, { maxEditValueBytes: 10 }]);
+  const envelopes = nativeLog.envelopes.filter(e => e.content.targetMethod === 'importRows');
+  assert.deepEqual(envelopes.map(e => e.content.payload[1]), rows);
 });
 
 // 7 Mi control characters: 14 MiB of undo memory (two bytes a character),

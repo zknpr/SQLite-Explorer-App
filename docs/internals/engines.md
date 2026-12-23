@@ -393,3 +393,29 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   JSON-merge batches (`json_patch`) keep their
   per-cell states in TEMP as well (`keepJsCells`) and replay row by row. The import
   fingerprint skips every one of these TEMP tables (`HISTORY_TEMP_OBJECTS_SQL`).
+
+## Import
+
+- **An import to the sidecar is one statement** (`worker.js` `importRowsInOneStatement`;
+  the request is `viewer/src/core/import-request.ts`). Rows that name the same columns cross
+  as one JSON text, bound as a value, and `INSERT ... SELECT ... FROM pragma.jsonb_each(?1)
+  ... RETURNING rowid` writes them. QuickJS has no JIT: to parse, decode, check, bind and step
+  100,000 row objects took it four times as long. The page sends that request to the native
+  engine only; on WebAssembly, whose JavaScript is compiled, it was about as fast as a row at a
+  time and slower for many columns. The worker takes both forms on both engines.
+  What is stored, answered, refused and undone is what an INSERT a row gives
+  (`importRowsOneAtATime`). Where one statement could differ, the rows go in one at a time:
+  a WITHOUT ROWID or a virtual table, a foreign key to the table itself, a DEFAULT or CHECK
+  that asks `changes()`, a row over the edit limit as a whole, and any refusal but a lock, a
+  full disk and a constraint of a table without foreign keys. Rows that name different columns
+  cross as objects, and so do rows with so many columns of decimals that SQLite would search
+  each row longer than it saves (`MAX_STEPS_A_VALUE`).
+  Numbers follow the engines' binding, not the edit codec's: whole numbers within int32 are
+  INTEGER, all others REAL, each the exact double. A column of short decimals crosses as
+  integers of one power of ten, which SQLite divides; any other as mantissa and exponent.
+  Two things differ: `CURRENT_TIMESTAMP` and the other forms of now in a DEFAULT are one moment
+  for the whole import, and a full AUTOINCREMENT sequence ends the import alone, where the
+  row's own INSERT ended the transaction with every unsaved edit in it.
+  The order of the rows `RETURNING` answers is SQLite's to choose. It answers them as inserted,
+  which the tests hold: `tests/unit/helpers/import-set-based-cases.mjs` compares the two ways
+  value by value (`import_set_based.test.ts` on WebAssembly, native lane `import-set-based/*`).
