@@ -4828,6 +4828,38 @@ async function runShellExportCase(binary, scratch, note) {
             'sidecar/shell-export-table-past-the-argument-limit',
             `reply=${JSON.stringify(manyReply?.content ?? manyReply).slice(0, 300)} lines=${manyLines.length}`);
 
+        // TEXT that SQLite writes into the export's lines itself, beside TEXT it
+        // leaves to the JavaScript encoders, in each format on this engine.
+        const textsSeeded = await session.invoke('runQuery', [
+            "CREATE TABLE export_texts (v TEXT); INSERT INTO export_texts VALUES ('Привет, \"мир\"'), ('a\\b' || char(9)), " +
+            "('x' || char(1) || '0:i:0:5' || char(2)), (CAST(X'61C3' AS TEXT)), ('a' || char(0) || 'b'), ('it''s'); " +
+            "CREATE TABLE export_made (a TEXT, j GENERATED ALWAYS AS (json(a)) VIRTUAL); INSERT INTO export_made (a) VALUES ('{\"k\": 1}')"
+        ]);
+        const exportText = async (table, format) => {
+            const target = path.join(scratch, `shell-export-texts.${format}`);
+            fs.rmSync(target, { force: true });
+            const reply = await session.shellExport('exportTable', target, [
+                { table }, [], null, null, { format, header: false, maxExportBytes: DESKTOP_EXPORT_MAX_BYTES }
+            ], 60000).catch((error) => ({ laneError: String(error?.message ?? error) }));
+            return reply?.content?.success === true ? fs.readFileSync(target, 'utf8') : JSON.stringify(reply?.content ?? reply);
+        };
+        const jsonRow = (value) => `  {\n    "v": ${value}\n  }`;
+        for (const [format, expected] of [
+            ['csv', ['"Привет, ""мир"""', '"a\\b\t"', 'x\u00010:i:0:5\u0002',
+                '[SQLite TEXT bytes; encoding=utf-8; base64=YcM=]', 'a\0b', "it's"].join('\n')],
+            ['json', `[\n${[...['Привет, "мир"', 'a\\b\t', 'x\u00010:i:0:5\u0002'].map((value) => JSON.stringify(value)),
+                '{"$sqliteExplorerTextBytes":{"encoding":"utf-8","base64":"YcM="}}', JSON.stringify('a\0b'), '"it\'s"'].map(jsonRow).join(',\n')}\n]`],
+            ['sql', ["'Привет, \"мир\"'", "'a\\b\t'", "'x\u00010:i:0:5\u0002'", "CAST(X'61c3' AS TEXT)", "('a' || char(0) || 'b')", "'it''s'"]
+                .map((literal) => `INSERT INTO "export_texts" ("v") VALUES (${literal});`).join('\n')]
+        ]) {
+            const text = await exportText('export_texts', format);
+            check(textsSeeded.content?.success === true && text === expected,
+                `sidecar/shell-export-table-writes-every-kind-of-text/${format}`, JSON.stringify({ seeded: textsSeeded.content?.errorMessage, text }));
+        }
+        const made = await exportText('export_made', 'json');
+        check(made.includes('"j": "{\\"k\\":1}"'),
+            'sidecar/shell-export-table-writes-json-made-text-as-text', made);
+
         // Failure contract, exportDatabase: an existing target fails closed
         // (VACUUM INTO refuses it) with a structured error; file untouched.
         const occupied = path.join(scratch, 'shell-export-occupied');

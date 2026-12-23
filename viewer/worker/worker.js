@@ -4082,9 +4082,9 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
   // Each row's CSV record, JSON object or INSERT values are written by SQLite
   // (export-lines.ts), a slow cell left packed in its line.
   const lineFormat = format === 'excel' ? 'csv' : format;
-  // UTF-8 chunks (the native engine's file route, native-host.js) take each
-  // line's bytes from SQLite as they are, with no string to encode again; a
-  // line's bytes are its UTF-8 only in a UTF-8 database.
+  // UTF-8 chunks (the desktop's exports on either engine) take each line's
+  // bytes from SQLite as they are, with no string to encode again; a line's
+  // bytes are its UTF-8 only in a UTF-8 database.
   const utf8Chunks = utf8ChunksRequested === true && textEncoding === 'utf-8';
   const jsonKeys = lineFormat === 'json' ? jsonExportKeys(selectedColumns) : null;
   const jsonFixedText = jsonKeys ? jsonExportLineSql(selectedColumns, jsonKeys).fixedText : null;
@@ -4098,18 +4098,21 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
   // exportLineReadingOnce). Decided in the export's savepoint, below; null
   // while every column is read straight.
   let readOnce = null;
-  // One line per row stays within SQLite's 2,000-result-column ceiling;
-  // UTF-8 lines may also carry TEXT as its own bytes (rawText, export-lines.ts).
+  // One line per row stays within SQLite's 2,000-result-column ceiling. UTF-8
+  // lines carry any plain TEXT (textCheck, export-lines.ts); a string line's
+  // value tokens stay ASCII, which is what its byte count takes them for
+  // (resolveExportLine).
   // `select`: the cells subquery's select list, or null for none.
-  const lineFor = (rawText) => readOnce !== null
-    ? exportLineReadingOnce(lineFormat, selectedColumns, readOnce, jsonKeys, { rawText })
+  const lineOptions = { textCheck: utf8Chunks && cellHelpersApply(textEncoding) };
+  const lineRead = () => readOnce !== null
+    ? exportLineReadingOnce(lineFormat, selectedColumns, readOnce, jsonKeys, lineOptions)
     : {
       select: null,
       line: lineFormat === 'json'
-        ? jsonExportLineSql(selectedColumns, jsonKeys, { rawText }).sql
+        ? jsonExportLineSql(selectedColumns, jsonKeys, lineOptions).sql
         : lineFormat === 'sql'
-          ? sqlExportValuesSql(selectedColumns, { rawText })
-          : csvExportLineSql(selectedColumns, { rawText })
+          ? sqlExportValuesSql(selectedColumns, lineOptions)
+          : csvExportLineSql(selectedColumns, lineOptions)
     };
   // A line mentions its column many times: the typeof() that picks a branch,
   // then the text that branch writes. Read straight from a view, SQLite
@@ -4127,8 +4130,7 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
     `AS ${escapeIdentifier('__export_line')}`;
   const savepointName = createViewSavepointName('sp_export_rows');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
-  let rawRows = [];
-  let checkedLines = null;
+  const rawRows = [];
   try {
     let estimatedBytes = 1024;
     for (const predicate of predicateChunks) {
@@ -4149,39 +4151,15 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
     // definition judged here is the one the lines read, even where another
     // connection can change the schema (the native engine).
     readOnce = exportColumnsReadOnce(table, selectedColumns);
-    const readRows = (rawText) => {
-      const rows = [];
-      const { select, line } = lineFor(rawText);
-      for (const predicate of predicateChunks) {
-        const whereSql = predicate.sql ? ` WHERE ${predicate.sql}` : '';
-        const from = cellsFrom(select, whereSql);
-        // Raw TEXT tokens leave SQLite unmarked: each line is read with its
-        // U+0003 marks removed and its length with them, so a marked line is
-        // told by its length alone (checkRawTextLines) and its bytes need no
-        // JavaScript pass but validation. The OFFSET keeps SQLite from
-        // flattening the subquery, which would build each line twice; it runs
-        // as a co-routine instead, a row at a time, where a MATERIALIZED CTE
-        // copied the whole export into a temp table that spilled to a file in
-        // TMPDIR past the 16 MiB cache.
-        const sql = rawText
-          ? `SELECT CAST(replace(l, char(3), '') AS BLOB) AS ${escapeIdentifier('__export_line')}, ` +
-            `octet_length(l) AS ${escapeIdentifier('__export_marked')} ` +
-            `FROM (SELECT ${line} AS l ${from} LIMIT -1 OFFSET 0)`
-          : `SELECT ${projectionOf(line)} ${from}`;
-        const results = readRefusingWrites(() => db.exec(sql, predicate.params));
-        // One push per row: spreading a chunk's rows made them the arguments
-        // of one call, which V8 refuses past about 125,000 and the native
-        // runtime past 65,535.
-        for (const row of results[0]?.values ?? []) rows.push(row);
-      }
-      return rows;
-    };
-    rawRows = readRows(utf8Chunks);
-    if (utf8Chunks) {
-      checkedLines = checkRawTextLines(rawRows);
-      // Some TEXT SQLite wrote as its own bytes is not valid UTF-8: read the
-      // export again, in the same snapshot, with every such cell a slow one.
-      if (checkedLines === null) rawRows = readRows(false);
+    const { select, line } = lineRead();
+    for (const predicate of predicateChunks) {
+      const whereSql = predicate.sql ? ` WHERE ${predicate.sql}` : '';
+      const sql = `SELECT ${projectionOf(line)} ${cellsFrom(select, whereSql)}`;
+      const results = readRefusingWrites(() => db.exec(sql, predicate.params));
+      // One push per row: spreading a chunk's rows made them the arguments
+      // of one call, which V8 refuses past about 125,000 and the native
+      // runtime past 65,535.
+      for (const row of results[0]?.values ?? []) rawRows.push(row);
     }
     runSingleStatement(`RELEASE ${savepointName}`);
   } catch (error) {
@@ -4197,7 +4175,7 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
     includeBlobBytes,
     textEncoding
   );
-  const lines = checkedLines ?? rawRows.map((row, rowIndex) => {
+  const lines = rawRows.map((row, rowIndex) => {
     if (row.length !== 1 || !(utf8Chunks ? row[0] instanceof Uint8Array : typeof row[0] === 'string')) {
       throw new Error(`SQLite returned an invalid export line for row ${rowIndex}`);
     }
@@ -4410,17 +4388,17 @@ function buildBalancedSqlSum(expressions) {
 function estimateWebDemoExportBytes(table, columns, whereSql, params, format, capBytes) {
   // A left-deep `a + b + ...` exceeds SQLite's expression-depth limit on wide
   // tables. A balanced sum keeps the estimate in one snapshot-consistent scan.
+  // Every cell counts 64 bytes, TEXT six times its bytes more and a BLOB its
+  // encoded length; octet_length() reads no overflow page.
   const estimateCells = buildBalancedSqlSum(columns.map(column => {
     const identifier = escapeIdentifier(column);
-    const blobBytes = `length(${identifier})`;
+    const bytes = `octet_length(${identifier})`;
     const blobEstimate = format === 'csv' || format === 'excel'
-      ? '64'
+      ? ''
       : format === 'json'
-        ? `((${blobBytes} + 2) / 3) * 4 + 64`
-        : `${blobBytes} * 2 + 64`;
-    return `CASE typeof(${identifier}) ` +
-      `WHEN 'text' THEN length(CAST(${identifier} AS BLOB)) * 6 + 64 ` +
-      `WHEN 'blob' THEN ${blobEstimate} ELSE 64 END`;
+        ? `WHEN 'blob' THEN ((${bytes} + 2) / 3) * 4 `
+        : `WHEN 'blob' THEN ${bytes} * 2 `;
+    return `CASE typeof(${identifier}) WHEN 'text' THEN ${bytes} * 6 ${blobEstimate}ELSE 0 END`;
   }));
   const result = db.exec(
     `SELECT COUNT(*), COALESCE(SUM(${estimateCells}), 0) ` +
@@ -4429,7 +4407,7 @@ function estimateWebDemoExportBytes(table, columns, whereSql, params, format, ca
   );
   const row = result[0]?.values?.[0] ?? [0, 0];
   const rowCount = Number(row[0]);
-  const estimatedBytes = Number(row[1]) + rowCount * 128;
+  const estimatedBytes = Number(row[1]) + rowCount * (128 + 64 * columns.length);
   if (!Number.isSafeInteger(estimatedBytes) || estimatedBytes < 0) {
     // Overflow/corruption in the SQL SUM, not a real over-cap estimate -- this
     // refuses regardless of what cap was requested, but still needs it to
@@ -4526,8 +4504,9 @@ const UTF8_EXPORT_CHUNK_BYTES = 1024 * 1024;
 
 /**
  * WebDemoExportChunkCollector's counterpart for UTF-8 chunks (Uint8Array),
- * which only the native engine's file route asks for: it writes the chunks
- * to its file in turn, so a chunk may hold any part of a character.
+ * which the desktop's exports ask for: they are written to the file in turn
+ * (native-host.js) or joined as bytes (desktop-host.js), so a chunk may hold
+ * any part of a character.
  */
 class Utf8ExportChunkCollector {
   constructor(capBytes) {
@@ -4543,8 +4522,7 @@ class Utf8ExportChunkCollector {
     this.appendBytes(this.encoder.encode(value));
   }
 
-  // Counts by encoding: a line with TEXT SQLite wrote as its own bytes holds
-  // characters past ASCII that the caller's count leaves out.
+  // Counts by encoding, whatever the caller's count.
   appendCounted(value, _utf8Bytes) {
     this.append(value);
   }
@@ -4576,33 +4554,6 @@ class Utf8ExportChunkCollector {
     this.flush();
     return this.chunks;
   }
-}
-
-/**
- * The lines of a UTF-8 export that may hold TEXT written as its own bytes
- * (export-lines.ts rawText), read as [line less its marks, marked length]:
- * a line whose marks made it longer is validated with a fatal decoder. Null
- * when one is not valid UTF-8, which the export reads again without those
- * tokens.
- */
-function checkRawTextLines(rows) {
-  const lines = new Array(rows.length);
-  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
-    const row = rows[rowIndex];
-    if (row.length !== 2 || !(row[0] instanceof Uint8Array) || !Number.isSafeInteger(row[1])) {
-      throw new Error(`SQLite returned an invalid export line for row ${rowIndex}`);
-    }
-    const line = row[0];
-    if (row[1] !== line.length) {
-      try {
-        utf8ExportDecoder.decode(line);
-      } catch {
-        return null;
-      }
-    }
-    lines[rowIndex] = line;
-  }
-  return lines;
 }
 
 /**
