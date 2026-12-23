@@ -6109,11 +6109,12 @@ test('a file the shell reports as replaced at a reload\'s initializeDatabase sti
   assert.deepEqual(await host.invoke('fetchSchema', []), { tables: [], views: [], indexes: [] });
 });
 
-test('a console run in flight when a reload moves the database to WebAssembly leaves the reloaded database open', async () => {
+test('a read in flight when a reload moves the database to WebAssembly leaves the reloaded database open, and a console run waits for the reload', async () => {
   // The reload of a retired database binds a fresh sidecar, finds tables only
   // the WebAssembly engine can read, and closes that sidecar to switch. A
-  // console run sent to it meanwhile is answered as the sidecar exiting; that
-  // refusal is about the sidecar the reload replaced, not the database.
+  // read sent to it meanwhile is answered as the sidecar exiting; that
+  // refusal is about the sidecar the reload replaced, not the database. A
+  // console run is not sent: it was meant for the connection before.
   const refuse = () => { throw new Error('Ad hoc SQL execution is unavailable because the database is read-only'); };
   const fts = { on: false };
   const readAnswer = (sql: string) => {
@@ -6130,12 +6131,13 @@ test('a console run in flight when a reload moves the database to WebAssembly le
     fetchSchema: () => ({ tables: [], views: [], indexes: [] }),
     ping: () => true
   }, {});
+  const sent: string[] = [];
   const closed = new Set<string>();
   const closeWaiters = new Map<string, () => void>();
   const whenClosed = (dbId: string) => new Promise<void>(resolve => {
     if (closed.has(dbId)) resolve(); else closeWaiters.set(dbId, resolve);
   });
-  const shell = { replaced: false, console: null as Promise<unknown> | null };
+  const shell = { replaced: false, read: null as Promise<unknown> | null, console: null as Promise<unknown> | null };
   let host!: ReturnType<typeof makeHost>['host'];
   const made = makeHost({
     initializeDatabase: () => ({ isReadOnly: true, storage: 'memory' }),
@@ -6148,12 +6150,14 @@ test('a console run in flight when a reload moves the database to WebAssembly le
       if (shell.replaced) throw new Error(FILE_CHANGED_REFUSAL);
       const content = (JSON.parse(json) as Envelope).content;
       const sql = String((content.payload as unknown[])?.[0] ?? '');
-      if (fts.on && content.targetMethod === 'executeReadQuery' && /pragma_journal_mode/.test(sql) && !shell.console) {
-        // The reload's last module-check read: a console run issued now waits
-        // its turn behind it, and is in flight when the switch closes the sidecar.
+      if (fts.on && content.targetMethod === 'executeReadQuery' && /pragma_journal_mode/.test(sql) && !shell.read) {
+        // The reload's last module-check read: a read issued now waits its
+        // turn behind it, and is in flight when the switch closes the sidecar.
+        shell.read = host.invoke('fetchSchema', []).then(() => 'resolved', (error: Error) => error);
         shell.console = host.invoke('runConsole', ['SELECT 1', {}]).then(() => 'resolved', (error: Error) => error);
       }
-      if (fts.on && content.targetMethod === 'runConsole') {
+      sent.push(content.targetMethod);
+      if (fts.on && content.targetMethod === 'fetchSchema') {
         await whenClosed(dbId);
         throw new Error(SIDECAR_EXITED_REFUSAL);
       }
@@ -6164,11 +6168,11 @@ test('a console run in flight when a reload moves the database to WebAssembly le
       closed.add(dbId);
       closeWaiters.get(dbId)?.();
     },
-    // The switch reads the file after closing the sidecar; the run's refusal
+    // The switch reads the file after closing the sidecar; the call's refusal
     // is handled while that read is still out, with the database not yet
     // on its new engine.
     readDatabaseBytes: async () => {
-      await shell.console;
+      await shell.read;
       return new Uint8Array([1]);
     }
   });
@@ -6182,8 +6186,9 @@ test('a console run in flight when a reload moves the database to WebAssembly le
   shell.replaced = false;
   fts.on = true;
   await host.invoke('refreshFile', []);
-  const consoleOutcome = await shell.console;
-  assert.ok(consoleOutcome instanceof Error, 'the run in flight fails');
+  assert.ok(await shell.read instanceof Error, 'the read in flight fails');
+  assert.match(String(await shell.console), /was reloaded meanwhile/);
+  assert.equal(sent.includes('runConsole'), false);
   await settle();
   const after = await host.invoke('initialize', []) as Record<string, unknown>;
   assert.equal(after.engine, 'wasm');
@@ -7833,7 +7838,7 @@ async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, u
   const cell = { value: 'original' as unknown, file: 'original' as unknown };
   const history = new Map<number, { before: unknown; after: unknown }>();
   const held = new Map<string, Promise<void>>();
-  const hold = (call: 'edit' | 'undo' | 'redo' | 'save' | 'metadata' | 'console') => {
+  const hold = (call: 'open' | 'begin' | 'edit' | 'undo' | 'redo' | 'save' | 'metadata' | 'console') => {
     let release!: (error?: Error) => void;
     held.set(call, new Promise<void>((resolve, reject) => { release = (error) => (error ? reject(error) : resolve()); }));
     return release;
@@ -7843,6 +7848,10 @@ async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, u
     held.delete(call);
     return gate ? gate.then(run) : run();
   };
+  const opened = () => {
+    cell.value = cell.file;
+    return { isReadOnly: false, storage: 'memory' };
+  };
   const move = (id: unknown, from: 'before' | 'after', to: 'before' | 'after') => {
     const entry = history.get(id as number)!;
     if (cell.value !== entry[from]) throw new Error('the cell no longer holds what the history recorded');
@@ -7850,6 +7859,7 @@ async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, u
     return { success: true };
   };
   const made = await hostOn(engine, (exec) => ({
+    initializeDatabase: ([name]) => (name !== 'a.db' ? { isReadOnly: false, storage: 'memory' } : engine === 'native' ? gated('open', opened) : opened()),
     getCellMetadata: () => gated('metadata', () => ({ storageClass: 'text', byteLength: 5 })),
     updateCellBatch: (args) => gated('edit', () => {
       const [edit] = decodeCellEditsForTest(args[1] as Parameters<typeof decodeCellEditsForTest>[0]);
@@ -7869,9 +7879,10 @@ async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, u
     ...(engine === 'native' ? {
       runQuery: ([sql]: unknown[]) => (sql === 'COMMIT'
         ? gated('save', () => { exec(sql); cell.file = cell.value; return []; })
-        : exec(sql))
+        : sql === 'BEGIN' ? gated('begin', () => exec(sql)) : exec(sql))
     } : {})
   }), {
+    readDatabaseBytes: async () => gated('open', () => new Uint8Array([1, 2, 3])) as Promise<Uint8Array>,
     saveDatabase: async (_path: string, bytes: Uint8Array) => {
       await gated('save', () => { cell.file = JSON.parse(new TextDecoder().decode(bytes)); });
     },
@@ -7934,6 +7945,49 @@ test('a change waits for the BEGIN of one asked for before it, though another ha
   assert.deepEqual(answered, ['saved', 'opens the session', 'second', 'third']);
   assert.equal(cell.value, 'third');
 });
+
+for (const engine of ENGINES) {
+  test(`what is asked for while Refresh From Disk runs waits for it and is refused by name (${engine})`, async () => {
+    const made = await cellHost(engine);
+    const { host, cell, hold, tick, editTo, isDirty } = made;
+    const reloaded = hold('open');
+    const refresh = host.refreshFromDisk();
+    await tick();
+    const answers: string[] = [];
+    const asked = Object.entries({
+      edit: () => editTo('typed meanwhile'), undo: made.undo, run: () => host.invoke('runConsole', ['from the console', {}]), save: () => host.saveToDisk()
+    }).map(([what, ask]) => ask().then((answer: unknown) => { answers.push(what + ': ' + JSON.stringify(answer)); }, (error: Error) => { answers.push(what + ': ' + error.message); }));
+    await tick();
+    assert.deepEqual(answers, []);
+    reloaded();
+    await refresh;
+    await Promise.all(asked);
+    assert.equal(answers.length, 4);
+    for (const answer of answers) assert.match(answer, /the database "a\.db" was reloaded meanwhile/);
+    assert.deepEqual([cell.value, cell.file, isDirty()], ['original', 'original', false]);
+    await editTo('after');
+    assert.deepEqual([cell.value, isDirty()], ['after', true]);
+  });
+
+  test(`Refresh From Disk asks about a change that was still on its way (${engine})`, async () => {
+    const questions: unknown[] = [];
+    let discard = false;
+    const { host, cell, hold, tick, editTo, isDirty } = await cellHost(engine, { confirmAction: async (question: unknown) => { questions.push(question); return discard; } });
+    const edited = hold('edit');
+    const edit = editTo('typed');
+    const refresh = host.refreshFromDisk();
+    await tick();
+    assert.equal(questions.length, 0);
+    edited();
+    await edit;
+    assert.deepEqual(await refresh, { cancelled: true });
+    assert.deepEqual([questions.length, cell.value, isDirty()], [1, 'typed', true]);
+    // Two at once: the second reads the file again, with nothing left to ask about.
+    discard = true;
+    await Promise.all([host.refreshFromDisk(), host.refreshFromDisk()]);
+    assert.deepEqual([questions.length, isDirty()], [2, false]);
+  });
+}
 
 test('a console run waits for a change whose BEGIN is still on its way', async () => {
   const { host, cell, hold, tick, editTo } = await cellHost('native');

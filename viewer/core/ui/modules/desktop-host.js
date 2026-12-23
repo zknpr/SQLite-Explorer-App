@@ -773,16 +773,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
 
     /**
      * The turn of one operation on a database: a 'change' (an edit, DDL, an
-     * import), a 'console' run, a 'step' (an undo or a redo) or a 'save'. A step
+     * import), a 'console' run, a 'step' (an undo or a redo), a 'save' or a
+     * 'refresh' (from disk). A step
      * takes the newest change the history holds, and a change or a Save on its
      * way is not in it yet: undo would take back the change before it, or have
      * its result called saved. A Save that did not wait for such a change would
      * find nothing unsaved and answer "Saved". A console run is to read and
      * write what those changes left, and a change that has begun may still wait
-     * for its BEGIN, with nothing sent. So all three wait for everything asked for before them to end, and what
-     * is asked for after a step waits for that step. Changes do not wait for
-     * each other, nor for a Save or a run that has begun, and begin in the
-     * order they were asked for.
+     * for its BEGIN, with nothing sent. A refresh discards every change, and
+     * asks first, so it has to see them all. So these wait for everything asked
+     * for before them to end, and what is asked for after a step or a refresh
+     * waits for it: until a refresh ends the engine holds what it is about to
+     * replace. Changes do not wait for each other, nor for a Save or a run that
+     * has begun, and begin in the order they were asked for.
      *
      * `ready` is null when nothing is waited for, and otherwise rejects when
      * the database was closed, retired or reloaded meanwhile: the operation was
@@ -793,7 +796,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      */
     function takeTurn(entry, kind, method) {
         const waits = [...entry.turns]
-            .map(turn => (kind !== 'change' || turn.kind === 'step' ? turn.ended : turn.waiting))
+            .map(turn => (kind !== 'change' || turn.kind === 'step' || turn.kind === 'refresh' ? turn.ended : turn.waiting))
             .filter(wait => wait !== null);
         const generation = entry.connectionGeneration;
         let begun = () => {};
@@ -821,10 +824,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
 
     /** After a wait: throws unless entry still is the connection it was at `generation`. */
     function assertSameConnection(entry, generation, kind, method) {
-        // A Save says itself what a retired database means for it.
-        if (entry.invalidatedError && kind !== 'save') throw entry.invalidatedError;
+        // A Save says itself what a retired database means for it, and a refresh
+        // opens it again.
+        if (entry.invalidatedError && kind !== 'save' && kind !== 'refresh') throw entry.invalidatedError;
         if (databases.get(entry.dbId) !== entry) throw closedEntryError(entry, method);
-        if (entry.connectionGeneration !== generation && !entry.invalidatedError) {
+        if (kind !== 'refresh' && entry.connectionGeneration !== generation && !entry.invalidatedError) {
             throw new Error(`Cannot run ${method}: the database "${entry.currentName}" was reloaded meanwhile`);
         }
     }
@@ -3943,54 +3947,61 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
          * so reaching a return here always means a live connection.
          */
         async refreshFile(entry) {
-            if (!(await confirmRefreshDiscard(entry))) return { cancelled: true };
-            const connectionResult = () => ({
-                connected: true,
-                filename: entry.currentName,
-                readOnly: entry.connectionInfo.isReadOnly === true,
-                connectionGeneration: entry.connectionGeneration,
-                ...reloadRequired(entry)
-            });
-            // A retired database has no engine to roll back or re-init: the
-            // reload is a fresh open of the same file, in place. Its failure
-            // propagates with the entry still retired (new reason).
-            if (entry.invalidatedError) {
-                await reopenRetiredEntry(entry);
-                return connectionResult();
-            }
-            // Nothing on disk to re-read (the boot placeholder, a dropped
-            // file): report the capabilities it still has rather than pretend
-            // a reload happened.
-            if (!entry.currentPath) return connectionResult();
-            if (entry.engine === 'native') {
-                // Refresh discards pending edits (WASM parity: the re-read
-                // replaces the in-memory image): roll the session transaction
-                // back, then reopen the SAME bound path on this database's
-                // sidecar — the file is live, so no bytes ride the bridge.
-                try {
-                    await endSessionTxn(entry, 'ROLLBACK');
-                    await reinitializeOrClose(entry, { path: entry.nativeBoundPath, readOnlyMode: false });
-                } catch (error) {
-                    // Another file is at the path now, which this sidecar never
-                    // opens: reloaded as a retired database is, which it stays
-                    // when the new file cannot be opened.
-                    if (!(error instanceof DatabaseFileChangedError)) throw error;
-                    await retireEntry(entry, error);
+            return inTurn(entry, 'refresh', 'Refresh From Disk', async () => {
+                if (!(await confirmRefreshDiscard(entry))) return { cancelled: true };
+                const connectionResult = () => ({
+                    connected: true,
+                    filename: entry.currentName,
+                    readOnly: entry.connectionInfo.isReadOnly === true,
+                    connectionGeneration: entry.connectionGeneration,
+                    ...reloadRequired(entry)
+                });
+                // A retired database has no engine to roll back or re-init: the
+                // reload is a fresh open of the same file, in place. Its failure
+                // propagates with the entry still retired (new reason).
+                if (entry.invalidatedError) {
                     await reopenRetiredEntry(entry);
+                    return connectionResult();
                 }
+                // Nothing on disk to re-read (the boot placeholder, a dropped
+                // file): report the capabilities it still has rather than pretend
+                // a reload happened.
+                if (!entry.currentPath) return connectionResult();
+                if (entry.engine === 'native') {
+                    // Refresh discards pending edits (WASM parity: the re-read
+                    // replaces the in-memory image): roll the session transaction
+                    // back, then reopen the SAME bound path on this database's
+                    // sidecar — the file is live, so no bytes ride the bridge.
+                    try {
+                        await endSessionTxn(entry, 'ROLLBACK');
+                        await reinitializeOrClose(entry, { path: entry.nativeBoundPath, readOnlyMode: false });
+                    } catch (error) {
+                        // Another file is at the path now, which this sidecar never
+                        // opens: reloaded as a retired database is, which it stays
+                        // when the new file cannot be opened.
+                        if (!(error instanceof DatabaseFileChangedError)) throw error;
+                        await retireEntry(entry, error);
+                        await reopenRetiredEntry(entry);
+                    }
+                    updateTitle();
+                    return connectionResult();
+                }
+                // Read BEFORE the engine is touched: a read failure must leave the
+                // document exactly as it was, which is why this is not inside
+                // reinitializeOrClose's fail-closed handling. Bounded by
+                // maxFileSize like every other WebAssembly read (readDatabaseBytes):
+                // the file may have grown or been replaced since it was opened, and
+                // the shell refuses a larger one before it allocates. From this
+                // read on the shell takes a Save of the image it replaces for
+                // one of the file as it is now, and an image kept at a close
+                // for the file's own: so no change or Save runs before the new
+                // image is there (takeTurn), and a close keeps none.
+                dropWorkerImage(entry);
+                const [bytes, access] = await Promise.all([readDatabaseBytes(entry.currentPath), writeAccess(entry.currentPath)]);
+                await reinitializeOrClose(entry, { content: bytes, ...access });
                 updateTitle();
                 return connectionResult();
-            }
-            // Read BEFORE the engine is touched: a read failure must leave the
-            // document exactly as it was, which is why this is not inside
-            // reinitializeOrClose's fail-closed handling. Bounded by
-            // maxFileSize like every other WebAssembly read (readDatabaseBytes):
-            // the file may have grown or been replaced since it was opened, and
-            // the shell refuses a larger one before it allocates.
-            const [bytes, access] = await Promise.all([readDatabaseBytes(entry.currentPath), writeAccess(entry.currentPath)]);
-            await reinitializeOrClose(entry, { content: bytes, ...access });
-            updateTitle();
-            return connectionResult();
+            });
         },
         async triggerUndo(entry) {
             const step = await inTurn(entry, 'step', 'undo', async () => {

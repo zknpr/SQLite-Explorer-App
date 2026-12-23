@@ -36,7 +36,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   cell before it asks for the change, and says so first (`host.changeComing`), so they wait for it too.
   So does a console run, which would otherwise be sent ahead of a change that still waits for that read, or for
   its own `BEGIN`.
-  What waited is refused if the database was closed, retired or reloaded meanwhile. A Save on every change
+  What waited is refused if the database was closed, retired or reloaded meanwhile. Refresh From Disk
+  discards every change, so it waits for them as well before it asks, and what is asked for after it waits
+  until the engine holds the file again: a WebAssembly Save sent while the file is read would write the old
+  image over it, and the shell, which has just recorded that read, would admit it. A Save on every change
   is part of that change and waits for no other.
   The session begins with
   a deferred `BEGIN`, the page's (`desktop-host.js` `ensureSessionTxn`) or the frame's, as on

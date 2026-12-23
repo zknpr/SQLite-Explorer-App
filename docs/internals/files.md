@@ -553,7 +553,8 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   write rolled back keeps its changes with no commit) and by the page for 5 minutes after the
   close; a close with a call or console run in flight on the database takes nothing, and
   otherwise waits at most 250 ms for the worker to hand it back. Dropped when the path
-  is read, opened or saved again. Opens in flight count against the budget from their admission
+  is read, opened or saved again, by a Refresh From Disk before its read (that read's record is not of
+  this image). Opens in flight count against the budget from their admission
   (`imageHolders`), so a Finder multi-selection cannot exceed it. In the shipped app the kept
   bytes serve every reopen that reaches the WebAssembly engine: the native engine is absent or
   its open fails, or it hands an FTS3/FTS4 file over (`wasmEntryForMissingModules`); a file
