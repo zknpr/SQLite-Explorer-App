@@ -191,7 +191,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   is open; it holds no database); an open with no clean boot placeholder to take takes it, and a
   WebAssembly open starts its worker while the shell reads the file unless it will take one
   of those. The FTS3/FTS4 handover (`wasmEntryForMissingModules`), which is how a database
-  reaches WebAssembly while the native engine is there, takes its worker the same way. That worker also keeps the bytes the shell's read handed the open, which a clean
+  reaches WebAssembly while the native engine is there, takes its worker the same way. A file in
+  WAL mode stays native, where those tables cannot be read, so Configuration asks before it puts
+  such a database in WAL mode (`desktop-api.js` `setPragma`, `walHidesTables`); the console's
+  `PRAGMA journal_mode` does not ask. That worker also keeps the bytes the shell's read handed the open, which a clean
   close hands back to the page for a reopen of the unchanged file (`keptImages`, below).
   A native console read's rows come back as JSON lines SQLite writes (`core/native/console-json-rows.js`):
   in a UTF-8 database each line is the runtime's `sqlite_explorer_console_row` (`src/runtime/query-plan.c`,

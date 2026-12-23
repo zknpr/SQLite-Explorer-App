@@ -339,6 +339,8 @@ export interface DesktopHost {
     listDatabases(): OpenDatabase[];
     /** The active database's registry id, or null before `start()`. */
     activeDatabaseId(): string | null;
+    /** Whether the active database has tables that could not be read here once its file is in WAL mode. */
+    walHidesTables(): boolean;
     /**
      * Makes `dbId` active, swapping the viewer's per-database UI state out of
      * the outgoing database and into the incoming one. Resolves false when it

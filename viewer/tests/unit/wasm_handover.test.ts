@@ -125,6 +125,16 @@ describe('the FTS3/FTS4 handover to WebAssembly', () => {
         assert.ok(log.includes('worker 1 opens handover-a.db'), log.join('\n'));
     });
 
+    it('is what a change to WAL mode is asked about: only such a database would lose tables here', async () => {
+        const { host } = handoverHost();
+        await host.start();
+        assert.equal(host.walHidesTables(), false, 'the empty database');
+        await host.openFromShellPath('/tmp/handover-a.db');
+        assert.equal(host.walHidesTables(), true);
+        await host.openFromShellPath('/tmp/plain.db');
+        assert.equal(host.walHidesTables(), false, 'the active database counts');
+    });
+
     it('that fails in the placeholder\'s worker stays native, and the native commit removes the placeholder', async () => {
         const { host, log, made, engines } = handoverHost({}, { failInit: 'handover-bad.db' });
         await host.start();

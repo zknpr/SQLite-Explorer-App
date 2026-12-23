@@ -353,10 +353,10 @@ export async function updatePragma(name, value) {
     showModalError('settingsModal', '');
     try {
         updateStatus(`Updating ${name}...`);
-        await backendApi.setPragma(name, value);
+        const result = await backendApi.setPragma(name, value);
         // Reload to verify (some pragmas normalize values)
         await loadPragmas();
-        updateStatus(`Updated ${name}`);
+        updateStatus(result?.cancelled ? `${name} not changed` : `Updated ${name}`);
     } catch (err) {
         console.error(`Failed to set ${name}:`, err);
         updateStatus(`Error: ${getErrorMessage(err)}`);

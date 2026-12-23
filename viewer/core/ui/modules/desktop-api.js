@@ -393,7 +393,22 @@ export const backendApi = {
         }]
     ),
     getPragmas: () => sendRpcRequest('getPragmas', []),
-    setPragma: (pragma, value) => sendRpcRequest('setPragma', [pragma, value]),
+    setPragma: async (pragma, value) => {
+        // Only the WebAssembly engine reads FTS3 and FTS4 tables, and it takes no
+        // file in WAL mode (desktop-host.js wasmOnlyTables).
+        if (pragma === 'journal_mode' && String(value).toUpperCase() === 'WAL' && host?.walHidesTables?.()) {
+            const approved = await confirmDestructiveAction({
+                title: 'Change to WAL mode',
+                message: [
+                    'This database has full-text tables (FTS3 or FTS4), which SQLite Explorer cannot read in a database that is in WAL mode.',
+                    'They can be read until the file is closed. After that, change Journal Mode back to DELETE, close the file and open it again. Other programs are not affected.'
+                ],
+                confirmLabel: 'Change to WAL'
+            });
+            if (!approved) return { cancelled: true };
+        }
+        return sendRpcRequest('setPragma', [pragma, value]);
+    },
     getExtensionSettings: () => sendRpcRequest('getExtensionSettings', []),
     updateExtensionSetting: (key, value) => sendRpcRequest('updateExtensionSetting', [key, value]),
     ping: () => sendRpcRequest('ping', []),

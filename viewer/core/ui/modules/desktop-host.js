@@ -530,6 +530,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // The row count asked for and not answered yet (countRows), or null.
             count: null,
             connectionInfo: { isReadOnly: false },
+            // On WebAssembly for its FTS3/FTS4 tables (wasmEntryForMissingModules),
+            // which a file in WAL mode does not get (wasmOnlyTables).
+            leftNativeForTables: false,
             // Advances on every (re)initialisation of this database's engine
             // session — open, refresh, fallback — and rides every connection
             // result. The page's async intents (a confirmation left open, an
@@ -3086,6 +3089,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
         // Only now: native keeps the file until the WebAssembly engine has it.
         await disposeEntryTransport(nativeEntry);
+        entry.leftNativeForTables = true;
         console.info(`"${name}" opened with the WebAssembly engine, which can read these tables: ${tables}`);
         return { entry, placeholder };
     }
@@ -3244,6 +3248,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             bootWorkerFor(entry);
             await initializeWorkerDatabase(entry, name, { content: bytes, ...(readOnly === true ? { readOnlyMode: true, readOnlyReason } : {}) });
             await callWorker(entry, 'executeReadQuery', [SCHEMA_PROBE_SQL, '[]']);
+            entry.leftNativeForTables = true;
             console.info(`"${name}" opened with the WebAssembly engine, which can read these tables: ${tables}`);
         } catch (error) {
             if (entry.engine === 'wasm') await disposeEntryTransport(entry);
@@ -4400,6 +4405,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         listDatabases,
         /** The active database's registry id, or null before start(). */
         activeDatabaseId: () => activeId,
+        /** Whether the active database has tables that could not be read here once its file is in WAL mode. */
+        walHidesTables() {
+            const entry = activeEntry();
+            return entry?.engine === 'wasm' && entry.leftNativeForTables;
+        },
         /**
          * Makes `dbId` active, swapping the viewer's per-database UI state.
          * Resolves false when it was already active (nothing to do); rejects on
