@@ -260,9 +260,10 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   tidiness: a compromised page that could write a recent entry would only need one
   innocent user click on the Open Recent menu to launder an arbitrary path (`/etc/…`)
   into the read allowlist. Recent/association opens allowlist only OS- or
-  native-menu-delivered paths. The only webview-reachable command added for all of this
-  is `viewer_ready` — no arguments, its sole effect is flushing a path the OS already
-  delivered.
+  native-menu-delivered paths. The only webview-reachable commands added for all of this
+  are `viewer_ready` — no arguments, its sole effect is flushing a path the OS already
+  delivered — and `opens_waiting`, which takes none, changes nothing and answers one bit:
+  whether `viewer_ready` will release an open for the calling window.
 
 - **`recents.json` and `window-state.json` are written by a thread of their own**
   (`state_writer.rs`, `StateWriter`), still through `write_atomically` with both its

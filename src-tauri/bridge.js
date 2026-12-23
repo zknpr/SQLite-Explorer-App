@@ -145,6 +145,10 @@
       listenBeforeReady('desktop-drag-drop', (event) => handler(event.payload.paths));
     },
     setTitle: (title) => invoke('set_title', { title }),
+    // Whether the shell holds a file for this window that viewerReady will
+    // release, asked as the page starts: its open then brings the window's first
+    // database. A yes stays true until viewerReady.
+    opensWaiting: () => invoke('opens_waiting'),
     async viewerReady() {
       for (const result of await Promise.all(subscriptions)) {
         if (!result.ok) throw result.error;

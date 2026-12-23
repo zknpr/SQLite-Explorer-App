@@ -412,7 +412,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
 
     function requireActiveEntry() {
         const entry = activeEntry();
-        if (!entry) throw new Error('No database is open (host.start() has not completed)');
+        if (!entry) throw new Error('No database is open yet');
         return entry;
     }
 
@@ -2665,6 +2665,39 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return entry;
     }
 
+    /**
+     * Whether the shell holds a file for this window's page
+     * (bridge.opensWaiting): a launch from the file manager. Any other answer,
+     * a failure or a shell without the question included, is no, and the
+     * window starts with the placeholder.
+     */
+    async function opensWaiting() {
+        if (typeof bridge.opensWaiting !== 'function') return false;
+        try {
+            return await bridge.opensWaiting() === true;
+        } catch (error) {
+            console.warn('Whether files wait to be opened is not known:', error);
+            return false;
+        }
+    }
+
+    /**
+     * The placeholder for a window whose start left it out (start) and whose
+     * files did not open. Nothing where a database was ever active, and nothing
+     * while an open is under way: that one calls this itself if it fails.
+     */
+    async function ensureDatabase() {
+        if (activeId !== null || databases.size + openingEntries > 0) return;
+        const entry = await bootScratchEntry();
+        if (activeId === null) {
+            await activateEntry(entry, { snapshotOutgoing: false });
+        } else if (activeId !== entry.dbId) {
+            // A file opened while the placeholder started, which replaces it.
+            await removeEntry(entry);
+            notifyDatabasesChanged();
+        }
+    }
+
     async function closeDatabaseById(dbId) {
         const entry = databases.get(dbId);
         if (!entry) throw new Error(`closeDatabase: unknown database id ${String(dbId)}`);
@@ -3134,6 +3167,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const inFlight = openRequests.get(key);
         if (inFlight) return inFlight;
         const request = openPathOnce(path, name)
+            .catch(async (error) => {
+                await ensureDatabase().catch(failure => console.error('The empty database did not start:', failure));
+                throw error;
+            })
             .finally(() => { openRequests.delete(key); });
         openRequests.set(key, request);
         return request;
@@ -3751,11 +3788,20 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         /** Whether the shell adds a grid copy's HTML (globalMethods.copyTicket, writeCopy). */
         writesCopies: typeof bridge.copyTicket === 'function' && typeof bridge.writeCopy === 'function',
         async start() {
-            settings = { ...DEFAULT_SETTINGS, ...(await bridge.loadSettings()) };
+            const [loaded, waiting] = await Promise.all([bridge.loadSettings(), opensWaiting()]);
+            settings = { ...DEFAULT_SETTINGS, ...loaded };
             // VS Code seeds the webview's initial cell-edit behavior through the
             // HTML template env (editorController.ts VSCODE_ENV); the desktop has
             // no template pass, so push it the way config changes arrive.
             await notifyWebview('updateCellEditBehavior', [settings.doubleClickBehavior]);
+            if (waiting) {
+                // The files the shell holds for this window are opened once the
+                // page signals viewerReady, and the first replaces the
+                // placeholder: its worker, sql.js and a first connection, took
+                // half of the page's part of such a launch, for nothing. The
+                // page calls ensureDatabase when those opens are done.
+                return;
+            }
             const entry = await bootScratchEntry();
             activeId = entry.dbId;
             // Nothing to swap OUT at boot, but the restore still runs so the
@@ -4174,6 +4220,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // ---- multi-database surface (consumed by the tab strip and the
         // ---- sidebar's Open Databases overview)
 
+        /** Starts the placeholder in a window that has no database (see start). */
+        ensureDatabase,
         /** Every open database, in open order. */
         listDatabases,
         /** The active database's registry id, or null before start(). */

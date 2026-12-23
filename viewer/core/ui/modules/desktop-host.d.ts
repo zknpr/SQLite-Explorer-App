@@ -122,6 +122,13 @@ export interface DesktopHostBridge {
      */
     viewerReady?(): Promise<void>;
     /**
+     * Whether the shell holds a file for this window that {@link viewerReady}
+     * will release through {@link onOpenFile}. The host asks at its start and
+     * then leaves the empty first database out. Optional for the same reason
+     * as {@link onOpenFile}; absent reads as no.
+     */
+    opensWaiting?(): Promise<boolean>;
+    /**
      * The window's registry summary, pushed on every dirty-state and registry
      * change. Optional for the same reason as {@link onOpenFile}.
      *
@@ -283,8 +290,19 @@ export interface CreateDesktopHostOptions {
  * drive directly (open/save dialogs, refresh, unsaved-changes state).
  */
 export interface DesktopHost {
-    /** Boots the empty in-memory database the app starts with. */
+    /**
+     * Loads the settings and boots the empty in-memory database the app starts
+     * with, or no database where the shell holds a file for this window
+     * ({@link ensureDatabase}).
+     */
     start(): Promise<void>;
+    /**
+     * Starts the empty first database in a window that has none: {@link start}
+     * leaves it out where the shell holds a file for the window. Does nothing
+     * while a database is there or an open is under way, which calls it itself
+     * when it fails.
+     */
+    ensureDatabase(): Promise<void>;
     /** Whether the shell writes grid copies itself (bridge.copyTicket and bridge.writeCopy). */
     readonly writesCopies: boolean;
     /** On the active database, or on `dbId`; refused when that one is closed. */

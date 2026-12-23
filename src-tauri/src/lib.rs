@@ -4779,6 +4779,22 @@ fn mark_not_ready(state: &mut PendingOpenState) {
     state.ready = false;
 }
 
+/// Whether a parked open waits for this window's page, asked by the page as it starts
+/// (`desktop-host.js` `start`): the open then brings the window's first database, so the
+/// page does not start an empty one only to throw it away. Read only, for the calling
+/// window, and no path: the page learns nothing that the same open's event would not tell
+/// it a moment later. A yes holds until that window's `viewer_ready`, the one thing that
+/// takes an open out of the park; a no may be out of date by then, and the page opens
+/// what arrives as it opens any file. A parked drop is not counted.
+#[tauri::command]
+fn opens_waiting(window: tauri::Window, windows: State<Windows>) -> bool {
+    has_waiting_open(&window_state(&windows, window.label()).pending_open.lock().unwrap())
+}
+
+fn has_waiting_open(state: &PendingOpenState) -> bool {
+    !state.open.is_empty()
+}
+
 /// Reports that the webview's `onOpenFile` listener is live, flushing EVERY Finder/
 /// cold-start open that arrived before it could have been heard — a multi-selection
 /// parks as many paths as it names. Deliberately **not** `(async)` like
@@ -4822,6 +4838,7 @@ fn app_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static
         set_title,
         adjust_zoom,
         set_unsaved_state,
+        opens_waiting,
         viewer_ready,
         native::native_available,
         native::native_open,
@@ -7441,6 +7458,29 @@ mod tests {
         ); // live
     }
 
+    /// The page's question as it starts (`opens_waiting`). A yes makes it wait for the
+    /// file's open instead of starting an empty database, so it has to hold until the
+    /// `viewer_ready` that releases the file, and be no once nothing is left to come.
+    #[test]
+    fn a_waiting_open_is_told_until_it_is_released() {
+        let mut s = PendingOpenState::default();
+        assert!(!has_waiting_open(&s), "nothing asked for");
+        admit_drop(&mut s, vec![PathBuf::from("/dropped")]);
+        assert!(!has_waiting_open(&s), "a drop is not a launch's file");
+        admit_open(&mut s, PathBuf::from("/a"));
+        assert!(has_waiting_open(&s));
+        assert!(has_waiting_open(&s), "asking releases nothing");
+        assert_eq!(mark_ready(&mut s).open, vec![PathBuf::from("/a")]);
+        assert!(!has_waiting_open(&s), "released");
+        admit_open(&mut s, PathBuf::from("/b"));
+        assert!(!has_waiting_open(&s), "delivered live, never parked");
+        // A reload: the next page asks for itself.
+        mark_not_ready(&mut s);
+        assert!(!has_waiting_open(&s));
+        admit_open(&mut s, PathBuf::from("/c"));
+        assert!(has_waiting_open(&s));
+    }
+
     /// The cold-start multi-selection bug: Finder hands over N files, every one of them
     /// lands before the page is ready, and the park used to keep only the LAST — the
     /// user asked for three databases, got one, and was told nothing. All three park,
@@ -9264,6 +9304,7 @@ mod tests {
             "fn set_title",
             "fn adjust_zoom",
             "fn set_unsaved_state",
+            "fn opens_waiting",
             "fn viewer_ready",
         ];
         // Assembled and matched as a whole LINE, for the same reason as the
@@ -9307,7 +9348,7 @@ mod tests {
         }
         // Every command in `generate_handler!` is accounted for; a new one
         // added without an annotation would drop this count.
-        assert_eq!(seen, 24, "the command surface changed size");
+        assert_eq!(seen, 25, "the command surface changed size");
         assert_eq!(bench, 3, "the bench build's command surface changed size");
 
         // …and the file-I/O commands, the import read included.

@@ -31,7 +31,14 @@ What the parts are, every command with its details, and how the repository came 
   `PendingOpen` until the page signals `viewer_ready`, then flush in arrival order through
   `deliver_opens` — a QUEUE bounded by `MAX_PARKED_OPENS`, because a cold-start Finder
   multi-selection admits every path before the page is ready and a single slot kept only
-  the last (overflow is refused on stderr, never dropped silently).
+  the last (overflow is refused on stderr, never dropped silently). The page asks once, as it
+  starts, whether an open is parked for its window (`opens_waiting`), and then does not start
+  the empty first database (`untitled.db`: a worker, sql.js and a connection the open would
+  throw away; it was half of the page's work in such a launch). The window ends as before: a
+  file that does not open starts the empty database before its error is shown
+  (`desktop-host.js` `openFromPath`), and the page asks for it once more when the parked opens
+  are done (`ensureDatabase`, which does nothing beside a database or an open under way).
+  Between the two no database is there: `requireActiveEntry` refuses by name.
   The webview reaches the shell only through the `window.__SQLITE_DESKTOP__` bridge
   injected by `src-tauri/bridge.js` — the viewer bundle never calls Tauri APIs directly.
 

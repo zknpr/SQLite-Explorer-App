@@ -647,7 +647,37 @@ const webviewMethods = {
 // Main initialization
 // ============================================================================
 
-async function initializeApp() {
+/** Shows the empty database host.start() booted. */
+async function connectFirstDatabase() {
+    updateStatus('Connecting to database...');
+
+    // Initialize connection - the desktop host handles this
+    const result = await backendApi.initialize();
+    if (!applyConnectionResult(result)) {
+        throw new Error(state.reloadRequiredReason || 'Failed to connect to database');
+    }
+    updateEngineBadge(result.engine);
+
+    // Test connection
+    await backendApi.ping();
+
+    // Load schema
+    await refreshSchema();
+    // A no-op on a cold boot (the console is built lazily on first open,
+    // from this same cache); it matters on a re-init, and keeps the schema
+    // feed in one place with the refreshContent hook above.
+    refreshConsoleSchema();
+
+    updateStatus('Ready');
+    showEmptyState();
+}
+
+/**
+ * `launchOpens`: null for a window that started with the empty database, else
+ * what waits for the files the shell held for this launch (host.start left
+ * that database out).
+ */
+async function initializeApp(launchOpens = null) {
     try {
         // BEFORE the modules that consume them. host.start() has already loaded
         // the settings file, so this is a resolved in-page read, not I/O — and
@@ -685,27 +715,13 @@ async function initializeApp() {
         // enables them — the same gate the VS Code entry point applies.
         updateMutationControlCapabilities();
 
-        updateStatus('Connecting to database...');
-
-        // Initialize connection - the desktop host handles this
-        const result = await backendApi.initialize();
-        if (!applyConnectionResult(result)) {
-            throw new Error(state.reloadRequiredReason || 'Failed to connect to database');
+        if (launchOpens) {
+            // The file's own open connects, loads the schema and sets the
+            // status, as it does in a running app.
+            updateStatus('Opening database...');
+        } else {
+            await connectFirstDatabase();
         }
-        updateEngineBadge(result.engine);
-
-        // Test connection
-        await backendApi.ping();
-
-        // Load schema
-        await refreshSchema();
-        // A no-op on a cold boot (the console is built lazily on first open,
-        // from this same cache); it matters on a re-init, and keeps the schema
-        // feed in one place with the refreshContent hook above.
-        refreshConsoleSchema();
-
-        updateStatus('Ready');
-        showEmptyState();
 
         setupGlobalShortcuts();
 
@@ -717,7 +733,11 @@ async function initializeApp() {
         // the whole expression, including this .catch, when viewerReady is
         // absent (older shells); when present, both the dev harness mock and
         // bridge.js's real invoke() always return a genuine Promise.
-        window.__SQLITE_DESKTOP__?.viewerReady?.().catch((err) => {
+        const ready = window.__SQLITE_DESKTOP__?.viewerReady?.();
+        // Before a failed signal is reported: a window none of whose files
+        // opened gets the empty database here, which sets the status too.
+        if (launchOpens) await launchOpens(ready);
+        ready?.catch((err) => {
             console.error(err);
             updateStatus(`Ready signal failed: ${err.message}`);
         });
@@ -758,7 +778,9 @@ if (!bridge) {
         // into the worker (openDatabaseViaDialog/saveToDisk/triggerUndo/...),
         // which doesn't exist until start() has booted it — registering
         // earlier would let an early menu click or Cmd+O land on a null
-        // worker.
+        // worker. A launch that brings files has no database until the first
+        // of them is open: until then a command that needs one is refused by
+        // name (requireActiveEntry), and Open works.
         //
         // No-silent-failures: there is no VS Code host to log a swallowed
         // rejection to here, so menu/file-open failures must reach the user,
@@ -965,7 +987,17 @@ if (!bridge) {
         // arms them for the first databasesChanged.
         initDatabaseTabs({ host, surface });
 
-        return initializeApp();
+        // No database after start(): the shell holds files for this launch.
+        // Their events come before viewer_ready's answer, so each is in the
+        // chain by then; one that came later would only be opened after the
+        // empty database started, as in any window.
+        const launchOpens = async (ready) => {
+            await ready?.catch(() => {}); // reported by initializeApp
+            const ensured = shellOpenChain.then(() => host.ensureDatabase());
+            shellOpenChain = ensured.catch(() => {}); // a later file still opens
+            await ensured;
+        };
+        return initializeApp(host.listDatabases().length === 0 ? launchOpens : null);
     }).catch(err => {
         console.error('Desktop init error:', err);
         showErrorState(err.message);

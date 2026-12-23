@@ -854,6 +854,73 @@ try {
             await page.setViewportSize({ width: 1440, height: 1000 });
         }
     });
+    await step('a launch opens the files the shell held, with the empty database only when none of them opens', async () => {
+        // As the shell delivers them: held until viewerReady, then one event a
+        // file, before that call's answer.
+        async function launch(paths) {
+            const launched = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+            launched.setDefaultTimeout(15_000);
+            launched.on('pageerror', error => errors.push(error.stack ?? error.message));
+            await launched.exposeFunction('__qaRead', async path => {
+                if (!allowed.has(path)) throw new Error(`No such file: ${path}`);
+                return (await readFile(path)).toString('base64');
+            });
+            await launched.addInitScript(held => {
+                const seen = window.__QA_LAUNCH__ = { opens: 0, titles: [] };
+                let openFile;
+                let menuHandler;
+                window.__SQLITE_DESKTOP__ = {
+                    pickDatabase: async () => null,
+                    readDatabaseBytes: async path => { seen.opens++; return Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)); },
+                    databaseWritable: async () => true,
+                    loadSettings: async () => ({}),
+                    saveSettings: async () => {},
+                    onMenu: handler => { menuHandler = handler; },
+                    onOpenFile: handler => { openFile = handler; },
+                    setTitle: async title => { seen.titles.push(title); },
+                    opensWaiting: async () => held.length > 0,
+                    viewerReady: async () => { for (const path of held.splice(0)) openFile(path); }
+                };
+                window.__QA_MENU__ = id => menuHandler(id);
+            }, paths);
+            await launched.goto(`${baseUrl}/viewer.html`);
+            return launched;
+        }
+        const status = shown => shown.locator('#statusText').innerText();
+        const seen = shown => shown.evaluate(() => window.__QA_LAUNCH__);
+        const tabs = shown => shown.locator('.db-tab-name').allTextContents().then(names => names.sort());
+
+        const one = await launch([secondaryDb]);
+        await one.locator('.list-item[data-name="people"]').waitFor();
+        await one.locator('.list-item[data-name="people"] .list-item-select').click();
+        await one.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Second database'));
+        const { opens, titles } = await seen(one);
+        assert.equal(opens, 1);
+        assert.equal(titles.at(-1), 'secondary.sqlite — SQLite Explorer');
+        assert.ok(!titles.some(title => title.startsWith('untitled.db')), 'the empty database was never there');
+        assert.deepEqual(await tabs(one), ['secondary.sqlite']);
+        await one.close();
+
+        const none = await launch(['/nowhere/missing.db']);
+        await none.waitForFunction(() => document.querySelector('#statusText')?.textContent.startsWith('Open failed'));
+        assert.match(await status(none), /No such file: \/nowhere\/missing\.db/);
+        assert.match(await none.locator('#gridContainer').innerText(), /Select a table/);
+        assert.equal((await seen(none)).titles.at(-1), 'untitled.db — SQLite Explorer');
+        // The empty database works as in a window that started with it.
+        await none.evaluate(() => { window.__QA_MENU__('sql-console'); window.__QA_MENU__('sql-console'); window.__QA_MENU__('sql-console'); });
+        await none.locator('.cm-content').fill('CREATE TABLE made_here(id INTEGER PRIMARY KEY)');
+        assert.equal(await none.locator('.cm-content').count(), 1, 'one console, however often it was asked for');
+        await none.locator('.sql-console-run').click();
+        await none.locator('.list-item[data-name="made_here"]').waitFor();
+        await none.close();
+
+        const several = await launch(['/nowhere/missing.db', dialogsDb, secondaryDb]);
+        await several.waitForFunction(() => document.querySelectorAll('.db-tab-select').length === 2);
+        await several.waitForFunction(() => window.__QA_LAUNCH__.titles.at(-1) === 'secondary.sqlite — SQLite Explorer');
+        assert.equal((await seen(several)).opens, 3, 'each file once');
+        assert.deepEqual(await tabs(several), ['dialogs.sqlite', 'secondary.sqlite']);
+        await several.close();
+    });
     await writeFile(join(evidence, 'results.json'), JSON.stringify({ viewerDir, artifacts, saves, errors }, null, 2));
     console.log(`Evidence: ${evidence}`);
 } catch (error) {
