@@ -671,18 +671,18 @@ function buildDataRow(ctx, dyn, rowIdx, displayOrdinal) {
     const columnWindow = ctx.columnWindow;
     if (!columnWindow) {
         for (let displayColIdx = 0; displayColIdx < ctx.orderedColumns.length; displayColIdx++) {
-            tr.appendChild(buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx));
+            tr.appendChild(buildDataCell(ctx, dyn, row, rowIdx, displayColIdx));
         }
         return tr;
     }
     for (let displayColIdx = 0; displayColIdx < ctx.pinnedColumnCount; displayColIdx++) {
-        tr.appendChild(buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx));
+        tr.appendChild(buildDataCell(ctx, dyn, row, rowIdx, displayColIdx));
     }
     const left = createColumnSpacer();
     tr.appendChild(left);
     const cells = [];
     for (let position = columnWindow.start; position < columnWindow.end; position++) {
-        const td = buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, ctx.pinnedColumnCount + position);
+        const td = buildDataCell(ctx, dyn, row, rowIdx, ctx.pinnedColumnCount + position);
         cells.push(td);
         tr.appendChild(td);
     }
@@ -700,7 +700,7 @@ function rowNumberValue(rowIdx) {
 }
 
 /** One data <td> for the column at displayColIdx in ctx.orderedColumns. */
-function buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx) {
+function buildDataCell(ctx, dyn, row, rowIdx, displayColIdx) {
     const col = ctx.orderedColumns[displayColIdx];
     const originalColIdx = ctx.columnIndexMap.get(col.name);
     const value = getCellValue(row, originalColIdx);
@@ -708,9 +708,6 @@ function buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx) {
     const isCellSelected = dyn.selectedCellIds.has(`cell-${rowIdx}-${originalColIdx}`);
     const isColPinned = state.pinnedColumns.has(col.name);
     const oversizedMetadata = getOversizedCellMetadata(rowIdx, originalColIdx);
-    // A bounded grid value is still viewable through the snapshot-backed
-    // inspector. Hiding the affordance made containment look like data loss.
-    const hasContent = !!oversizedMetadata || (!isNull && !(value instanceof Uint8Array));
     const colWidth = state.columnWidths[col.name] || 120;
     const isActiveMatch = !!dyn.activeMatch && dyn.activeMatch.rowIdx === rowIdx
         && dyn.activeMatch.colIdx === originalColIdx;
@@ -735,7 +732,7 @@ function buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx) {
     const isKeyboardTarget = ctx.keyboardTarget?.rowIdx === rowIdx
         && ctx.keyboardTarget?.colIdx === originalColIdx;
     td.tabIndex = isKeyboardTarget ? 0 : -1;
-    td.dataset.gridTabstop = String(isKeyboardTarget);
+    if (isKeyboardTarget) td.dataset.gridTabstop = 'true';
     const mutationBlockReason = getCellMutationBlockReason(rowIdx, originalColIdx);
     if (mutationBlockReason) {
         td.title = mutationBlockReason;
@@ -746,8 +743,6 @@ function buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx) {
         minWidth: `${colWidth}px`,
         maxWidth: `${colWidth}px`
     });
-
-    if (hasContent) td.style.position = 'relative';
 
     if (isColPinned) {
         td.style.position = 'sticky';
@@ -771,20 +766,43 @@ function buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx) {
     }
     td.appendChild(textSpan);
 
-    if (hasContent) {
-        const expandButton = document.createElement('button');
-        expandButton.type = 'button';
-        expandButton.className = 'expand-icon codicon codicon-link-external';
-        const rawTextBytes = oversizedMetadata?.storageClass === 'text'
-            && value instanceof Uint8Array;
-        expandButton.title = rawTextBytes ? 'Inspect raw TEXT bytes' : 'View full content';
-        expandButton.ariaLabel = rawTextBytes
-            ? `Inspect raw TEXT bytes for ${col.name}, row ${rowNumVal}`
-            : `View full content for ${col.name}, row ${rowNumVal}`;
-        td.appendChild(expandButton);
-    }
-
     return td;
+}
+
+/**
+ * Give a data cell its expand button, if its value has one and the cell has
+ * none yet. The stylesheet shows the button only in a cell that has focus or,
+ * where the text is clipped, the pointer, and display:none keeps every other
+ * one out of the accessibility tree and the Tab order: so grid-events.js calls
+ * this when a cell gets either, and the cells of a page, thousands with many
+ * columns, are built without a control nobody can reach.
+ */
+export function ensureExpandButton(td) {
+    if (td.querySelector('.expand-icon')) return;
+    const rowIdx = Number(td.dataset.rowidx);
+    const colIdx = Number(td.dataset.colidx);
+    const row = state.gridData[rowIdx];
+    const col = state.tableColumns[colIdx];
+    if (!row || !col) return;
+    const value = getCellValue(row, colIdx);
+    const oversizedMetadata = getOversizedCellMetadata(rowIdx, colIdx);
+    // A bounded grid value is still viewable through the snapshot-backed
+    // inspector. Hiding the affordance made containment look like data loss.
+    const hasContent = !!oversizedMetadata
+        || (value !== null && value !== undefined && !(value instanceof Uint8Array));
+    if (!hasContent) return;
+
+    const expandButton = document.createElement('button');
+    expandButton.type = 'button';
+    expandButton.className = 'expand-icon codicon codicon-link-external';
+    const rawTextBytes = oversizedMetadata?.storageClass === 'text'
+        && value instanceof Uint8Array;
+    const rowNumVal = rowNumberValue(rowIdx);
+    expandButton.title = rawTextBytes ? 'Inspect raw TEXT bytes' : 'View full content';
+    expandButton.ariaLabel = rawTextBytes
+        ? `Inspect raw TEXT bytes for ${col.name}, row ${rowNumVal}`
+        : `View full content for ${col.name}, row ${rowNumVal}`;
+    td.appendChild(expandButton);
 }
 
 function createTableBody(ctx, hasActiveFilters) {
@@ -1018,9 +1036,8 @@ function updateColumnWindow(cw, container) {
  */
 function patchRowColumns(ctx, dyn, tr, entry, start, end) {
     const row = state.gridData[entry.rowIdx];
-    const rowNumVal = rowNumberValue(entry.rowIdx);
     const build = position => buildDataCell(
-        ctx, dyn, row, entry.rowIdx, rowNumVal, ctx.pinnedColumnCount + position
+        ctx, dyn, row, entry.rowIdx, ctx.pinnedColumnCount + position
     );
     const keepStart = Math.max(start, entry.start);
     const keepEnd = Math.min(end, entry.end);

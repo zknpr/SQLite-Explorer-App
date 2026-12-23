@@ -705,6 +705,42 @@ describe('grid row virtualization', () => {
         });
     });
 
+    describe('the expand button', () => {
+        it('is made for the cell that gets focus or, where the text is clipped, the pointer', async () => {
+            const { container } = installGridDom(520);
+            const doc = (globalThis as any).document;
+            doc.addEventListener = () => {};
+            const listeners: Record<string, (event: unknown) => void> = {};
+            (container as any).addEventListener = (type: string, listener: (event: unknown) => void) => {
+                listeners[type] = listener;
+            };
+            await primeState(2500);
+            const { renderDataGrid } = await import(gridRenderModulePath);
+            const { initGridInteraction } = await import('../../core/ui/modules/grid-events.js' as string);
+            initGridInteraction();
+            renderDataGrid(0, 0);
+            const cell = (rowIdx: number) => doc.getElementById(`cell-${rowIdx}-0`);
+            const buttons = () => queryAll(container, '.expand-icon').map(button => button.ariaLabel);
+            const hover = (rowIdx: number, textWidth: number) => {
+                const target = cell(rowIdx);
+                Object.assign(target.querySelector('.cell-text'), { scrollWidth: textWidth, clientWidth: 100 });
+                listeners.mouseover({ target: { closest: () => target } });
+            };
+            assert.deepStrictEqual(buttons(), []);
+
+            listeners.focusin({ target: cell(3), currentTarget: container });
+            assert.deepStrictEqual(buttons(), ['View full content for value, row 4']);
+
+            hover(5, 100);
+            assert.strictEqual(buttons().length, 1, 'text that fits gets none under the pointer');
+            hover(6, 101);
+            hover(3, 101);
+            assert.deepStrictEqual(buttons(), [
+                'View full content for value, row 4', 'View full content for value, row 7'
+            ]);
+        });
+    });
+
     describe('a database switch', () => {
         // desktop-host.js activateEntry snapshots the outgoing database's
         // per-database state and restores the incoming one's into `state`;
