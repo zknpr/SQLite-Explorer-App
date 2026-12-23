@@ -25,8 +25,14 @@ async function startEngine(schema: string) {
     seed.exec(schema);
     const content = seed.export();
     seed.close();
+    let scans = 0;
+    const { exec } = SQL.Database.prototype;
+    SQL.Database.prototype.exec = function (sql: string, params?: any) {
+        if (/^SELECT COUNT\(\*\)/.test(sql)) scans += 1;
+        return exec.call(this, sql, params);
+    };
     const responses: any[] = [];
-    const self: any = { initSqlJs, postMessage(message: unknown) { responses.push(message); } };
+    const self: any = { initSqlJs: async () => SQL, postMessage(message: unknown) { responses.push(message); } };
     const context = vm.createContext({
         self, importScripts() {}, console: { log() {}, info() {}, warn() {}, error() {} },
         Uint8Array, Int32Array, ArrayBuffer, SharedArrayBuffer, Atomics, DataView, crypto: webcrypto,
@@ -46,6 +52,7 @@ async function startEngine(schema: string) {
     await invoke('initializeDatabase', 'table-reads.db', { content, wasmBinary });
     return {
         invoke,
+        scans: () => scans,
         transports: [undefined, 'columns'],
         // Cloned as postMessage clones it, which also brings the columns' arrays into this realm.
         page: async (table: string, options: object) => withGridPageRows(structuredClone(await invoke('fetchTableData', table, options)))

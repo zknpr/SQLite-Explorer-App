@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { startSidecar } from './native-sidecar-lane.mjs';
-import { TABLE_READ_CASES, TABLE_READ_SCHEMA } from '../../tests/unit/helpers/table-read-cases.mjs';
+import { expectCount, TABLE_COUNT_SCHEMA, TABLE_READ_CASES, TABLE_READ_SCHEMA } from '../../tests/unit/helpers/table-read-cases.mjs';
 import { readPackedPage } from '../../core/native/native-page.js';
 import { parsePackedPagePayload } from '../../core/native/packed-page-frame.js';
 import { withGridPageRows } from '../../src/core/grid-page-columns.ts';
@@ -59,6 +59,32 @@ const TRANSACTION_CASES = [
         }
     }
 ];
+/** What another program commits, which only this engine's file can take. */
+const OTHER_PROGRAM_CASES = [
+    {
+        name: 'a count follows another connection\'s commit',
+        async run(engine, other) {
+            await expectCount(engine, 't', 10, 'at first');
+            other.exec("INSERT INTO t (v) VALUES ('other')");
+            await expectCount(engine, 't', 11, 'after another connection\'s insert');
+            await engine.invoke('insertRow', 't', { v: 'own' });
+            other.exec('DELETE FROM t WHERE id < 6');
+            await expectCount(engine, 't', 7, 'after another connection\'s delete');
+        }
+    },
+    {
+        name: 'a count in a transaction is the snapshot\'s, and the file\'s after it',
+        schema: 'PRAGMA journal_mode = WAL;' + TABLE_COUNT_SCHEMA,
+        async run(engine, other) {
+            await engine.invoke('runQuery', 'BEGIN');
+            await expectCount(engine, 't', 10, 'at first');
+            other.exec("INSERT INTO t (v) VALUES ('other')");
+            await expectCount(engine, 't', 10, 'in the transaction');
+            await engine.invoke('runQuery', 'COMMIT');
+            await expectCount(engine, 't', 11, 'after the transaction');
+        }
+    }
+];
 const FILTERED_SORT_PAGE = {
     columns: ['rowid', 'id', 's', 'x'], globalFilterColumns: ['id', 's', 'x'], orderBy: 's', orderDir: 'ASC',
     limit: 20, pageSize: 20, offset: 0, filters: [{ column: 'x', value: 'none' }]
@@ -69,7 +95,8 @@ export async function runTableReadCases({ binary, scratch, note }) {
     const directory = path.join(scratch, 'table-reads');
     fs.mkdirSync(directory, { recursive: true });
     const long = TABLE_READ_CASES.find((kase) => kase.schema?.includes('CREATE TABLE long')).schema;
-    const cases = [...TABLE_READ_CASES, ...TRANSACTION_CASES.map((kase) => ({ schema: long, ...kase }))];
+    const cases = [...TABLE_READ_CASES, ...TRANSACTION_CASES.map((kase) => ({ schema: long, ...kase })),
+        ...OTHER_PROGRAM_CASES.map((kase) => ({ schema: TABLE_COUNT_SCHEMA, ...kase }))];
     for (const [index, kase] of cases.entries()) {
         const dbPath = path.join(directory, `case-${index}.sqlite`);
         fs.rmSync(dbPath, { force: true });

@@ -6069,6 +6069,28 @@ function containWithinFrame(containPage, valueLimit, reservedAnchors) {
   }
 }
 
+/** The unfiltered row counts read of tables, each with its rowCountStamp, by connection. */
+const keptRowCounts = new WeakMap();
+/** The pragma schema's own tables answer for the connection, never a table of the file with their name. */
+const ROW_COUNT_STAMP_SQL = "SELECT total_changes() || ',' || (SELECT schema_version FROM pragma.pragma_schema_version) || ',' || " +
+  '(SELECT data_version FROM pragma.pragma_data_version)';
+
+/**
+ * What a table's row count is good under: the same text later means that no
+ * row of an ordinary table came or went. Every row this connection writes moves
+ * total_changes(), a trigger's and a cascade's too; another connection's commit
+ * moves data_version; another table under the name moves the schema cookie. A
+ * rollback puts none of them back or forward: the shim's schemaGeneration
+ * counts those, and a cookie written by hand; in WebAssembly schemaFactsEpoch,
+ * which every message that could hold one moves. Null for a file another
+ * connection can change under WebAssembly, whose pages it may have kept.
+ */
+function rowCountStamp() {
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE && storageMode !== 'memory') return null;
+  const generation = import.meta.env.DESKTOP_NATIVE_ENGINE ? db.schemaGeneration : schemaFactsEpoch;
+  return `${generation},${db.exec(ROW_COUNT_STAMP_SQL)[0].values[0][0]}`;
+}
+
 /**
  * Count rows in a table.
  *
@@ -6159,6 +6181,12 @@ async function fetchTableCount(table, options = {}) {
     }
   }
 
+  // Read before the rows are, never after: a commit in between then costs the
+  // next call a scan, and no count is kept that it changed.
+  const stamp = whereClauses.length === 0 ? rowCountStamp() : null;
+  const kept = stamp === null ? undefined : keptRowCounts.get(db)?.get(table);
+  if (kept?.stamp === stamp) return { count: kept.count, isExact: true };
+
   const results = readRefusingWrites(() => executeWithProgressHandler(() => db.exec(sql, params)));
 
   if (results.length === 0 || results[0].values.length === 0) {
@@ -6166,6 +6194,13 @@ async function fetchTableCount(table, options = {}) {
   }
 
   const count = results[0].values[0][0];
+  // Not a view or a virtual table, whose rows may come from anywhere, nor
+  // SQLite's own tables (sqlite_sequence), whose writes no change count shows.
+  if (stamp !== null && !/^sqlite_/i.test(table) && factIsMainTable(table)) {
+    if (!keptRowCounts.has(db)) keptRowCounts.set(db, new Map());
+    if (keptRowCounts.get(db).size >= MAX_SCHEMA_FACTS) keptRowCounts.get(db).clear();
+    keptRowCounts.get(db).set(table, { stamp, count });
+  }
   if (whereClauses.length === 0) {
     if (!lastRowCounts.has(db)) lastRowCounts.set(db, new Map());
     lastRowCounts.get(db).set(table, Number(count));

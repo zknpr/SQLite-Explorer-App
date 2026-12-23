@@ -382,6 +382,12 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   proves the count and none is asked for. An empty later page is never drawn: it may lie past the end,
   which the count tells. A page a seek filled is drawn and checked against the count, and read again by
   OFFSET where they disagree.
+- **Kept row counts.** The page drops its counts on every table click, tab switch and refresh. The engine
+  keeps the last unfiltered count of each ordinary table (`fetchTableCount`, `rowCountStamp`) and answers
+  it again only while `total_changes()`, `data_version`, the schema cookie and the native shim's
+  `schemaGeneration` (in WebAssembly `schemaFactsEpoch`) all read as they did before it was counted. Any
+  row this connection writes to any table drops it, so an edit or its undo counts again. Never kept: a
+  filtered count, a view's, a virtual table's, a `sqlite_` table's, and any on a paged WebAssembly file.
 
 ## Undo history
 

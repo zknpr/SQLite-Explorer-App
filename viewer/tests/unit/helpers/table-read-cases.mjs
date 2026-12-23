@@ -4,11 +4,14 @@
  * reached it.
  *
  * Shared by table_reads.test.ts (WebAssembly) and the native lane
- * (scripts/lib/native-table-reads.mjs). An engine is {page, transports}:
- * page(table, options) answers fetchTableData's page as rows, whatever
- * options.pageTransport carried it, and transports lists the values of
- * pageTransport the engine's host sends.
+ * (scripts/lib/native-table-reads.mjs). An engine is {invoke, page, transports}:
+ * invoke(method, ...payload) answers the method's data, page(table, options)
+ * answers fetchTableData's page as rows, whatever options.pageTransport carried
+ * it, and transports lists the values of pageTransport the engine's host sends.
+ * WebAssembly's also has scans(), the COUNT(*) statements run so far.
  */
+import { encodeRowIds } from '../../../src/core/history-codec.ts';
+
 const expect = (condition, message) => { if (!condition) throw new Error(message); };
 const show = (value) => String(JSON.stringify(value, (_key, item) => (typeof item === 'bigint' ? `${item}n` : item))).slice(0, 300);
 
@@ -62,6 +65,112 @@ async function walkSortedPages(engine, table, sort, expected) {
     same(await seek({ mode: 'atOrAfter', anchor: at.keysetAnchors.first }), index, 'atOrAfter');
   }
 }
+
+/** What an unfiltered count reads: tables with a trigger, a cascade and no rowid, and what is no table. */
+export const TABLE_COUNT_SCHEMA = 'CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE child (id INTEGER PRIMARY KEY AUTOINCREMENT, t REFERENCES t(id) ON DELETE CASCADE);' +
+  'CREATE TABLE audit (n); CREATE TABLE src (id INTEGER PRIMARY KEY, v TEXT); CREATE TRIGGER src_insert AFTER INSERT ON src BEGIN INSERT INTO audit VALUES (1), (2); END;' +
+  'CREATE TABLE own (id INTEGER PRIMARY KEY, v TEXT); CREATE VIEW seen AS SELECT * FROM own;' +
+  'CREATE TABLE wr (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID;' +
+  "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 10) INSERT INTO t SELECT i, 'v' || i FROM c;" +
+  "INSERT INTO child (t) SELECT id FROM t UNION ALL SELECT id FROM t; INSERT INTO wr SELECT 'k' || id, v FROM t; INSERT INTO own SELECT * FROM t;";
+
+/** Asks for a table's count, as the grid does when it holds none, and again: both must be rows. */
+export async function expectCount(engine, table, rows, when) {
+  for (const time of ['first', 'second']) {
+    const answer = await engine.invoke('fetchTableCount', table, { columns: ['id'], filters: [] });
+    expect(answer.count === rows && answer.isExact === true, `${table} ${when}: the ${time} count is ${show(answer)}, not ${rows}`);
+  }
+}
+/** A console run, whatever it answers: a statement that fails is part of some cases. */
+const console_ = (engine, sql) => engine.invoke('runConsole', sql, {}).catch(() => {});
+
+const COUNT_CASES = [
+  {
+    name: 'a count follows the session\'s own changes, triggers and cascades included',
+    async run(engine) {
+      await expectCount(engine, 'own', 10, 'at first');
+      const inserted = await engine.invoke('insertRowWithHistory', 'own', { v: 'new' }, null, null);
+      await expectCount(engine, 'own', 11, 'after an insert');
+      await expectCount(engine, 'seen', 11, 'after an insert into its table');
+      await engine.invoke('undoHistoryEntry', inserted.history.id);
+      await expectCount(engine, 'own', 10, 'after its undo');
+      await engine.invoke('redoHistoryEntry', inserted.history.id);
+      await expectCount(engine, 'own', 11, 'after its redo');
+      const deleted = await engine.invoke('deleteRows', 'own', encodeRowIds([1, 3]), null);
+      await expectCount(engine, 'own', 9, 'after deleteRows');
+      await engine.invoke('undoHistoryEntry', deleted.history.id);
+      await expectCount(engine, 'own', 11, 'after its undo');
+      await expectCount(engine, 'wr', 10, 'at first');
+      await engine.invoke('insertRow', 'wr', { k: 'new' });
+      await expectCount(engine, 'wr', 11, 'after an insert');
+      await expectCount(engine, 'audit', 0, 'at first');
+      await console_(engine, "INSERT INTO src (v) VALUES ('a')");
+      await expectCount(engine, 'audit', 2, 'after a trigger wrote to it');
+      await expectCount(engine, 't', 10, 'at first');
+      await expectCount(engine, 'child', 20, 'at first');
+      await expectCount(engine, 'sqlite_sequence', 1, 'at first');
+      await console_(engine, 'DELETE FROM t WHERE id IN (3, 4)');
+      await expectCount(engine, 'child', 16, 'after a cascade');
+      await expectCount(engine, 't', 8, 'after a console delete');
+      await console_(engine, 'DELETE FROM t');
+      await expectCount(engine, 't', 0, 'after a delete of every row');
+    }
+  },
+  {
+    name: 'a count follows a rollback, of a transaction, a savepoint or a failed statement',
+    async run(engine) {
+      const more = "INSERT INTO t (v) VALUES ('x')";
+      await expectCount(engine, 't', 10, 'at first');
+      await console_(engine, `BEGIN; ${more}`);
+      await expectCount(engine, 't', 11, 'in a console transaction');
+      await console_(engine, 'ROLLBACK');
+      await expectCount(engine, 't', 10, 'after its rollback');
+      await console_(engine, `BEGIN; SAVEPOINT s; ${more}`);
+      await expectCount(engine, 't', 11, 'in a savepoint');
+      await console_(engine, 'ROLLBACK TO s');
+      await expectCount(engine, 't', 10, 'after ROLLBACK TO');
+      await console_(engine, `${more}; ${more}`);
+      await expectCount(engine, 't', 12, 'after two more');
+      await console_(engine, 'INSERT OR ROLLBACK INTO t (id) VALUES (1)');
+      await expectCount(engine, 't', 10, 'after a statement that rolled the transaction back');
+      await engine.invoke('runQuery', 'BEGIN');
+      await engine.invoke('insertRowWithHistory', 't', { v: 'unsaved' }, null, null);
+      await expectCount(engine, 't', 11, 'with an unsaved insert');
+      await engine.invoke('runQuery', 'ROLLBACK');
+      await expectCount(engine, 't', 10, 'after the session\'s rollback');
+    }
+  },
+  {
+    name: 'a count follows the table of its name',
+    async run(engine) {
+      const empty = 'DROP TABLE wr; CREATE TABLE wr (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID';
+      await expectCount(engine, 'wr', 10, 'at first');
+      await console_(engine, `BEGIN; ${empty}`);
+      await expectCount(engine, 'wr', 0, 'after another took its place');
+      await console_(engine, 'ROLLBACK');
+      await expectCount(engine, 'wr', 10, 'after the rollback');
+      await console_(engine, empty);
+      await expectCount(engine, 'wr', 0, 'after another took its place for good');
+      await console_(engine, 'ALTER TABLE wr RENAME TO old; ALTER TABLE src RENAME TO spare; ALTER TABLE t RENAME TO wr');
+      await expectCount(engine, 'wr', 10, 'after a rename');
+    }
+  },
+  {
+    name: 'a count is read once while the table is the same',
+    async run(engine) {
+      if (!engine.scans) return;
+      const scanned = async (table, rows) => { const before = engine.scans(); await expectCount(engine, table, rows, 'unchanged'); return engine.scans() - before; };
+      expect(await scanned('t', 10) === 1, 'the count of t was read twice');
+      await engine.invoke('getTableInfo', 'wr');
+      await engine.page('t', request(['id', 'v'], { limit: 5, offset: 0, orderBy: 'v', filters: [{ column: 'v', value: '1' }] }));
+      expect(await scanned('t', 10) === 0, 'the count of t was read again after a page');
+      expect(await scanned('wr', 10) === 1, 'the count of wr was read twice');
+      // What a view answers, and the rows SQLite writes for itself, no change count shows.
+      expect(await scanned('seen', 10) === 2, 'the count of a view was kept');
+      expect(await scanned('sqlite_sequence', 1) === 2, 'the count of sqlite_sequence was kept');
+    }
+  }
+].map((kase) => ({ schema: TABLE_COUNT_SCHEMA, ...kase }));
 
 export const TABLE_READ_CASES = [
   ...['alias', 'plain'].map((table) => ({
@@ -128,5 +237,6 @@ export const TABLE_READ_CASES = [
         expect(show(sorted) === show(['9007199254740995', '9007199254740993', '3', '-9007199254740993']), `sorted ${show(sorted)}`);
       }
     }
-  }
+  },
+  ...COUNT_CASES
 ];
