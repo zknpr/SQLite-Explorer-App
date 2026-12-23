@@ -3641,7 +3641,9 @@ test('an auto-rolled-back mutation reconciles to engine truth: no phantom edits,
   txn.autoRollbackNextMutation = true;                    // disk fills up on edit 3
   await assert.rejects(
     () => host.invoke('updateCell', ['t', 1, 'c', 'v3', 'v2', 1048576]),
-    /disk is full/                                        // the ORIGINAL mutation error, not a probe artifact
+    // The mutation's own error, not a probe artifact, and what went with it.
+    { message: 'database or disk is full. SQLite rolled back the open transaction: the unsaved changes to y.db '
+      + 'were discarded, back to the last Save. The undo history was cleared.' }
   );
   // Engine truth adopted: the whole session was discarded, so nothing is
   // pending anymore (no "Edited" title over phantom values) and the grid was
@@ -3666,6 +3668,64 @@ test('an auto-rolled-back mutation reconciles to engine truth: no phantom edits,
   const ok = await host.saveToDisk();                        // …until Save commits it
   assert.equal(ok.success, true);
   assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+  assert.equal(host.hasUnsavedChanges(), false);
+});
+
+test('a change whose failure ended the transaction names only what was unsaved before it', async () => {
+  const { host, txn } = makeNativeHost({
+    updateCell: () => mutate(),
+    undoModification: () => mutate()
+  }, {}, {}, { reportsSession: true });
+  function mutate() {
+    if (txn.autoRollbackNextMutation) {
+      txn.autoRollbackNextMutation = false;
+      txn.open = false;
+      throw new Error('disk I/O error');
+    }
+    return 1;
+  }
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  const editTo = (value: string) => host.invoke('updateCell', ['t', 1, 'c', value, null, 1048576]);
+  const failNext = () => { txn.autoRollbackNextMutation = true; };
+  // The first change since the last Save, and an undo of a saved one.
+  failNext();
+  await assert.rejects(editTo('a'), { message: 'disk I/O error' });
+  await editTo('b');
+  await host.saveToDisk();
+  failNext();
+  await assert.rejects(host.invoke('triggerUndo', []) as Promise<unknown>, { message: 'disk I/O error' });
+  assert.equal(host.hasUnsavedChanges(), false);
+  // With a change queued behind it, which opens a transaction of its own:
+  // what was unsaved before the failure is gone, and only that change is kept.
+  await editTo('c');
+  failNext();
+  const failed = assert.rejects(editTo('d'), /unsaved changes to y\.db were discarded/);
+  await editTo('e');
+  await failed;
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
+});
+
+test('a console statement whose failure rolled back the session says which changes went with it', async () => {
+  const { host, txn } = makeNativeHost({
+    updateCell: () => 1,
+    runConsole: () => {
+      txn.open = false;
+      return {
+        results: [], error: 'statement 1: database or disk is full (SQLITE_FULL)', mutated: false, changes: 0,
+        rolledBack: true, rolledBackTo: 'transaction'
+      };
+    }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  const run = () => host.invoke('runConsole', ['INSERT INTO t SELECT * FROM t']) as Promise<{ notice?: string }>;
+  assert.equal((await run()).notice, undefined, 'nothing was unsaved');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v1', 'o', 1048576]);
+  assert.equal((await run()).notice, 'SQLite rolled back the open transaction: the unsaved changes to y.db were discarded, back to the last Save.');
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
@@ -3757,7 +3817,7 @@ test('an auto-rolled-back undo replay reconciles AND leaves no dangling history 
   refreshes = 0;
 
   txn.autoRollbackNextMutation = true;                    // the replay hits the abort
-  await assert.rejects(() => host.invoke('triggerUndo', []), /disk is full/);
+  await assert.rejects(() => host.invoke('triggerUndo', []), /disk is full\. .*unsaved changes to y\.db were discarded/);
   assert.equal(host.hasUnsavedChanges(), false);          // whole session gone — nothing pending
   assert.equal(txn.open, false);
   assert.equal(refreshes, 1);
@@ -3830,7 +3890,8 @@ test('an auto-rolled-back redo replay reconciles symmetrically', async () => {
   assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
 
   txn.autoRollbackNextMutation = true;
-  await assert.rejects(() => host.invoke('triggerRedo', []), /disk is full/);
+  // The one edit was undone, so nothing was unsaved and nothing is said to be lost.
+  await assert.rejects(() => host.invoke('triggerRedo', []), { message: 'database or disk is full' });
   assert.equal(host.hasUnsavedChanges(), false);          // no stepForward-dangled entry on the fresh tracker
   assert.equal(txn.open, false);
   assert.deepEqual(await host.invoke('triggerRedo', []), { performed: false, reason: 'empty' });

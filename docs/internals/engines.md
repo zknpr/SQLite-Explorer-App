@@ -12,7 +12,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   session for open until a Save's COMMIT is answered) and commits only a transaction it began. SQLite ends the whole
   transaction with some failures (`SQLITE_FULL`, `SQLITE_IOERR`), so a refused change and a refused
   `COMMIT` say in their own answer whether one is still open (`refusalNamesSession`): asked after it,
-  the engine could answer for the one a change queued behind had opened. A Save whose transaction ended
+  the engine could answer for the one a change queued behind had opened. A change whose failure ended the
+  transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). A Save whose transaction ended
   without committing takes the history back to the last Save at once (`commitEndedTransaction`), and a
   `COMMIT` that finds none open while the history holds unsaved changes is a failed Save, never "Saved".
   A WebAssembly Save writes the image the worker exports, and marks as saved the history as it stood when

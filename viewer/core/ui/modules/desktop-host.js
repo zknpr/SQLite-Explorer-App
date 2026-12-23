@@ -2000,7 +2000,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 return `Stopped. SQLite rolled back the open transaction: every change to ${name} since its BEGIN was discarded.`;
             }
             return run.unsaved
-                ? `Stopped. SQLite rolled back the open transaction: the unsaved changes to ${name} were discarded, back to the last Save.`
+                ? `Stopped. ${unsavedDiscarded(entry)}`
                 : `Stopped. SQLite rolled back the open transaction, with this run's changes; ${name} had no unsaved changes.`;
         }
         return 'Stopped. Nothing before the stopped statement was rolled back; the statements after it did not run.';
@@ -2106,11 +2106,16 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * tracker, title and grid all reset to the last-saved state. No replay
      * of the discarded edits into a fresh transaction (and no
      * rollbackToCheckpoint redo-stack resurrection of them): safe-and-honest
-     * over clever-and-risky — the user redoes from a known-good state.
-     * Never throws by design: the ORIGINAL mutation error is what the user
-     * needs — secondary probe/refresh failures are logged, never propagated.
+     * over clever-and-risky — the user redoes from a known-good state, and
+     * is told so: the error then says that the changes made before this one went
+     * too. `session` is what the refusal's own frame reported
+     * (native-host.js refusalNamesSession). Without it the engine is probed,
+     * which cannot tell this transaction from one a change queued behind has
+     * opened since. `unsaved`: whether anything was unsaved before the change.
+     * Never throws by design: the mutation's own error comes first, and
+     * secondary probe/refresh failures are logged, never propagated.
      */
-    async function reconcileTxnAfterMutationFailure(entry, error, method) {
+    async function reconcileTxnAfterMutationFailure(entry, error, method, session, unsaved) {
         // A retired connection has no engine to probe and no pending edits
         // left to describe — the retirement already reset both.
         if (entry.invalidatedError) return error;
@@ -2120,7 +2125,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const unknown = runOutcomeUnknown(error);
         let open;
         try {
-            open = await probeTxnOpen(entry);
+            open = isNativeSessionState(session) ? session.open : await probeTxnOpen(entry);
         } catch (probeError) {
             if (unknown) return retireUnanswered(entry, probeError, issuedTo);
             // A sidecar that is gone took the session transaction with it:
@@ -2143,6 +2148,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // The connection lives on, holding the history of the entries made
         // before the last Save: dropped with the tracker.
         entry.nativeTxnOpen = false;
+        const discarded = unsaved ?? entry.tracker.hasUncommittedChanges();
         replaceTracker(entry, { dropOld: true });
         updateTitle();
         try {
@@ -2150,12 +2156,20 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         } catch (uiError) {
             console.warn('Post-auto-rollback UI refresh failed:', uiError);
         }
-        return error;
+        if (!discarded) return error;
+        return new Error(
+            `${String(error?.message ?? error).replace(/\.$/, '')}. ${unsavedDiscarded(entry)} The undo history was cleared.`,
+            { cause: error }
+        );
     }
+
+    /** What SQLite's own rollback of the native session transaction took from the user. */
+    const unsavedDiscarded = (entry) => 'SQLite rolled back the open transaction: '
+        + `the unsaved changes to ${entry.currentName} were discarded, back to the last Save.`;
 
     /**
      * callWorker for mutation-bearing methods: any rejection runs the txn
-     * reconcile above before the ORIGINAL error propagates, netted so
+     * reconcile above before the error propagates, netted so
      * nothing secondary can displace the error the user needs. EVERY native
      * mutation path must ride this — grid mutations, the barrier DDL/pragma
      * lane, and the undo/redo replays (which layer their history
@@ -2164,7 +2178,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * design (worker runConsole), so it reconciles on the resolve path via
      * reconcileConsoleTxnState instead.
      */
-    async function callMutationGuarded(entry, method, args, callOptions) {
+    async function callMutationGuarded(entry, method, args, callOptions, unsaved) {
         // Natively every change but setPragma runs inside the session
         // transaction. ensureSessionTxn decided whether to BEGIN when the change
         // was issued, but a console run or a Save queued ahead of it can end
@@ -2174,18 +2188,22 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // frame asks the sidecar to open one if none is open (native-host.js),
         // and once it is answered the session is open.
         const inSession = entry.engine === 'native' && method !== 'setPragma';
+        let session;
         try {
-            const answer = await callWorker(entry, method, args, inSession ? { ...callOptions, inSession: true } : callOptions);
+            const answer = await callWorker(entry, method, args, inSession
+                ? { ...callOptions, inSession: true, nativeContent: (content) => { session = content.nativeSession; } }
+                : callOptions);
             if (inSession) entry.nativeTxnOpen = true;
             return answer;
         } catch (error) {
             // The failure may have taken the whole session transaction with
             // it — reconcile BEFORE the error surfaces so the grid the user
             // sees next tells the truth. The reconcile names the error to
-            // throw: this one, or what an unknown outcome became.
+            // throw: this one, this one with what a rollback took besides, or
+            // what an unknown outcome became.
             let failure = error;
             try {
-                failure = await reconcileTxnAfterMutationFailure(entry, error, method);
+                failure = await reconcileTxnAfterMutationFailure(entry, error, method, session, unsaved);
             } catch (reconcileError) {
                 console.warn('Txn reconciliation after a failed mutation failed:', reconcileError);
             }
@@ -3842,6 +3860,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // exactly like a keystroke that did nothing. `reason` is what lets
                 // the viewer name the operation that walled the history off.
                 const blocking = entry.tracker.undoBlockingEntry;
+                const unsaved = entry.tracker.hasUncommittedChanges();
                 const entryToUndo = entry.tracker.stepBack();
                 if (!entryToUndo) {
                     return blocking
@@ -3875,8 +3894,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // entry is not put back on a side it may have left.
                 const trackerBeforeReplay = entry.tracker;
                 try {
-                    if (entryToUndo.history) await callMutationGuarded(entry, 'undoHistoryEntry', [entryToUndo.history.id]);
-                    else await callMutationGuarded(entry, 'undoModification', [entryToUndo]);
+                    if (entryToUndo.history) await callMutationGuarded(entry, 'undoHistoryEntry', [entryToUndo.history.id], undefined, unsaved);
+                    else await callMutationGuarded(entry, 'undoModification', [entryToUndo], undefined, unsaved);
                 } catch (error) {
                     if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
                         entry.tracker.stepForward();
@@ -3892,6 +3911,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         },
         async triggerRedo(entry) {
             const step = await inTurn(entry, 'step', 'redo', async () => {
+                const unsaved = entry.tracker.hasUncommittedChanges();
                 const entryToRedo = entry.tracker.stepForward();
                 // No barrier case: a barrier clears the future stack when it is
                 // recorded, so "nothing to redo" is the only refusal here.
@@ -3906,8 +3926,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // redo of unknown outcome stays applied behind its barrier.
                 const trackerBeforeReplay = entry.tracker;
                 try {
-                    if (entryToRedo.history) await callMutationGuarded(entry, 'redoHistoryEntry', [entryToRedo.history.id]);
-                    else await callMutationGuarded(entry, 'redoModification', [entryToRedo]);
+                    if (entryToRedo.history) await callMutationGuarded(entry, 'redoHistoryEntry', [entryToRedo.history.id], undefined, unsaved);
+                    else await callMutationGuarded(entry, 'redoModification', [entryToRedo], undefined, unsaved);
                 } catch (error) {
                     if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
                         entry.tracker.stepBack();
@@ -4333,6 +4353,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // What the stop did, said once the history and the grid
                     // follow it (the reconciliation above).
                     if (result?.stopped === true) return { ...result, notice: consoleStopNotice(entry, result, run) };
+                    // So does a statement whose failure made SQLite roll back
+                    // the session: its error names only itself.
+                    if (result?.error && entry.engine === 'native' && run.unsaved
+                        && result.rolledBack === true && result.rolledBackTo === 'transaction') {
+                        return { ...result, notice: [result.notice, unsavedDiscarded(entry)].filter(Boolean).join(' ') };
+                    }
                     return result;
                 } catch (error) {
                     throw await retireIfSessionEnded(entry, error, issuedTo);
