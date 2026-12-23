@@ -29,7 +29,8 @@ Who may update the app, what is trusted, and what is checked before a release.
   unsaved-work answer (a window that fails to hide or still reads visible fails the handoff: the
   windows come back, nothing is closed, the user is told) and asks again before the handoff when a
   window with unsaved work has reported since the answer (`out_of_reach_for_install`; the shell
-  keeps a count per window, not which databases), stops every sidecar in the
+  keeps a count per window, not which databases), stops every sidecar and waits for the
+  shell's own files still to be written (`finish_state_writes`, `files.md`) in the
   plugin's `on_before_exit` (it exits the process with no `RunEvent::Exit`), and when
   the installer then fails to start, Restart relaunches from `finish_app_exit`
   (`relaunch_requested`); macOS

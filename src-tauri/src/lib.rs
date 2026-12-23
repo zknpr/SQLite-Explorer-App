@@ -29,6 +29,9 @@ mod update_root;
 // How build.rs reads the update key it hands the helper; compiled here for its tests.
 #[cfg(test)]
 mod update_key;
+/// The writer of the shell's own small files, off the main thread.
+mod state_writer;
+use state_writer::StateWriter;
 #[cfg(target_os = "linux")]
 mod linux_session;
 #[cfg(windows)]
@@ -2108,14 +2111,15 @@ async fn pick_database(app: AppHandle, window: tauri::Window) -> Result<Option<P
             .unwrap_or("database.db")
             .to_string();
         app.state::<SessionAllowlist>().add_picked(path.clone());
-        add_recent(&app, path.clone());
-        // set_menu is main-thread-only on macOS, and this body runs on the blocking
-        // pool — hop over rather than call it here. `add_recent` itself is just a
-        // mutex update and a file write, neither of which needs the main thread, so
-        // only the rebuild is deferred.
-        let app_for_menu = app.clone();
-        if let Err(e) = app.run_on_main_thread(move || rebuild_menu(&app_for_menu)) {
-            eprintln!("could not schedule an Open Recent menu rebuild: {e}");
+        if add_recents(&app, std::slice::from_ref(&path)) {
+            // set_menu is main-thread-only on macOS, and this body runs on the blocking
+            // pool — hop over rather than call it here. `add_recents` itself is just a
+            // mutex update and a hand-over to the writer, neither of which needs the
+            // main thread, so only the rebuild is deferred.
+            let app_for_menu = app.clone();
+            if let Err(e) = app.run_on_main_thread(move || rebuild_menu(&app_for_menu)) {
+                eprintln!("could not schedule an Open Recent menu rebuild: {e}");
+            }
         }
         Ok(Some(PickedFile {
             path: path.to_string_lossy().into_owned(),
@@ -3684,10 +3688,19 @@ fn close_all_sidecars(app: &AppHandle) {
     join_reapers(&windows);
 }
 
+/// Waits for the shell's own small files that are still to be written: the process ends
+/// next, and their thread with it. After `close_all_sidecars`, so that a slow disk keeps
+/// no engine from being stopped; the write goes on meanwhile, so there is mostly nothing
+/// left to wait for. Also before the Windows updater's installer starts (`updater`).
+fn finish_state_writes(app: &AppHandle) {
+    app.state::<StateWriter>().wait_until_written();
+}
+
 fn finish_app_exit(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     clipboard::remove_input_monitor();
     close_all_sidecars(app);
+    finish_state_writes(app);
 
     #[cfg(windows)]
     {
@@ -3903,15 +3916,13 @@ fn load_recents_from(path: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Unlike loading, a failed save is surfaced by the caller — see `persist_recents`.
-fn save_recents_to(path: &Path, recents: &[PathBuf]) -> Result<(), String> {
+/// What `recents.json` holds for this list; `load_recents_from` reads it back.
+fn recents_content(recents: &[PathBuf]) -> Result<Vec<u8>, String> {
     let files: Vec<String> = recents
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    let content = serde_json::to_string_pretty(&serde_json::json!({ "files": files }))
-        .map_err(|e| e.to_string())?;
-    write_atomically(path, content.as_bytes())
+    serde_json::to_vec_pretty(&serde_json::json!({ "files": files })).map_err(|e| e.to_string())
 }
 
 /// Moves `path` to the front, first removing any earlier occurrence so re-opening a
@@ -3953,49 +3964,49 @@ fn recent_labels(items: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// Best-effort persistence with the same "log, never block" discipline as the zoom
-/// handler's `window_state_path` save: a failed recents write must not stop the menu
-/// from reflecting the in-memory list, but per the no-silent-failures rule it must not be
-/// silent either.
-fn persist_recents(app: &AppHandle, recents: &[PathBuf]) {
-    match recents_path(app) {
-        Ok(path) => {
-            if let Err(e) = save_recents_to(&path, recents) {
-                eprintln!("recents save failed: {e}");
-            }
-        }
+/// Changes the Open Recent list and has the writer save it, and answers whether the list
+/// is another one now: whether the menu, which shows it, has to be rebuilt. Every change
+/// of the list comes through here. Deliberately does *not* rebuild the menu — callers do
+/// that themselves: `pick_database` runs on the async runtime and has to defer the
+/// rebuild to the main thread, while this part can run wherever it is called from.
+/// `RecentsStore`'s lock is never held across a file write or a caller's later `set_menu`.
+fn change_recents(app: &AppHandle, change: impl FnOnce(&mut Vec<PathBuf>)) -> bool {
+    change_recents_in(&app.state::<RecentsStore>(), &app.state::<StateWriter>(), recents_path(app), change)
+}
+
+/// `change_recents` without the app. Best-effort persistence with the same "log, never
+/// block" discipline as the zoom's: a list that could not be saved must not stop the menu
+/// from showing it, but it must not be silent either.
+fn change_recents_in(
+    store: &RecentsStore,
+    writer: &StateWriter,
+    path: Result<PathBuf, String>,
+    change: impl FnOnce(&mut Vec<PathBuf>),
+) -> bool {
+    let mut recents = store.0.lock().unwrap();
+    let before = recents.clone();
+    change(&mut recents);
+    // Queued under the list's lock, so that of two changes at once (a dialog pick is on
+    // the blocking pool) the later one's list is queued last, and a cleared entry cannot
+    // come back with an older list. An unchanged list is queued as well: the writer
+    // leaves a file that holds it alone, and saves it if an earlier save failed.
+    match path.and_then(|path| Ok((path, recents_content(&recents)?))) {
+        Ok((path, content)) => writer.queue("recents", path, content),
         Err(e) => eprintln!("recents save failed: {e}"),
     }
+    *recents != before
 }
 
-/// Records `path` as the most recent database and persists it. Deliberately does *not*
-/// rebuild the menu — callers do that themselves: `pick_database` runs on the async
-/// runtime and has to defer the menu rebuild to the main thread, while this part (a mutex
-/// update and a file write, neither UI) can run immediately wherever it is called from.
-/// Locks `RecentsStore` only long enough to mutate and clone it back out, so no store
-/// lock is ever held across the file write below or across a caller's later `set_menu`.
-fn add_recent(app: &AppHandle, path: PathBuf) {
-    add_recents(app, &[path]);
-}
-
-/// Batch form of `add_recent`, for the callers that open several files at once: a
-/// multi-file drag-drop, and the flush of a parked cold-start multi-selection. One
-/// store lock and ONE `recents.json` write for the whole batch rather than one of each
-/// per file — these run on the main thread, and `persist_recents` fsyncs. Applied in
-/// order, so the LAST path of the batch ends up nearest the top of the MRU.
-fn add_recents(app: &AppHandle, paths: &[PathBuf]) {
-    if paths.is_empty() {
-        return;
-    }
-    let snapshot: Vec<PathBuf> = {
-        let recents = app.state::<RecentsStore>();
-        let mut r = recents.0.lock().unwrap();
+/// Records `paths` as the most recent databases, in order, so the LAST of a batch (a
+/// multi-file drag-drop, the flush of a parked cold-start multi-selection) ends up at the
+/// top of the MRU. Answers whether the list changed: opening the newest database again
+/// leaves it, its file and the menu as they are.
+fn add_recents(app: &AppHandle, paths: &[PathBuf]) -> bool {
+    change_recents(app, |recents| {
         for path in paths {
-            recents_add(&mut r, path.clone());
+            recents_add(recents, path.clone());
         }
-        r.clone()
-    };
-    persist_recents(app, &snapshot);
+    })
 }
 
 /// Menu-id namespace for the Open Recent entries. Each id is
@@ -4335,7 +4346,7 @@ fn rebuild_menu(app: &AppHandle) {
 /// Reused by every source of "open this path" that has already resolved to a real,
 /// user-sanctioned file — the Open Recent menu here, and Finder file
 /// associations and cold-start argv. `pick_database`'s own dialog-pick path calls
-/// `add_recent` plus a main-thread-deferred `rebuild_menu` directly instead of this
+/// `add_recents` plus a main-thread-deferred `rebuild_menu` directly instead of this
 /// function: it already does its own allowlist insert and already returns the file to the
 /// webview as the command's result, so it does not need the `desktop-open-file` event.
 ///
@@ -4352,13 +4363,14 @@ fn deliver_open(app: &AppHandle, target: &str, path: PathBuf) {
 /// The page sees exactly what it sees when the same multi-selection arrives while the app
 /// is already running: one `desktop-open-file` per path, in order — so the LAST file
 /// requested is the last one opened, and the one left active. What is batched is the
-/// SHELL-side work: one allowlist lock, one `recents.json` write (which fsyncs) and one
+/// SHELL-side work: one allowlist lock, one change of the recents and at most one
 /// `set_menu` for the group rather than one of each per file. That matters because the
 /// caller with more than one path is `viewer_ready`, which runs on the main thread.
 ///
 /// No lock is held across `rebuild_menu` or `emit` — `SessionAllowlist`'s guard is scoped
 /// to the insert loop, and `add_recents` releases `RecentsStore`'s lock internally before
-/// this function ever calls `rebuild_menu`.
+/// this function ever calls `rebuild_menu`. Nor does anything here wait for the disk: the
+/// page's own open comes back through this thread, so it would wait as well.
 fn deliver_opens(app: &AppHandle, target: &str, paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
@@ -4369,8 +4381,9 @@ fn deliver_opens(app: &AppHandle, target: &str, paths: &[PathBuf]) {
             allowlist.add_delivered(path.clone());
         }
     }
-    add_recents(app, paths);
-    rebuild_menu(app);
+    if add_recents(app, paths) {
+        rebuild_menu(app);
+    }
     // `to_string_lossy` rather than handing `path` straight to `json!`: serde's `Path`
     // impl serializes via `to_str()` and errors (which `json!` then unwraps) on non-UTF-8
     // paths. Matches the `PickedFile.path` convention below rather than trusting every
@@ -4523,7 +4536,7 @@ fn droppable_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
         }
         // Follows symlinks on purpose — a symlink to a database is a database, and
         // Finder's own open does the same. Bounded work on the main thread: at most
-        // `paths.len()` stats, in the same handler that already writes recents.json.
+        // `paths.len()` stats.
         match fs::metadata(path) {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => {
@@ -4577,8 +4590,9 @@ fn deliver_drop(app: &AppHandle, target: &str, paths: Vec<PathBuf>) {
             allowlist.add_delivered(path.clone());
         }
     }
-    add_recents(app, &paths);
-    rebuild_menu(app);
+    if add_recents(app, &paths) {
+        rebuild_menu(app);
+    }
     // `to_string_lossy` for the same reason `deliver_open` uses it: serde's `Path`
     // impl panics through `json!` on a non-UTF-8 path.
     let payload: Vec<String> = paths
@@ -4904,6 +4918,7 @@ pub fn run() {
         .manage(ImportSourceAllowlist::default())
         .manage(ThemeMenu::default())
         .manage(RecentsStore::default())
+        .manage(StateWriter::default())
         .manage(RecentMenu::default())
         .manage(updater::UpdaterMenu::default())
         .manage(Windows::default())
@@ -5197,19 +5212,12 @@ pub fn run() {
                                 format!("{} no longer exists.", path_for_people(&path)),
                                 tauri_plugin_dialog::MessageDialogKind::Info,
                             );
-                            let remaining: Vec<PathBuf> = {
-                                let recents = app.state::<RecentsStore>();
-                                let mut r = recents.0.lock().unwrap();
-                                r.retain(|p| p != &path);
-                                r.clone()
-                            };
-                            persist_recents(app, &remaining);
+                            change_recents(app, |recents| recents.retain(|p| p != &path));
                             rebuild_menu(app);
                         }
                     }
                     "clear-recents" => {
-                        app.state::<RecentsStore>().0.lock().unwrap().clear();
-                        persist_recents(app, &[]);
+                        change_recents(app, Vec::clear);
                         rebuild_menu(app);
                     }
                     // Everything the viewer owns — Open, Save, Refresh, SQL Console —
@@ -5304,7 +5312,7 @@ mod tests {
 
     /// Per-test scratch directory. Tests run in parallel in one process, so sharing a
     /// pid-only name would let them clobber each other.
-    fn scratch_dir(tag: &str) -> PathBuf {
+    pub(crate) fn scratch_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "sqx-test-{}-{}-{}",
             std::process::id(),
@@ -7141,10 +7149,107 @@ mod tests {
                 .count(),
             1
         );
-        save_recents_to(&path, &r).unwrap();
+        write_atomically(&path, &recents_content(&r).unwrap()).unwrap();
         assert_eq!(load_recents_from(&path), r);
         assert_eq!(load_recents_from(&dir.join("nope.json")).len(), 0);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Whatever thread changes the list, the last content written is the list the app
+    /// holds: a change queued late cannot bring back an older list. Written to memory, so
+    /// that enough rounds fit for two changes to cross.
+    #[test]
+    fn the_last_list_written_is_the_one_the_app_holds() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&written);
+        let writer = StateWriter::with(move |_, content| {
+            *record.lock().unwrap() = content.to_vec();
+            Ok(())
+        });
+        let store = RecentsStore::default();
+        for round in 0..2000 {
+            let together = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for opener in 0..4 {
+                    let (store, writer, together) = (&store, &writer, &together);
+                    scope.spawn(move || {
+                        let opened = PathBuf::from(format!("/db/{round}-{opener}.db"));
+                        together.wait();
+                        change_recents_in(store, writer, Ok("recents.json".into()), |r| recents_add(r, opened))
+                    });
+                }
+            });
+            writer.wait_until_written();
+            assert_eq!(*written.lock().unwrap(), recents_content(&store.0.lock().unwrap()).unwrap(), "round {round}");
+        }
+    }
+
+    /// Clear Menu right after an open, whose own write may still be under way: the file
+    /// ends empty.
+    #[test]
+    fn a_cleared_recents_list_stays_cleared() {
+        let dir = scratch_dir("recents-cleared");
+        let path = dir.join("recents.json");
+        let (store, writer) = (RecentsStore::default(), StateWriter::default());
+        for _ in 0..5 {
+            assert!(change_recents_in(&store, &writer, Ok(path.clone()), |r| recents_add(r, PathBuf::from("/db/a.db"))));
+            assert!(change_recents_in(&store, &writer, Ok(path.clone()), Vec::clear));
+            writer.wait_until_written();
+            assert!(path.is_file());
+            assert!(load_recents_from(&path).is_empty());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Opening the newest database again changes nothing, so the menu is not rebuilt; its
+    /// list is still saved when the save before it failed.
+    #[test]
+    fn opening_the_newest_database_again_changes_no_list_but_makes_up_a_failed_save() {
+        let dir = scratch_dir("recents-unchanged");
+        let path = dir.join("recents.json");
+        let (store, writer) = (RecentsStore::default(), StateWriter::default());
+        let open = |file: &str| {
+            let changed = change_recents_in(&store, &writer, Ok(path.clone()), |r| recents_add(r, PathBuf::from(file)));
+            writer.wait_until_written();
+            changed
+        };
+        assert!(open("/db/a.db"));
+        assert!(!open("/db/a.db"), "already the newest");
+        assert!(open("/db/b.db"));
+        assert!(open("/db/a.db"), "an older one comes to the top");
+        assert_eq!(load_recents_from(&path), [PathBuf::from("/db/a.db"), PathBuf::from("/db/b.db")]);
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(open("/db/c.db"), "the menu shows a list that could not be saved");
+        assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+        assert!(!open("/db/c.db"));
+        assert_eq!(load_recents_from(&path)[0], PathBuf::from("/db/c.db"), "saved after all");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The list has one way to its file, and the process does not end before what is
+    /// queued is written: not at the app's exit, and not where the Windows updater ends
+    /// it. Read from the code, since no unit test has an app to exit.
+    #[test]
+    fn every_change_of_the_recents_is_queued_and_written_before_the_process_ends() {
+        let source = include_str!("lib.rs");
+        let live = &source[..source.find("#[cfg(test)]\nmod tests").expect("tests module")];
+        assert_eq!(live.matches("writer.queue(\"recents\"").count(), 1);
+        // The store is changed there, filled at the start, and else only read.
+        assert_eq!(live.matches("RecentsStore>().0.lock().unwrap() = recents;").count(), 1);
+        assert_eq!(live.matches("RecentsStore>().0.lock().unwrap().clone()").count(), 1);
+        assert_eq!(live.matches("RecentsStore>()").count(), 3);
+        let exit = live.split("fn finish_app_exit(app: &AppHandle) {").nth(1).expect("finish_app_exit");
+        let exit = &exit[..exit.find("\n}\n").expect("its end")];
+        let at = |step: &str| exit.find(step).unwrap_or_else(|| panic!("{step}"));
+        assert!(at("close_all_sidecars(app);") < at("finish_state_writes(app);"));
+        assert!(at("finish_state_writes(app);") < at("tauri::process::restart("));
+        assert!(at("finish_state_writes(app);") < at("std::process::exit(0)"));
+        let hook = include_str!("updater.rs").split("builder.on_before_exit(move || {").nth(1).expect("the updater's hook");
+        let hook = &hook[..hook.find("})").expect("its end")];
+        assert!(hook.contains("crate::finish_state_writes(&app);"));
     }
 
     /// The Open Recent ids used to be INDICES into `RecentsStore`, and
@@ -8003,6 +8108,7 @@ mod tests {
             ("windows_security.rs", live(include_str!("windows_security.rs"))),
             ("qa_ipc_bench.rs", live(include_str!("qa_ipc_bench.rs"))),
             ("folder.rs", live(include_str!("folder.rs"))),
+            ("state_writer.rs", live(include_str!("state_writer.rs"))),
         ] {
             scanned.push(name);
             for (at, _) in code.match_indices("Command::new(") {
@@ -8939,7 +9045,10 @@ mod tests {
 
         let recents = dir.join("recents.json");
         symlink(&victim, &recents).unwrap();
-        save_recents_to(&recents, &[PathBuf::from("/tmp/a.db")]).unwrap();
+        let writer = StateWriter::default();
+        let list = recents_content(&[PathBuf::from("/tmp/a.db")]).unwrap();
+        writer.queue("recents", recents.clone(), list);
+        writer.wait_until_written();
         assert_eq!(fs::read(&victim).unwrap(), b"victim contents");
         assert!(fs::symlink_metadata(&recents).unwrap().file_type().is_file());
         assert_eq!(load_recents_from(&recents), vec![PathBuf::from("/tmp/a.db")]);
@@ -8973,7 +9082,7 @@ mod tests {
 
         let recents = dir.join("recents.json");
         fs::create_dir(&recents).unwrap();
-        assert!(save_recents_to(&recents, &[PathBuf::from("/tmp/a.db")]).is_err());
+        assert!(state_writer::write_if_changed(&recents, &recents_content(&[PathBuf::from("/tmp/a.db")]).unwrap()).is_err());
         assert!(load_recents_from(&recents).is_empty());
 
         let state = dir.join("window-state.json");

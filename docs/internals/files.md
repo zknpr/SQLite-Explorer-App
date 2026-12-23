@@ -263,6 +263,18 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   is `viewer_ready` — no arguments, its sole effect is flushing a path the OS already
   delivered.
 
+- **`recents.json` is written by a thread of its own** (`state_writer.rs`, `StateWriter`),
+  still through `write_atomically` with both its flushes. The list and the menu change at
+  once and the open goes on: the page's own open comes back through the main thread, so a
+  flush there held it as well. Every change goes through `change_recents`, which queues the
+  list under `RecentsStore`'s lock; one thread writes at a time, and a newer list takes the
+  place of one still waiting, so the file ends with the list the app holds and a cleared
+  list stays cleared (`the_last_list_written_is_the_one_the_app_holds`). A list the file
+  already holds is not written again, which is asked of the file, so a failed save (told on
+  stderr) is made up for by the next open. `finish_app_exit` and the Windows updater's
+  `on_before_exit` wait for what is queued (`finish_state_writes`), after the sidecars are
+  stopped. A crash in the milliseconds after an open can lose that one entry.
+
 - **External replacement is detected by the shell, keyed on the DbId — never by a
   webview path.** `native_open` pins the bound file's identity (device + inode, from the
   same lookup that enforces the size bound, which follows no link anywhere on the canonical
