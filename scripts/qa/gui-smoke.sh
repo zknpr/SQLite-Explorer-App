@@ -192,7 +192,7 @@ if guard; then
   else
     bad "Export Database… produced no bytes" "dest exists but empty, or nothing written"
   fi
-  if ls /tmp/.sqlite-export-* >/dev/null 2>&1; then bad "export left a temp dir behind"; else ok "export left no temp dir"; fi
+  if ls -d /tmp/.sqlite-export-* /tmp/.qa-export-out.db.tmp-* "$HOME/Library/Caches/xyz.zknpr.sqlite-explorer/exports"/export-* >/dev/null 2>&1; then bad "export left a temp file or staging folder behind"; else ok "export left no temp file or staging folder"; fi
 else
   skip "export database" "guard refused"
 fi

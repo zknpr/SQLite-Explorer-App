@@ -1,4 +1,7 @@
 {
+  "build": {
+    "features": ["linux-update-helper"]
+  },
   "bundle": {
     "targets": ["deb"],
     "linux": {

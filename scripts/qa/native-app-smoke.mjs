@@ -71,6 +71,9 @@ async function fill(selector, value) {
     await command('POST', `/element/${elementId(el)}/clear`, {});
     await command('POST', `/element/${elementId(el)}/value`, { text: value });
 }
+// WebKitWebDriver answers Element Send Keys before every key has arrived, and the rest lands in the
+// next focused field; so each typing step waits until its field holds the text.
+const holds = (selector, value) => until((sel, text) => { const el = document.querySelector(sel); return (el?.value ?? el?.textContent) === text; }, 'typed text in ' + selector, selector, value);
 async function keys(...values) {
     const actions = values.map(value => ({ type: 'keyDown', value }));
     actions.push(...values.toReversed().map(value => ({ type: 'keyUp', value })));
@@ -93,7 +96,11 @@ async function edit(selector, value) {
         { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }
     ] }] });
     await until(() => document.querySelector('.cell-input'), 'inline editor');
-    await fill('.cell-input', value);
+    // No Element Clear (WebDriver ends it with a blur, which commits the emptied cell); select all and type.
+    await keys(control, 'a');
+    const input = await element('.cell-input');
+    await command('POST', `/element/${elementId(input)}/value`, { text: value });
+    await holds('.cell-input', value);
     await keys(enter);
     await until((selector, value) => document.querySelector(selector)?.textContent === value,
         'edited value', selector, value);
@@ -167,7 +174,7 @@ try {
     });
     await step('filter and sort', async () => {
         await table('people');
-        await fill('#filterInput', 'Alice');
+        await fill('#filterInput', 'Alice'); await holds('#filterInput', 'Alice');
         await click('#btnApplyFilter');
         await until(() => document.querySelectorAll('.data-row').length === 1, 'filter');
         assert.equal(await textOf(cell(1, 1)), 'Alice');
@@ -196,7 +203,8 @@ try {
         await keys(control, 'a');
         const editor = await element('.cm-content');
         await command('POST', `/element/${elementId(editor)}/value`, { text: 'SELECT name FROM people WHERE age > ? ORDER BY id' });
-        await fill('.sql-console-params', '[25]');
+        await holds('.cm-content', 'SELECT name FROM people WHERE age > ? ORDER BY id');
+        await fill('.sql-console-params', '[25]'); await holds('.sql-console-params', '[25]');
         await click('.sql-console-run');
         await until(() => document.querySelector('.sql-console-results-status-text, .sql-console-results-error'), 'SQL result');
         assert.equal(await evaluate(() => document.querySelector('.sql-console-results-error')?.textContent ?? null), null);

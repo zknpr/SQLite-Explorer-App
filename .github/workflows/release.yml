@@ -101,6 +101,12 @@ jobs:
           node scripts/build-viewer.mjs
           node scripts/build-viewer.mjs --verify
 
+      # No package ships for a platform whose sidecar does not run from the
+      # bytecode image: the app would run the source bundle, slower to start,
+      # and say so only on stderr.
+      - name: The sidecar runs from its bytecode image
+        run: node scripts/qa/native-image-host-check.mjs
+
       - name: Tests
         run: |
           npm test
@@ -121,6 +127,10 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$app"
           test -f "$app/Contents/Resources/THIRD_PARTY_NOTICES.txt"
           test -x "$app/Contents/Resources/native/tjs"
+          # What the shell runs: the loader, the bytecode image and the bundle it falls back to.
+          test -f "$app/Contents/Resources/native/native-worker-loader.js"
+          test -f "$app/Contents/Resources/native/native-worker-desktop.bytecode"
+          test -f "$app/Contents/Resources/native/native-worker-desktop.js"
           dmgs=(src-tauri/target/release/bundle/dmg/*.dmg)
           [ "${#dmgs[@]}" -eq 1 ] || { echo "expected one DMG, found ${#dmgs[@]}"; exit 1; }
           hdiutil verify "${dmgs[0]}"
@@ -151,6 +161,14 @@ jobs:
           contents=$(dpkg-deb --contents "$deb")
           grep -q 'THIRD_PARTY_NOTICES.txt$' <<<"$contents"
           grep -q '/native/tjs$' <<<"$contents"
+          grep -q '/native/native-worker-loader.js$' <<<"$contents"
+          grep -q '/native/native-worker-desktop.bytecode$' <<<"$contents"
+          grep -q '/native/native-worker-desktop.js$' <<<"$contents"
+          # pkexec runs the update helper beside the app as root, and only from a
+          # binary root alone can change (src-tauri/src/update_root.rs
+          # `root_alone`): both are root's, writable by no one else.
+          grep -qE '^-rwxr-xr-x root/root +[0-9]+ [0-9-]+ [0-9:]+ \./usr/bin/sqlite-explorer-desktop$' <<<"$contents"
+          grep -qE '^-rwxr-xr-x root/root +[0-9]+ [0-9-]+ [0-9:]+ \./usr/bin/sqlite-explorer-install-update$' <<<"$contents"
           # apt must refuse a system whose glibc is older than any binary in
           # the package needs, so the declared floor has to cover them all.
           declared=$(dpkg-deb -f "$deb" Depends | grep -oE 'libc6 \(>= [0-9.]+\)' | grep -oE '[0-9]+\.[0-9]+' || true)
@@ -163,6 +181,13 @@ jobs:
           echo "declared libc6 >= $declared; binaries need GLIBC_$required"
           [ "$(printf '%s\n%s\n' "$required" "$declared" | sort -V | tail -1)" = "$declared" ] \
             || { echo "binaries need glibc $required but the package declares $declared"; exit 1; }
+          # The update helper runs as root, so it loads glibc's libraries and
+          # libgcc_s alone, nothing of the app's (src-tauri/src/bin/sqlite-explorer-install-update.rs).
+          needed=$(readelf -d "$root/usr/bin/sqlite-explorer-install-update" | sed -nE 's/.*Shared library: \[(.*)\].*/\1/p' | sort)
+          echo "the update helper needs:" $needed
+          [ -n "$needed" ] || { echo "the update helper lists no library"; exit 1; }
+          unexpected=$(grep -vxE 'libc\.so\.6|libgcc_s\.so\.1|libm\.so\.6|ld-linux-[a-z0-9_-]+\.so\.[0-9]+' <<<"$needed" || true)
+          [ -z "$unexpected" ] || { echo "the update helper loads" $unexpected; exit 1; }
           mkdir dist
           cp "$deb" "dist/$(node scripts/release/assemble.mjs asset-name linux)"
 
@@ -174,6 +199,9 @@ jobs:
           listing=$(7z l "${exes[0]}")
           grep -q 'THIRD_PARTY_NOTICES.txt' <<<"$listing"
           grep -q 'tjs.exe' <<<"$listing"
+          grep -q 'native-worker-loader.js' <<<"$listing"
+          grep -q 'native-worker-desktop.bytecode' <<<"$listing"
+          grep -q 'native-worker-desktop.js' <<<"$listing"
           mkdir dist
           name=$(node scripts/release/assemble.mjs asset-name windows)
           cp "${exes[0]}" "dist/$name"

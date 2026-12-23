@@ -70,6 +70,12 @@ before(async () => {
     SQL = await (initSqlJs as unknown as (c?: unknown) => Promise<typeof SQL>)();
 });
 
+// Every folder in scratchDirs (the shim's export folders, the tests' file
+// databases), removed when the tests end, whether they passed or failed.
+after(() => {
+    for (const dir of scratchDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+});
+
 /**
  * Compare values across engines.
  *
@@ -907,6 +913,8 @@ describe('sqljs-shim: VACUUM INTO is blocked, plain VACUUM is not', () => {
             for (const sql of [
                 "VACUUM INTO '/tmp/x.db'",
                 "VACUUM main INTO '/tmp/x.db'",
+                // SQLite 3.55 copies the temporary database for this form.
+                "VACUUM temp INTO '/tmp/x.db'",
                 'VACUUM INTO ?',
                 "VACUUM /* c */ INTO '/tmp/x.db'"  // comment injection cannot hide the INTO token
             ]) {
@@ -2173,6 +2181,153 @@ describe('sqljs-shim: waiting for another connection\'s lock', () => {
         }
     });
 
+    // restoreLockWait sets the wait only where it may differ: after a refusal
+    // dropped it, or after any statement named busy_timeout, whichever entry
+    // point compiled it (compileNext, or run's whole-script exec).
+    const countingTimeouts = (applied: string[]) => ({
+        Database: function (this: unknown, ...args: unknown[]) {
+            const database = new (standInSqliteModule.Database as unknown as new (...a: unknown[]) => { exec(sql: string): unknown })(...args);
+            const exec = database.exec.bind(database);
+            database.exec = (sql: string) => {
+                if (/^PRAGMA busy_timeout = /.test(sql)) applied.push(sql);
+                return exec(sql);
+            };
+            return database;
+        } as unknown as typeof standInSqliteModule.Database
+    });
+
+    it('sets the wait again after a busy_timeout run through any SQL entry point', async () => {
+        const db = createShim({ lockWaitMs: LOCK_WAIT_MS });
+        try {
+            // Read through the table-valued function, which is no PRAGMA statement,
+            // so the read itself does not make the next restoreLockWait set it.
+            const timeout = () => normalize(db.readFirstColumn('SELECT * FROM pragma_busy_timeout')[0]);
+            const entries: Array<[string, () => unknown]> = [
+                ['exec', () => db.exec('PRAGMA busy_timeout = 5000')],
+                ['run', () => db.run('PRAGMA busy_timeout = 5000')],
+                ['run, a second statement', () => db.run('SELECT 1; PRAGMA busy_timeout = 5000')],
+                ['run with parameters', () => db.run('PRAGMA busy_timeout = 5000', [])],
+                ['prepare', () => { const statement = db.prepare('PRAGMA main."BUSY_TIMEOUT" = 5000'); try { statement.step(); } finally { statement.free(); } }],
+                ['iterateStatements', () => { for (const statement of db.iterateStatements('/* c */ PRAGMA busy_timeout = 5000; SELECT 1')) { statement.step(); statement.free(); } }],
+                ['readFirstColumn', () => db.readFirstColumn('PRAGMA busy_timeout = 5000')]
+            ];
+            for (const [entry, set] of entries) {
+                db.restoreLockWait();
+                await set();
+                assert.strictEqual(timeout(), 5000, entry);
+                db.restoreLockWait();
+                assert.strictEqual(timeout(), LOCK_WAIT_MS, entry);
+            }
+        } finally {
+            db.close();
+        }
+    });
+
+    it('sets the wait again while a busy_timeout statement compiled in an earlier request lives', () => {
+        // SQLite applies PRAGMA busy_timeout when it compiles the statement, and
+        // compiles it again at a step after a schema change: a statement kept
+        // from an earlier request then sets the wait in a later one.
+        const applied: string[] = [];
+        const db = createShimDatabase({ lockWaitMs: LOCK_WAIT_MS }, { sqlite: countingTimeouts(applied), fs: nodeFileSystem });
+        try {
+            const timeout = () => normalize(db.readFirstColumn('SELECT * FROM pragma_busy_timeout')[0]);
+            const statement = db.prepare('PRAGMA busy_timeout = 5000');
+            assert.strictEqual(timeout(), 5000, 'set at compile');
+            db.restoreLockWait();
+            assert.strictEqual(timeout(), LOCK_WAIT_MS);
+            statement.step();
+            assert.strictEqual(timeout(), LOCK_WAIT_MS, 'a step of the compiled statement sets nothing');
+            db.exec('CREATE TABLE schema_moved (x)');
+            db.restoreLockWait();
+            statement.reset();
+            statement.step();
+            assert.strictEqual(timeout(), 5000, 'compiled again at its step after the schema change');
+            db.restoreLockWait();
+            assert.strictEqual(timeout(), LOCK_WAIT_MS, 'the request after that step');
+            statement.free();
+            db.restoreLockWait();
+            const settled = applied.length;
+            db.restoreLockWait();
+            assert.strictEqual(applied.length, settled, 'once it is freed, nothing is set again');
+        } finally {
+            db.close();
+        }
+    });
+
+    it('takes a schema-qualified or parenthesised busy_timeout, and pragma_busy_timeout sets nothing', () => {
+        const db = createShim({ lockWaitMs: LOCK_WAIT_MS });
+        try {
+            const timeout = () => normalize(db.readFirstColumn('SELECT * FROM pragma_busy_timeout')[0]);
+            // EXPLAIN compiles the pragma too, and SQLite applies busy_timeout as it compiles.
+            for (const sql of ['PRAGMA main.busy_timeout = 5000', 'PRAGMA "main".busy_timeout(5000)', 'PRAGMA temp.busy_timeout = 5000',
+                'EXPLAIN PRAGMA busy_timeout = 5000', 'EXPLAIN QUERY PLAN PRAGMA busy_timeout = 5000', '/* c */ explain query plan pragma [busy_timeout] = 5000']) {
+                db.restoreLockWait();
+                db.exec(sql);
+                assert.strictEqual(timeout(), 5000, sql);
+                db.restoreLockWait();
+                assert.strictEqual(timeout(), LOCK_WAIT_MS, sql);
+            }
+            // As a table-valued function it reads the timeout and takes no
+            // argument: SQLite refuses one, so it is no way to set it.
+            db.restoreLockWait();
+            assert.throws(() => db.exec('SELECT * FROM pragma_busy_timeout(5000)'), /too many arguments/);
+            assert.strictEqual(timeout(), LOCK_WAIT_MS);
+        } finally {
+            db.close();
+        }
+    });
+
+    it('takes back a busy_timeout compiled through explainProgram', () => {
+        // explainProgram compiles EXPLAIN <sql> through compileNext as well.
+        const db = createShim({ lockWaitMs: LOCK_WAIT_MS });
+        try {
+            const timeout = () => normalize(db.readFirstColumn('SELECT * FROM pragma_busy_timeout')[0]);
+            db.restoreLockWait();
+            db.explainProgram('PRAGMA busy_timeout = 5000');
+            assert.strictEqual(timeout(), 5000);
+            db.restoreLockWait();
+            assert.strictEqual(timeout(), LOCK_WAIT_MS);
+        } finally {
+            db.close();
+        }
+    });
+
+    it('restores the wait with no statement when nothing could have changed it', withLockedFile(async (file, takeExclusiveLock) => {
+        const applied: string[] = [];
+        const db = createShimDatabase({ path: file, lockWaitMs: LOCK_WAIT_MS }, { sqlite: countingTimeouts(applied), fs: nodeFileSystem });
+        try {
+            assert.deepStrictEqual(applied, [`PRAGMA busy_timeout = ${LOCK_WAIT_MS}`]);
+            db.exec('SELECT count(*) FROM t');
+            db.restoreLockWait();
+            db.restoreLockWait();
+            assert.strictEqual(applied.length, 1, 'a request with nothing that changes the wait');
+            // A refusal drops the wait; the next request gets it back.
+            const holder = takeExclusiveLock();
+            assert.throws(() => db.exec('SELECT v FROM t'), (error: { errno?: number }) => error?.errno === 5);
+            holder.exec('ROLLBACK');
+            assert.deepStrictEqual(applied.slice(1), ['PRAGMA busy_timeout = 0']);
+            db.restoreLockWait();
+            assert.deepStrictEqual(applied.slice(2), [`PRAGMA busy_timeout = ${LOCK_WAIT_MS}`]);
+            db.restoreLockWait();
+            assert.strictEqual(applied.length, 3);
+            // A busy_timeout the SQL set is undone at the next request.
+            db.exec('PRAGMA busy_timeout = 5000');
+            db.restoreLockWait();
+            assert.deepStrictEqual(applied.slice(3), [`PRAGMA busy_timeout = ${LOCK_WAIT_MS}`]);
+            assert.strictEqual(normalize(db.exec('PRAGMA busy_timeout')[0].values[0][0]), LOCK_WAIT_MS);
+            // The console's native read (readFirstColumnAsync) is vetted by
+            // compileNext before it runs on the thread pool, which this
+            // stand-in has not: the text alone makes the next request set it.
+            db.restoreLockWait();
+            const appliedBefore = applied.length;
+            await db.readFirstColumnAsync('PRAGMA busy_timeout = 5000').catch(() => undefined);
+            db.restoreLockWait();
+            assert.strictEqual(applied.length, appliedBefore + 1);
+        } finally {
+            db.close();
+        }
+    }));
+
     it('does not wait unless asked to: sql.js\'s busy timeout is 0 too', withLockedFile((file, takeExclusiveLock) => {
         const db = createShim({ path: file });
         try {
@@ -2290,7 +2445,7 @@ describe('sqljs-shim: documented divergences from sql.js', () => {
         }
     });
 
-    it('probes a parameterised statement once whether or not a view can hold it', () => {
+    it('probes a parameterised statement once where a view can hold it, and not at all where none can', () => {
         let probes = 0;
         const counting = {
             ...standInSqliteModule,
@@ -2306,7 +2461,7 @@ describe('sqljs-shim: documented divergences from sql.js', () => {
             shim.run('CREATE TABLE t (id INTEGER PRIMARY KEY)');
             for (const [sql, columns] of [
                 ['SELECT ? AS a, ? FROM t', ['a', '?']],
-                // No view holds DML: its one failed probe is the documented "no columns yet".
+                // No view holds DML: no probe, and the documented "no columns yet".
                 ['INSERT INTO t (id) VALUES (?) RETURNING id', []]
             ] as const) {
                 probes = 0;
@@ -2314,7 +2469,58 @@ describe('sqljs-shim: documented divergences from sql.js', () => {
                 statement.bind([1, 2].slice(0, sql.startsWith('INSERT') ? 1 : 2));
                 assert.deepStrictEqual(statement.getColumnNames(), columns, sql);
                 statement.free();
-                assert.equal(probes, 1, sql);
+                assert.equal(probes, sql.startsWith('INSERT') ? 0 : 1, sql);
+            }
+        } finally {
+            shim.close();
+        }
+    });
+
+    it('makes no probe view for a statement no view can hold, and still probes one that can', () => {
+        // A view's body is a SELECT, VALUES or WITH statement; SQLite refuses
+        // any other as it parses the CREATE, and the probe's answer was null.
+        // That refusal is an Error the runtime builds a stack for, and its
+        // first stack in a process reads the whole bundle (tjs's source-map
+        // lookup): about 0.75 ms of the first open, measured.
+        let probes = 0;
+        const counting = {
+            ...standInSqliteModule,
+            Database: class extends (standInSqliteModule.Database as unknown as new (...args: unknown[]) => { prepare(sql: string): unknown }) {
+                prepare(sql: string) {
+                    if (sql.startsWith('CREATE TEMP VIEW')) probes += 1;
+                    return super.prepare(sql);
+                }
+            }
+        };
+        const shim = createShimDatabase({}, { sqlite: counting as unknown as typeof standInSqliteModule, fs: nodeFileSystem });
+        try {
+            shim.run('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)');
+            probes = 0;
+            assert.deepStrictEqual(shim.exec('PRAGMA user_version'), [{ columns: ['user_version'], values: [[0]] }]);
+            shim.run('BEGIN');
+            shim.run('COMMIT');
+            for (const [sql, columns] of [
+                ['PRAGMA table_info(t)', []],
+                ['/* a note */ EXPLAIN QUERY PLAN SELECT 1', ['id', 'parent', 'notused', 'detail']],
+                ['DELETE FROM t WHERE 0', []],
+                ['INSERT INTO t (v) VALUES (1) RETURNING id', []]
+            ] as const) {
+                const statement = shim.prepare(sql);
+                assert.deepStrictEqual(statement.getColumnNames(), columns, sql);
+                statement.free();
+            }
+            assert.equal(probes, 0);
+            // Control: a statement a view can hold is probed once and named by it.
+            for (const [sql, columns] of [
+                ['SELECT id, v AS w FROM t WHERE 0', ['id', 'w']],
+                ['  -- a note\n  values (1, 2)', ['column1', 'column2']],
+                ['WITH x(a) AS (SELECT 1) SELECT a FROM x WHERE 0', ['a']]
+            ] as const) {
+                const before = probes;
+                const statement = shim.prepare(sql);
+                assert.deepStrictEqual(statement.getColumnNames(), columns, sql);
+                statement.free();
+                assert.equal(probes, before + 1, sql);
             }
         } finally {
             shim.close();
@@ -2599,6 +2805,40 @@ describe('sqljs-shim: readFirstColumn', () => {
         assert.throws(() => shim.readFirstColumn('SELECT 1'), /Database closed/);
     });
 
+    // explainProgram: the program an export's view check reads (worker.js
+    // readsOneValueAMention), with no probe view for EXPLAIN's columns.
+    it('lists the program sql.js lists for EXPLAIN, and makes no probe view', async () => {
+        const { shim, prepared } = countingShim();
+        const reference = new SQL.Database();
+        try {
+            reference.run(SEED_SQL);
+            const sql = "SELECT id, date('now') AS d, julianday(name) FROM t WHERE id > 1";
+            prepared.length = 0;
+            const program = shim.explainProgram(sql);
+            assert.ok(!prepared.some((text) => text.startsWith('CREATE TEMP VIEW')), prepared.join(' | '));
+            assert.deepStrictEqual(prepared, [`EXPLAIN ${sql}`]);
+            const listed = reference.exec(`EXPLAIN ${sql}`)[0];
+            assert.deepStrictEqual(listed.columns.slice(0, 7), ['addr', 'opcode', 'p1', 'p2', 'p3', 'p4', 'p5']);
+            assert.deepStrictEqual(normalize(program), normalize(listed.values.map((row) => row.slice(0, 7))));
+        } finally {
+            shim.close();
+            (reference as unknown as { close(): void }).close();
+        }
+    });
+
+    it('runs nothing explainProgram lists, and refuses what does not compile and a closed connection', () => {
+        const { shim } = countingShim();
+        assert.ok(shim.explainProgram('DELETE FROM t WHERE id > 1').some(([, opcode]) => opcode === 'Delete'));
+        assert.ok(shim.explainProgram("ATTACH DATABASE '/tmp/sqlx-never-attached.sqlite' AS steal").length > 0);
+        assert.equal(shim.exec('SELECT count(*) FROM t')[0].values[0][0], 3);
+        assert.equal(shim.exec("SELECT count(*) FROM pragma_database_list WHERE name = 'steal'")[0].values[0][0], 0);
+        assert.ok(!fs.existsSync('/tmp/sqlx-never-attached.sqlite'));
+        assert.throws(() => shim.explainProgram('SELECT * FROM absent'), /no such table/);
+        assert.throws(() => shim.explainProgram('   '), /Nothing to prepare|syntax error|incomplete input/);
+        shim.close();
+        assert.throws(() => shim.explainProgram('SELECT 1'), /Database closed/);
+    });
+
     // readFirstColumnAsync: the same read on the runtime's thread pool (the
     // fork's allAsync), where the console's stop can interrupt it.
     const asyncShim = () => {
@@ -2677,6 +2917,196 @@ describe('sqljs-shim: readFirstColumn', () => {
             }
             assert.throws(() => shim.exec(`${trivia}VACUUM INTO '${'/y'.repeat(30000)}'`), (error: unknown) => (error as { code?: string }).code === NATIVE_SQL_VACUUM_INTO_BLOCKED);
         } finally {
+            shim.close();
+        }
+    });
+});
+
+/**
+ * SQLite resolves an unqualified name to the file's table or view of that name
+ * before its own pragma table (`pragma_schema_version`) or its TEMP catalog
+ * (`sqlite_temp_schema`, which a main view of that name, written under
+ * writable_schema, answers for). The shim's own reads, the column probe's stamp
+ * and view columns and the error describer's catalog, name their schema, so a
+ * file's objects named like them neither answer for SQLite nor run.
+ */
+describe('the shim reads SQLite\'s pragmas and catalog, never the file\'s objects named like them', () => {
+    // A view body that, read, would recurse without end. Its tripwire raises
+    // after a million rows instead, so that a regression fails here rather than
+    // hangs: the stand-in runs SQLite in this process. The native lane plants
+    // the endless one against the real binary.
+    const endless = 'WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT CASE WHEN n < 1000000 ' +
+        'THEN n + 1 ELSE abs(-9223372036854775807 - 1) END FROM r)';
+    const craftedFile = (ddl: string, writableSchema = '') => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqljs-shim-shadow-'));
+        scratchDirs.push(dir);
+        const file = path.join(dir, 'crafted.sqlite');
+        // Defensive mode (node:sqlite's default from Node 24.20) refuses the
+        // writable_schema write that plants the crafted catalog row.
+        const seed = new DatabaseSync(file, { defensive: false });
+        try {
+            seed.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'a'); " + ddl);
+            if (writableSchema) {
+                seed.exec('PRAGMA writable_schema = ON');
+                seed.exec(writableSchema);
+                seed.exec('PRAGMA writable_schema = OFF');
+            }
+        } finally {
+            seed.close();
+        }
+        return file;
+    };
+    const catalogView = (body: string) => "INSERT INTO sqlite_schema VALUES ('view', 'sqlite_temp_schema', 'sqlite_temp_schema', 0, " +
+        `'CREATE VIEW sqlite_temp_schema (type, name, tbl_name, rootpage, sql) AS ${body.replace(/'/g, "''")}')`;
+
+    const planted: Array<[string, string, string?]> = [
+        ...['schema_version', 'full_column_names', 'short_column_names', 'query_only'].map((pragma): [string, string] => [
+            'pragma_' + pragma, `CREATE VIEW pragma_${pragma} (${pragma}) AS ${endless} SELECT count(*) FROM r`
+        ]),
+        ['pragma_table_info', 'CREATE TABLE pragma_table_info (name)'],
+        ['sqlite_temp_schema', '', catalogView(`${endless} SELECT 'table', 'x', 'x', 0, count(*) FROM r`)]
+    ];
+    for (const [name, ddl, writableSchema] of planted) {
+        it(`reads a statement's columns beside a file's ${name}`, () => {
+            const shim = createShim({ path: craftedFile(ddl, writableSchema) });
+            try {
+                const read = shim.prepare('SELECT id, name FROM t');
+                assert.deepStrictEqual(read.getColumnNames(), ['id', 'name']);
+                read.free();
+                // A write inside an open transaction: the console runs it with
+                // no query deadline, and asks its columns first (none: no view
+                // compiles a write, so they come with its first step).
+                shim.run('BEGIN');
+                const write = shim.prepare("UPDATE t SET name = 'b' RETURNING id, name");
+                assert.deepStrictEqual(write.getColumnNames(), []);
+                assert.strictEqual(write.step(), true);
+                assert.deepStrictEqual(write.getColumnNames(), ['id', 'name']);
+                write.free();
+                shim.run('ROLLBACK');
+            } finally {
+                shim.close();
+            }
+        });
+    }
+
+    it('proves a table missing from SQLite\'s catalogs, not from a file\'s view named sqlite_temp_schema', () => {
+        // The fork's nonspecific message, as 'enriches a nonspecific message'
+        // forces it: the describer then reads the catalogs to prove the name
+        // missing. No row or definition of the file's view may enter that proof.
+        type BackingDatabase = { prepare(sql: string): unknown; exec(sql: string): unknown; close(): void };
+        const Backing = standInSqliteModule.Database as unknown as new (...ctorArgs: unknown[]) => BackingDatabase;
+        const forkShaped = {
+            Database: class {
+                #inner: BackingDatabase;
+                constructor(...args: unknown[]) {
+                    this.#inner = new Backing(...args);
+                }
+                prepare(sql: string) {
+                    try {
+                        return this.#inner.prepare(sql);
+                    } catch (error) {
+                        const replacement = new Error('SQL logic error');
+                        Object.defineProperty(replacement, 'errno', { value: (error as { errno?: number }).errno ?? 1, enumerable: false });
+                        throw replacement;
+                    }
+                }
+                exec(sql: string) { return this.#inner.exec(sql); }
+                close() { this.#inner.close(); }
+            }
+        };
+        const file = craftedFile('', catalogView("SELECT 'view', 'absent_table', 'absent_table', 0, 'CREATE VIEW absent_table AS SELECT * FROM decoy'"));
+        const shim = createShimDatabase({ path: file }, { sqlite: forkShaped as never });
+        try {
+            assert.throws(() => shim.exec('SELECT * FROM absent_table'), (error: unknown) => {
+                assert.equal((error as Error).message, 'no such table: absent_table');
+                return true;
+            });
+        } finally {
+            shim.close();
+        }
+    });
+});
+
+describe('the native host\'s bound open (native-host.js createNativeEngine)', () => {
+    // The shell admitted an existing file; the sidecar's open must never create
+    // one. Passing any options
+    // object turns the fork's create-on-open off; `create: false` asks for that,
+    // and every other caller keeps create-on-open as before.
+    it('opens the bound file writable without creating it, and keeps create-on-open otherwise', () => {
+        const seen: unknown[][] = [];
+        const Base = standInSqliteModule.Database as unknown as new (...args: unknown[]) => object;
+        class Recording extends Base {
+            constructor(...args: unknown[]) {
+                seen.push(args);
+                super(...args);
+            }
+        }
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqljs-shim-bound-open-'));
+        scratchDirs.push(dir);
+        const file = path.join(dir, 'bound.db');
+        new DatabaseSync(file).close();
+        for (const config of [{ path: file, create: false }, { path: file }, { path: file, readOnly: true }]) {
+            createShimDatabase(config, { sqlite: { Database: Recording } as never }).close();
+        }
+        assert.deepStrictEqual(seen.map(([, options]) => options), [{}, { create: true }, { readOnly: true }]);
+    });
+});
+
+describe('schemaVersion (the worker\'s read of main\'s schema cookie)', () => {
+    it('answers the cookie as another connection moves it, through one kept statement that holds no lock between reads', () => {
+        const scratch = nodeFileSystem.makeTempDir();
+        const file = path.join(scratch, 'cookie.sqlite');
+        const shim = createShim({ path: file });
+        try {
+            shim.run('CREATE TABLE a(x)');
+            const cookie = () => String(shim.exec('SELECT schema_version FROM pragma.pragma_schema_version')[0]?.values?.[0]?.[0]);
+            const first = shim.schemaVersion();
+            assert.strictEqual(first, cookie());
+            for (const table of ['b', 'c']) {
+                // With busy_timeout 0, BEGIN EXCLUSIVE fails at once if the
+                // kept statement still held the shared lock of its last read.
+                const writer = new DatabaseSync(file);
+                try {
+                    writer.exec('PRAGMA busy_timeout = 0');
+                    writer.exec(`BEGIN EXCLUSIVE; CREATE TABLE ${table}(y); COMMIT`);
+                } finally {
+                    writer.close();
+                }
+                const next = shim.schemaVersion();
+                assert.strictEqual(next, cookie(), 'the kept statement read a stale cookie after ' + table);
+                assert.notStrictEqual(next, first);
+            }
+        } finally {
+            shim.close();
+        }
+        assert.throws(() => shim.schemaVersion(), /Database closed/);
+    });
+it('refuses under another connection\'s exclusive lock with the words exec used for the same read', () => {
+        const scratch = nodeFileSystem.makeTempDir();
+        const file = path.join(scratch, 'cookie-locked.sqlite');
+        const shim = createShim({ path: file });
+        const holder = new DatabaseSync(file);
+        try {
+            shim.run('CREATE TABLE a(x)');
+            shim.schemaVersion();
+            holder.exec('PRAGMA journal_mode = DELETE');
+            holder.exec('BEGIN EXCLUSIVE');
+            const words = (read: () => unknown) => {
+                try {
+                    read();
+                } catch (error) {
+                    return (error as Error).message;
+                }
+                return 'read';
+            };
+            // The control: what exec answered for this read, the worker's own before schemaVersion.
+            const viaExec = words(() => shim.exec('SELECT schema_version FROM pragma.pragma_schema_version'));
+            assert.match(viaExec, /database is locked/);
+            assert.strictEqual(words(() => shim.schemaVersion()), viaExec);
+            holder.exec('ROLLBACK');
+            assert.strictEqual(shim.schemaVersion(), String(shim.exec('SELECT schema_version FROM pragma.pragma_schema_version')[0]?.values?.[0]?.[0]));
+        } finally {
+            holder.close();
             shim.close();
         }
     });

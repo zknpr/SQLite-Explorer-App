@@ -6,6 +6,7 @@ import { MAX_FRAME_BYTES as FRAME_CAP, encodeFrameValue as encodeWire, decodeFra
 import { encodeTransferText as transferText, sliceTransferText as slicePieces } from '../../core/native/native-transfer.js';
 import { HISTORY_VALUE_TAG } from '../../src/core/history-codec.ts';
 import { encodePackedPageFrame } from '../../core/native/packed-page-frame.js';
+import { PENDING_WORDS, PENDING_WORD_CHANNEL, SHARED_WORDS_PROBE } from '../../src/core/console-stop.ts';
 
 // Untyped UI modules: resolved through a path variable inside a hook, so tsc
 // does not demand declaration files for them — the same convention the other
@@ -1155,6 +1156,35 @@ test('maxFileSize is sanitized before it reaches the shell: 0 = unlimited, non-n
   }
 });
 
+test('refreshFile re-reads a WebAssembly database under the configured maxFileSize and keeps it open when the shell refuses', async () => {
+  // The file may have grown or been replaced since it was opened: the refresh
+  // read carries the same bound as the open's, so the shell refuses it before
+  // it allocates, and the refusal comes before the engine is touched.
+  const reads: unknown[][] = [];
+  const { host, posted } = makeHost({}, {
+    readDatabaseBytes: async (...args: unknown[]) => {
+      reads.push(args);
+      if (reads.length > 1) throw new Error(SIZE_REFUSAL);
+      return new Uint8Array([1, 2, 3]);
+    },
+    loadSettings: async () => ({ maxFileSize: 1 })   // 1 MiB cap
+  });
+  await host.start();
+  await host.openDatabaseViaDialog();
+  const inits = posted.filter(p => p.content.targetMethod === 'initializeDatabase').length;
+  await assert.rejects(() => host.invoke('refreshFile', []), (error: Error & { code?: string }) => {
+    assert.equal(error.message, SIZE_SENTENCE);
+    assert.equal(error.code, 'ERR_FILE_TOO_LARGE');
+    return true;
+  });
+  assert.deepEqual(reads, [['/tmp/x.db', 1024 * 1024], ['/tmp/x.db', 1024 * 1024]]);
+  assert.equal(posted.filter(p => p.content.targetMethod === 'initializeDatabase').length, inits);
+  assert.ok(host.listDatabases().some(d => d.name === 'x.db'));
+  const state = await host.invoke('initialize', []) as Record<string, unknown>;
+  assert.equal(state.connected, true);
+  assert.equal(state.filename, 'x.db');
+});
+
 test('exportDb routes exported bytes through bridge.saveFileAs', async () => {
   let savedAs: { name?: string; len?: number } = {};
   const { host } = makeHost(
@@ -1728,6 +1758,24 @@ test('nativeOpen failure falls back to the WASM bytes path with engine wasm', as
   assert.equal(init.engine, 'wasm');
 });
 
+// The shell refuses a sidecar whose files it cannot list when it starts (native.rs
+// `handshake`, `a_sidecar_whose_files_cannot_be_listed_at_its_start_is_not_used`): the
+// open reads the file and runs on WebAssembly, with no sidecar to close.
+test('a native open refused because the shell cannot list the engine\'s files opens in WebAssembly', async () => {
+  const reads: string[] = [];
+  const { host, nativeLog } = makeNativeHost({}, {}, {
+    readDatabaseBytes: async (p: string) => { reads.push(p); return new Uint8Array([1, 2, 3]); }
+  }, { openError: 'ERR_NATIVE_UNAVAILABLE: the shell cannot read which files the native engine holds (cannot list /proc/7/fd: Permission denied (os error 13)), so the native engine is not used for this database' });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  assert.equal(await host.openFromShellPath('/tmp/x.db'), true);
+  assert.deepEqual(reads, ['/tmp/x.db']);
+  assert.equal(nativeLog.envelopes.length, 0);
+  assert.equal(nativeLog.closes, 0);
+  const init = await host.invoke('initialize', []) as Record<string, unknown>;
+  assert.equal(init.engine, 'wasm');
+});
+
 test('native initializeDatabase refusal closes the sidecar and falls back to WASM', async () => {
   const { host, nativeLog } = makeNativeHost({
     initializeDatabase: () => { throw new Error('ERR_NATIVE_PATH_MISMATCH: refused'); }
@@ -1873,7 +1921,16 @@ test('refresh asks before it discards unsaved edits, from the menu and from the 
     {},
     {},
     {},
-    { confirmAction: async ({ message }: { message: string }) => { asked.push(message); return answer; } }
+    {
+      // The file's name arrives as a part of its own (modals.js
+      // confirmDestructiveAction); joined here as it was given.
+      confirmAction: async ({ message }: { message: string | ReadonlyArray<string | ReadonlyArray<string | { name: string }>> }) => {
+        asked.push(typeof message === 'string' ? message : message.map(paragraph => typeof paragraph === 'string'
+          ? paragraph
+          : paragraph.map(part => (typeof part === 'string' ? part : part.name)).join('')).join('\n'));
+        return answer;
+      }
+    }
   );
   await host.start();
   host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
@@ -2051,7 +2108,17 @@ test('a refused native console run keeps the transaction its frame opened, as th
   assert.deepEqual(txn.applied, ['BEGIN']);
 });
 
-test("a native console run's failed COMMIT is the host's: kept open it is retryable, rolled back it says what was discarded", async () => {
+// SQLite ends the transaction with one result code whether it rolled the changes
+// back or wrote them and then could not remove its journal: the message claims
+// neither, and names where the user sees which.
+const COMMIT_ENDED = (error: Error) => {
+  assert.match(error.message, /^Committing the changes failed \(.+\)\. They may or may not be in the database file\./);
+  assert.match(error.message, /The table now shows what the file holds/);
+  assert.doesNotMatch(error.message, /discarded|not saved|rolled/);
+  return true;
+};
+
+test("a native console run's failed COMMIT is the host's: kept open it is retryable, ended it sends the user to the refreshed table", async () => {
   let failCommit = false;
   let refreshed = 0;
   const { host, txn, execTxnSql } = makeNativeHost({
@@ -2078,7 +2145,7 @@ test("a native console run's failed COMMIT is the host's: kept open it is retrya
 
   txn.autoRollbackNextCommit = true;
   refreshed = 0;
-  await assert.rejects(() => host.invoke('runConsole', ['SELECT 1', {}]), /COMMIT failed and SQLite rolled the transaction back/);
+  await assert.rejects(() => host.invoke('runConsole', ['SELECT 1', {}]), COMMIT_ENDED);
   assert.equal(txn.open, false);
   assert.equal(refreshed, 1);
   await host.invoke('runConsole', ['SELECT 1', {}]);              // flag false: the next run begins again
@@ -3102,7 +3169,7 @@ test('an auto-rolled-back COMMIT is a loud failure, not a fake save (fork messag
   refreshes = 0;
 
   txn.autoRollbackNextCommit = true;
-  await assert.rejects(() => host.saveToDisk(), /rolled the transaction back|discarded/);
+  await assert.rejects(() => host.saveToDisk(), COMMIT_ENDED);
   assert.equal(host.hasUnsavedChanges(), true);          // checkpoint never ran — no fake "saved"
   assert.equal(txn.open, false);                          // engine really is in autocommit
   assert.equal(refreshes, 1);                             // grid told to reload the engine truth
@@ -4902,6 +4969,49 @@ test('the import source pick and read ride the bridge, and refuse loudly on a sh
   await assert.rejects(old.invoke('readImportSource', ['/tmp/rows.csv']), /shell bridge has no readImportText/);
 });
 
+test('a grid copy the shell writes rides bridge.copyTicket and bridge.writeCopy, and a shell without them writes none', async () => {
+  const sent: Array<[Uint8Array, number]> = [];
+  let asked = 0;
+  const copies = {
+    copyTicket: async () => 41 + asked++,
+    writeCopy: async (body: Uint8Array, ticket: number) => { sent.push([body, ticket]); return true; }
+  };
+  const { host } = makeHost({}, copies);
+  await host.start();
+  assert.equal(host.writesCopies, true);
+  // The bridge is asked before the host awaits anything.
+  const ticket = host.invoke('copyTicket', []);
+  assert.equal(asked, 1);
+  assert.equal(await ticket, 41);
+  const body = Uint8Array.of(0x53, 0x58, 0x43, 0x50);
+  assert.equal(await host.invoke('writeCopy', [body, 41]), true);
+  assert.deepEqual(sent, [[body, 41]]);
+
+  // A ticket that is not a positive whole number is none; a shell answering
+  // anything but true is a copy it did not write.
+  for (const answer of [null, 0, -1, 1.5, '7', Number.MAX_SAFE_INTEGER + 2]) {
+    const { host: odd } = makeHost({}, { ...copies, copyTicket: async () => answer });
+    await odd.start();
+    assert.equal(await odd.invoke('copyTicket', []), null, String(answer));
+  }
+  const { host: unwritten } = makeHost({}, { ...copies, writeCopy: async () => 'yes' });
+  await unwritten.start();
+  assert.equal(await unwritten.invoke('writeCopy', [body, 41]), false);
+
+  // A bridge with only one of the two writes no copies.
+  for (const one of [{ copyTicket: copies.copyTicket }, { writeCopy: copies.writeCopy }]) {
+    const { host: half } = makeHost({}, one);
+    await half.start();
+    assert.equal(half.writesCopies, false);
+  }
+  // No route at all: the page builds no body.
+  const { host: elsewhere } = makeHost({});
+  await elsewhere.start();
+  assert.equal(elsewhere.writesCopies, false);
+  assert.equal(await elsewhere.invoke('copyTicket', []), null);
+  assert.equal(await elsewhere.invoke('writeCopy', [body, 41]), false);
+});
+
 // ============================================================================
 // External file replacement — retirement and Reload
 // ============================================================================
@@ -5080,7 +5190,7 @@ test('a sidecar that exits during an open\'s initializeDatabase still falls back
   assert.deepEqual(log.closedIds, ['db_0']);
 });
 
-test('a sidecar that exits during a reload\'s initializeDatabase still falls back to WebAssembly', async () => {
+test('a sidecar that exits during a reload\'s initializeDatabase still falls back to WebAssembly, read-only where the file is', async () => {
   const shell = { initExits: false };
   const { members, log } = makeNativeBridgeMembers({
     initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }),
@@ -5088,10 +5198,11 @@ test('a sidecar that exits during a reload\'s initializeDatabase still falls bac
     ping: () => true
   });
   const { host } = makeHost({
-    initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }),
+    initializeDatabase: (args) => ({ isReadOnly: (args[1] as Record<string, unknown>)?.readOnlyMode === true, storage: 'memory' }),
     fetchSchema: () => ({ tables: [], views: [], indexes: [] })
   }, {
     ...members,
+    databaseWritable: async () => false,
     nativeRpc: async (dbId: string, json: string) => {
       const method = (JSON.parse(json) as Envelope).content.targetMethod;
       if (shell.initExits && method === 'initializeDatabase') throw new Error('ERR_NATIVE_SIDECAR_EXITED: exited with code 1');
@@ -5108,7 +5219,41 @@ test('a sidecar that exits during a reload\'s initializeDatabase still falls bac
   const info = await host.invoke('initialize', []) as Record<string, unknown>;
   assert.equal(info.engine, 'wasm');
   assert.equal(info.reloadRequiredReason, undefined);
+  assert.equal(info.isReadOnly, true);
   assert.deepEqual(log.openedIds, ['db_0', 'db_1']);
+});
+
+test('a file the shell reports as replaced at a reload\'s initializeDatabase still falls back to WebAssembly', async () => {
+  const shell = { initRefused: false };
+  const { members, log } = makeNativeBridgeMembers({
+    initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }),
+    fetchSchema: () => ({ tables: [], views: [], indexes: [] }),
+    ping: () => true
+  });
+  const { host } = makeHost({
+    initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }),
+    fetchSchema: () => ({ tables: [], views: [], indexes: [] })
+  }, {
+    ...members,
+    nativeRpc: async (dbId: string, json: string) => {
+      const method = (JSON.parse(json) as Envelope).content.targetMethod;
+      if (shell.initRefused && method === 'initializeDatabase') throw new Error(FILE_CHANGED_REFUSAL);
+      if (dbId === 'db_0' && method === 'fetchSchema') throw new Error(FILE_CHANGED_REFUSAL);
+      return members.nativeRpc(dbId, json);
+    }
+  });
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.start();
+  await host.openFromShellPath('/tmp/reload-replaced.db');
+  await assert.rejects(() => host.invoke('fetchSchema', []));
+  shell.initRefused = true;
+  await host.openFromShellPath('/tmp/reload-replaced.db');
+  const info = await host.invoke('initialize', []) as Record<string, unknown>;
+  assert.equal(info.engine, 'wasm');
+  assert.equal(info.reloadRequiredReason, undefined);
+  assert.deepEqual(log.openedIds, ['db_0', 'db_1']);
+  assert.deepEqual(log.closedIds, ['db_0', 'db_1']);
+  assert.deepEqual(await host.invoke('fetchSchema', []), { tables: [], views: [], indexes: [] });
 });
 
 test('a console run in flight when a reload moves the database to WebAssembly leaves the reloaded database open', async () => {
@@ -7045,4 +7190,97 @@ test('the page route\'s ERR_NATIVE_FILE_CHANGED retires the database as native_r
   const envelopes = nativeLog.envelopes.length;
   await assert.rejects(() => host.invoke('fetchTableData', ['t', { limit: 10 }]), { name: 'DatabaseFileChangedError' });
   assert.equal(nativeLog.envelopes.length, envelopes, 'nothing more reaches the bridge');
+});
+
+
+/**
+ * A host over fake workers that answer the check for shared memory as a
+ * worker that shares it does (`shares`; else they leave it unanswered), and
+ * count the page's messages off the pending word they are handed, as
+ * worker.js does: each fake's `words` are the words it was handed, `after`
+ * the messages sent after the first, and `uncounted` those that reached it
+ * with none counted.
+ */
+function makePendingWordHost(shares: (index: number) => boolean, hostOptions: Record<string, unknown> = {}) {
+  const posted: Envelope[] = [];
+  const fakes: Array<{ words: Int32Array[]; uncounted: string[]; after: string[]; terminated: () => boolean }> = [];
+  const { bridge, saved } = makeFakeBridge();
+  const host = createDesktopHost({
+    bridge,
+    createWorker: () => {
+      const worker = makeFakeWorker(withHistoryRoutes({
+        initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }), ping: () => true, exportDatabase: () => new Uint8Array([1, 2, 3])
+      }), posted);
+      const fake = { words: [] as Int32Array[], uncounted: [] as string[], after: [] as string[], terminated: () => worker.terminated };
+      const sharing = shares(fakes.length);
+      fakes.push(fake);
+      const post = worker.postMessage.bind(worker);
+      worker.postMessage = (message: any) => {
+        if (message?.channel === SHARED_WORDS_PROBE) {
+          if (!sharing) return;
+          Atomics.store(message.words, 0, message.nonce);
+          queueMicrotask(() => worker.onmessage?.({ data: { channel: SHARED_WORDS_PROBE, nonce: message.nonce } }));
+          return;
+        }
+        if (message?.channel === PENDING_WORD_CHANNEL) {
+          fake.words.push(message.word);
+          return;
+        }
+        if (fake.words.length > 0) {
+          const kind = String(message?.content?.targetMethod ?? message?.op ?? message?.channel);
+          fake.after.push(kind);
+          if (Atomics.sub(fake.words[0], 0, 1) < 1) fake.uncounted.push(kind);
+        }
+        post(message);
+      };
+      return worker as unknown as Worker;
+    },
+    confirmAction: async () => true,
+    ...hostOptions
+  } as Parameters<typeof createDesktopHost>[0]);
+  return { host, posted, saved, fakes };
+}
+
+test('a worker whose check found shared memory is handed one pending word, which counts every message posted to it; one whose check did not, none', async () => {
+  // The scratch database's worker (taken by the first open) and the first
+  // spare (taken by the second) share; the second spare does not.
+  const { host, fakes } = makePendingWordHost((index) => index !== 2, { keepFileImages: true, prepareSpareWorker: true });
+  await host.start();
+  await host.openFromShellPath('/tmp/pending-first.db');
+  await host.openFromShellPath('/tmp/pending-second.db');
+  await host.invoke('ping', []);
+  // A Save lets the kept image go (a 'drop'); a close asks for it back (a 'take').
+  await host.saveToDisk();
+  for (const entry of host.listDatabases()) if (entry.name === 'pending-first.db') await host.closeDatabase(entry.dbId);
+  await settle();
+  assert.equal(fakes.length, 3, fakes.length + ' workers');
+  assert.deepEqual(fakes.map(fake => fake.words.length), [1, 1, 0], 'words handed to each worker');
+  for (const [index, fake] of fakes.entries()) {
+    assert.deepEqual(fake.uncounted, [], 'worker ' + index + ' was sent messages the page did not count');
+    if (fake.words.length > 0) assert.equal(Atomics.load(fake.words[0], 0), 0, 'worker ' + index + "'s count");
+  }
+  for (const kind of ['initializeDatabase', 'take']) assert.ok(fakes[0].after.includes(kind), kind + ' was not sent to the first after the word: ' + fakes[0].after.join(', '));
+  for (const kind of ['initializeDatabase', 'ping', 'drop']) assert.ok(fakes[1].after.includes(kind), kind + ' was not sent to the second after the word: ' + fakes[1].after.join(', '));
+  const words = fakes.filter(fake => fake.words.length > 0).map(fake => fake.words[0]);
+  assert.equal(new Set(words.map(word => word.byteOffset)).size, words.length, 'two workers hold one word');
+});
+
+test('a terminated worker gives its pending word back: past PENDING_WORDS opens and closes, each new worker is handed one, never handed out before while any is left, then the ones given back, oldest first', async () => {
+  const { host, fakes } = makePendingWordHost(() => true);
+  await host.start();
+  for (let i = 0; i < PENDING_WORDS + 6; i++) {
+    await host.openFromShellPath('/tmp/pending-cycle-' + i + '.db');
+    await settle();
+    for (const entry of host.listDatabases()) if (entry.name === 'pending-cycle-' + i + '.db') await host.closeDatabase(entry.dbId);
+  }
+  await settle();
+  assert.ok(fakes.length > PENDING_WORDS, fakes.length + ' workers');
+  assert.deepEqual(fakes.map((fake, index) => [index, fake.words.length]).filter(([, held]) => held !== 1), [], 'workers with no word, or more than one');
+  // No word is held by two live workers.
+  const live = fakes.filter(fake => !fake.terminated()).map(fake => fake.words[0].byteOffset);
+  assert.equal(new Set(live).size, live.length);
+  // Workers are terminated here in the order they were made.
+  const handed = fakes.map(fake => fake.words[0].byteOffset);
+  assert.equal(new Set(handed.slice(0, PENDING_WORDS)).size, PENDING_WORDS, 'a word given back was handed out while others never were');
+  assert.deepEqual(handed.slice(PENDING_WORDS), handed.slice(0, handed.length - PENDING_WORDS));
 });

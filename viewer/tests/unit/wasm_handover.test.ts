@@ -1,8 +1,10 @@
 import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Worker as NodeWorker } from 'node:worker_threads';
+import { DatabaseSync } from 'node:sqlite';
 import initSqlJs from '../../vendor/sql.js/sql-wasm.js';
 import { createDesktopHost } from '../../core/ui/modules/desktop-host.js';
 
@@ -132,6 +134,42 @@ describe('the FTS3/FTS4 handover to WebAssembly', () => {
         assert.ok(log.includes('worker 0 ends'), log.join('\n'));
         assert.equal(made.length, 1, 'no worker started only to end at the commit');
         assert.equal((await host.invoke('initialize', [])).engine, 'native');
+    });
+
+    it('keeps a WAL file native when the file holds a table named pragma_journal_mode', async () => {
+        // The journal mode is read through the read workspace; here SQLite
+        // itself answers it, over a WAL file whose own table of that name says
+        // 'delete'. The WebAssembly engine reads the main file only, so a WAL
+        // file must stay native whatever its tables are called.
+        const dir = mkdtempSync(path.join(tmpdir(), 'handover-wal-'));
+        const wal = new DatabaseSync(path.join(dir, 'wal.db'));
+        try {
+            wal.exec("PRAGMA journal_mode = WAL; CREATE TABLE pragma_journal_mode (journal_mode); INSERT INTO pragma_journal_mode VALUES ('delete')");
+            const log: string[] = [];
+            const { createWorker } = fakeWorkers(log);
+            const native = nativeMembers(log);
+            const bridge: any = {
+                loadSettings: async () => ({}), saveSettings: async () => {}, setTitle: async () => {},
+                setUnsavedState: async () => {}, onMenu() {}, pickDatabase: async () => null,
+                readDatabaseBytes: async (filePath: string) => { log.push('read ' + filePath); return new Uint8Array([1, 2, 3]); },
+                ...native,
+                nativeRpc: async (dbId: string, envelopeJson: string) => {
+                    const { content: { messageId, targetMethod, payload } } = JSON.parse(envelopeJson);
+                    if (targetMethod !== 'executeReadQuery' || !/journal_mode/.test(String(payload[0]))) return native.nativeRpc(dbId, envelopeJson);
+                    const rows = wal.prepare(String(payload[0])).all().map(row => Object.values(row));
+                    return JSON.stringify({ channel: 'rpc', content: { kind: 'response', messageId, success: true, data: { headers: ['journal_mode'], rows } } });
+                }
+            };
+            const host: any = createDesktopHost({ bridge, createWorker, confirmAction: async () => true } as any);
+            host.setWebviewMethods(new Proxy({}, { get: () => async () => ({ success: true }) }) as any);
+            await host.start();
+            await host.openFromShellPath('/tmp/handover-a.db');
+            assert.deepEqual(host.listDatabases().map((entry: any) => [entry.name, entry.engine]), [['handover-a.db', 'native']]);
+            assert.ok(!log.includes('read /tmp/handover-a.db'), log.join('\n'));
+        } finally {
+            wal.close();
+            rmSync(dir, { recursive: true, force: true });
+        }
     });
 
 });

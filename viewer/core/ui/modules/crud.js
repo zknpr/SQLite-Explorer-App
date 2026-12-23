@@ -4,7 +4,7 @@
 import { state } from './state.js';
 import { backendApi } from './api.js';
 import { updateStatus, updateToolbarButtons } from './ui.js';
-import { openModal, closeModal, registerModalCloseHandler, showModalError } from './modals.js';
+import { openModal, closeModal, registerModalCloseHandler, showModalError, showMessageParagraph, nameParts, keepNamesInView } from './modals.js';
 import { loadTableData, loadTableColumns, reloadAfterOwnMutation } from './grid.js';
 import { refreshSchema } from './sidebar.js';
 import { formatCellValueAsText, getErrorMessage, parseGridInputValue } from './utils.js';
@@ -14,6 +14,7 @@ import { saveHint } from './platform.js';
 import { assertUsableSqlIdentifier } from '../../../src/core/sql-utils.ts';
 import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-change-guard.js';
 import { keepEnterSingleLine, pasteWithoutTrailingLineBreak } from './text-editor.js';
+import { noteEditIntent } from './edit-intent.js';
 
 let isSubmittingAddRow = false;
 let isSubmittingDelete = false;
@@ -370,20 +371,29 @@ export function openDeleteModal() {
             contentGeneration: state.contentGeneration,
             columns: columnNames
         };
-        document.getElementById('deleteConfirmText').textContent =
-            `Are you sure you want to delete ${columnNames.length} column${multipleColumns ? 's' : ''} (${columnNames.join(', ')})?` +
-            (multipleColumns
+        // The column names come out of the database file: `{name}` parts,
+        // shown as the destructive confirmation shows them (modals.js
+        // showMessageParagraph), so none can reorder or hide this question.
+        showMessageParagraph(document.getElementById('deleteConfirmText'), [
+            `Are you sure you want to delete ${columnNames.length} column${multipleColumns ? 's' : ''} (`,
+            ...nameParts(columnNames),
+            ')?' + (multipleColumns
                 ? ' This will permanently remove the columns and all their data.'
-                : ' This will permanently remove the column and its data.');
+                : ' This will permanently remove the column and its data.')
+        ]);
     } else if (state.selectedRowIds.size > 0) {
         const eligibility = getSelectedRowActionEligibility();
         if (eligibility.rowIds.length === 0) {
             updateStatus(`Delete unavailable: ${eligibility.readOnlyReason}`);
             return;
         }
+        noteEditIntent();
+        // The reason quotes column names out of the database file, so it is a
+        // `{name}` part too.
         const skipped = eligibility.readOnlyCount > 0
-            ? ` ${eligibility.readOnlyCount} read-only selected row${eligibility.readOnlyCount === 1 ? '' : 's'} will be skipped: ${eligibility.readOnlyReason}`
-            : '';
+            ? [` ${eligibility.readOnlyCount} read-only selected row${eligibility.readOnlyCount === 1 ? '' : 's'} will be skipped: `,
+                { name: eligibility.readOnlyReason }]
+            : [];
         deleteSession = {
             kind: 'rows',
             table: state.selectedTable,
@@ -393,13 +403,16 @@ export function openDeleteModal() {
             readOnlyCount: eligibility.readOnlyCount,
             readOnlyReason: eligibility.readOnlyReason
         };
-        document.getElementById('deleteConfirmText').textContent =
-            `Are you sure you want to delete ${eligibility.rowIds.length} row${eligibility.rowIds.length > 1 ? 's' : ''}?${skipped}`;
+        showMessageParagraph(document.getElementById('deleteConfirmText'), [
+            `Are you sure you want to delete ${eligibility.rowIds.length} row${eligibility.rowIds.length > 1 ? 's' : ''}?`,
+            ...skipped
+        ]);
     } else {
         deleteSession = null;
         return;
     }
     openModal('deleteModal');
+    keepNamesInView('deleteModal', document.getElementById('deleteConfirmText').parentNode);
 }
 
 export async function submitDelete() {

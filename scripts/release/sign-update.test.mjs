@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { UPDATER_PACKAGES } from './assemble.mjs';
+import { REPOSITORY, UPDATER_PACKAGES, expectedAssets } from './assemble.mjs';
 import { parseChecksums, parsePublicKey, updateManifest, verifyMinisign } from './sign-update.mjs';
+import { readVersions, resolveVersion } from './version.mjs';
 
 // A payload signed for 0.4.0 with a QA-only key (`tauri signer sign --app-version 0.4.0`).
 // Only its public half is here; no release is signed with it.
@@ -79,6 +82,136 @@ test('the draft checksums are read in sha256sum format', () => {
   assert.equal(sums.get('one.deb'), 'a'.repeat(64));
   assert.equal(sums.get('two words.exe'), 'b'.repeat(64));
   assert.equal(sums.size, 2);
+});
+
+// The fake gh is a shebang script, which Windows does not run.
+const posix = { skip: process.platform === 'win32' ? 'the fake gh is a shebang script' : false };
+
+/** gh as the script uses it: a draft whose SHA256SUMS matches its packages. FAKE_VERIFY is what
+ *  `attestation verify` does: its exit status and what it prints. */
+const FAKE_GH = `
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(args) + '\\n');
+const command = args.slice(0, 2).join(' ');
+if (command === 'release view') {
+  if (process.env.FAKE_LOGGED_OUT) process.exit(4);
+  console.log(JSON.stringify({ isDraft: true, assets: [] }));
+} else if (command === 'release download') {
+  const dir = args[args.indexOf('--dir') + 1];
+  const names = args.filter((arg, at) => args[at - 1] === '--pattern' && arg !== 'SHA256SUMS');
+  const sums = names.map((name) => {
+    fs.writeFileSync(path.join(dir, name), 'package ' + name);
+    return crypto.createHash('sha256').update('package ' + name).digest('hex') + '  ' + name;
+  });
+  fs.writeFileSync(path.join(dir, 'SHA256SUMS'), sums.join('\\n') + '\\n');
+} else if (command === 'attestation verify') {
+  const [status, printed] = JSON.parse(process.env.FAKE_VERIFY);
+  process.stdout.write(printed);
+  process.exit(status);
+} else {
+  process.exit(9);
+}
+`;
+/** Loaded into every node the script starts: records the signer and ends it, so nothing is ever signed here. */
+const NO_SIGNER = `
+if (process.argv[2] === 'signer') {
+  require('node:fs').appendFileSync(process.env.FAKE_LOG, JSON.stringify(process.argv.slice(2, 4)) + '\\n');
+  process.exit(1);
+}
+`;
+
+/** Runs sign-update.mjs on this checkout's version with the fake gh, a key folder that holds only
+ *  the public half, and no Keychain; answers its outcome and every gh and signer command it ran. */
+function runSignUpdate(env, { withGh = true } = {}) {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'sign-update-test-'));
+  try {
+    const bin = path.join(scratch, 'bin');
+    fs.mkdirSync(bin);
+    if (withGh) fs.writeFileSync(path.join(bin, 'gh'), `#!${process.execPath}\n${FAKE_GH}`, { mode: 0o755 });
+    fs.writeFileSync(path.join(scratch, 'no-signer.cjs'), NO_SIGNER);
+    const conf = JSON.parse(fs.readFileSync(new URL('../../src-tauri/tauri.conf.json', import.meta.url), 'utf8'));
+    fs.writeFileSync(path.join(scratch, 'update.key.pub'), conf.plugins.updater.pubkey);
+    const log = path.join(scratch, 'log');
+    fs.writeFileSync(log, '');
+    const version = resolveVersion(readVersions());
+    const run = spawnSync(process.execPath, [
+      fileURLToPath(new URL('./sign-update.mjs', import.meta.url)), `v${version}`, '--key', path.join(scratch, 'update.key')
+    ], {
+      encoding: 'utf8',
+      env: {
+        PATH: withGh ? `${bin}${path.delimiter}${process.env.PATH}` : bin,
+        TMPDIR: scratch,
+        NODE_OPTIONS: `--require ${JSON.stringify(path.join(scratch, 'no-signer.cjs'))}`,
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD: 'unused',
+        FAKE_LOG: log,
+        ...env
+      }
+    });
+    const commands = fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    return { status: run.status, stderr: run.stderr, commands, version };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+test('nothing is signed unless every package has the release workflow\'s attestation for this tag and commit', posix, () => {
+  const names = (commands) => commands.map((args) => args.slice(0, 2).join(' '));
+  // Attested: all three are checked, each against this checkout's commit, and only then does the signer start.
+  const attested = runSignUpdate({ FAKE_VERIFY: JSON.stringify([0, '1\n']) });
+  assert.deepEqual(names(attested.commands), ['release view', 'release download',
+    'attestation verify', 'attestation verify', 'attestation verify', 'signer sign'], attested.stderr);
+  const commit = execFileSync('git', ['rev-parse', 'HEAD'], {
+    cwd: fileURLToPath(new URL('.', import.meta.url)), encoding: 'utf8'
+  }).trim();
+  const checks = attested.commands.slice(2, 5);
+  assert.deepEqual(checks.map((args) => path.basename(args[2])),
+    Object.values(UPDATER_PACKAGES).map((asset) => asset(attested.version)));
+  for (const args of checks) {
+    assert.deepEqual(args.slice(3), [
+      '--repo', REPOSITORY,
+      '--signer-workflow', `${REPOSITORY}/.github/workflows/release.yml`,
+      '--source-ref', `refs/tags/v${attested.version}`,
+      '--source-digest', commit,
+      '--format', 'json', '--jq', 'length'
+    ]);
+  }
+  // Refused by gh, or passed by a gh that found none (before 2.67.0 it could exit 0 then).
+  for (const outcome of [[1, ''], [0, ''], [0, '0\n']]) {
+    const refused = runSignUpdate({ FAKE_VERIFY: JSON.stringify(outcome) });
+    assert.equal(refused.status, 1);
+    assert.deepEqual(names(refused.commands), ['release view', 'release download', 'attestation verify'], `${outcome}`);
+    assert.match(refused.stderr, /gh did not confirm that the release workflow built SQLite-Explorer-/);
+    assert.ok(refused.stderr.includes(commit), refused.stderr);
+    assert.match(refused.stderr, /Nothing was signed\. Check out the commit/);
+  }
+});
+
+test('without gh, or without its login, the script says what to do', posix, () => {
+  const missing = runSignUpdate({}, { withGh: false });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /gh\) is not installed: install it .*, run gh auth login/);
+  const loggedOut = runSignUpdate({ FAKE_LOGGED_OUT: '1' });
+  assert.equal(loggedOut.status, 1);
+  assert.match(loggedOut.stderr, /gh is not logged in to GitHub: run gh auth login/);
+  assert.equal(loggedOut.commands.length, 1);
+  // A login that ends between two commands is not taken for a missing attestation.
+  const expired = runSignUpdate({ FAKE_VERIFY: JSON.stringify([4, '']) });
+  assert.equal(expired.status, 1);
+  assert.match(expired.stderr, /gh is not logged in to GitHub: run gh auth login/);
+  assert.ok(!expired.commands.some(([command]) => command === 'signer'));
+});
+
+test('the release job attests every package the script signs before it drafts the release', () => {
+  const workflow = fs.readFileSync(new URL('../../.github/workflows/release.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const job = workflow.slice(workflow.indexOf('\n  release:\n'));
+  const steps = ['assemble.mjs assemble --dist dist ', 'uses: actions/attest-build-provenance@',
+    'subject-path: dist/*\n', 'gh release create "$REF_NAME" dist/* '].map((step) => job.indexOf(step));
+  assert.ok(steps.every((at, i) => at > (steps[i - 1] ?? 0)), `${steps}`);
+  // assemble refuses a dist without exactly these.
+  for (const asset of Object.values(UPDATER_PACKAGES)) assert.ok(expectedAssets('0.4.1').includes(asset('0.4.1')));
 });
 
 test('the app trusts a minisign Ed25519 key, and the release job archives the macOS update', () => {

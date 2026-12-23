@@ -13,6 +13,7 @@ The viewer began as the one in the
 (its v1.9.0) and is developed here now; the two diverge from that point.
 
 Start with the build prerequisites and platform notes in [README.md](README.md).
+[CLAUDE.md](CLAUDE.md) says which document in `docs/internals/` describes the part you change.
 
 ## Changing the shell
 

@@ -2,3 +2,5 @@
 # own source for "\n"-delimited markers, and viewer-dist/ is sha256-manifested,
 # so a CRLF checkout on Windows would fail both.
 * text=auto eol=lf
+# The sidecar's QuickJS bytecode image is bytes: never converted, never diffed as text.
+*.bytecode binary

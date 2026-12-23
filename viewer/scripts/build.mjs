@@ -135,6 +135,21 @@ export async function viewerNpmPackages() {
   return packages;
 }
 
+/**
+ * The sidecar checks every open from the runtime's answer for the file SQLite
+ * opened (tjs:sqlite `Database#mainFileIdentity`, opened-file.js
+ * `openNamedFile`) and has no other check, so a runtime without it fails every
+ * open. Read from the binary's bytes (the method's name, which the runtime
+ * registers as a C string), so it holds for every target, not only this
+ * machine's. A name-level check, like the method drift pin: it does not run
+ * the runtime.
+ */
+export function assertRuntimeNamesOpenedFile(bytes, file) {
+  if (!Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).includes('mainFileIdentity')) {
+    throw new Error(`${file} has no tjs:sqlite mainFileIdentity, which the sidecar checks every open with; pin a runtime that has it`);
+  }
+}
+
 /** Builds everything into `out`, with the engine binaries for `target` when one is given. */
 export async function buildViewerInto(out, target) {
   const [viewer, worker, nativeWorker] = await Promise.all([buildViewer(), buildWorker(), buildDesktopNativeWorkerSource()]);
@@ -153,6 +168,7 @@ export async function buildViewerInto(out, target) {
   if (target) {
     const natives = resolve('natives', target);
     for (const file of fs.readdirSync(natives)) {
+      if (/^tjs(\.exe)?$/.test(file)) assertRuntimeNamesOpenedFile(fs.readFileSync(path.join(natives, file)), path.join(natives, file));
       fs.copyFileSync(path.join(natives, file), path.join(out, 'native', file));
       if (!/\.(dll|dylib|so)$/.test(file)) fs.chmodSync(path.join(out, 'native', file), 0o755);
     }

@@ -28,7 +28,9 @@ import { handleTextareaTab, resetTextareaTabFocusEscape } from './text-editor.js
 import { revealGridCell } from './grid-reveal.js';
 import { resetMatchNav } from './match-nav.js';
 import { ensureGridCellMaterialized, scheduleVirtualGridUpdate } from './grid-render.js';
+import { noteEditIntent } from './edit-intent.js';
 import { closeModal, openModal, showModalError } from './modals.js';
+import { saveHint } from './platform.js';
 
 let blobInspector;
 let isSavingCellPreview = false;
@@ -69,6 +71,7 @@ export function startCellEdit(rowIdx, colIdx, rowId) {
         updateStatus(mutationBlockReason);
         return;
     }
+    noteEditIntent();
 
     if (state.editingCellInfo) {
         // Already editing?
@@ -246,7 +249,7 @@ export async function saveCellEdit() {
 
     try {
         state.isSavingCell = true;
-        updateStatus('Saving...');
+        updateStatus('Updating cell...');
 
         const updatedRowId = await backendApi.updateCell(
             targetTable,
@@ -287,7 +290,7 @@ export async function saveCellEdit() {
             // target. The displayed grid is untouched by this write; do not
             // reload it (in VS Code the refreshContent echo refreshes any
             // panel that does show the snapshot table).
-            updateStatus(`Saved to ${targetTable}.${columnName}`);
+            updateStatus(`${targetTable}.${columnName} updated - ${saveHint()}`);
             return true;
         }
 
@@ -296,7 +299,8 @@ export async function saveCellEdit() {
         state.lastSelectedCell = null;
         updateSelectionStates();
 
-        updateStatus('Saved');
+        // The edit is pending: only a Save writes the file.
+        updateStatus(`Cell updated - ${saveHint()}`);
         return true;
 
     } catch (err) {
@@ -548,6 +552,7 @@ export async function openCellInVsCode() {
 }
 
 export function openCellPreview(rowIdx, colIdx, rowId) {
+    noteEditIntent();
     const oversizedMetadata = getOversizedCellMetadata(rowIdx, colIdx);
     if (oversizedMetadata) {
         const column = state.tableColumns[colIdx];
@@ -853,7 +858,7 @@ async function saveCellPreviewOnce() {
     }
 
     try {
-        updateStatus('Saving...');
+        updateStatus('Updating cell...');
         const updatedRowId = await backendApi.updateCell(
             targetTable,
             validateRowId(rowId),
@@ -889,7 +894,7 @@ async function saveCellPreviewOnce() {
         state.lastSelectedCell = null;
         updateSelectionStates();
 
-        updateStatus('Saved');
+        updateStatus(`Cell updated - ${saveHint()}`);
     } catch (err) {
         console.error('Save failed:', err);
         updateStatus(`Save failed: ${getErrorMessage(err)}`);

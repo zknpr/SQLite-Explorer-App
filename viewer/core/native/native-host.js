@@ -20,7 +20,11 @@
  * See native-entry.js for the argv contract and exit codes.
  */
 
-import { Database } from 'tjs:sqlite';
+// First: every stack this process builds is formatted without the runtime's
+// source-map lookup (plain-stack-traces.js). This module is the first of the
+// bundle to run (native-engine-inject.js imports it ahead of the entry).
+import './plain-stack-traces.js';
+import * as tjsSqlite from 'tjs:sqlite';
 import path from 'tjs:path';
 import { createShimDatabase } from './sqljs-shim.js';
 import { createStdioTransport } from './stdio-transport.js';
@@ -37,6 +41,16 @@ import {
   toFrameErrorData
 } from './frame-codec.js';
 import { decodeBoundPathArgument } from './bound-path-argument.js';
+import {
+  assertOpenedAtItsName,
+  folderByIdentity,
+  isPinnedFolder,
+  openNamedFile,
+  parseFolderArgument,
+  parseIdentityArgument,
+  parsePinnedFolder,
+  parsePinnedIdentity
+} from './opened-file.js';
 import { CONSOLE_LINES_NOT_UTF8, encodeConsoleAnswerParts, readConsoleJsonLines } from './console-json-rows.js';
 import { encodePackedPageFrame } from './packed-page-frame.js';
 import { createParentWatch } from './parent-watch.js';
@@ -97,10 +111,11 @@ const args = runAt === -1 ? [] : tjs.args.slice(runAt + 2);
 // spawn_unbound), bound by the first frame it reads, the shell's bind
 // (bindFromShell). Until then no database can open.
 const startedUnbound = args.length === 1 && args[0] === UNBOUND_ARGUMENT;
-if (!startedUnbound && (args.length !== 2 || args[0] === '' || (args[1] !== 'ro' && args[1] !== 'rw'))) {
+if (!startedUnbound && ((args.length !== 3 && args.length !== 4) || args[0] === '' || (args[1] !== 'ro' && args[1] !== 'rw')
+  || parseIdentityArgument(args[2]) === null || (args.length === 4 && parseFolderArgument(args[3]) === null))) {
   console.error(
     `[native-worker] bad argv ${JSON.stringify(args)}; ` +
-    `usage: tjs run native-worker-desktop.js <dbPath> ro|rw, or ${UNBOUND_ARGUMENT}`
+    `usage: tjs run native-worker-desktop.js <dbPath> ro|rw --identity=<dev>:<ino> [--folder=<dev>:<ino>], or ${UNBOUND_ARGUMENT}`
   );
   tjs.exit(EXIT_USAGE);
 }
@@ -108,6 +123,18 @@ if (!startedUnbound && (args.length !== 2 || args[0] === '' || (args[1] !== 'ro'
 let boundPath = null;
 /** Read-only until bound: an unbound sidecar opens nothing either way. */
 let boundReadOnly = true;
+/**
+ * The file the shell checked at `boundPath` (native.rs admit_file), as
+ * `<dev>:<ino>`: the one file this process's open may reach (opened-file.js).
+ */
+let pinnedIdentity = null;
+/**
+ * The folder the shell found the file in (native.rs admit_file), when it pinned
+ * one: the database is opened through it by its identity where the system can
+ * name a folder so (`databaseOpenPath`), and SQLite then names the journals
+ * under that too.
+ */
+let pinnedFolder = null;
 if (!startedUnbound) {
   try {
     boundPath = decodeBoundPathArgument(args[0]);
@@ -117,23 +144,33 @@ if (!startedUnbound) {
     tjs.exit(EXIT_USAGE);
   }
   boundReadOnly = args[1] === 'ro';
+  pinnedIdentity = parseIdentityArgument(args[2]);
+  pinnedFolder = args.length === 4 ? parseFolderArgument(args[3]) : null;
 }
 
 /**
  * The shell's bind, for a sidecar started `--unbound`: `{ channel: 'shell',
- * content: { kind: 'bind', path, mode } }`, the first frame it reads and the
+ * content: { kind: 'bind', path, mode, identity, folder } }`, the first frame it reads and the
  * only one. `path` is the canonical path the shell resolved, allowlisted and
  * pinned (native.rs open_inner, as for the argv it would have spawned with),
  * taken as the argv path is: compared by exact string equality, never
- * normalised here; `mode` is `ro` or `rw`. Only the shell writes this
+ * normalised here; `mode` is `ro` or `rw`; `identity` the pin, as the argv's
+ * `--identity=`; `folder` the database's folder as the argv's `--folder=`, or null
+ * where the shell pinned none. Only the shell writes this
  * process's stdin, and it never forwards a page's envelope that is not
  * channel 'rpc' (gate_envelope). True when the frame bound the process.
  */
 function bindFromShell(content) {
-  const { path, mode } = content ?? {};
+  const { path, mode, identity, folder } = content ?? {};
   if (typeof path !== 'string' || path === '' || path.includes('\0') || (mode !== 'ro' && mode !== 'rw')) return false;
+  const pinned = parsePinnedIdentity(identity);
+  if (pinned === null) return false;
+  const pinnedIn = folder === null || folder === undefined ? null : parsePinnedFolder(folder);
+  if (pinnedIn === null && folder !== null && folder !== undefined) return false;
   boundPath = path;
   boundReadOnly = mode === 'ro';
+  pinnedIdentity = pinned;
+  pinnedFolder = pinnedIn;
   return true;
 }
 
@@ -145,6 +182,75 @@ function bindFromShell(content) {
 // The /tmp fallback is for Unix environments without TMPDIR. makeTempDir guarantees the fresh,
 // uniquely named, owner-only directory the shim's export contract requires.
 const tempRoot = (tjs.env.TMPDIR ?? tjs.env.TEMP ?? tjs.env.TMP ?? '/tmp').replace(/[\\/]+$/, '');
+
+/**
+ * Whether this process checks which file its open reached (opened-file.js
+ * `openNamedFile`, from the runtime's tjs:sqlite `mainFileIdentity`): Unix. On
+ * Windows the shell keeps the pinned file from being renamed until the open has
+ * it instead (native.rs admit_file).
+ */
+const checksOpenedFile = path.sep !== '\\';
+
+const { Database } = tjsSqlite;
+/**
+ * The runtime's folder pin (pinFolder), where it has one and the system is not
+ * macOS: a database opened at a name inside a pinned folder is reached, with its
+ * journals, through the folder's descriptor (`databaseOpenPath`). Null in a
+ * runtime without it. On macOS the sidecar does not open the database's folder
+ * itself: for a folder the system's privacy settings guard (Documents, Desktop)
+ * that open asks the user for access to the whole folder, where opening the
+ * picked file in it does not (measured). There the folder is named by its
+ * identity instead (`databaseOpenPath`'s second route).
+ */
+const onMacOS = /** @type {any} */ (globalThis).navigator?.userAgentData?.platform === 'macOS';
+const pinFolder = !onMacOS && typeof tjsSqlite.pinFolder === 'function' ? tjsSqlite.pinFolder : null;
+/**
+ * The runtime's folder flush map (mapFolderFlush), where it has one: SQLite
+ * flushes the folder of a journal it has just made by opening the folder by
+ * name, which for a database opened inside its folder's identity name is that
+ * name. Mapped, the flush opens the folder's path instead, by name and
+ * read-only, as for a database opened at its path (`databaseOpenPath`). Null in
+ * a runtime without it.
+ */
+const mapFolderFlush = typeof tjsSqlite.mapFolderFlush === 'function' ? tjsSqlite.mapFolderFlush : null;
+/**
+ * The runtime's identity hold (pinFolderByIdentity), where it has one and the
+ * system is macOS: SQLite opens a database at a name inside the held folder by
+ * that name and keeps it (PRAGMA database_list, the journal names it derives),
+ * and opens, looks up and removes it and its journals through the folder's
+ * identity name; its flush of a journal's folder opens the folder by its path
+ * (`databaseOpenPath`). Null in a runtime without it.
+ */
+const pinFolderByIdentity = onMacOS && typeof tjsSqlite.pinFolderByIdentity === 'function'
+  ? tjsSqlite.pinFolderByIdentity
+  : null;
+/**
+ * The name the database's files are reached by once the runtime holds its folder
+ * by its identity name (`databaseOpenPath`), or null. The hold is the process's
+ * for its life, so every later open of the bound path goes through it whatever
+ * a later lookup finds.
+ */
+let heldIoPath = null;
+/** Whether this process has mapped its database's folder flush (once: it is bound once). */
+let folderFlushMapped = false;
+/**
+ * `folderByIdentity`'s answer for the folder the shell pinned, `{ key, folder }`,
+ * keyed on that folder's identity and kept once an open through it has succeeded,
+ * so a refresh does not look the folder up again. The shell holds the folder for
+ * this process's life (native.rs FolderPin), so its identity names no other folder
+ * meanwhile. Only the lookup is kept: every open still runs, through the name, and
+ * is checked, and meets whatever refuses it then (search permission along the
+ * folder's current path, the privacy layer). Only a lookup that found the folder is
+ * kept: one that refused, or found none (the bound path is then opened), is not,
+ * and an open that fails drops the one it went through, so the next open looks again.
+ */
+let folderIdentityLookup = null;
+/** The lookup the open in progress went through (`databaseOpenPath`), or null. */
+let folderLookupInUse = null;
+/** The runtime's lstat, as opened-file.js `folderByIdentity` looks a folder up. */
+const folderFileSystem = {
+  lstat: (target) => tjs.lstat(target)
+};
 
 const shimDeps = {
   sqlite: { Database },
@@ -165,6 +271,13 @@ const shimDeps = {
  * closes the previous instance before every re-initialisation).
  */
 let activeDb = null;
+
+/**
+ * The name this process's own lookups of the active database's files go
+ * through (`databaseOpenPath`'s `ioPath`): the folder's identity name where
+ * the database is reached through it, else the name it was opened by.
+ */
+let activeIoPath = null;
 
 /**
  * Whether the active engine's open found no -wal beside the database. Only
@@ -236,9 +349,26 @@ export async function createNativeEngine(config) {
     );
   }
 
-  // Looked at before the open, which creates a -wal beside a WAL database.
-  const foundNoWal = await walIsAbsent();
-  const db = createShimDatabase({ path: boundPath, readOnly, lockWaitMs: LOCK_WAIT_MS }, shimDeps);
+  // The name the database is opened by (`databaseOpenPath`), and whether a
+  // -wal is there, looked at before the open, which creates a -wal beside a WAL
+  // database. The open must reach the file the shell checked, and only that
+  // file: the runtime names the connection's file (opened-file.js).
+  const { openPath, ioPath } = await databaseOpenPath();
+  const foundNoWal = await walIsAbsent(ioPath);
+  // `create: false`: the shell admitted an existing file, so the open never
+  // creates one.
+  const open = () => createShimDatabase({ path: openPath, readOnly, lockWaitMs: LOCK_WAIT_MS, create: false }, shimDeps);
+  // Before any statement reads the file: no -wal, -shm or journal of whatever
+  // the open reached is opened, and no journal played back.
+  const close = (connection) => connection.close();
+  const db = checksOpenedFile ? openNamedFile(open, close, pinnedIdentity, boundPath) : open();
+  if (checksOpenedFile) {
+    try { assertOpenedAtItsName(mainDatabaseFile(db), openPath, boundPath); }
+    catch (error) {
+      db.close();
+      throw error;
+    }
+  }
   try { await loadQueryPlanReader(db); }
   catch (error) {
     db.close();
@@ -271,6 +401,8 @@ export async function createNativeEngine(config) {
   };
 
   activeDb = db;
+  activeIoPath = ioPath;
+  folderIdentityLookup = folderLookupInUse;
   activeOpenFoundNoWal = foundNoWal;
   // A database the runtime writes no console lines for (one that is not
   // UTF-8, refused once it holds rows, whose encoding is then fixed) is read
@@ -397,13 +529,146 @@ function measureReply(data, reserveBytes = 0) {
 }
 
 /**
- * True only when the bound database's -wal is known not to exist. Any other
- * answer, a failed stat included, counts as a -wal that may be there, which
- * keeps the database open at exit.
+ * The name the bound database is opened by, where the shell pinned its folder.
+ * SQLite names the -wal, -shm and -journal after it and opens them by name
+ * whenever it needs them, long after the open was checked; each route below
+ * keeps them in the folder the shell pinned, whatever a name on the bound path
+ * comes to mean since.
+ *
+ * - A runtime with a folder pin (`pinFolder`; never on macOS): the folder is opened here (by
+ *   its identity where the system names folders so, else by its path),
+ *   checked to be the one the shell pinned (which the shell holds for this
+ *   process's life, so its identity names no other folder meanwhile), and
+ *   pinned; the bound path is then reached through its descriptor, and kept as
+ *   the name. A folder this process cannot open to read (the descriptor is
+ *   what SQLite flushes it through) takes the next route.
+ * - Otherwise, where the system names folders by their identity
+ *   (`/.vol/<dev>/<ino>`, opened-file.js `folderByIdentity`; macOS, APFS and
+ *   HFS+) and the runtime holds a folder by that name (`pinFolderByIdentity`):
+ *   the bound path, which SQLite keeps as the name (PRAGMA database_list, the
+ *   journal names), while it opens the database and its journals through the
+ *   folder's identity name; its flush of a journal's folder opens the bound
+ *   folder by its path. The lookup's rules are the next route's.
+ * - Otherwise, with a runtime that has `mapFolderFlush`, inside the folder named
+ *   by its identity
+ *   (`/.vol/<dev>/<ino>/<name>`, opened-file.js `folderByIdentity`), where the
+ *   system names folders so (macOS, APFS and HFS+). A lookup refused with EACCES, or answered by another folder,
+ *   refuses the open; every other failure (ENOENT where the system has no such
+ *   names, EPERM from the privacy layer) opens the bound path as before. SQLite's
+ *   flush of a journal's folder then opens the bound folder by its path
+ *   (`mapFolderFlush`), not this name. A lookup that found the folder is kept
+ *   while opens through it succeed (`folderIdentityLookup`).
+ * - Otherwise the bound path.
  */
-async function walIsAbsent() {
+async function databaseOpenPath() {
+  folderLookupInUse = null;
+  // `openPath` is the name SQLite opens and keeps; `ioPath` the name this
+  // process's own lookups of the database's files use.
+  const plain = { openPath: boundPath, ioPath: boundPath };
+  if (pinnedFolder === null) return plain;
+  if (pinFolder !== null && await pinDatabaseFolder()) return plain;
+  // Only with a runtime that holds the folder by its identity name or flushes the
+  // folder by its path: otherwise the bound path, as before.
+  if (pinFolderByIdentity === null && mapFolderFlush === null) return plain;
+  // The lookup a successful open kept, or a new one. Taken out for this open, and
+  // kept again only once it succeeds (createNativeEngine).
+  const key = `${pinnedFolder.devText}:${pinnedFolder.inoText}`;
+  folderLookupInUse = folderIdentityLookup?.key === key
+    ? folderIdentityLookup
+    : { key, folder: await folderByIdentity(pinnedFolder, folderFileSystem) };
+  folderIdentityLookup = null;
+  const { folder } = folderLookupInUse;
+  if (folder === null) {
+    // Not kept: the next open looks again, and may find the folder (a privacy
+    // setting changed since, say).
+    folderLookupInUse = null;
+    return heldIoPath === null ? plain : { openPath: boundPath, ioPath: heldIoPath };
+  }
+  const ioPath = `${folder}/${path.basename(boundPath)}`;
+  // Before the open. False, or a refusal (logged): the runtime holds nothing, and
+  // the next route is taken.
+  if (pinFolderByIdentity !== null && holdFolderByIdentity(folder)) {
+    heldIoPath = ioPath;
+    return { openPath: boundPath, ioPath };
+  }
+  if (mapFolderFlush === null) {
+    folderLookupInUse = null;
+    return plain;
+  }
+  // Before the open: the flush of a journal's folder opens the bound folder by its
+  // path, as it does for a database opened at the bound path.
+  if (!folderFlushMapped) {
+    mapFolderFlush(folder, path.dirname(boundPath));
+    folderFlushMapped = true;
+  }
+  return { openPath: ioPath, ioPath };
+}
+
+/**
+ * True once the runtime holds the database's folder by its identity name
+ * `folder` (`pinFolderByIdentity`), which the lookup has just found and checked:
+ * the runtime makes no call on that name itself. False where it holds nothing (it
+ * answers false, or refuses, which is logged).
+ */
+function holdFolderByIdentity(folder) {
   try {
-    await tjs.stat(`${boundPath}-wal`);
+    return pinFolderByIdentity(path.dirname(boundPath), folder) === true;
+  } catch (error) {
+    console.error(`[native-worker] the database's folder is not held by its identity name: ${error?.message ?? error}`);
+    return false;
+  }
+}
+
+/**
+ * `databaseOpenPath`'s first route: true once the folder is pinned in the
+ * runtime. The folder is opened by its identity where the system names folders
+ * so (`folderByIdentity`), else by its path.
+ */
+async function pinDatabaseFolder() {
+  const folderPath = path.dirname(boundPath);
+  const byIdentity = await folderByIdentity(pinnedFolder, folderFileSystem);
+  let handle;
+  try {
+    handle = await tjs.open(byIdentity ?? folderPath, 'r');
+  } catch (error) {
+    if (error?.code === 'EACCES' || error?.code === 'EPERM') return false;
+    throw error;
+  }
+  try {
+    const st = await handle.stat();
+    if (!st.isDirectory || !isPinnedFolder(st, pinnedFolder)) {
+      throw new Error(
+        `ERR_NATIVE_FILE_CHANGED: the folder of the database file at ${boundPath} is not the one the shell checked: ` +
+        'it was replaced, or reached through a link, while it was being opened'
+      );
+    }
+    // False: the runtime pinned nothing (a volume whose locks name the database
+    // by its path), and the next route is taken.
+    if (!pinFolder(folderPath, handle.fileno())) return false;
+    return true;
+  } finally {
+    await handle.close();
+  }
+}
+
+/** The main database's file as SQLite names it, read without reading the database. */
+function mainDatabaseFile(db) {
+  const statement = db.backingDatabase.prepare('PRAGMA database_list');
+  try {
+    return statement.all().find((row) => row?.name === 'main')?.file;
+  } finally {
+    statement.finalize();
+  }
+}
+
+/**
+ * True only when the database's -wal (beside `ioPath`, the name its files are
+ * reached by) is known not to exist. Any other answer, a failed stat included, counts
+ * as a -wal that may be there, which keeps the database open at exit.
+ */
+async function walIsAbsent(ioPath) {
+  try {
+    await tjs.stat(`${ioPath}-wal`);
     return false;
   } catch (error) {
     return error?.code === 'ENOENT';
@@ -435,11 +700,18 @@ export async function closeDatabaseForExit() {
   // (every synchronous call, close included, is refused as busy until it
   // ends): interrupt it. The exit that follows happens either way.
   for (const run of consoleRuns.values()) stopConsoleRun(run);
+  // The same for a key-order read between requests (worker.js
+  // holdKeyOrderBackground); none starts after this.
+  try {
+    await globalThis.__sqliteExplorerHoldBackground?.();
+  } catch (error) {
+    console.error(`[native-worker] stopping the read between requests at exit failed: ${error?.message ?? error}`);
+  }
   const db = activeDb;
   if (db === null || !activeOpenFoundNoWal) return;
   let walBytes;
   try {
-    walBytes = (await tjs.stat(`${boundPath}-wal`)).size;
+    walBytes = (await tjs.stat(`${activeIoPath}-wal`)).size;
   } catch (error) {
     if (error?.code !== 'ENOENT') {
       console.error(`[native-worker] leaving the database open at exit: ${error?.message ?? error}`);
@@ -714,6 +986,20 @@ async function handleExportDatabase(messageId) {
  *       "args": <array>                   // exportTable's positional worker args;
  *     } }                                 //   omitted/ignored for exportDatabase
  *
+ * or, for an exportDatabase on the shell's held route (native.rs HeldExport:
+ * macOS, a volume that ignores ownership), `held` in place of `tempPath`:
+ *
+ *       "held": { "folder": <string>,     // dest's folder, canonical: no link on it
+ *                 "dev": <string>,        // its identity as decimal text, as the
+ *                 "ino": <string>,        //   runtime's mainFileIdentity spells one
+ *                 "name": <string> }      // .sqlite-export-<32 hex>, made there
+ *
+ * The runtime's vacuumIntoFolder opens that folder with no link followed,
+ * checks it is the one named, and makes `name` in it exclusively, through its
+ * own descriptor. A runtime without it answers ERR_EXPORT_FOLDER_UNSUPPORTED
+ * before making anything, and one that refuses the folder
+ * ERR_EXPORT_FOLDER_REFUSED; the shell then stages the export.
+ *
  * Reply (sidecar → shell), one small frame — the export BYTES never cross
  * the pipe, only this path-sized result does:
  *
@@ -727,8 +1013,10 @@ async function handleExportDatabase(messageId) {
  * SECURITY: `channel:'shell'` is the trust boundary marker. The Rust shell
  * refuses to forward a webview-built shell envelope (its L3 gate), and this
  * dispatch never routes a `{channel:'rpc'}` envelope here — so `tempPath` is
- * always a path the SHELL constructed inside its own 0700 temp directory,
- * never a webview-named one. The sidecar writes to exactly that path and
+ * always a path the SHELL constructed inside a fresh 0700 folder of its own
+ * staging root (native.rs StagingRoot), a folder no other account can reach,
+ * or in a folder made in dest's folder on the routes that admit it, and
+ * `held` names the user's own dest folder; never a webview-named one. The sidecar writes to exactly that path and
  * nothing else; on failure the partial temp is the shell's to clean up
  * (it removes the whole temp directory). `args`, by contrast, carries the
  * same webview-authored export options the rpc route already accepts —
@@ -750,12 +1038,44 @@ async function handleShellExport(content) {
     if (method !== 'exportDatabase' && method !== 'exportTable') {
       throw new Error(`unknown shell export method ${JSON.stringify(method ?? null)}`);
     }
-    if (typeof tempPath !== 'string' || tempPath.length === 0) {
-      throw new Error('shell export request carries no tempPath');
-    }
 
     let bytesWritten;
-    if (method === 'exportDatabase') {
+    if (content.held !== undefined) {
+      if (method !== 'exportDatabase' || tempPath !== undefined) {
+        throw new Error('a held shell export is a database export naming no tempPath');
+      }
+      const held = heldExportTarget(content.held);
+      if (!activeDb) throw new Error('No database initialized');
+      // The runtime's first vacuumIntoFolder puts its system-call overrides into
+      // SQLite's table (unless pinFolder or pinFolderByIdentity already did:
+      // databaseOpenPath calls them inside an open's frame, before that open's
+      // connection exists; once in, nothing installs them again), which SQLite
+      // reads with no lock, so no other thread may be inside SQLite then. None
+      // is: this process opens one connection (createShimDatabase); only its
+      // allAsync statements leave this thread: a console statement's, inside the
+      // frame that sent it, which awaits it, and a key-order read's between
+      // frames (worker.js startKeyOrderBackground), which a frame stops, or
+      // joins, and waits out before it is dispatched (holdKeyOrderBackground,
+      // from transport.onmessage; an export never joins it); the runtime
+      // settles each promise in its after-work callback on this thread, once the
+      // pool thread has left SQLite (an abort interrupts the statement and still
+      // settles there); and frameChain starts this frame only after the one
+      // before has ended. Behind that, the runtime refuses the call as busy,
+      // before it installs anything, while the connection is lent to the pool,
+      // as it can still be where the hold itself threw and the frame was
+      // dispatched all the same (reportBackgroundStopFailure; a stop that
+      // rejects does so only after the read has settled). The native lane sends
+      // an export while a console statement runs on the pool and checks it is
+      // answered after it.
+      if (typeof activeDb.exportIntoFolder !== 'function') {
+        const unsupported = new Error('this runtime cannot write an export through a held folder');
+        unsupported.code = 'ERR_EXPORT_FOLDER_UNSUPPORTED';
+        throw unsupported;
+      }
+      bytesWritten = await activeDb.exportIntoFolder(held.folder, { dev: held.dev, ino: held.ino }, held.name);
+    } else if (typeof tempPath !== 'string' || tempPath.length === 0) {
+      throw new Error('shell export request carries no tempPath');
+    } else if (method === 'exportDatabase') {
       if (!activeDb) throw new Error('No database initialized');
       // VACUUM INTO the shell's temp path: the image streams to disk inside
       // SQLite; no read-back, nothing held in memory, nothing framed.
@@ -794,14 +1114,31 @@ async function handleShellExport(content) {
 }
 
 /**
+ * The held export's target as the shell built it (the CONTRACT above), checked
+ * field by field: an absolute folder path, its identity as decimal text, and
+ * the shell's own name shape.
+ */
+function heldExportTarget(held) {
+  const decimal = (value) => typeof value === 'string' && /^-?[0-9]{1,20}$/.test(value);
+  if (held === null || typeof held !== 'object'
+    || typeof held.folder !== 'string' || !held.folder.startsWith('/') || held.folder.includes('\0')
+    || !decimal(held.dev) || !decimal(held.ino)
+    || typeof held.name !== 'string' || !/^\.sqlite-export-[0-9a-f]{32}$/.test(held.name)) {
+    throw new Error('a held shell export names its folder, identity and file as the shell does');
+  }
+  return held;
+}
+
+/**
  * Create `tempPath` and append each export chunk (strings, or UTF-8 bytes
  * for CSV and JSON). Returns total bytes written.
  * `'wx'` = O_EXCL create: a pre-existing file at the shell's fresh temp path
  * is a protocol violation and fails closed rather than being truncated.
- * No sync here: the shell's move_atomically (lib.rs) syncs this file before
- * it renames it into place and the folder after, and nothing is published
- * before that (the_shell_syncs_what_it_renames_into_place pins it). A sync
- * here was a second full flush of the same file, 4-7 ms an export.
+ * No sync here: the shell (native.rs ExportStage::publish, lib.rs
+ * publish_export on Windows) syncs the file it publishes before it renames it
+ * into place and the folder after, and nothing is published before that
+ * (the_shell_syncs_what_it_renames_into_place pins it). A sync here was a
+ * second full flush of the same file, 4-7 ms an export.
  */
 async function writeChunksToPath(tempPath, chunks) {
   const handle = await tjs.open(tempPath, 'wx');
@@ -883,6 +1220,9 @@ const REPLY_SAVEPOINT = 'native_host_reply';
  *   { kind: 'reply', id, text, bounds, nextIndex, startedTxn }
  */
 let openTransfer = null;
+// worker.js keyOrderBackgroundCandidate: no read between requests while a
+// transfer is open (a parked write waits in its savepoint for the next frames).
+globalThis.__sqliteExplorerBackgroundAllowed = () => openTransfer === null;
 /**
  * The answer transfers this sidecar last committed and last rolled back.
  * Facts about ids that are never reused (reply_<n>), kept until a later
@@ -898,17 +1238,22 @@ let replySequence = 0;
 /** The worker's own correlation-id rule (worker.js onmessage); it drops anything else. */
 const isWorkerMessageId = (id) => typeof id === 'string' && id.length > 0 && id.length <= 256;
 
-/** Take back everything since the reply savepoint. Throws when SQLite refuses. */
+/**
+ * Take back everything since the reply savepoint. Throws when SQLite refuses.
+ * True when it went back to the savepoint itself, in the transaction the
+ * write ran in: the connection is then where the write found it.
+ */
 function rollbackReplySavepoint(startedTxn) {
   // An abort-class failure (SQLITE_FULL, IOERR, the query deadline's
   // INTERRUPT) already rolled the whole transaction back, savepoint included.
-  if (!activeDb?.inTransaction) return;
+  if (!activeDb?.inTransaction) return false;
   if (startedTxn) {
     activeDb.run('ROLLBACK');
-    return;
+    return false;
   }
   activeDb.run(`ROLLBACK TO ${REPLY_SAVEPOINT}`);
   activeDb.run(`RELEASE ${REPLY_SAVEPOINT}`);
+  return true;
 }
 
 /**
@@ -916,18 +1261,18 @@ function rollbackReplySavepoint(startedTxn) {
  * SQLite refuses that, the whole session (the page's reconcile probe then
  * finds autocommit and resets its history). If even that fails, nothing in
  * this process can take the write back, so the process ends: an uncommitted
- * transaction never outlives it, and the shell fans the death out.
+ * transaction never outlives it, and the shell fans the death out. True only
+ * when the write went back to its reply savepoint (rollbackReplySavepoint).
  */
 function discardParkedWrite(startedTxn, why) {
   try {
-    rollbackReplySavepoint(startedTxn);
-    return;
+    return rollbackReplySavepoint(startedTxn);
   } catch (error) {
     console.error(`[native-worker] rolling back ${why} failed: ${error?.message ?? error}`);
   }
   try {
     if (activeDb?.inTransaction) activeDb.run('ROLLBACK');
-    return;
+    return false;
   } catch (error) {
     console.error(
       `[native-worker] rolling the session back failed too: ${error?.message ?? error}; ` +
@@ -1072,10 +1417,10 @@ function takeAssembledPayload(content) {
     || transfer.units !== transfer.length) {
     throw new Error(`The pieces of this ${content.targetMethod} request did not all arrive; nothing ran`);
   }
-  // A decoded Error marker is a new Error, and its backtrace (ten frames of
-  // bundle paths: 2.2 KB an Error measured, against 230 bytes without) is in
-  // no text the structure count read. A page's Error carries no stack worth
-  // keeping, so the decode records none.
+  // A decoded Error marker is a new Error, and its backtrace (ten frames that
+  // each name the bundle: 2.2 KB an Error measured where they gave its path,
+  // against 230 bytes without) is in no text the structure count read. A page's
+  // Error carries no stack worth keeping, so the decode records none.
   const stackTraceLimit = Error.stackTraceLimit;
   Error.stackTraceLimit = 0;
   let payload;
@@ -1113,7 +1458,14 @@ async function runWithReplyTransfer(content) {
     replyTransfer = null;
   }
   if (captured.success !== true) {
-    discardParkedWrite(startedTxn, `a failed ${targetMethod}`);
+    // Back at the reply savepoint, the connection is where the failed write
+    // found it, so the key order the worker had read before the write holds
+    // again when the write failed at statement level (worker.js
+    // keyOrderAfterSavepointRollback). Every other take-back drops it: the
+    // abandon, commit and send failures below, and a whole-session ROLLBACK.
+    if (discardParkedWrite(startedTxn, `a failed ${targetMethod}`)) {
+      globalThis.__sqliteExplorerKeyOrderAfterSavepointRollback?.();
+    }
     sendGuarded({ channel: 'rpc', content: { ...captured, messageId } });
     return;
   }
@@ -1385,6 +1737,11 @@ async function dispatchFrame(event) {
       };
       event = { data: { channel: 'rpc', content } };
     }
+    // The page's word that a table is about to be edited (worker.js
+    // startKeyOrderRead) changes no session state: it never opens one.
+    if (content?.kind === 'invoke' && content.targetMethod === 'startKeyOrderRead' && content.inSession !== undefined) {
+      throw new Error('startKeyOrderRead never runs in the session transaction');
+    }
     // A change the page runs inside its session transaction (desktop-host.js
     // callMutationGuarded) opens one when none is open, here in its own frame:
     // a console run or a Save the page queued before it may have ended the
@@ -1499,12 +1856,57 @@ function noteConsoleRun(envelope) {
 // exported the table as it was before it. Shell frames (the export route)
 // queue with the rest: an export is bounded by the shell's 120 s export
 // timeout, well inside the 600 s an rpc queued behind it may wait.
+//
+// While no frame is being served, the worker reads the key order of the
+// tables a page showed (worker.js startKeyOrderBackground) on the runtime's
+// thread pool. Every frame stops that read and waits for it to stop before
+// anything touches the connection (holdKeyOrderBackground), and lets the next
+// one start once the chain is idle (releaseKeyOrderBackground); a write by key
+// of the table it reads, a replay, and the host's BEGIN after the page said
+// that table is about to be edited wait for it to end instead
+// (keyOrderReadJoinedBy), and the page's word for that same table is answered
+// without touching it (answerKeyOrderIntentWhileReading).
+/** The frame is served regardless; a read still on the pool refuses its statements as busy, which the frame answers in band. */
+function reportBackgroundStopFailure(error) {
+  console.error(`[native-worker] stopping the read between requests failed: ${error?.message ?? error}`);
+}
+
 let frameChain = Promise.resolve();
 transport.onmessage = (event) => {
   // A console stop skips the chain (answerConsoleStop).
   if (answerConsoleStop(event?.data)) return undefined;
   const consoleRunId = noteConsoleRun(event?.data);
-  const run = frameChain.then(() => dispatchFrame(event)).finally(() => {
+  let held = false;
+  let idle = false;
+  // With no read under way the hold answers undefined and the frame is
+  // dispatched as it was before these reads existed, with no promise between:
+  // an async wrapper around the dispatch cost every frame about 1 us a ping
+  // (measured against this, 12 alternating builds).
+  const run = frameChain.then(() => {
+    // Nothing watched, read or scheduled (worker.js): no word to answer and
+    // nothing to hold. Asked again as the frame ends, so a frame that leaves
+    // something to start or schedule (a first page) still releases.
+    idle = globalThis.__sqliteExplorerBackgroundIdle?.() === true;
+    if (idle) return dispatchFrame(event);
+    const content = event?.data?.channel === 'rpc' ? event.data.content : undefined;
+    // The page's word for the table whose key order is being read now
+    // (worker.js startKeyOrderRead) is answered without stopping that read.
+    if (globalThis.__sqliteExplorerAnswerKeyOrderIntent?.(content) === true) return undefined;
+    held = true;
+    let stopping;
+    try {
+      stopping = globalThis.__sqliteExplorerHoldBackground?.(content);
+    } catch (error) {
+      reportBackgroundStopFailure(error);
+    }
+    if (stopping === undefined) return dispatchFrame(event);
+    return stopping.then(() => dispatchFrame(event), (error) => {
+      reportBackgroundStopFailure(error);
+      return dispatchFrame(event);
+    });
+  }).finally(() => {
+    if (held) globalThis.__sqliteExplorerReleaseBackground?.();
+    else if (idle && globalThis.__sqliteExplorerBackgroundIdle?.() === false) globalThis.__sqliteExplorerAfterIdleFrame?.();
     if (consoleRunId !== null) consoleRuns.delete(consoleRunId);
   });
   frameChain = run.then(() => undefined, () => undefined);

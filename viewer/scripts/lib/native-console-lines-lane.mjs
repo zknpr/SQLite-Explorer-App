@@ -14,7 +14,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createFrameReader, encodeFrame } from '../../core/native/frame-codec.js';
 import { buildDesktopNativeWorkerSource } from '../build.mjs';
-import { BUNDLE_PATH } from './native-sidecar-lane.mjs';
+import { BUNDLE_PATH, LOADER_PATH, boundArguments, imageOnlyEnv } from './native-sidecar-lane.mjs';
 
 const LINES_EXPORT = 'export async function readConsoleJsonLines(db, body, columnCount, maxRows, params, signal, rowFunction = false) {';
 
@@ -39,8 +39,8 @@ function linesVariant(replacement, extra = []) {
 
 /** A client that keeps each answer's raw payload, its answers routed by messageId. */
 function startSession(binary, script, dbPath, mode) {
-    const child = spawn(binary, ['run', script, `--path-utf8=${encodeURIComponent(dbPath)}`, mode], {
-        cwd: path.dirname(BUNDLE_PATH), stdio: ['pipe', 'pipe', 'pipe']
+    const child = spawn(binary, ['run', script, ...boundArguments(dbPath, mode)], {
+        cwd: path.dirname(BUNDLE_PATH), stdio: ['pipe', 'pipe', 'pipe'], env: imageOnlyEnv()
     });
     const waiters = new Map();
     let raw = null;
@@ -185,7 +185,7 @@ export async function runConsoleLinesCase(binary, scratch, note) {
                 const runs = mode === 'rw' ? [['', options], [' (session)', { ...options, nativeSession: { begin: true } }]] : [['', options]];
                 for (const [suffix, runOptions] of runs) {
                     const name = (what) => `sidecar/console-lines/${encoding}/${mode}/${label}${suffix}/${what}`;
-                    const sessions = await Promise.all([before, BUNDLE_PATH, strict].map((script) => open(script, seedFile, mode)));
+                    const sessions = await Promise.all([before, LOADER_PATH, strict].map((script) => open(script, seedFile, mode)));
                     try {
                         const [old, now, probe] = await Promise.all(sessions.map(({ session }) => session.invoke('runConsole', [sql, runOptions])));
                         const [a, b] = [comparable(old.raw), comparable(now.raw)];
@@ -213,7 +213,7 @@ export async function runConsoleLinesCase(binary, scratch, note) {
     // A Stop during the line read interrupts it, as it interrupts any console
     // statement, and the pending edit survives: on the strict build, where a
     // declined line read would answer "declined", it answers "Stopped".
-    for (const script of [strict, BUNDLE_PATH]) {
+    for (const script of [strict, LOADER_PATH]) {
         const name = (what) => `sidecar/console-lines/stop/${script === strict ? 'strict' : 'shipped'}/${what}`;
         const { session, file } = await open(script, seeds[0][1], 'rw');
         try {

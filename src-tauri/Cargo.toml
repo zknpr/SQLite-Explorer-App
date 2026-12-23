@@ -1,17 +1,34 @@
 [package]
 name = "sqlite-explorer-desktop"
-version = "0.4.1"
+version = "0.5.0"
 description = "SQLite Explorer desktop shell"
 edition = "2021"
 license = "MIT"
+# The app; the other binary is the Linux update helper below.
+default-run = "sqlite-explorer-desktop"
 repository = "https://github.com/zknpr/SQLite-Explorer-App"
 
 [lib]
 name = "sqlite_explorer_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+# The program pkexec runs to install a Linux update (src/update_root.rs): std and
+# the few crates its checks need, nothing of Tauri, GTK or WebKit. Tauri's bundler
+# ships every binary target of this package, so it is built, and lands beside the
+# app in the .deb's /usr/bin, only with `linux-update-helper`, which
+# tauri.linux.conf.json turns on (`build.features`): macOS and Windows bundles do
+# not carry it.
+[[bin]]
+name = "sqlite-explorer-install-update"
+path = "src/bin/sqlite-explorer-install-update.rs"
+required-features = ["linux-update-helper"]
+
 [build-dependencies]
 tauri-build = { version = "2.7.6", features = [] }
+# build.rs reads the update key the Linux update helper trusts from the JSON
+# configuration (src/update_key.rs). The app already depends on it (1.0.151 in
+# the lock), so this adds no package.
+serde_json = "1"
 
 [features]
 # Explicitly opted into by the macOS app test runner; never part of a release.
@@ -25,6 +42,9 @@ qa-updater = []
 # otherwise) and never in a workflow, which `the_ipc_bench_is_never_in_a_release_build`
 # holds.
 qa-ipc-bench = []
+# Builds the Linux update helper (the `[[bin]]` above); tauri.linux.conf.json
+# turns it on for every Linux build.
+linux-update-helper = []
 
 [dependencies]
 tauri = { version = "2.12.7", features = [] }
@@ -43,6 +63,26 @@ tokio = { version = "1", features = ["sync", "time"] }
 # under the updater's rustls on every platform, with these default features, so
 # this adds no package and no feature.
 ring = "0.17"
+# The order of two versions, for the check just before an update installs that
+# it is not older than the copy on disk (src/updater.rs `not_older_than_installed`), as the updater
+# plugin orders them. Already in the lock at 1.0.28 underneath tauri-utils and
+# tauri-plugin-updater, declared as tauri-utils declares it, so this adds no
+# package and no feature.
+semver = "1"
+# The update manifest's request (src/updater.rs `fetch_manifest`), made by the
+# shell so that it stops at MAX_MANIFEST_BYTES: tauri-plugin-updater's check reads
+# a manifest of any size. Both are already in the lock underneath the plugin, with
+# these features (ring is the provider the plugin installs), so this adds no
+# package and no feature.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# The root side of a Linux update (src/update_root.rs `verify_package`, in the
+# update helper) checks the package's signature itself, as the updater plugin
+# does: the same minisign verifier, and base64 for the key and signature texts. Both are already in the
+# lock underneath tauri-plugin-updater at these versions (minisign-verify 0.3.0,
+# base64 0.23.1), declared as the plugin declares them, so this adds no package.
+minisign-verify = "0.3"
+base64 = "0.23"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # `applicationShouldTerminate:` — the only veto macOS offers on an OS-initiated
@@ -55,6 +95,10 @@ ring = "0.17"
 # (objc2-app-kit) are deliberately NOT taken: the hook needs two constants and
 # one selector, not a framework.
 objc2 = "0.6.4"
+# The block a copy's input monitor hands `+[NSEvent
+# addLocalMonitorForEventsMatchingMask:handler:]` (src/clipboard.rs). Already in
+# the lock at 0.6.2 underneath objc2's AppKit bindings, which tao and wry use.
+block2 = "0.6.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The shell's own dialogs on Linux (src/gtk_dialog.rs): rfd's GTK backend gives a
@@ -63,13 +107,16 @@ objc2 = "0.6.4"
 gtk = "0.18"
 
 [target.'cfg(unix)'.dependencies]
-# A private (0700) folder for the verified update package that `pkexec dpkg -i`
-# installs (src/updater.rs). Already in the lock at 3.27.0 underneath
-# tauri-plugin-updater; unix rather than Linux only, so its test runs everywhere.
-tempfile = "3"
 # O_NONBLOCK for the allowlisted-path read: opening a FIFO or a device without
 # it blocks forever with nothing able to interrupt it (see read_regular_file).
+# The update helper's root check (src/update_root.rs) uses it too.
 libc = "0.2"
+
+[target.'cfg(unix)'.dev-dependencies]
+# Temporary folders and files for the tests (the update's staging folder,
+# src/update_root.rs `stage`, makes its own with std). Already in the lock at
+# 3.27.0 underneath tauri-plugin-updater.
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 # The request pin (src/request_pin.rs) talks to WebView2 directly. Both crates
@@ -80,6 +127,12 @@ windows = "0.62"
 # File IDs and change times from the same handle that supplied the bytes;
 # modifier key state for the menu shortcuts (src/shell_keys.rs); the job
 # object that ends the sidecars with the shell (src/native.rs SidecarJob;
-# CreateJobObjectW is declared under Win32_Security, for its attributes type).
-windows-sys = { version = "0.60", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_System_IO", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_JobObjects", "Win32_Security"] }
+# CreateJobObjectW is declared under Win32_Security, for its attributes type);
+# the installed version in the installer's uninstall entry, the floor an update
+# must not fall below (src/updater.rs registered_version); the clipboard, its
+# memory and the last input's tick for a copy's HTML (src/win_clipboard.rs); a
+# rename relative to a held folder (src/windows_security.rs rename_by_handle:
+# NtSetInformationFile, since SetFileInformationByHandle refuses a rename
+# relative to a folder handle).
+windows-sys = { version = "0.60", features = ["Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_System_IO", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_JobObjects", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Registry", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_SystemInformation"] }
 percent-encoding = "2"

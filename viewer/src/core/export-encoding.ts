@@ -19,15 +19,17 @@ export interface CsvTextInspection {
 
 const CSV_FORMULA_START = new Set(['=', '+', '-', '@', '＝', '＋', '－', '＠']);
 const CSV_IGNORABLE_PREFIX = /^(?:\p{White_Space}|\p{Cc}|\p{Cf})$/u;
+// A cell is quoted where it holds a comma, a quote or a line break, and a ';'
+// or a tab as well, for spreadsheets that split a record on ';' (Excel where
+// that is the list separator) or on tab. One scan of the text.
+const CSV_QUOTED = /[\t\n\r",;]/;
 
 export function createCsvTextInspection(): CsvTextInspection {
   return { dangerousPrefix: false, prefixOpen: true, needsQuotes: false };
 }
 
 export function inspectCsvTextChunk(state: CsvTextInspection, text: string): void {
-  if (text.includes(',') || text.includes('"') || text.includes('\n') || text.includes('\r')) {
-    state.needsQuotes = true;
-  }
+  if (CSV_QUOTED.test(text)) state.needsQuotes = true;
   if (!state.prefixOpen) return;
 
   for (const codePoint of text) {

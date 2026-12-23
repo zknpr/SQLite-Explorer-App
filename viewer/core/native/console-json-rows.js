@@ -161,7 +161,7 @@ export function consoleRowFunctionSql(body, columnCount, limit) {
     const end = Math.min(columnCount, start + ROW_FUNCTION_CELLS);
     const flags = (start === 0 ? 1 : 0) | (end === columnCount ? 2 : 0);
     const cells = Array.from({ length: end - start }, (_, index) => `c${start + index}`).join(', ');
-    calls.push(`sqlite_explorer_console_row(${flags}, (SELECT encoding FROM pragma_encoding), ${cells})`);
+    calls.push(`sqlite_explorer_console_row(${flags}, (SELECT encoding FROM pragma.pragma_encoding), ${cells})`);
   }
   const line = calls.length === 1 ? calls[0] : `concat(${calls.join(', ')})`;
   return `WITH "${ROWS_NAME}"(${names}) AS (SELECT * FROM (\n${body}\n) LIMIT ${limit} OFFSET 0) ` +

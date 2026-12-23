@@ -156,6 +156,22 @@ describe('read-only primary-key action eligibility', () => {
         assert.match(elements.deleteConfirmText.textContent, /primary-key identity exceeds/i);
     });
 
+    it('shows the names in the reason for the skipped rows as every other name in a confirmation', async () => {
+        const { elements } = installDocument();
+        const state = await prepareState();
+        const { openDeleteModal } = await import(crudModulePath);
+        state.selectedRowIds.add(7);
+        const reason = (column: string) => `Row is read-only because WITHOUT ROWID primary-key column "${column}" holds invalid text.`;
+        const shown = (column: string) => {
+            state.gridReadOnlyRowReasons = { 0: reason(column) };
+            openDeleteModal();
+            return textOf(elements.deleteConfirmText);
+        };
+        const question = 'Are you sure you want to delete 1 row? 1 read-only selected row will be skipped: ';
+        assert.strictEqual(shown('key "a", b'), question + reason('key "a", b'));
+        assert.strictEqual(shown('a\u202Eb\nc'), question + reason('a\\u{202E}b\\nc'));
+    });
+
     it('filters delete RPC identities and blocks a readonly-only submission', async () => {
         const { elements } = installDocument();
         const state = await prepareState();

@@ -53,8 +53,11 @@ import { escapeIdentifier } from './sql-utils';
  * raw tokens when one is not valid.
  */
 
-/** Slow-cell marker: U+0001, the column index, ';', the packed cell, U+0002. */
-export const SLOW_EXPORT_CELL = /\u0001(\d+);([^\u0002]*)\u0002/g;
+/**
+ * Slow-cell marker: U+0001, the column index, ':', the packed cell, U+0002.
+ * No ';' (quoteSemicolonTokens reads a line only where it finds one).
+ */
+export const SLOW_EXPORT_CELL = /\u0001(\d+):([^\u0002]*)\u0002/g;
 export const SLOW_EXPORT_CELL_START = '\u0001';
 export interface ExportLineOptions {
   /** TEXT beyond printable ASCII as its own bytes, marked (see above). */
@@ -106,7 +109,7 @@ function slowCellSql(index: number, x: string, storageClass: 'real' | 'text' | '
       : storageClass === 'blob'
         ? `'b:', CAST(octet_length(${x}) AS TEXT), ':', hex(${x})`
         : "'?:0:'";
-  return `concat(char(1), '${index};', ${packed}, char(2))`;
+  return `concat(char(1), '${index}:', ${packed}, char(2))`;
 }
 
 /**
@@ -143,6 +146,9 @@ function csvCellSql(column: string, index: number, options: ExportLineOptions): 
     "WHEN 'blob' THEN '[BLOB]' " +
     `WHEN 'text' THEN CASE ` +
     // The common case: no comma or quote, and no space or formula character first.
+    // A token written here that holds a ';' is quoted after the line is read
+    // (quoteSemicolonTokens). A tab is not printable ASCII: its value is a slow
+    // cell or, as raw text, refused by noControls, so the JavaScript encoder quotes it.
     `WHEN ${printableAscii(x, '*[^ !#-+--~]*')} AND ${x} NOT GLOB '[-=+@ ]*' THEN ${x} ` +
     `WHEN ${printableAscii(x)} THEN CASE ` +
     `WHEN substr(ltrim(${x}, ' '), 1, 1) IN ('=', '+', '-', '@') THEN concat('"''', ${quoted}, '"') ` +
@@ -214,14 +220,43 @@ function concatSql(fn: 'concat' | 'concat_ws', separator: string | null, parts: 
   return concatSql(fn, separator, groups);
 }
 
+/**
+ * A line's SQL as what it concatenates: each part a column's cell (`columns`:
+ * its index) or fixed text (-1).
+ */
+interface LineParts {
+  fn: 'concat' | 'concat_ws';
+  separator: string | null;
+  parts: string[];
+  columns: number[];
+}
+
+const lineSql = (line: LineParts): string => concatSql(line.fn, line.separator, line.parts);
+
+function csvLineParts(columns: readonly string[], options: ExportLineOptions): LineParts {
+  return {
+    fn: 'concat_ws', separator: "','",
+    parts: columns.map((column, index) => csvCellSql(column, index, options)),
+    columns: columns.map((_column, index) => index)
+  };
+}
+
+function sqlValuesParts(columns: readonly string[], options: ExportLineOptions): LineParts {
+  return {
+    fn: 'concat_ws', separator: "', '",
+    parts: columns.map((column, index) => sqlCellSql(column, index, options)),
+    columns: columns.map((_column, index) => index)
+  };
+}
+
 /** One CSV record per row: the cells joined by commas. */
 export function csvExportLineSql(columns: readonly string[], options: ExportLineOptions = {}): string {
-  return concatSql('concat_ws', "','", columns.map((column, index) => csvCellSql(column, index, options)));
+  return lineSql(csvLineParts(columns, options));
 }
 
 /** One INSERT's VALUES list per row: the literals joined by ', '. */
 export function sqlExportValuesSql(columns: readonly string[], options: ExportLineOptions = {}): string {
-  return concatSql('concat_ws', "', '", columns.map((column, index) => sqlCellSql(column, index, options)));
+  return lineSql(sqlValuesParts(columns, options));
 }
 
 /**
@@ -236,24 +271,234 @@ export function jsonExportKeys(headers: readonly string[]): { key: string; index
   return Object.keys(lastIndex).map((key) => ({ key, index: lastIndex[key] }));
 }
 
+function jsonLineParts(
+  columns: readonly string[],
+  keys: readonly { key: string; index: number }[],
+  options: ExportLineOptions
+): LineParts & { fixedText: string } {
+  if (keys.length === 0) return { fn: 'concat', separator: null, parts: ["'  {}'"], columns: [-1], fixedText: '  {}' };
+  const parts = ["'  {'"];
+  const partColumns = [-1];
+  let fixedText = '  {';
+  keys.forEach(({ key, index }, keyIndex) => {
+    const prefix = `${keyIndex > 0 ? ',' : ''}\n    ${JSON.stringify(key)}: `;
+    fixedText += prefix;
+    parts.push(sqlStringLiteral(prefix), jsonCellSql(columns[index], index, options));
+    partColumns.push(-1, index);
+  });
+  parts.push("'\n  }'");
+  partColumns.push(-1);
+  fixedText += '\n  }';
+  return { fn: 'concat', separator: null, parts, columns: partColumns, fixedText };
+}
+
 /** The JSON text of one row object, indented as the export writes it, and its fixed text. */
 export function jsonExportLineSql(
   columns: readonly string[],
   keys: readonly { key: string; index: number }[],
   options: ExportLineOptions = {}
 ): { sql: string; fixedText: string } {
-  if (keys.length === 0) return { sql: "'  {}'", fixedText: '  {}' };
-  const parts = ["'  {'"];
-  let fixedText = '  {';
-  keys.forEach(({ key, index }, keyIndex) => {
-    const prefix = `${keyIndex > 0 ? ',' : ''}\n    ${JSON.stringify(key)}: `;
-    fixedText += prefix;
-    parts.push(sqlStringLiteral(prefix), jsonCellSql(columns[index], index, options));
-  });
-  parts.push("'\n  }'");
-  fixedText += '\n  }';
-  return { sql: concatSql('concat', null, parts), fixedText };
+  const line = jsonLineParts(columns, keys, options);
+  // One part, the empty object: the text itself, as before.
+  return { sql: line.parts.length === 1 ? line.parts[0] : lineSql(line), fixedText: line.fixedText };
 }
+
+/**
+ * An export line for a source some of whose columns can be a new value at
+ * each mention (`readOnce[index]`): the line mentions a column many times,
+ * the typeof() that picks a branch, then the text that branch writes, and a
+ * view read straight is flattened into the line's query, which evaluates the
+ * column once a mention. Each such column is read once a row in a subquery
+ * the caller keeps SQLite from flattening (a co-routine), under its
+ * positional name ("c0", "c1", ...), and its cell is written from that one
+ * value. The cells of the other columns, which read one value at every
+ * mention, are written inside that subquery, straight from the source, a run
+ * of them at a time ("r0", "r1", ...): read through the subquery too, each
+ * of their mentions would copy the value (1.2-1.3 times the straight read's
+ * time for a view of fifty columns with one clock column; a run's text is
+ * copied once).
+ *
+ * `select` is the subquery's select list, over the source; `line` is the
+ * line, over the subquery's columns. A run joins its cells as the line joins
+ * them: concat_ws() skips no part, since no cell is NULL.
+ */
+export function exportLineReadingOnce(
+  format: 'csv' | 'json' | 'sql',
+  columns: readonly string[],
+  readOnce: readonly boolean[],
+  keys: readonly { key: string; index: number }[] | null,
+  options: ExportLineOptions = {}
+): { select: string[]; line: string } {
+  const names = columns.map((column, index) => (readOnce[index] ? `c${index}` : column));
+  const parts = format === 'json'
+    ? jsonLineParts(names, keys ?? [], options)
+    : format === 'sql' ? sqlValuesParts(names, options) : csvLineParts(names, options);
+  const select: string[] = [];
+  const outer: string[] = [];
+  let run: string[] = [];
+  let runReadsColumn = false;
+  const endRun = () => {
+    if (runReadsColumn) {
+      const name = escapeIdentifier(`r${select.length}`);
+      select.push(`${concatSql(parts.fn, parts.separator, run)} AS ${name}`);
+      outer.push(name);
+    } else {
+      outer.push(...run);
+    }
+    run = [];
+    runReadsColumn = false;
+  };
+  parts.parts.forEach((part, at) => {
+    const column = parts.columns[at];
+    if (column >= 0 && readOnce[column]) {
+      endRun();
+      outer.push(part);
+    } else {
+      run.push(part);
+      if (column >= 0) runReadsColumn = true;
+    }
+  });
+  endRun();
+  columns.forEach((column, index) => {
+    if (readOnce[index]) select.push(`${escapeIdentifier(column)} AS ${escapeIdentifier(names[index])}`);
+  });
+  return { select, line: concatSql(parts.fn, parts.separator, outer) };
+}
+
+const SEMICOLON = 0x3b;
+const QUOTE = 0x22;
+const COMMA = 0x2c;
+const SLOW_CELL_START = 0x01;
+const SLOW_CELL_END = 0x02;
+
+/**
+ * A CSV line SQLite wrote (csvExportLineSql), with each token it left
+ * unquoted that holds a ';' in quotes, as the per-cell encoder writes such a
+ * value (no such token holds a quote to double). The line's SQL quotes a
+ * comma and a quote itself; a ';' is quoted here, in one scan of a line that
+ * holds one, because a class or a scan more in that SQL costs every TEXT cell
+ * of every export: GLOB reads its whole class at every character.
+ *
+ * A token's first character tells its kind: a quote starts a quoted token,
+ * which ends at the quote that is not doubled; U+0001 a slow cell, which ends
+ * at U+0002 (and is encoded later, by the per-cell encoder, which quotes a ';'
+ * itself); any other is unquoted and holds no comma, quote or control
+ * character, so it ends at the next comma. A line that is not so is refused.
+ * The UTF-8 bytes of a line read the same way (quoteSemicolonTokenBytes): no
+ * byte of a multi-byte character is an ASCII one.
+ */
+export function quoteSemicolonTokens(line: string): string {
+  let semicolon = line.indexOf(';');
+  if (semicolon === -1) return line;
+  const length = line.length;
+  let quoted = '';
+  let copied = 0;
+  // The next quote at or after a token being quoted: none may be inside it.
+  let quote = -2;
+  let at = 0;
+  while (semicolon !== -1) {
+    const first = line.charCodeAt(at);
+    let stop: number;
+    if (first === QUOTE) {
+      stop = at + 1;
+      for (;;) {
+        const end = line.indexOf('"', stop);
+        if (end === -1) throw malformedCsvLine('a quoted token that does not end');
+        if (line.charCodeAt(end + 1) === QUOTE) {
+          stop = end + 2;
+          continue;
+        }
+        stop = end + 1;
+        break;
+      }
+    } else if (first === SLOW_CELL_START) {
+      const end = line.indexOf('\u0002', at);
+      if (end === -1) throw malformedCsvLine('a slow cell that does not end');
+      stop = end + 1;
+    } else {
+      stop = line.indexOf(',', at);
+      if (stop === -1) stop = length;
+      if (semicolon < stop) {
+        if (quote !== -1 && quote < at) quote = line.indexOf('"', at);
+        if (quote !== -1 && quote < stop) throw malformedCsvLine('a quote inside an unquoted token');
+        quoted += `${line.slice(copied, at)}"${line.slice(at, stop)}"`;
+        copied = stop;
+      }
+    }
+    if (stop >= length) break;
+    if (line.charCodeAt(stop) !== COMMA) throw malformedCsvLine('a token that is not followed by a comma');
+    at = stop + 1;
+    if (semicolon < at) semicolon = line.indexOf(';', at);
+  }
+  return copied === 0 ? line : quoted + line.slice(copied);
+}
+
+/** quoteSemicolonTokens for the UTF-8 bytes of a line. */
+export function quoteSemicolonTokenBytes(line: Uint8Array): Uint8Array {
+  let semicolon = line.indexOf(SEMICOLON);
+  if (semicolon === -1) return line;
+  const length = line.length;
+  // [start, stop) of each token to quote.
+  const tokens: number[] = [];
+  let quote = -2;
+  let at = 0;
+  while (semicolon !== -1) {
+    const first = line[at];
+    let stop: number;
+    if (first === QUOTE) {
+      stop = at + 1;
+      for (;;) {
+        const end = line.indexOf(QUOTE, stop);
+        if (end === -1) throw malformedCsvLine('a quoted token that does not end');
+        if (line[end + 1] === QUOTE) {
+          stop = end + 2;
+          continue;
+        }
+        stop = end + 1;
+        break;
+      }
+    } else if (first === SLOW_CELL_START) {
+      const end = line.indexOf(SLOW_CELL_END, at);
+      if (end === -1) throw malformedCsvLine('a slow cell that does not end');
+      stop = end + 1;
+    } else {
+      stop = line.indexOf(COMMA, at);
+      if (stop === -1) stop = length;
+      if (semicolon < stop) {
+        if (quote !== -1 && quote < at) quote = line.indexOf(QUOTE, at);
+        if (quote !== -1 && quote < stop) throw malformedCsvLine('a quote inside an unquoted token');
+        tokens.push(at, stop);
+      }
+    }
+    if (stop >= length) break;
+    if (line[stop] !== COMMA) throw malformedCsvLine('a token that is not followed by a comma');
+    at = stop + 1;
+    if (semicolon < at) semicolon = line.indexOf(SEMICOLON, at);
+  }
+  if (tokens.length === 0) return line;
+  // The line goes in whole, then from the last token back each tail and token
+  // moves right by the quotes still to come before it, which are written in
+  // the gaps: memmoves within one array, where a subarray a piece cost the
+  // native engine's interpreter an object each (0.8 us a line against 0.55).
+  const quoted = new Uint8Array(length + tokens.length);
+  quoted.set(line);
+  let shift = tokens.length;
+  let end = length;
+  for (let index = tokens.length - 2; index >= 0; index -= 2) {
+    const start = tokens[index];
+    const stop = tokens[index + 1];
+    quoted.copyWithin(stop + shift, stop, end);
+    quoted[stop + shift - 1] = QUOTE;
+    shift--;
+    quoted.copyWithin(start + shift, start, stop);
+    quoted[start + shift - 1] = QUOTE;
+    shift--;
+    end = start;
+  }
+  return quoted;
+}
+
+const malformedCsvLine = (what: string) => new Error(`SQLite wrote a CSV line with ${what}`);
 
 /** A line with each slow cell replaced by `encode(columnIndex, packedCell)`. */
 export function resolveSlowExportCells(

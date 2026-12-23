@@ -23,6 +23,16 @@ import path from 'node:path';
 
 const dbTabsModulePath = '../../core/ui/modules/db-tabs.js';
 
+type ConfirmationMessage = string | ReadonlyArray<string | ReadonlyArray<string | { name: string }>>;
+
+/** A confirmation's text, names as they were given (modals.js confirmDestructiveAction). */
+function messageText(message: ConfirmationMessage): string {
+    if (typeof message === 'string') return message;
+    return message.map(paragraph => typeof paragraph === 'string'
+        ? paragraph
+        : paragraph.map(part => (typeof part === 'string' ? part : part.name)).join('')).join('\n');
+}
+
 // ---- fake DOM -------------------------------------------------------------
 
 /** Every node scrollIntoView() was called on, in order. */
@@ -393,8 +403,8 @@ test('closing a dirty database prompts first, and a cancelled prompt closes noth
     let answer = false;
     const host = makeHost([db('a', { isActive: true }), db('b', { isDirty: true })]);
     const { initDatabaseTabs, renderDatabaseTabs } = await import(dbTabsModulePath);
-    initDatabaseTabs({ host, confirmClose: async ({ message }: { message: string }) => {
-        asked.push(message);
+    initDatabaseTabs({ host, confirmClose: async ({ message }: { message: ConfirmationMessage }) => {
+        asked.push(messageText(message));
         return answer;
     } });
     renderDatabaseTabs(host.listDatabases());
@@ -404,6 +414,8 @@ test('closing a dirty database prompts first, and a cancelled prompt closes noth
     assert.equal(asked.length, 1);
     assert.match(asked[0], /b\.db/);
     assert.match(asked[0], /unsaved/i);
+    // The file's name is a part of its own, never text spliced into the app's.
+    assert.match(asked[0], /^"b\.db" has unsaved changes\.\nClosing it discards them/);
     // closeDatabase DISCARDS: a cancelled prompt must not reach it at all.
     assert.deepEqual(host.calls, []);
 
@@ -653,8 +665,8 @@ test('the desktop entry re-renders the chrome from both host hooks and wires the
     // on `inEditor` would close the WINDOW (with every open database in it)
     // whenever the filter box happened to have focus.
     const shortcutAt = source.indexOf('handleDatabaseShortcut(event)');
-    const editorGuardAt = source.indexOf('if (inEditor) return;');
-    assert.notEqual(editorGuardAt, -1, 'the desktop keydown handler no longer has a standalone inEditor guard');
+    const editorGuardAt = source.indexOf('if (inEditor && !isMenuKey(');
+    assert.notEqual(editorGuardAt, -1, 'the desktop keydown handler no longer has its inEditor guard');
     assert.equal(shortcutAt < editorGuardAt, true,
         'the database shortcuts must be consulted before the "user is typing" guard');
 });

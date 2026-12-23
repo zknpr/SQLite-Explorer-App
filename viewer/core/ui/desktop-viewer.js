@@ -11,6 +11,7 @@ import { state, persistState, resolveStartupPageSize } from './modules/state.js'
 import { backendApi, initDesktopApi } from './modules/desktop-api.js';
 import { createDesktopHost } from './modules/desktop-host.js';
 import { applyTheme } from './modules/desktop-theme.js';
+import { isMenuKey } from './modules/platform.js';
 import {
     initSidebar,
     refreshSchema
@@ -905,7 +906,11 @@ if (!bridge) {
                 await databaseAction.catch(surface('Database action failed'));
                 return;
             }
-            if (inEditor) return;
+            // Save and Open also act while the user types, as their menu items
+            // do. On Windows this is the only thing that takes the key: WebView2
+            // hands a focused page's keys to no menu (src-tauri/src/shell_keys.rs).
+            // Undo and redo stay the text field's own.
+            if (inEditor && !isMenuKey(event, 's') && !isMenuKey(event, 'o')) return;
             const key = event.key.toLowerCase();
             // WKWebView hands key equivalents to the page BEFORE menu
             // dispatch and these preventDefault, so on macOS THIS path — not

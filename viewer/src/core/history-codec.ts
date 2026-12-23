@@ -14,7 +14,9 @@
  *   escape to its 3-byte form; TEXT that looks like JSON stays TEXT) |
  *   TEXT_BYTES 7, hex of database-encoded bytes | BLOB 8, hex.
  * -0 travels as its own tag: what it stores is the engine's to decide
- * (WebAssembly binds it as INTEGER 0, the native engine as REAL -0.0).
+ * (WebAssembly binds it as INTEGER 0, the native engine as REAL -0.0; in a
+ * column of INTEGER, NUMERIC or REAL affinity both store 0: engine-history.js
+ * editCells).
  * NaN is NULL, as SQLite stores a NaN bind.
  *
  * The checks that refuse a request before it is sent are the ones worker.js
@@ -99,6 +101,19 @@ export function pushHistoryValue(out: unknown[], value: CellValue | undefined): 
       if (value instanceof Uint8Array) { out.push(TAG.BLOB, hex(value)); return; }
       throw new TypeError(`Cannot encode a ${Object.prototype.toString.call(value)} cell value`);
   }
+}
+
+/**
+ * A WITHOUT ROWID key member as an edit carries it (encodeKeyIdentity), from
+ * the value a page read: the classes encodePrimaryKeyValue gives a record id
+ * (a bigint INTEGER, a number REAL, a string TEXT, bytes BLOB).
+ */
+export function pushKeyMemberValue(out: unknown[], value: CellValue | bigint): void {
+  if (typeof value === 'bigint') pushInteger(out, value);
+  else if (typeof value === 'number') pushReal(out, value);
+  else if (typeof value === 'string') out.push(TAG.TEXT, value);
+  else if (value instanceof Uint8Array) out.push(TAG.BLOB, hex(value));
+  else throw new TypeError(`A primary-key member cannot be ${value === null ? 'NULL' : typeof value}`);
 }
 
 /** A rowid as the request carries it: a JSON integer when safe, else a tagged INTEGER. */

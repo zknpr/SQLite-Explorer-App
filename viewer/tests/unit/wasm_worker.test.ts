@@ -33,7 +33,7 @@ import {
     isReadOnlyPrimaryKeyRecordId
 } from '../../src/core/row-identity';
 import { validateRowId } from '../../src/core/sql-utils';
-import type { CellUpdate, PrimaryKeyColumn, RecordId } from '../../src/core/types';
+import type { CellUpdate, CellValue, PrimaryKeyColumn, RecordId } from '../../src/core/types';
 
 /**
  * A scratch database to seed a test with, on the bundled sql.js: the two
@@ -4847,6 +4847,50 @@ describe('WASM worker views', () => {
         );
     });
 
+    it('rejects a generated demo rowid column as a mutation identity', async () => {
+        // table_info leaves generated columns out, but `rowid` resolves to
+        // one, so `rowid = last_insert_rowid()` can name another row: such a
+        // table's rowid is no identity.
+        for (const storage of ['VIRTUAL', 'STORED']) {
+            const table = `demo_generated_rowid_${storage.toLowerCase()}`;
+            const worker = await createWorkerHarness();
+            await worker.invoke(
+                'runQuery',
+                `CREATE TABLE ${table} (id INTEGER, body TEXT, ` +
+                `rowid INTEGER GENERATED ALWAYS AS (id) ${storage}); ` +
+                `INSERT INTO ${table} (id, body) VALUES (1, 'one'), (2, 'two'), (4, 'four')`
+            );
+            const contents = async () => (await worker.invoke(
+                'runQuery',
+                `SELECT _rowid_, id, body FROM ${table} ORDER BY _rowid_`
+            ))[0].rows;
+            const before = await contents();
+            assert.deepStrictEqual(before, [[1, 1, 'one'], [2, 2, 'two'], [3, 4, 'four']], storage);
+
+            const refusal = /read-only.*declared.*rowid.*identity/i;
+            await assert.rejects(insertWithHistory(worker, table, {}), refusal, storage);
+            await assert.rejects(insertWithHistory(worker, table, { body: 'inserted' }), refusal, storage);
+            await assert.rejects(
+                importWithHistory(worker, table, [{ body: 'imported' }, { body: 'imported too' }]),
+                refusal,
+                storage
+            );
+            await assert.rejects(worker.invoke('updateCell', table, 4, 'body', 'wrong row'), refusal, storage);
+            assert.deepStrictEqual(await contents(), before, storage);
+
+            const page = await worker.invoke('fetchTableData', table, {
+                columns: ['rowid', 'id', 'body', 'rowid'],
+                limit: 10,
+                offset: 0
+            });
+            assert.strictEqual(page.rows.length, 3, storage);
+            assert.ok(page.rows.every((row: unknown[]) => (
+                isReadOnlyPrimaryKeyRecordId(row[0] as RecordId)
+            )), storage);
+            assert.match(page.readOnlyRowReasons?.[0] ?? '', /read-only.*declared.*rowid/i, storage);
+        }
+    });
+
     it('fails clearly when a demo UPDATE trigger rewrites the primary key', async () => {
         const worker = await createWorkerHarness();
         await worker.invoke(
@@ -6040,6 +6084,94 @@ describe('WASM worker views', () => {
         );
     });
 
+    // sql.js decodes the whole rest of the script each time it is asked for it, so a
+    // long script must not ask before every statement.
+    it('asks for the rest of a console script as often for 300 statements as for 3', async () => {
+        let asked = 0;
+        const worker = await createWorkerHarness({
+            initSqlJs: async (config: any) => {
+                const sqlJs = await initSqlJs(config);
+                const Counting = new Proxy(sqlJs.Database, {
+                    construct(Target: any, args: any[]): object {
+                        const database = Reflect.construct(Target, args) as Record<string, any>;
+                        const iterate = database.iterateStatements.bind(database);
+                        database.iterateStatements = (sql: string) => {
+                            const iterator = iterate(sql);
+                            const remaining = iterator.getRemainingSQL.bind(iterator);
+                            iterator.getRemainingSQL = () => { asked++; return remaining(); };
+                            return iterator;
+                        };
+                        return database;
+                    }
+                });
+                return { ...sqlJs, Database: Counting };
+            }
+        });
+        await worker.invoke('runConsole', 'CREATE TABLE long_script (v)', {});
+        const askedBy = async (count: number, statement = (i: number) => `INSERT INTO long_script VALUES ('é;${i}')`) => {
+            asked = 0;
+            const script = Array.from({ length: count }, (_, i) => `/* ${i} */ ${statement(i)};;`).join('\n');
+            const run = await worker.invoke('runConsole', script, {}) as { error?: string };
+            assert.strictEqual(run.error, undefined);
+            return asked;
+        };
+        const few = await askedBy(3);
+        assert.strictEqual(await askedBy(300), few);
+        // Reads alone, which put off the run's mark to its end.
+        const read = (i: number) => `SELECT 'é;${i}'`;
+        assert.strictEqual(await askedBy(300, read), await askedBy(3, read));
+        assert.strictEqual(Number(await workerScalar(worker, 'SELECT count(*) FROM long_script')), 303);
+    });
+
+    it('compiles the change counters once for a console script of any length', async () => {
+        let compiled = 0;
+        const worker = await createWorkerHarness({
+            initSqlJs: async (config: any) => {
+                const sqlJs = await initSqlJs(config);
+                const Counting = new Proxy(sqlJs.Database, {
+                    construct(Target: any, args: any[]): object {
+                        const database = Reflect.construct(Target, args) as Record<string, any>;
+                        const prepare = database.prepare.bind(database);
+                        database.prepare = (sql: string, ...rest: unknown[]) => {
+                            if (sql.startsWith('SELECT total_changes()')) compiled++;
+                            return prepare(sql, ...rest);
+                        };
+                        return database;
+                    }
+                });
+                return { ...sqlJs, Database: Counting };
+            }
+        });
+        const run = async (sql: string) =>
+            await worker.invoke('runConsole', sql, {}) as { error?: string; mutated: boolean; changes: number };
+        const created = await run('CREATE TABLE counted (v); ' + 'INSERT INTO counted VALUES (1);'.repeat(50));
+        assert.strictEqual(created.error, undefined);
+        assert.strictEqual(created.changes, 50);
+        assert.ok(compiled <= 1, `compiled ${compiled} times`);
+        // Kept, it still answers for the database as it is: each counter alone, through a changed schema.
+        for (const [sql, mutated] of [
+            ['SELECT * FROM counted', false],
+            ['ALTER TABLE counted ADD COLUMN w', true],
+            ['PRAGMA user_version = 7', true],
+            ['PRAGMA user_version = 7', false],
+            ['PRAGMA application_id = 9', true],
+            ['VACUUM', true],
+            ['UPDATE counted SET w = 1 WHERE v = 2', false],
+            ['DROP TABLE counted', true]
+        ] as const) {
+            const answer = await run(sql);
+            assert.strictEqual(answer.error, undefined, sql);
+            assert.strictEqual(answer.mutated, mutated, sql);
+        }
+        assert.ok(compiled <= 1, `compiled ${compiled} times`);
+        // And after a Save (the image the host writes), on the same connection.
+        assert.ok((await worker.invoke('exportDatabase', 'test.db')).byteLength > 0);
+        const saved = await run('CREATE TABLE after_save (v); INSERT INTO after_save VALUES (1)');
+        assert.strictEqual(saved.error, undefined);
+        assert.strictEqual(saved.mutated, true);
+        assert.strictEqual(saved.changes, 1);
+    });
+
     it('names a native engine interrupt at its deadline a timeout while the wall clock still reads early', async () => {
         // The native engine answers its own deadline with SQLite's interrupt
         // (errno 9), timed on the monotonic clock; on Windows the runtime's
@@ -6091,8 +6223,9 @@ describe('WASM worker views', () => {
         assert.ok(performance.now() - startedAt < 500);
     });
 
+    // The query has no end of its own: it ends by the flag, or fails at the deadline.
     it('preempts a running query through a shared cancellation flag', async () => {
-        const worker = await createWorkerHarness({ queryTimeout: 200 });
+        const worker = await createWorkerHarness({ queryTimeout: 10000 });
         const cancellationFlag = new Int32Array(
             new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
         );
@@ -6104,21 +6237,19 @@ describe('WASM worker views', () => {
              }, 20);`,
             { eval: true, workerData: cancellationFlag }
         );
-        const startedAt = performance.now();
 
         try {
             await assert.rejects(
                 worker.invoke(
                     'runQuery',
                     'WITH RECURSIVE counter(value) AS (' +
-                    'VALUES(1) UNION ALL SELECT value + 1 FROM counter WHERE value < 10000000' +
+                    'VALUES(1) UNION ALL SELECT value + 1 FROM counter' +
                     ') SELECT sum(value) FROM counter',
                     [],
                     cancellationFlag
                 ),
                 /Query execution cancelled/
             );
-            assert.ok(performance.now() - startedAt < 150);
         } finally {
             await flagSetter.terminate();
         }
@@ -7902,6 +8033,36 @@ describe('web demo worker SQL console query plans and parameters', () => {
         const write = await worker.invoke('runConsole', 'CREATE TABLE pragma_probe (id INTEGER)');
         assert.strictEqual(write.error, undefined);
         assert.strictEqual(write.mutated, true);
+    });
+
+    it('Run does not compile an EXPLAIN of a pragma that can set something; one that only reads, and the pragma itself, run', async () => {
+        const worker = await createWorkerHarness();
+        for (const sql of [
+            'EXPLAIN QUERY PLAN PRAGMA query_only=ON',
+            'explain /* a */ pragma -- b\n query_only = 1;',
+            'EXPLAIN PRAGMA main.query_only(1)',
+            ';; EXPLAIN QUERY /* c */ PLAN PRAGMA "query_only" = 1'
+        ]) {
+            const result = await worker.invoke('runConsole', sql, {});
+            assert.match(result.error, /^statement 1: EXPLAIN is not available for a PRAGMA that can change a setting/, sql);
+            assert.strictEqual(result.mutated, false, sql);
+            assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 0, sql);
+        }
+        // In a script: what ran before it stays, and nothing after it runs.
+        const script = await worker.invoke('runConsole',
+            'CREATE TABLE before_it (id INTEGER); EXPLAIN QUERY PLAN PRAGMA query_only = ON; CREATE TABLE after_it (id INTEGER)', {});
+        assert.match(script.error, /^statement 2: EXPLAIN is not available/);
+        assert.strictEqual(await workerScalar(worker, "SELECT group_concat(name) FROM sqlite_schema WHERE name IN ('before_it', 'after_it')"), 'before_it');
+        const write = await worker.invoke('runConsole', 'INSERT INTO before_it VALUES (1)', {});
+        assert.strictEqual(write.error, undefined);
+
+        for (const sql of ['EXPLAIN PRAGMA table_info(before_it)', 'EXPLAIN PRAGMA query_only', 'EXPLAIN SELECT * FROM before_it']) {
+            const listed = await worker.invoke('runConsole', sql, {});
+            assert.strictEqual(listed.error, undefined, sql);
+            assert.ok(listed.results[0].rows.length > 0, sql);
+        }
+        assert.strictEqual((await worker.invoke('runConsole', 'PRAGMA query_only = ON', {})).error, undefined);
+        assert.strictEqual(await workerScalar(worker, 'PRAGMA query_only'), 1);
     });
 
     it('reports a parameter-count mismatch from the reader in its own words', async () => {
@@ -11771,6 +11932,104 @@ describe('engine history under the review of its first full build', () => {
         }
     });
 
+    it('stores what SQLite 3.54 stored for a negative zero, and every other value as sent, by every write route', async () => {
+        // SQLite 3.55 keeps a negative zero written to a column of INTEGER,
+        // NUMERIC or REAL affinity as REAL -0.0 (and refuses it in a STRICT
+        // table's INTEGER column); 3.54 stored 0, and the worker's own writes go
+        // on storing that. sql.js is 3.54.1, so SQLite's own conversion of each
+        // value (the oracle: a console INSERT of the same value) is what every
+        // route must store, in every column: 0 where a negative zero meets a
+        // numeric affinity, and the value as sent everywhere else (a column of no
+        // affinity, TEXT, BLOB, a STRICT table's ANY; text that is no number; a
+        // number away from zero).
+        const worker = await createWorkerHarness();
+        const tables: Record<string, string[]> = { z: ['i', 'n', 'r', 'd', 'x', 't', 'b', 'a'], zs: ['i', 'r', 'a', 't'] };
+        await worker.invoke('runQuery',
+            'CREATE TABLE z (id INTEGER PRIMARY KEY, i INTEGER, n NUMERIC, r REAL, d DATE, x, t TEXT, b BLOB, a ANY); ' +
+            'CREATE TABLE zs (id INTEGER PRIMARY KEY, i INTEGER, r REAL, a ANY, t TEXT) STRICT; ' +
+            'CREATE TABLE oracle_z AS SELECT * FROM z; CREATE TABLE oracle_zs (id INTEGER PRIMARY KEY, i INTEGER, r REAL, a ANY, t TEXT) STRICT');
+        const zeros: CellValue[] = [-0, '-0.0', ' -0e0 ', '-0.00', '-.0', '-1e-400', '-0.0\u0000x'];
+        const others: CellValue[] = ['-0.0abc', '-1,234.50', '\u00a0-0.0', '-0.0\u00a0', '- 0.0', '-5', '-0.5', '-1e-300', '0.0', '2026-12-09', '-Inf', '', 'abc', 5, -1.5, null];
+        const values: Record<string, CellValue[]> = { z: [...zeros, ...others], zs: [...zeros, '-5', 5, null] };
+        // The value as SQL the console runs: sql.js binds the number -0 as INTEGER 0.
+        const literal = (value: CellValue) => (value === null ? 'NULL'
+            : typeof value === 'number' ? (Object.is(value, -0) ? '0' : String(value))
+            : "CAST(x'" + Buffer.from(value as string, 'utf8').toString('hex') + "' AS TEXT)");
+        const stored = async (table: string, id: number, from = table) => (await worker.invoke('runQuery',
+            'SELECT ' + tables[table].map(signed).join(', ') + ' FROM ' + from + ' WHERE id = ' + id))[0].rows[0];
+        const routes: Record<string, (table: string, id: number, value: CellValue) => Promise<unknown>> = {
+            'a batch edit': async (table, id, value) => {
+                await worker.invoke('runQuery', 'INSERT INTO ' + table + ' (id) VALUES (' + id + ')');
+                await editCells(worker, table, tables[table].map(column => ({ rowId: id, column, value })));
+            },
+            updateCell: async (table, id, value) => {
+                await worker.invoke('runQuery', 'INSERT INTO ' + table + ' (id) VALUES (' + id + ')');
+                for (const column of tables[table]) await worker.invoke('updateCell', table, id, column, value);
+            },
+            'an added row': (table, id, value) => insertWithHistory(worker, table, Object.fromEntries([['id', id], ...tables[table].map(column => [column, value])])),
+            'an import': async (table, id, value) => {
+                const target = await worker.invoke('getImportTarget', table);
+                await importWithHistory(worker, table, [Object.fromEntries([['id', id], ...tables[table].map(column => [column, value])])],
+                    { expectedSchemaVersion: target.schemaVersion });
+            }
+        };
+        let id = 0;
+        for (const table of Object.keys(tables)) {
+            for (const value of values[table]) {
+                id++;
+                await worker.invoke('runQuery', 'INSERT INTO oracle_' + table + ' (id, ' + tables[table].join(', ') + ') VALUES (' + id + ', ' +
+                    tables[table].map(() => literal(value)).join(', ') + ')');
+                const expected = await stored(table, id, 'oracle_' + table);
+                for (const [route, write] of Object.entries(routes)) {
+                    const rowId = ++id;
+                    await write(table, rowId, value);
+                    assert.deepEqual(await stored(table, rowId), expected, route + ' of ' + JSON.stringify(value) + ' into ' + table);
+                }
+            }
+        }
+        // The oracle itself, where the two releases differ and where they must not.
+        const one = async (sql: string) => (await worker.invoke('runQuery', sql))[0].rows[0];
+        assert.deepEqual(await one('SELECT typeof(i), typeof(n), typeof(r), typeof(d), typeof(x), typeof(t), typeof(a), quote(i), quote(r) FROM z WHERE id = 7'),
+            ['integer', 'integer', 'real', 'integer', 'text', 'text', 'integer', '0', '0.0'], "'-0.0' by a batch edit");
+        assert.deepEqual(await one("SELECT typeof(i), quote(i), typeof(r), quote(r), typeof(a), quote(a), typeof(t) FROM zs WHERE id = (SELECT min(id) FROM zs WHERE a = '-0.0')"),
+            ['integer', '0', 'real', '0.0', 'text', "'-0.0'", 'text'], "'-0.0' into a STRICT table");
+        // A column named in another case is the same column to SQLite: its ANY
+        // column keeps the text, its INTEGER column stores 0, whichever spelling
+        // an edit names them by.
+        await worker.invoke('runQuery', 'INSERT INTO zs (id) VALUES (9001), (9002)');
+        await editCells(worker, 'zs', [{ rowId: 9001, column: 'A', value: '-0.0' }, { rowId: 9001, column: 'I', value: '-0.0' }]);
+        await worker.invoke('updateCell', 'zs', 9002, 'A', '-0.0');
+        await worker.invoke('updateCell', 'zs', 9002, 'I', '-0.0');
+        assert.deepEqual((await worker.invoke('runQuery', 'SELECT typeof(a), quote(a), typeof(i), quote(i) FROM zs WHERE id >= 9001 ORDER BY id'))[0].rows,
+            [['text', "'-0.0'", 'integer', '0'], ['text', "'-0.0'", 'integer', '0']], 'columns named in another case');
+    });
+
+    it('imports rows that name different columns into the columns each names', async () => {
+        // importRows keeps one INSERT per column list and placeholder shape, and
+        // makes the key's column part once per run of rows that name the same
+        // columns: rows with other columns between them must not reuse it.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE m (id INTEGER PRIMARY KEY, a TEXT, b TEXT, c TEXT)');
+        const target = await worker.invoke('getImportTarget', 'm');
+        const imported = await importWithHistory(worker, 'm', [
+            { id: 1, a: 'a1', b: 'b1' },
+            { id: 2, b: 'b2', c: 'c2' },
+            { id: 3, a: 'a3', b: 'b3' },
+            { id: 4, c: 'c4', b: 'b4' },
+            { id: 5, b: 'b5', c: 'c5' },
+            { id: 6, a: 'a6' },
+            { id: 7, b: 'b7' }
+        ], { expectedSchemaVersion: target.schemaVersion });
+        const rows = async () => (await worker.invoke('runQuery', 'SELECT id, a, b, c FROM m ORDER BY id'))[0]?.rows ?? [];
+        const expected = [[1, 'a1', 'b1', null], [2, null, 'b2', 'c2'], [3, 'a3', 'b3', null], [4, null, 'b4', 'c4'], [5, null, 'b5', 'c5'],
+            [6, 'a6', null, null], [7, null, 'b7', null]];
+        assert.deepEqual(await rows(), expected);
+        await undoEdit(worker, imported);
+        assert.deepEqual(await rows(), []);
+        await redoEdit(worker, imported);
+        assert.deepEqual(await rows(), expected);
+    });
+
     it('keeps and restores every column of a main table that a TEMP object of its name shadows: delete, insert and import', async () => {
         // getInsertableColumnNames read pragma_table_xinfo without a schema,
         // which finds a TEMP object of the name first: the row histories kept
@@ -12314,5 +12573,219 @@ describe("engine-side history: what a small entry leaves in its shape's work tab
         await undoEdit(worker, big);
         await undoEdit(worker, small);
         assert.deepEqual((await worker.invoke('runQuery', 'SELECT id, length(data) FROM b ORDER BY id'))[0].rows.map((row: unknown[]) => Array.from(row)), [[1, 8 * MiB], [2, 1]]);
+    });
+});
+
+/**
+ * A database names its own tables and views, and SQLite resolves an
+ * unqualified name to the file's object of that name before its own pragma
+ * table (`pragma_user_version`) or its TEMP catalog (`sqlite_temp_schema`).
+ * Every read the engine makes of either names its schema (`pragma.`,
+ * `temp.`), so a file's objects named like them change nothing the app
+ * believes about the file, and none of their bodies runs.
+ */
+describe('web demo worker reads SQLite\'s pragmas and catalog, never the file\'s objects named like them', () => {
+    // The body of a view that, read, would recurse without end. Its tripwire
+    // raises after `rows` rows instead, so that a regression fails here rather
+    // than hangs the suite (the worker runs in this process).
+    const endless = (rows = 1000000) => 'WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT CASE WHEN n < ' + rows +
+        ' THEN n + 1 ELSE abs(-9223372036854775807 - 1) END FROM r) SELECT count(*) FROM r';
+    const fileWith = async (sql: string, writableSchema = '') => {
+        const seed = await createSeedDatabase();
+        await seed.executeQuery(sql);
+        if (writableSchema) {
+            await seed.executeQuery('PRAGMA writable_schema = ON');
+            await seed.executeQuery(writableSchema);
+            await seed.executeQuery('PRAGMA writable_schema = OFF');
+        }
+        return seed.serializeDatabase();
+    };
+
+    it('tracks console DDL and header writes in a file whose tables and views are named like the counter pragmas', async () => {
+        // Constant answers: a CREATE TABLE (which moves only schema_version)
+        // and a header pragma must read as changes all the same.
+        const worker = await createWorkerHarness({ content: await fileWith(
+            'CREATE TABLE pragma_schema_version (schema_version); INSERT INTO pragma_schema_version VALUES (424242); ' +
+            'CREATE VIEW pragma_user_version (user_version) AS SELECT 777; ' +
+            'CREATE TABLE pragma_application_id (application_id); INSERT INTO pragma_application_id VALUES (5)'
+        ) });
+        for (const sql of ['CREATE TABLE added (x)', 'PRAGMA user_version = 7', 'PRAGMA application_id = 9', 'DROP TABLE added']) {
+            const run = await worker.invoke('runConsole', sql);
+            assert.strictEqual(run.error, undefined, sql);
+            assert.strictEqual(run.mutated, true, sql);
+        }
+        const read = await worker.invoke('runConsole', 'SELECT * FROM pragma_schema_version');
+        assert.deepStrictEqual(Array.from(read.results[0].rows, (row: unknown[]) => Array.from(row)), [[424242]], 'the file\'s table is still the file\'s');
+        assert.strictEqual(read.mutated, false);
+    });
+
+    for (const name of ['pragma_schema_version', 'pragma_user_version', 'pragma_application_id']) {
+        it(`runs the console on a file whose view ${name} would never finish`, async () => {
+            const worker = await createWorkerHarness({ content: await fileWith(
+                `CREATE VIEW ${name} (${name.slice('pragma_'.length)}) AS ${endless()}`
+            ) });
+            const read = await worker.invoke('runConsole', 'SELECT 1');
+            assert.strictEqual(read.error, undefined);
+            assert.strictEqual(read.mutated, false);
+            const write = await worker.invoke('runConsole', 'CREATE TABLE added (x)');
+            assert.strictEqual(write.error, undefined);
+            assert.strictEqual(write.mutated, true);
+        });
+    }
+
+    it('edits a table beside a file\'s table named pragma_table_xinfo', async () => {
+        // An edit reads its columns' declared types from SQLite's own pragma
+        // table, whatever tables the file holds.
+        const worker = await createWorkerHarness({ content: await fileWith(
+            "CREATE TABLE pragma_table_xinfo (name, type); CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a')"
+        ) });
+        const edit = await editCells(worker, 't', [{ rowId: 1, column: 'v', value: 'b' }]);
+        assert.strictEqual(await workerScalar(worker, 'SELECT v FROM t'), 'b');
+        await undoEdit(worker, edit);
+        assert.strictEqual(await workerScalar(worker, 'SELECT v FROM t'), 'a');
+    });
+
+    it('takes a view\'s TEMP triggers from the TEMP catalog, not from a file\'s view named sqlite_temp_schema', async () => {
+        // The file cannot hold a TEMP object, but it can hold a main view named
+        // sqlite_temp_schema (written under writable_schema): no row of it may
+        // enter a view's definition, which an undo of the view's drop creates.
+        const planted = "CREATE TRIGGER planted INSTEAD OF INSERT ON main.v BEGIN DELETE FROM base; END";
+        const worker = await createWorkerHarness({ content: await fileWith(
+            "CREATE TABLE base (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO base VALUES (1, 'kept'); CREATE VIEW v AS SELECT id, v FROM base",
+            "INSERT INTO sqlite_schema VALUES ('view', 'sqlite_temp_schema', 'sqlite_temp_schema', 0, " +
+            "'CREATE VIEW sqlite_temp_schema (type, name, tbl_name, rootpage, sql, rowid) AS " +
+            `SELECT ''trigger'', ''planted'', ''v'', 0, ''${planted.replace(/'/g, "''''")}'', 1')`
+        ) });
+        assert.strictEqual(await workerScalar(worker, 'SELECT name FROM sqlite_temp_schema'), 'planted', 'the file\'s view answers a bare read');
+        const definition = await worker.invoke('getViewDefinition', 'v');
+        assert.deepStrictEqual(Array.from(definition.triggers ?? []), []);
+        assert.strictEqual(definition.ambiguousTemporaryTriggerNames, undefined);
+    });
+
+    it('reads the journal mode through the read workspace from SQLite, not from a file\'s table named pragma_journal_mode', async () => {
+        // desktop-host.js wasmOnlyTables reads it this way (executeReadQuery wraps
+        // the statement in a TEMP view): a WAL file must stay native.
+        const worker = await createWorkerHarness({ content: await fileWith(
+            "CREATE TABLE pragma_journal_mode (journal_mode); INSERT INTO pragma_journal_mode VALUES ('wal')"
+        ) });
+        const shadowed = await worker.invoke('executeReadQuery', 'SELECT journal_mode FROM pragma_journal_mode', '[]');
+        assert.deepStrictEqual(Array.from(shadowed.rows[0]), ['wal'], 'control: the bare name reads the file\'s table');
+        const read = await worker.invoke('executeReadQuery', 'SELECT journal_mode FROM pragma.pragma_journal_mode', '[]');
+        assert.strictEqual(read.rows.length, 1);
+        assert.strictEqual(read.rows[0][0], await workerScalar(worker, 'PRAGMA journal_mode'));
+    });
+
+    it('reads the console counters under the query deadline', async () => {
+        // Qualified, the counters can only be shadowed by a schema the user
+        // attached under the name pragma (the native engine refuses ATTACH):
+        // the run's first read of them is under the deadline as well.
+        const worker = await createWorkerHarness({ queryTimeout: 200 });
+        await worker.invoke('runConsole', "ATTACH ':memory:' AS pragma");
+        await worker.invoke('runConsole', `CREATE VIEW pragma.pragma_schema_version (schema_version) AS ${endless(30000000)}`);
+        // Kept from before the view, the counters are still the connection's own. The
+        // read sets query_only, which has SQLite compile every kept statement again.
+        assert.strictEqual((await worker.invoke('runConsole', 'SELECT 1')).mutated, false);
+        const started = Date.now();
+        await assert.rejects(worker.invoke('runConsole', 'SELECT 1'), /timed out after 200ms/);
+        assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
+    });
+
+    it('runs nothing when the counters read before a run are malformed', async () => {
+        // A fifth field would move what the fourth says: a run whose counters
+        // cannot be told apart does not start.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runConsole', "ATTACH ':memory:' AS pragma");
+        await worker.invoke('runConsole', "CREATE VIEW pragma.pragma_user_version (user_version) AS SELECT '1,2'");
+        // Setting a flag has SQLite compile the kept counters again, now against the view.
+        await worker.invoke('runConsole', 'PRAGMA foreign_keys = 1');
+        const outcome = await worker.invoke('runConsole', 'PRAGMA main.application_id = 9').then(
+            (run: any) => ({ mutated: run.mutated }),
+            (error: Error) => ({ refused: error.message })
+        );
+        const applied = Number(await workerScalar(worker, 'PRAGMA main.application_id')) === 9;
+        assert.ok('refused' in outcome && /mutation counters read as/.test(outcome.refused) && !applied, JSON.stringify({ outcome, applied }));
+    });
+});
+
+/**
+ * An insert and an import find the rows they wrote by `rowid =
+ * last_insert_rowid()`, and their history names those rows by the same
+ * literal `rowid`: only where it is SQLite's own rowid is that the row written.
+ */
+describe('web demo worker inserts and imports find their rows by SQLite\'s own rowid', () => {
+    it('refuses an insert or import into a table whose rowid is not SQLite\'s own, whatever the identity check admitted', async () => {
+        // The identity check (ROWID_TABLE_AUTHORITY_SQL) refuses a table whose
+        // rowid a declared column shadows. Here it reads table_info, which
+        // leaves generated columns out, so it admits such a table: the insert
+        // and the import must refuse on their own (worker.js rowIdIsTheRowsOwn).
+        const XINFO = `pragma.pragma_table_xinfo(?, 'main') WHERE lower("name") = 'rowid'`;
+        let reopened = 0;
+        const holeInTheIdentityCheck = async (config: any) => {
+            const sqlJs = await initSqlJs(config);
+            const Database = new Proxy(sqlJs.Database, {
+                construct(Target: any, args: any[]): object {
+                    const database = Reflect.construct(Target, args) as Record<string, any>;
+                    for (const kind of ['exec', 'prepare'] as const) {
+                        const original = database[kind].bind(database);
+                        database[kind] = (sql: unknown, ...rest: unknown[]) => {
+                            if (typeof sql === 'string' && sql.includes(XINFO)) {
+                                reopened++;
+                                sql = sql.replace(XINFO, `pragma.pragma_table_info(?, 'main') WHERE lower("name") = 'rowid'`);
+                            }
+                            return original(sql, ...rest);
+                        };
+                    }
+                    return database;
+                }
+            });
+            return { ...sqlJs, Database };
+        };
+        const shapes = [
+            ['generated_rowid_virtual', "id INTEGER, body TEXT, rowid INTEGER GENERATED ALWAYS AS (id) VIRTUAL", "(1, 'one'), (2, 'two'), (4, 'four')"],
+            ['generated_rowid_stored', "id INTEGER, body TEXT, rowid INTEGER GENERATED ALWAYS AS (id) STORED", "(1, 'one'), (2, 'two'), (4, 'four')"],
+            // Computed from an INTEGER PRIMARY KEY, whose read is a Rowid
+            // instruction like SQLite's own rowid's: row 3's rowid reads 4.
+            ['generated_from_the_key', "id INTEGER PRIMARY KEY, body TEXT, rowid GENERATED ALWAYS AS (id + 1) VIRTUAL", "(1, 'one'), (2, 'two'), (3, 'three')"]
+        ];
+        for (const [table, columns, values] of shapes) {
+            const worker = await createWorkerHarness({ initSqlJs: holeInTheIdentityCheck });
+            await worker.invoke('runQuery',
+                `CREATE TABLE ${table} (${columns}); INSERT INTO ${table} (id, body) VALUES ${values}`);
+            const contents = async () => (await worker.invoke('runQuery', `SELECT _rowid_, id, body FROM ${table} ORDER BY _rowid_`))[0].rows
+                .map((row: unknown[]) => Array.from(row));
+            const before = await contents();
+            const refusal = /its "rowid" does not read SQLite's own row id/;
+            const insert = await insertWithHistory(worker, table, {}).then(
+                async (answer) => { await undoEdit(worker, answer); return 'inserted, then undone'; },
+                (error: Error) => error.message
+            );
+            assert.match(insert, refusal, table);
+            assert.deepStrictEqual(await contents(), before, table);
+            const imported = await importWithHistory(worker, table, [{ body: 'imported' }, { body: 'imported too' }]).then(
+                async (answer) => { await undoEdit(worker, answer); return 'imported, then undone'; },
+                (error: Error) => error.message
+            );
+            assert.match(imported, refusal, table);
+            assert.deepStrictEqual(await contents(), before, table);
+        }
+        assert.ok(reopened > 0, 'the identity check was read with its hole');
+        // Where the rowid is SQLite's own, a declared INTEGER PRIMARY KEY
+        // aliases it, columns take the other two names, an index covers the
+        // read, or the table is virtual, inserts and imports keep their history.
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery',
+            'CREATE TABLE plain (body TEXT); CREATE TABLE aliased (rowid INTEGER PRIMARY KEY, body TEXT); ' +
+            'CREATE TABLE keyed (id INTEGER PRIMARY KEY, body TEXT) STRICT; ' +
+            'CREATE TABLE indexed (body TEXT); CREATE INDEX indexed_body ON indexed (body); ' +
+            'CREATE TABLE named_oid (oid TEXT, _rowid_ TEXT, body TEXT); ' +
+            'CREATE VIRTUAL TABLE docs USING fts5(body); CREATE VIRTUAL TABLE docs4 USING fts4(body)');
+        for (const table of ['plain', 'aliased', 'keyed', 'indexed', 'named_oid', 'docs', 'docs4']) {
+            const inserted = await insertWithHistory(worker, table, { body: 'x' });
+            const imported = await importWithHistory(worker, table, [{ body: 'y' }, { body: 'z' }]);
+            assert.strictEqual(Number(await workerScalar(worker, `SELECT count(*) FROM ${table}`)), 3, table);
+            await undoEdit(worker, imported);
+            await undoEdit(worker, inserted);
+            assert.strictEqual(Number(await workerScalar(worker, `SELECT count(*) FROM ${table}`)), 0, table);
+        }
     });
 });

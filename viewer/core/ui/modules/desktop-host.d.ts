@@ -80,6 +80,18 @@ export interface DesktopHostBridge {
      * content, and anything over 64 MiB (checked before the read).
      */
     readImportText?(path: string): Promise<string>;
+    /**
+     * A grid copy's ticket, asked for at its key press (src-tauri/src/clipboard.rs
+     * copy_ticket): its number, or null where the shell has no clipboard route.
+     */
+    copyTicket?(): Promise<number | null>;
+    /**
+     * A grid copy that needs the text mark, with its ticket's number: the shell
+     * adds the HTML it builds from the copy's cells (clipboard.js
+     * shellCopyBody) to what the page's write of its text put on the clipboard.
+     * True once the shell took it.
+     */
+    writeCopy?(body: Uint8Array, ticket: number): Promise<boolean>;
     onMenu(handler: (id: string) => void): void;
     setTitle(title: string): Promise<void>;
     /**
@@ -254,8 +266,14 @@ export interface CreateDesktopHostOptions {
      * Asks the user before a destructive host operation (Refresh over unsaved
      * edits, the save an export needs first); the desktop entry passes the
      * in-page `confirmDestructiveAction`. Absent, every such question answers no.
+     * A message that names a file is paragraphs of parts, the name a `{ name }`
+     * part, never text spliced into the app's words.
      */
-    confirmAction?: (request: { title?: string; message: string; confirmLabel?: string }) => Promise<boolean>;
+    confirmAction?: (request: {
+        title?: string;
+        message: string | ReadonlyArray<string | ReadonlyArray<string | { name: string } | { names: readonly string[] }>>;
+        confirmLabel?: string;
+    }) => Promise<boolean>;
 }
 
 /**
@@ -267,6 +285,8 @@ export interface CreateDesktopHostOptions {
 export interface DesktopHost {
     /** Boots the empty in-memory database the app starts with. */
     start(): Promise<void>;
+    /** Whether the shell writes grid copies itself (bridge.copyTicket and bridge.writeCopy). */
+    readonly writesCopies: boolean;
     invoke(method: string, args: unknown[]): Promise<unknown>;
     /**
      * Registers webview-side callbacks the host notifies. Beyond

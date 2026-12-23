@@ -83,11 +83,13 @@ export function consoleRunView(state, { queryTimeoutMs }) {
  * edits since the last Save). Natively that is every unsaved edit: the
  * session transaction rolls back to the last Save. On WebAssembly it is what
  * the console's BEGIN opened, which edits made before that BEGIN are not in.
+ * The database's name is a `{name}` part, never text spliced into the app's
+ * (modals.js confirmDestructiveAction): it is the file's own name.
  */
 export function stopConfirmation({ engine, databaseName, edits }) {
     const count = Number(edits) || 0;
     const message = engine === 'native'
-        ? `Stopping this statement discards all unsaved changes to ${databaseName} (${count} ${count === 1 ? 'edit' : 'edits'} since the last Save). Stop anyway?`
-        : `Stopping this statement discards every change to ${databaseName} since the console's BEGIN. Stop anyway?`;
+        ? [['Stopping this statement discards all unsaved changes to ', { name: databaseName }, ` (${count} ${count === 1 ? 'edit' : 'edits'} since the last Save). Stop anyway?`]]
+        : [['Stopping this statement discards every change to ', { name: databaseName }, " since the console's BEGIN. Stop anyway?"]];
     return { title: 'Stop the statement?', message, confirmLabel: 'Stop and discard', cancelLabel: 'Keep running' };
 }

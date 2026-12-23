@@ -74,14 +74,25 @@ Out of scope:
   kept offline by the maintainer, so control of the GitHub repository alone
   cannot ship an update. The page can neither start an update nor change the
   setting: no capability or app command reaches the updater.
+- On Linux the administrator prompt runs a small helper that the package
+  installs beside the app (`/usr/bin/pkexec /usr/bin/sqlite-explorer-install-update`),
+  only from a binary that root alone can change. The helper contains the standard
+  library and the few crates its checks need, and nothing of the app: no Tauri,
+  GTK or WebKit code is loaded as root. It clears its environment, reads the
+  package from the app once, and checks the signature and the version again
+  itself, against the key the app was built to trust and dpkg's record of the
+  installed copy. Only then does it write those bytes to a folder only root can
+  reach and run `dpkg -i` on them. No path from the user's side reaches root.
 
 ## Known limitations
 
 With a local attacker who already controls the database's directory:
 
-- The allowlisted-path read and the save's final rename match the path exactly;
-  they do not refuse a symlink swapped in at that path or pin the file by
-  device and inode.
+- A link that was on a database's path when it was picked is followed wherever
+  it points now; links swapped in after the pick are refused. The native engine
+  refuses a database whose own name is a link, whenever it was made. A folder link
+  swapped in is still followed on Linux without `openat2` (before 5.6) and, for
+  the WebAssembly engine's read, on macOS before 11.
 
 With a compromised page (attacker code running in the viewer), which the
 design otherwise keeps away from files:

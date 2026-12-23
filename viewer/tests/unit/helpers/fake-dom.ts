@@ -13,7 +13,11 @@
  * Only what those paths use is implemented: class-based selectors with a
  * single `:not(.class)` qualifier, `dataset`, `classList`, `closest`, and click
  * / keydown dispatch that visits the target's own listeners and then the
- * document's (which is the only delegation shape modals.js relies on).
+ * document's (which is the only delegation shape modals.js relies on). A text
+ * node is a child whose tagName is `#TEXT` and whose text is its textContent.
+ * An element holds its own text or children, never both, as a real one ends
+ * up after the calls these modules make: setting textContent removes the
+ * children, and replaceChildren removes the text.
  */
 
 type Listener = (event: FakeEvent) => void;
@@ -32,7 +36,7 @@ export class FakeElement {
     id = '';
     type = '';
     className = '';
-    textContent = '';
+    private ownText = '';
     title = '';
     readonly children: FakeElement[] = [];
     readonly dataset: Record<string, string> = {};
@@ -45,6 +49,16 @@ export class FakeElement {
     constructor(tagName: string, ownerDocument: FakeDocument) {
         this.tagName = tagName.toUpperCase();
         this.ownerDocument = ownerDocument;
+    }
+
+    /** The element's own text; a parent's text lives in its #TEXT children. */
+    get textContent(): string {
+        return this.ownText;
+    }
+
+    set textContent(text: string) {
+        this.replaceChildren();
+        this.ownText = text;
     }
 
     private classSet(): Set<string> {
@@ -80,6 +94,7 @@ export class FakeElement {
     replaceChildren(...next: FakeElement[]): void {
         for (const child of this.children) child.parentNode = null;
         this.children.length = 0;
+        this.ownText = '';
         for (const child of next) this.appendChild(child);
     }
 
@@ -155,6 +170,12 @@ export class FakeDocument {
 
     createElement(tagName: string): FakeElement {
         return new FakeElement(tagName, this);
+    }
+
+    createTextNode(data: string): FakeElement {
+        const node = new FakeElement('#text', this);
+        node.textContent = data;
+        return node;
     }
 
     addEventListener(type: string, listener: Listener): void {

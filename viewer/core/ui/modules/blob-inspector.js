@@ -10,6 +10,7 @@ import {
     resolveDisplayedCell
 } from './data-utils.js';
 import { updateStatus } from './ui.js';
+import { writeSelectedTextCopy } from './clipboard.js';
 import { noteCellValuesChanged } from './count-cache.js';
 import { closeModal, openModal, registerModalCloseHandler, showModalError } from './modals.js';
 import {
@@ -85,8 +86,7 @@ function setupInspectorTextSelection(pre) {
         if (!event.clipboardData || selection?.rangeCount !== 1
             || !pre.contains(selection.anchorNode) || !pre.contains(selection.focusNode)) return;
         const selectedText = selection.getRangeAt(0).cloneContents().textContent ?? '';
-        event.clipboardData.setData('text/plain', selectedText);
-        event.preventDefault();
+        writeSelectedTextCopy(event, selectedText);
     });
     pre.addEventListener('keydown', event => {
         if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 'a') return;
@@ -127,6 +127,9 @@ function createInspectorTextPreview(pre, text) {
     // Bound line count too, including small newline-only values.
     renderInspectorTextPage(pre, text.slice(0, boundaries[1] ?? 0));
     setupInspectorTextSelection(pre);
+    // Focusable, so Select All takes this text and not the window's.
+    pre.tabIndex = 0;
+    pre.setAttribute('aria-label', 'Read-only text preview page');
     const pages = boundaries.length - 1;
     if (pages <= 1) return pre;
 
@@ -136,8 +139,6 @@ function createInspectorTextPreview(pre, text) {
         display: 'flex', flexDirection: 'column', width: '100%', height: '100%', minHeight: '0'
     });
     Object.assign(pre.style, { flex: '1 1 0', height: 'auto', minHeight: '0', margin: '0' });
-    pre.tabIndex = 0;
-    pre.setAttribute('aria-label', 'Read-only text preview page');
     const navigation = document.createElement('nav');
     navigation.setAttribute('aria-label', 'Loaded text pages');
     Object.assign(navigation.style, { display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', flex: '0 0 auto' });

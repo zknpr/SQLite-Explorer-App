@@ -25,7 +25,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { MAX_FRAME_BYTES } from '../../core/native/frame-codec.js';
 import { createDesktopHost } from '../../core/ui/modules/desktop-host.js';
 import { encodePrimaryKeyRecordId } from '../../src/core/row-identity.ts';
-import { BUNDLE_PATH } from './native-sidecar-lane.mjs';
+import { SIDECAR_LOADER } from './native-image.mjs';
+import { BUNDLE_PATH, boundArguments, imageOnlyEnv } from './native-sidecar-lane.mjs';
 
 const MiB = 1024 * 1024;
 const DEFAULT_UNDO_BUDGET = 52428800;
@@ -45,9 +46,21 @@ const SHELL_METHODS = new Set([
     'deleteRows', 'deleteColumns', 'findDependentIndexes', 'createTable', 'getViewDefinition',
     'validateViewDefinition', 'previewViewDefinition', 'createView', 'editView', 'dropView',
     'undoModification', 'redoModification', 'undoHistoryEntry', 'redoHistoryEntry', 'dropHistoryEntries',
-    'historyEntriesHeld', 'updateCellBatch', 'addColumn', 'ping', 'refreshFile',
+    'historyEntriesHeld', 'updateCellBatch', 'addColumn', 'ping', 'refreshFile', 'startKeyOrderRead',
     'nativeTransfer'
 ]);
+
+/**
+ * The shell's gate on startKeyOrderRead (src-tauri/src/native.rs
+ * check_key_order_intent_payload): one table name of 1 to 1024 UTF-16 units,
+ * never inSession, never in pieces.
+ */
+function checkKeyOrderIntent(content) {
+    const ok = content.inSession === undefined && content.payloadTransfer === undefined && Array.isArray(content.payload)
+        && content.payload.length === 1 && typeof content.payload[0] === 'string'
+        && content.payload[0].length >= 1 && content.payload[0].length <= 1024;
+    if (!ok) throw new Error("ERR_NATIVE_ENVELOPE_MALFORMED: startKeyOrderRead payload refused by the shell's gate");
+}
 
 /**
  * The shell's gate on the engine-history methods (src-tauri/src/native.rs
@@ -108,8 +121,9 @@ function assertWellFormedStrings(value, where) {
 
 /** One sidecar behind the shell's rules; `rpc` takes and returns envelope JSON verbatim. */
 function startShellSidecar(binary, dbPath, mode) {
-    const child = spawn(binary, ['run', path.basename(BUNDLE_PATH), `--path-utf8=${encodeURIComponent(dbPath)}`, mode], {
+    const child = spawn(binary, ['run', SIDECAR_LOADER, ...boundArguments(dbPath, mode)], {
         cwd: path.dirname(BUNDLE_PATH),
+        env: imageOnlyEnv(),
         stdio: ['pipe', 'pipe', 'pipe']
     });
     const pending = new Map();
@@ -177,6 +191,8 @@ function startShellSidecar(binary, dbPath, mode) {
 
     return {
         get stderr() { return stderr; },
+        /** The sidecar's process id (the session-lock lane reads its CPU time). */
+        pid: child.pid,
         /** native_rpc: the shell's outbound checks, one frame out, the reply's text back. */
         rpc(json) {
             if (exit !== null) return Promise.reject(new Error('ERR_NATIVE_SIDECAR_EXITED: the sidecar is gone'));
@@ -212,6 +228,13 @@ function startShellSidecar(binary, dbPath, mode) {
                 try {
                     if (content.payloadTransfer !== undefined) throw new Error(`ERR_NATIVE_ENVELOPE_MALFORMED: ${content.targetMethod} never crosses in pieces`);
                     checkHistoryPayload(content.targetMethod, content.payload);
+                } catch (error) {
+                    return Promise.reject(error);
+                }
+            }
+            if (content.targetMethod === 'startKeyOrderRead') {
+                try {
+                    checkKeyOrderIntent(content);
                 } catch (error) {
                     return Promise.reject(error);
                 }

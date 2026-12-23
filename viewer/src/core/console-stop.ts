@@ -122,3 +122,131 @@ export function answerSharedWordsProbe(message: unknown, reply: (answer: unknown
     reply({ channel: SHARED_WORDS_PROBE, nonce: valid ? nonce : null });
     return true;
 }
+
+/**
+ * The page's count of the messages it posted to one worker that the worker
+ * has not taken yet: one word of the page's shared memory, handed to a worker
+ * on its own channel once the check found its memory shared (never before,
+ * and never to a worker whose check found anything else). The page adds one
+ * before each message it posts after that (the hand-over itself not
+ * counted), and takes it back when the post throws; the worker takes one
+ * away as each message arrives (takePendingMessage). So a worker stepping a
+ * long statement between messages sees a message waiting and yields to it at
+ * once (worker.js keyOrderSlice).
+ */
+export const PENDING_WORD_CHANNEL = 'pending-word';
+/** The words the host allocates after its checks' PROBE_WORDS, PENDING_WORD_LENGTH per worker holding them; past them a worker gets none. */
+export const PENDING_WORDS = 64;
+/**
+ * A worker's pending word is three words: [0] the count above; [1] of those
+ * messages, the ones that join the worker's key-order read under way
+ * (countPendingMessage), which it does not stop for; [2] the table of that
+ * read (keyOrderTableTag) while the worker reads it by the edit's own
+ * statement, 0 otherwise (setKeyOrderReading).
+ */
+export const PENDING_WORD_LENGTH = 3;
+
+/** The worker's half of the hand-over: the Int32Array of PENDING_WORD_LENGTH words `message` hands over on PENDING_WORD_CHANNEL, else null. */
+export function pendingWordOf(message: unknown): Int32Array | null {
+    if (message === null || typeof message !== 'object' || (message as { channel?: unknown }).channel !== PENDING_WORD_CHANNEL) return null;
+    const { word } = message as { word?: unknown };
+    return word instanceof Int32Array && word.length === PENDING_WORD_LENGTH ? word : null;
+}
+
+/**
+ * The worker's count of one message taken, on `word`: true while the count
+ * still holds. A count that was not above zero means a message the page did
+ * not count, or a word that is not shared with it after all; the worker then
+ * stops reading the word (and steps as it does without one). A message the
+ * page counted as joining the key-order read (messageJoinsKeyOrderRead) is
+ * taken off that count too.
+ */
+export function takePendingMessage(word: Int32Array, joining = false): boolean {
+    if (Atomics.sub(word, 0, 1) < 1) return false;
+    return !joining || Atomics.sub(word, 1, 1) >= 1;
+}
+
+/** The mark countPendingMessage puts on a message that joins the worker's key-order read. */
+const JOINS_KEY_ORDER_READ = 'joinsKeyOrderRead';
+
+/** The worker's half of that mark: whether the page counted `message` as joining its key-order read. */
+export function messageJoinsKeyOrderRead(message: unknown): boolean {
+    return message !== null && typeof message === 'object' && (message as Record<string, unknown>)[JOINS_KEY_ORDER_READ] === true;
+}
+
+/**
+ * The page's half: counts `message` on its worker's `word` before it is
+ * posted, and, when it is a write by key or a cell's metadata read by key of
+ * the table whose key order the worker is reading by the edit's own statement
+ * (word[2]), marks it and counts it as joining that read: the worker would
+ * read that key order for it next (worker.js keyOrderReadJoinedBy), so the read
+ * goes on to its end rather than stopping for it (worker.js
+ * keyOrderAggregateSlice). Joining is counted first and the message after, so
+ * the worker, which reads the count first, never finds a joining message
+ * counted only as waiting. Answers the undo, for a post that throws.
+ */
+export function countPendingMessage(word: Int32Array, message: unknown): () => void {
+    const reading = Atomics.load(word, 2);
+    const table = reading === 0 ? null : keyOrderJoinTable(message);
+    const joining = table !== null && keyOrderTableTag(table) === reading;
+    if (joining) {
+        (message as Record<string, unknown>)[JOINS_KEY_ORDER_READ] = true;
+        Atomics.add(word, 1, 1);
+    }
+    Atomics.add(word, 0, 1);
+    return () => {
+        Atomics.sub(word, 0, 1);
+        if (joining) {
+            Atomics.sub(word, 1, 1);
+            delete (message as Record<string, unknown>)[JOINS_KEY_ORDER_READ];
+        }
+    };
+}
+
+/** The worker's half: whether a message the page posted is waiting that does not join the key-order read (countPendingMessage). */
+export function messageWaitingThatStopsKeyOrderRead(word: Int32Array): boolean {
+    const waiting = Atomics.load(word, 0);
+    return waiting - Atomics.load(word, 1) > 0;
+}
+
+/** The worker's half: the table whose key order it is reading by the edit's own statement, or null once it is not. */
+export function setKeyOrderReading(word: Int32Array, table: string | null): void {
+    Atomics.store(word, 2, table === null ? 0 : keyOrderTableTag(table));
+}
+
+/**
+ * The requests that join a key-order read of the table they name, and how
+ * they name it (worker.js keyOrderReadJoinedBy, which compares the same
+ * names: key_order_cache.test.ts holds them in lockstep): a write by key, as
+ * its first argument, and a cell's metadata read by key, as its target's table.
+ */
+export const KEY_ORDER_JOINING_WRITES: readonly string[] = ['updateCellBatch', 'updateCell', 'deleteRows', 'replaceOversizedCell'];
+export const KEY_ORDER_JOINING_READS: readonly string[] = ['getCellMetadata'];
+
+/** The table a posted message would join the key-order read of (KEY_ORDER_JOINING_WRITES, KEY_ORDER_JOINING_READS), else null. */
+export function keyOrderJoinTable(message: unknown): string | null {
+    if (message === null || typeof message !== 'object' || (message as { channel?: unknown }).channel !== 'rpc') return null;
+    const content = (message as { content?: { kind?: unknown, targetMethod?: unknown, payload?: unknown } }).content;
+    if (content?.kind !== 'invoke' || !Array.isArray(content.payload) || typeof content.targetMethod !== 'string') return null;
+    const first: unknown = content.payload[0];
+    if (KEY_ORDER_JOINING_WRITES.includes(content.targetMethod)) return typeof first === 'string' ? first : null;
+    if (KEY_ORDER_JOINING_READS.includes(content.targetMethod)) {
+        const table = first !== null && typeof first === 'object' ? (first as { table?: unknown }).table : undefined;
+        return typeof table === 'string' ? table : null;
+    }
+    return null;
+}
+
+/**
+ * A table's name as one nonzero 32-bit word (FNV-1a over its UTF-16 units),
+ * for word[2]. Two names that share a tag only make a message for the one
+ * wait for a read of the other, at most one read of that table.
+ */
+export function keyOrderTableTag(table: string): number {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < table.length; i++) {
+        hash ^= table.charCodeAt(i);
+        hash = Math.imul(hash, 0x01000193);
+    }
+    return (hash | 0) || 1;
+}

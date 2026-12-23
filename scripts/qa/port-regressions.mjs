@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, writeFile, stat } from 'node:fs/promises';
+import { access, chmod, constants, mkdtemp, readFile, writeFile, stat } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
@@ -31,6 +31,8 @@ PRAGMA encoding='UTF-16le';
 CREATE TABLE people(id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, payload BLOB);
 INSERT INTO people VALUES(1,'Alice',30,X'DEADBEEF'),(2,'Bob',20,X'00FF'),(3,'Chärlie',40,NULL);
 CREATE INDEX idx_people_name_with_a_deliberately_long_identifier_for_sidebar_layout ON people(name);
+CREATE TABLE formulas(id INTEGER PRIMARY KEY, a TEXT, b TEXT, c BLOB);
+INSERT INTO formulas VALUES(1,'=1+1','x',X'6E6F74650A3D312B310962'),(2,'p','q',NULL);
 CREATE TABLE cells(id INTEGER PRIMARY KEY, body TEXT, computed TEXT GENERATED ALWAYS AS ('value ' || id) STORED);
 INSERT INTO cells(id,body) VALUES(1,'${longText}');
 CREATE TABLE bulk(id INTEGER PRIMARY KEY, value TEXT);
@@ -38,7 +40,23 @@ WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1100)
 INSERT INTO bulk SELECT x,'row '||x FROM n;
 `);
 sqlite(secondaryDb, "CREATE TABLE people(id INTEGER PRIMARY KEY,name TEXT); INSERT INTO people VALUES(9,'Second database');");
-const allowed = new Set([primaryDb, secondaryDb]);
+// Names a file can give its columns and indexes, for the confirmations: sixty
+// indexes named in U+FDFD, one of the widest glyphs, a column named in 3,000
+// characters with two hundred indexes, and an ordinary column with one
+// ordinary index.
+const dialogsDb = join(evidence, 'dialogs.sqlite');
+const wideIndexes = Array.from({ length: 60 }, (_, index) => '\uFDFD'.repeat(8) + index);
+const longColumn = 'notes (hidden, not dropped). ' + 'Reviewed. '.repeat(297) + 'end';
+const longIndexes = Array.from({ length: 200 }, (_, index) => `idx_long_${String(index).padStart(3, '0')}`);
+sqlite(dialogsDb, `CREATE TABLE wide(id INTEGER PRIMARY KEY, w TEXT, o TEXT, "${longColumn}" TEXT);
+INSERT INTO wide VALUES(1, 'a', 'b', 'c');
+CREATE INDEX idx_wide_o ON wide(o);
+${wideIndexes.map(name => `CREATE INDEX "${name}" ON wide(w);`).join('\n')}
+${longIndexes.map(name => `CREATE INDEX ${name} ON wide("${longColumn}");`).join('\n')}`);
+const readOnlyDb = join(evidence, 'read-only.sqlite');
+sqlite(readOnlyDb, "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES(1,'as it was');");
+await chmod(readOnlyDb, 0o444);
+const allowed = new Set([primaryDb, secondaryDb, dialogsDb, readOnlyDb]);
 const artifacts = Object.fromEntries(await Promise.all(['viewer.html', 'worker.js', 'sql-wasm.js', 'sql-wasm.wasm'].map(async name => [name, createHash('sha256').update(await readFile(join(viewerDir, name))).digest('hex')])));
 const saves = [];
 const errors = [];
@@ -117,6 +135,7 @@ try {
         assert.ok(allowed.has(path), 'Only fixture paths may be read');
         return (await readFile(path)).toString('base64');
     });
+    await page.exposeFunction('__qaWritable', path => access(path, constants.W_OK).then(() => true, () => false));
     await page.exposeFunction('__qaSave', async (kind, path, name, bytes) => {
         const target = kind === 'database' ? path : join(evidence, `export-${saves.length}-${name.replace(/[^a-zA-Z0-9._-]/g, '_')}`);
         if (kind === 'database') assert.ok(allowed.has(target), 'Only fixture paths may be overwritten');
@@ -133,6 +152,7 @@ try {
             pickImportSource: () => window.__qaImportPick(),
             readImportText: path => window.__qaImportRead(path),
             readDatabaseBytes: async path => Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)),
+            databaseWritable: path => window.__qaWritable(path),
             saveDatabase: (path, bytes) => window.__qaSave('database', path, '', Array.from(bytes)),
             saveFileAs: (name, bytes) => window.__qaSave('export', '', name, Array.from(bytes)),
             saveDatabaseAs: (name, bytes) => window.__qaSave('export', '', name, Array.from(bytes)),
@@ -238,6 +258,149 @@ try {
         assert.equal(await page.locator('.cm-content').innerText(), draft,
             'Toggling SQL while editing must preserve the draft, never delete its current line');
         await menu('sql-console');
+    });
+    await step('a pending cell edit names the save key, which saves from the SQL editor and from a text field too', async () => {
+        const saveKey = process.platform === 'darwin' ? 'Meta+s' : 'Control+s';
+        const rename = async (name) => {
+            await cell(2, 1).dblclick();
+            await page.locator('.cell-input').fill(name);
+            await page.locator('.cell-input').press('Enter');
+            await page.waitForFunction(() => /^Cell updated - (⌘|Ctrl\+)S to save$/.test(document.querySelector('#statusText')?.textContent ?? ''));
+            assert.match(await page.title(), /Edited/);
+        };
+        const saved = async (name) => {
+            await page.waitForFunction(() => document.querySelector('#statusText')?.textContent === 'Saved primary.sqlite');
+            assert.doesNotMatch(await page.title(), /Edited/);
+            assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=2;'), name);
+        };
+        await table('people');
+        await rename('Bob edited');
+        await menu('sql-console');
+        await page.locator('.cm-content').fill('SELECT 1 AS draft');
+        assert.ok(await page.evaluate(() => document.activeElement?.closest('.cm-editor') !== null), 'the SQL editor has the focus');
+        await page.keyboard.press(saveKey);
+        await saved('Bob edited');
+        assert.equal(await page.locator('.cm-content').innerText(), 'SELECT 1 AS draft');
+        await menu('sql-console');
+        await rename('Bob');
+        await page.locator('#filterInput').focus();
+        await page.keyboard.press(saveKey);
+        await saved('Bob');
+        assert.equal(await page.locator('#filterInput').inputValue(), '');
+    });
+    await step('the console\'s completion list is readable in every theme', async () => {
+        await menu('sql-console');
+        try {
+            for (const theme of ['dark', 'light', 'high-contrast', 'solarized', 'nord']) {
+                await menu(`theme:${theme}`);
+                await page.locator('.cm-content').fill('');
+                await page.keyboard.type('SELECT p');
+                await page.locator('.cm-tooltip-autocomplete li[aria-selected]').waitFor();
+                const ratios = await page.evaluate(() => {
+                    const channels = (color) => {
+                        const [r, g, b, a = 1] = color.match(/[\d.]+/g).map(Number);
+                        if (a !== 1) throw new Error(`not opaque: ${color}`);
+                        return [r, g, b].map(v => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; });
+                    };
+                    const light = (color) => { const [r, g, b] = channels(color); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+                    const contrast = (a, b) => { const [hi, lo] = [light(a), light(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05); };
+                    const list = getComputedStyle(document.querySelector('.cm-tooltip-autocomplete'));
+                    const plain = getComputedStyle(document.querySelector('.cm-tooltip-autocomplete li:not([aria-selected])'));
+                    const selected = getComputedStyle(document.querySelector('.cm-tooltip-autocomplete li[aria-selected]'));
+                    return {
+                        plain: contrast(plain.color, list.backgroundColor),
+                        selected: contrast(selected.color, selected.backgroundColor),
+                        surfaces: contrast(selected.backgroundColor, list.backgroundColor)
+                    };
+                });
+                // The floors of tests/unit/desktop_theme_contrast.test.ts.
+                assert.ok(ratios.plain >= 4.5 && ratios.selected >= 4.5 && ratios.surfaces >= 1.05, `${theme}: ${JSON.stringify(ratios)}`);
+                await page.screenshot({ path: join(evidence, `02-completion-${theme}.png`) });
+                await page.keyboard.press('Escape');
+            }
+        } finally {
+            await menu('theme:dark');
+        }
+        await page.locator('.cm-content').fill('');
+        await menu('sql-console');
+    });
+    await step('a copy of text selected with the mouse marks a cell that could be a formula, and leaves any other alone', async () => {
+        await menu('sql-console');
+        await sql("SELECT '=1+1' AS a, 'x' AS b UNION ALL SELECT 'y', 'z'", '');
+        // The event is the page's own, so the machine's clipboard is neither
+        // read nor written; its target is where the browser would send it.
+        const copyOfSelection = () => page.evaluate(() => {
+            const clipboardData = new DataTransfer();
+            const selection = document.getSelection();
+            const node = selection.anchorNode;
+            const event = new ClipboardEvent('copy', { clipboardData, bubbles: true, cancelable: true });
+            (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement).dispatchEvent(event);
+            return { selected: selection.toString(), taken: event.defaultPrevented,
+                text: clipboardData.getData('text/plain'), html: clipboardData.getData('text/html') };
+        });
+        // A real drag makes the selection.
+        const copyOfDrag = async (from, to) => {
+            // A press on text already selected would drag it instead.
+            await page.evaluate(() => document.getSelection().removeAllRanges());
+            const [start, end] = [await from.boundingBox(), await to.boundingBox()];
+            await page.mouse.move(start.x + 1, start.y + start.height / 2);
+            await page.mouse.down();
+            await page.mouse.move(end.x + end.width - 2, end.y + end.height / 2, { steps: 8 });
+            await page.mouse.up();
+            return copyOfSelection();
+        };
+        const MARKED = `<td style="mso-number-format:'\\@'" sdnum="1033;0;@">`;
+        const result = text => page.locator('#consoleResults td').filter({ hasText: text }).first();
+        const formula = await copyOfDrag(result('=1+1'), result('z'));
+        assert.equal(formula.taken, true);
+        assert.equal(formula.text, '=1+1\tx\ny\tz');
+        assert.equal(formula.html, `<meta charset="utf-8"><table><tr>${MARKED}=1+1</td><td>x</td></tr><tr><td>y</td><td>z</td></tr></table>`);
+        const plain = await copyOfDrag(result('y'), result('z'));
+        assert.match(plain.selected, /y\s+z/);
+        assert.deepEqual([plain.taken, plain.text, plain.html], [false, '', '']);
+        await page.evaluate(() => document.getSelection().removeAllRanges());
+        await menu('sql-console');
+
+        // The grid: the cells of a row stay in one row, whatever the browser puts
+        // between them in the selection's text, and the row number is left out.
+        await table('formulas');
+        const text = (rowId, col) => cell(rowId, col).locator('.cell-text');
+        const row = await copyOfDrag(text(1, 1), text(1, 2));
+        assert.equal(row.text, '=1+1\tx');
+        assert.equal(row.html, `<meta charset="utf-8"><table><tr>${MARKED}=1+1</td><td>x</td></tr></table>`);
+        const rows = await copyOfDrag(text(1, 1), text(2, 1));
+        assert.match(rows.text, /^=1\+1\tx\t[^\t\n]*\n2\tp\t$/);
+        assert.match(rows.html, /<tr><td style="[^"]*" sdnum="[^"]*">=1\+1<\/td><td>x<\/td>.*<\/tr><tr><td>2<\/td><td>p<\/td><td><\/td><\/tr><\/table>$/);
+        assert.deepEqual((await copyOfDrag(text(2, 1), text(2, 2))).taken, false);
+        // Ended on the status bar: the table's rows stay, its words after them.
+        const past = await copyOfDrag(text(1, 1), page.locator('#statusText'));
+        assert.match(past.selected, /records/);
+        assert.match(past.text, /^=1\+1\tx\t[^\t\n]*\t\n2\tp\tq\tNULL\n[^\n]*records/);
+        assert.match(past.html, /<tr><td style="[^"]*" sdnum="[^"]*">=1\+1<\/td><td>x<\/td><td>[^<]*<\/td><td><\/td><\/tr><tr><td>2<\/td><td>p<\/td><td>q<\/td><td>NULL<\/td><\/tr>/);
+        // The same where the browser selects the row numbers too, as WebKitGTK
+        // 2.52 does: they are in the selection's text and not in the copy.
+        const numbers = await page.addStyleTag({ content: '.data-cell.row-number, .header-cell { user-select: text !important; }' });
+        const numbered = await copyOfDrag(text(1, 1), text(2, 1));
+        assert.match(numbered.selected, /\s2\s+2\s+p/);
+        assert.deepEqual([numbered.text, numbered.html], [rows.text, rows.html]);
+        const numberedPast = await copyOfDrag(text(1, 1), page.locator('#statusText'));
+        assert.deepEqual([numberedPast.text, numberedPast.html], [past.text, past.html]);
+        const toNumber = await copyOfDrag(text(1, 1), page.locator('.data-cell.row-number').nth(1));
+        assert.match(toNumber.selected, /\s2\s*$/);
+        assert.match(toNumber.text, /^=1\+1\tx(\t[^\t\n]*)+$/, 'one row, and no row for the number');
+        await numbers.evaluate(style => style.remove());
+        await page.evaluate(() => document.getSelection().removeAllRanges());
+
+        // The cell inspector: Select All in a preview of one page is the value.
+        await cell(1, 3).dblclick();
+        await page.locator('#blob-inspector-modal').waitFor({ state: 'visible' });
+        await page.locator('#tab-preview pre').click();
+        await page.keyboard.press('Control+a');
+        const value = await copyOfSelection();
+        assert.equal(value.text, 'note\n=1+1\tb');
+        assert.equal(value.html.split('<td').length, 2, 'one cell');
+        await page.keyboard.press('Escape');
+        await page.locator('#blob-inspector-modal').waitFor({ state: 'hidden' });
     });
     await step('create WITHOUT ROWID table with literal default', async () => {
         await page.locator('#btnOpenCreateTable').click();
@@ -443,6 +606,162 @@ try {
         await page.waitForFunction(() => document.querySelectorAll('.db-tab-select').length === 1);
         assert.equal(sqlite(secondaryDb, 'SELECT name FROM people WHERE id=9;'), 'Second database');
         assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=1;'), 'Alice edited');
+    });
+    await step('a file marked read-only opens read-only with the reason, and edits and saves once it is writable', async () => {
+        const saveKey = process.platform === 'darwin' ? 'Meta+s' : 'Control+s';
+        const reason = 'This database file cannot be written by this process, so it is open read-only.';
+        nextPick = readOnlyDb;
+        await menu('open-db');
+        await table('notes');
+        assert.equal(await page.locator('#btnImportData').isDisabled(), true);
+        await cell(1, 1).dblclick();
+        assert.equal(await page.locator('.cell-input').count(), 0, 'no editor opens on a read-only database');
+        const before = saves.length;
+        await page.locator('#statusText').click();
+        await page.keyboard.press(saveKey);
+        await page.waitForFunction(reason => document.querySelector('#statusText')?.textContent === reason, reason);
+        await page.screenshot({ path: join(evidence, '08-read-only.png') });
+        assert.equal(saves.length, before);
+        await chmod(readOnlyDb, 0o644);
+        await menu('refresh-db');
+        await page.waitForFunction(() => document.querySelector('#btnImportData')?.disabled === false);
+        await cell(1, 1).dblclick();
+        await page.locator('.cell-input').fill('edited');
+        await page.locator('.cell-input').press('Enter');
+        await page.waitForFunction(() => document.title.includes('Edited'));
+        await saveDb();
+        assert.equal(sqlite(readOnlyDb, 'SELECT body FROM notes;'), 'edited');
+        await page.keyboard.press('ControlOrMeta+w');
+        await page.waitForFunction(() => document.querySelectorAll('.db-tab-select').length <= 1);
+    });
+    await step('a name of any length or width leaves a confirmation\'s words and buttons in view; an ordinary one reads as 0.4.1 drew it', async () => {
+        // What the user sees of a confirmation: each paragraph's text and
+        // nodes, the names in boxes, and the app's words or buttons that are
+        // out of view (a box scrolls, so the names in one are not counted).
+        const look = (modalId) => page.evaluate((modalId) => {
+            const overlay = document.getElementById(modalId);
+            const body = overlay.querySelector('.modal-body');
+            const view = body.getBoundingClientRect();
+            const inView = (rect) => rect.top >= Math.max(view.top, 0) - 0.5 && rect.bottom <= Math.min(view.bottom, innerHeight) + 0.5
+                && rect.left >= Math.max(view.left, 0) - 0.5 && rect.right <= Math.min(view.right, innerWidth) + 0.5;
+            const wordsOutOfView = [];
+            const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                if (node.parentElement.closest('.confirm-names')) continue;
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                if (![...range.getClientRects()].every(inView)) wordsOutOfView.push(node.data.slice(0, 80));
+            }
+            const buttonsOutOfView = [...overlay.querySelectorAll('.modal-footer button')].filter(button => {
+                const rect = button.getBoundingClientRect();
+                return rect.top < 0 || rect.left < 0 || rect.bottom > innerHeight || rect.right > innerWidth;
+            }).map(button => button.textContent);
+            return {
+                paragraphs: [...body.children].map(paragraph => ({ text: paragraph.textContent, nodes: [...paragraph.childNodes].map(node => node.nodeName) })),
+                boxes: [...body.querySelectorAll('.confirm-names')].map(box => box.textContent),
+                lineBoxes: body.querySelectorAll('.confirm-names-line').length,
+                wordsOutOfView,
+                buttonsOutOfView,
+                scrolls: body.scrollHeight - body.clientHeight > 1 || body.scrollWidth - body.clientWidth > 1
+            };
+        }, modalId);
+        // `whileOpen` runs while the column drop's confirmation is open.
+        const dropColumn = async (column, shot, whileOpen) => {
+            await table('wide');
+            const header = await page.$$eval('th[data-column]', (headers, column) => headers.findIndex(th => th.dataset.column === column), column);
+            await page.locator('th[data-column] .select-column-icon').nth(header).click();
+            await page.locator('#btnDeleteRows').click();
+            await page.locator('#deleteModal').waitFor({ state: 'visible' });
+            const asked = await look('deleteModal');
+            await page.screenshot({ path: join(evidence, `09-${shot}-delete.png`) });
+            await page.locator('#btnSubmitDelete').click();
+            const prompt = page.locator('#destructiveConfirmModal');
+            await prompt.waitFor({ state: 'visible' });
+            const confirmed = await look('destructiveConfirmModal');
+            await page.screenshot({ path: join(evidence, `09-${shot}-confirm.png`) });
+            if (whileOpen) await whileOpen();
+            await prompt.locator('.modal-cancel').click();
+            await prompt.waitFor({ state: 'hidden' });
+            if (await page.locator('#deleteModal').isVisible()) await page.locator('#deleteModal .modal-cancel').click();
+            return { asked, confirmed };
+        };
+        const inView = (shown) => {
+            assert.deepEqual(shown.wordsOutOfView, []);
+            assert.deepEqual(shown.buttonsOutOfView, []);
+            assert.equal(shown.scrolls, false);
+        };
+        const warning = /^This cannot be undone with .+ — it ends the undo history for this database\.$/;
+        // The window resized, or zoomed, to 480x320 (1200x800 at 250%) while
+        // the confirmation is open, and back.
+        const resized = async (shot, settled) => {
+            await page.setViewportSize({ width: 480, height: 320 });
+            await page.waitForFunction(settled);
+            const narrow = await look('destructiveConfirmModal');
+            await page.screenshot({ path: join(evidence, `09-${shot}-480x320.png`) });
+            await page.setViewportSize({ width: 800, height: 500 });
+            await page.waitForFunction(() => !document.querySelector('#destructiveConfirmModal .confirm-names-line'));
+            return { narrow, back: await look('destructiveConfirmModal') };
+        };
+        const nextFrame = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(() => resolve(true))));
+        nextPick = dialogsDb;
+        await menu('open-db');
+        // The smallest window the app opens.
+        await page.setViewportSize({ width: 800, height: 500 });
+        try {
+            // An ordinary column and index: one text node a paragraph, no box,
+            // at 800x500 and at 480x320.
+            let ordinaryResized;
+            const ordinary = await dropColumn('o', 'ordinary', async () => { ordinaryResized = await resized('ordinary', nextFrame); });
+            assert.deepEqual(ordinaryResized.narrow.paragraphs, ordinary.confirmed.paragraphs);
+            assert.deepEqual(ordinaryResized.back.paragraphs, ordinary.confirmed.paragraphs);
+            assert.deepEqual(ordinary.asked.paragraphs, [{
+                text: 'Are you sure you want to delete 1 column (o)? This will permanently remove the column and its data.', nodes: ['#text']
+            }]);
+            assert.deepEqual(ordinary.confirmed.paragraphs.slice(0, 2), [
+                { text: 'Drop column o from "wide"?', nodes: ['#text'] },
+                { text: 'These indexes depend on it and will be dropped first: idx_wide_o.', nodes: ['#text'] }
+            ]);
+            assert.match(ordinary.confirmed.paragraphs[2].text, warning);
+            assert.deepEqual(ordinary.confirmed.paragraphs[2].nodes, ['#text']);
+            for (const shown of [ordinary.asked, ordinary.confirmed, ordinaryResized.narrow, ordinaryResized.back]) {
+                assert.deepEqual(shown.boxes, []);
+                inView(shown);
+            }
+            // Sixty of the widest glyph's names: every one listed, in a box.
+            const wide = await dropColumn('w', 'wide-indexes');
+            const listed = wide.confirmed.paragraphs[1].text;
+            assert.ok(listed.startsWith('These indexes depend on it and will be dropped first: ') && listed.endsWith('.'), listed.slice(0, 80));
+            const names = listed.slice('These indexes depend on it and will be dropped first: '.length, -1);
+            assert.deepEqual(names.split(', ').sort(), [...wideIndexes].sort());
+            assert.deepEqual(wide.confirmed.boxes, [names]);
+            assert.match(wide.confirmed.paragraphs[2].text, warning);
+            inView(wide.confirmed);
+            // A column named in 3,000 characters, with two hundred indexes:
+            // shown whole, in boxes; at 480x320, in boxes one line high.
+            let longResized;
+            const long = await dropColumn(longColumn, 'long-column', async () => {
+                longResized = await resized('long-column', () => document.querySelector('#destructiveConfirmModal .confirm-names-line'));
+            });
+            assert.equal(long.asked.paragraphs[0].text,
+                `Are you sure you want to delete 1 column (${longColumn})? This will permanently remove the column and its data.`);
+            assert.deepEqual(long.asked.boxes, [longColumn]);
+            const longParagraphs = [
+                `Drop column ${longColumn} from "wide"?`,
+                `These indexes depend on it and will be dropped first: ${longIndexes.join(', ')}.`
+            ];
+            for (const shown of [long.confirmed, longResized.narrow, longResized.back]) {
+                assert.deepEqual(shown.paragraphs.slice(0, 2).map(paragraph => paragraph.text), longParagraphs);
+                assert.match(shown.paragraphs[2].text, warning);
+                assert.deepEqual(shown.boxes, [longColumn, longIndexes.join(', ')]);
+                inView(shown);
+            }
+            assert.equal(long.confirmed.lineBoxes, 0);
+            assert.equal(longResized.narrow.lineBoxes, 2);
+            assert.equal(longResized.back.lineBoxes, 0);
+            inView(long.asked);
+        } finally {
+            await page.setViewportSize({ width: 1440, height: 1000 });
+        }
     });
     await writeFile(join(evidence, 'results.json'), JSON.stringify({ viewerDir, artifacts, saves, errors }, null, 2));
     console.log(`Evidence: ${evidence}`);

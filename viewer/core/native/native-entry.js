@@ -4,8 +4,11 @@
  * and run inside
  * the pinned txiki fork:
  *
- *     tjs run native-worker-desktop.js <dbPath> ro|rw
+ *     tjs run native-worker-desktop.js <dbPath> ro|rw --identity=<dev>:<ino> [--folder=<dev>:<ino>]
  *     tjs run native-worker-desktop.js --unbound
+ *
+ * The shell runs native-worker-loader.js with the same arguments, which runs this
+ * bundle from its bytecode image (scripts/lib/native-image.mjs) or, without it, as is.
  *
  * It is the SAME worker method layer the WASM engine uses —
  * worker/worker.js, byte-untouched apart from its engine
@@ -26,13 +29,20 @@
  *   argv[1]  the literal string `ro` (read-only session) or `rw` (writable).
  *            Required: an omitted or unknown token is a spawn bug and fails
  *            closed with the usage exit rather than defaulting to writable.
+ *   argv[2]  `--identity=<dev>:<ino>`: the file the shell checked at argv[0]
+ *            (native.rs admit_file, FileIdentity::sidecar_argument), which the
+ *            open must reach (opened-file.js). Required, like argv[1].
+ *   argv[3]  `--folder=<dev>:<ino>`: the folder the shell found that file in
+ *            (native.rs FolderPin), where it pinned one; the database and its
+ *            journals are then opened through it (native-host.js databaseOpenPath).
  *
  *   or, alone, `--unbound`: a sidecar the shell starts ahead of an open. It
  *   loads and waits; the first frame it reads must be the shell's bind,
  *   `{ "channel": "shell", "content": { "kind": "bind", "path": <canonical
- *   path>, "mode": "ro"|"rw" } }`, which binds it exactly as argv[0] and
- *   argv[1] would have (native-host.js bindFromShell). Any other first frame,
- *   or a second bind, exits with the usage code; until bound no database opens.
+ *   path>, "mode": "ro"|"rw", "identity": "<dev>:<ino>", "folder": "<dev>:<ino>"
+ *   or null } }`, which binds it exactly as argv[0] to argv[3] would have
+ *   (native-host.js bindFromShell). Any other first frame, or a second bind,
+ *   exits with the usage code; until bound no database opens.
  *
  * EXIT CODES:
  *   0  stdin EOF — clean shutdown, and the primary orphan signal (parent

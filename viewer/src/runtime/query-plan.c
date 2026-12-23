@@ -840,6 +840,269 @@ static void console_row(sqlite3_context *context, int argc, sqlite3_value **argv
 }
 #endif
 
+
+/*
+ * sqlite_explorer_key_order(spec, k0, k1, ...): an aggregate over the key
+ * members of a WITHOUT ROWID table's rows, fed in the order its key b-tree
+ * holds them, that answers 1 when a row holds a NULL member or is not
+ * strictly after the row before it under the key's comparison, and 0
+ * otherwise (no rows included). worker.js primaryKeyOrderScanSql feeds it
+ * in place of the window-function read, which answers the same
+ * (tests/runtime/query-plan-fuzz.c holds the two together), wherever the
+ * read runs as one statement; a read stepped in slices keeps the window
+ * read, which can answer between rows.
+ *
+ * spec names the database's text encoding ('8' UTF-8, 'l' UTF-16le, 'b'
+ * UTF-16be), then each member's collation ('B' BINARY, 'N' NOCASE, 'R'
+ * RTRIM) and direction ('+' ascending, '-' descending): "8B+N-". A row's
+ * member is compared with the previous row's as sqlite3MemCompare compares
+ * them, which is what "c COLLATE X > p" runs on two values without affinity:
+ * NULL first, then numbers by value (an INTEGER against a REAL exactly, as
+ * sqlite3IntFloatCompare), then TEXT by the collation, then BLOBs by their
+ * bytes and length. A column read gives a REAL as a double, never as
+ * SQLite's integer-held REAL. BINARY compares TEXT in the database's
+ * encoding, the one SQLite compares it in; NOCASE and RTRIM exist for UTF-8
+ * only, so SQLite compares their TEXT converted to UTF-8, and so does this
+ * (sqlite3_value_text). NOCASE is sqlite3_strnicmp over the shorter length,
+ * then the lengths, as nocaseCollatingFunc; RTRIM drops trailing spaces from
+ * both, then compares as BINARY, as rtrimCollFunc. A TEXT argument in
+ * another encoding than spec names is an error, never a comparison.
+ */
+#define KEY_ORDER_BINARY 0
+#define KEY_ORDER_NOCASE 1
+#define KEY_ORDER_RTRIM 2
+
+typedef struct KeyOrderMember {
+    int collation;
+    int descending;
+    /* The previous row's value: its storage class and, by class, its number or its bytes. */
+    int type;
+    sqlite3_int64 integer;
+    double real;
+    unsigned char *bytes;
+    int length;
+    sqlite3_int64 capacity;
+} KeyOrderMember;
+
+typedef struct KeyOrderState {
+    KeyOrderMember *member;
+    int members;
+    int encoding;
+    int has_previous;
+    int bad;
+} KeyOrderState;
+
+static const unsigned char key_order_empty[1] = { 0 };
+
+/* sqlite3IntFloatCompare: integer against a double, exactly (NaN never reaches here). */
+static int key_order_int_real(sqlite3_int64 integer, double real) {
+    if (real < -9223372036854775808.0) return 1;
+    if (real >= 9223372036854775808.0) return -1;
+    sqlite3_int64 truncated = (sqlite3_int64) real;
+    if (integer < truncated) return -1;
+    if (integer > truncated) return 1;
+    return ((double) integer < real) ? -1 : ((double) integer > real);
+}
+
+/* memcmp over the shorter length, then the lengths (the native builds link no libc). */
+static int key_order_bytes(const unsigned char *a, int na, const unsigned char *b, int nb) {
+    int n = na < nb ? na : nb;
+    for (int i = 0; i < n; i++) {
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return na - nb;
+}
+
+static int key_order_text(int collation, const unsigned char *a, int na, const unsigned char *b, int nb) {
+    if (collation == KEY_ORDER_NOCASE) {
+        int order = sqlite3_strnicmp((const char *) a, (const char *) b, na < nb ? na : nb);
+        return order != 0 ? order : na - nb;
+    }
+    if (collation == KEY_ORDER_RTRIM) {
+        while (na > 0 && a[na - 1] == ' ') na--;
+        while (nb > 0 && b[nb - 1] == ' ') nb--;
+    }
+    return key_order_bytes(a, na, b, nb);
+}
+
+/*
+ * The bytes a TEXT or BLOB member compares by (TEXT as above) and their
+ * length; 0 with *error set to a message, or left 0 for no memory.
+ */
+static const unsigned char *key_order_value_bytes(sqlite3_value *value, int type, int encoding, int collation,
+                                                  int *length, const char **error) {
+    if (type == SQLITE_BLOB) {
+        const unsigned char *bytes = (const unsigned char *) sqlite3_value_blob(value);
+        *length = sqlite3_value_bytes(value);
+        if (bytes) return bytes;
+        return *length == 0 ? key_order_empty : 0;
+    }
+    if (sqlite3_value_encoding(value) != encoding) {
+        *error = "sqlite_explorer_key_order: a TEXT key in another encoding than the database's";
+        return 0;
+    }
+    const unsigned char *bytes;
+    if (collation != KEY_ORDER_BINARY || encoding == SQLITE_UTF8) {
+        bytes = sqlite3_value_text(value);
+        *length = sqlite3_value_bytes(value);
+    } else {
+        /* The value's own encoding: neither call converts it. */
+        bytes = (const unsigned char *) (encoding == SQLITE_UTF16LE ? sqlite3_value_text16le(value) : sqlite3_value_text16be(value));
+        *length = sqlite3_value_bytes16(value);
+    }
+    /* SQLite answers a TEXT value's bytes, an empty one included, unless out of memory. */
+    return bytes;
+}
+
+static int key_order_keep(KeyOrderMember *member, int type, sqlite3_value *value, const unsigned char *bytes, int length) {
+    member->type = type;
+    if (type == SQLITE_INTEGER) member->integer = sqlite3_value_int64(value);
+    else if (type == SQLITE_FLOAT) member->real = sqlite3_value_double(value);
+    else {
+        if ((sqlite3_int64) length > member->capacity) {
+            sqlite3_int64 capacity = member->capacity < 64 ? 64 : member->capacity;
+            while (capacity < (sqlite3_int64) length) capacity *= 2;
+            unsigned char *grown = (unsigned char *) sqlite3_realloc64(member->bytes, (sqlite3_uint64) capacity);
+            if (!grown) return SQLITE_NOMEM;
+            member->bytes = grown;
+            member->capacity = capacity;
+        }
+        for (int i = 0; i < length; i++) member->bytes[i] = bytes[i];
+        member->length = length;
+    }
+    return SQLITE_OK;
+}
+
+/* sqlite3MemCompare(this row's non-NULL member, the previous row's, collation). */
+static int key_order_compare(int type, sqlite3_value *value, const unsigned char *bytes, int length, const KeyOrderMember *previous) {
+    int number = type == SQLITE_INTEGER || type == SQLITE_FLOAT;
+    int previous_number = previous->type == SQLITE_INTEGER || previous->type == SQLITE_FLOAT;
+    if (number && previous_number) {
+        if (type == SQLITE_INTEGER && previous->type == SQLITE_INTEGER) {
+            sqlite3_int64 integer = sqlite3_value_int64(value);
+            return integer < previous->integer ? -1 : integer > previous->integer;
+        }
+        if (type == SQLITE_FLOAT && previous->type == SQLITE_FLOAT) {
+            double real = sqlite3_value_double(value);
+            return real < previous->real ? -1 : real > previous->real;
+        }
+        if (type == SQLITE_INTEGER) return key_order_int_real(sqlite3_value_int64(value), previous->real);
+        return -key_order_int_real(previous->integer, sqlite3_value_double(value));
+    }
+    if (number) return -1;
+    if (previous_number) return 1;
+    const unsigned char *previous_bytes = previous->length > 0 ? previous->bytes : key_order_empty;
+    if (type == SQLITE_TEXT && previous->type == SQLITE_TEXT) {
+        return key_order_text(previous->collation, bytes, length, previous_bytes, previous->length);
+    }
+    if (type == SQLITE_TEXT) return -1;
+    if (previous->type == SQLITE_TEXT) return 1;
+    return key_order_bytes(bytes, length, previous_bytes, previous->length);
+}
+
+/* Reads spec into state; 0 unless it names the encoding and exactly each member. */
+static int key_order_spec(KeyOrderState *state, const unsigned char *spec, int length) {
+    if (!spec || length != 1 + 2 * state->members) return 0;
+    if (spec[0] == '8') state->encoding = SQLITE_UTF8;
+    else if (spec[0] == 'l') state->encoding = SQLITE_UTF16LE;
+    else if (spec[0] == 'b') state->encoding = SQLITE_UTF16BE;
+    else return 0;
+    for (int i = 0; i < state->members; i++) {
+        unsigned char collation = spec[1 + 2 * i], direction = spec[2 + 2 * i];
+        KeyOrderMember *member = &state->member[i];
+        if (collation == 'B') member->collation = KEY_ORDER_BINARY;
+        else if (collation == 'N') member->collation = KEY_ORDER_NOCASE;
+        else if (collation == 'R') member->collation = KEY_ORDER_RTRIM;
+        else return 0;
+        if (direction != '+' && direction != '-') return 0;
+        member->descending = direction == '-';
+    }
+    return 1;
+}
+
+static void key_order_step(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    KeyOrderState *state = (KeyOrderState *) sqlite3_aggregate_context(context, (int) sizeof(KeyOrderState));
+    if (!state) {
+        sqlite3_result_error_nomem(context);
+        return;
+    }
+    if (state->bad) return;
+    if (!state->member) {
+        if (argc < 2) {
+            sqlite3_result_error(context, "sqlite_explorer_key_order takes a spec and at least one key member", -1);
+            return;
+        }
+        state->member = (KeyOrderMember *) sqlite3_malloc64(sizeof(KeyOrderMember) * (sqlite3_uint64) (argc - 1));
+        if (!state->member) {
+            sqlite3_result_error_nomem(context);
+            return;
+        }
+        state->members = argc - 1;
+        for (int i = 0; i < state->members; i++) {
+            state->member[i].type = SQLITE_NULL;
+            state->member[i].bytes = 0;
+            state->member[i].length = 0;
+            state->member[i].capacity = 0;
+        }
+        if (sqlite3_value_type(argv[0]) != SQLITE_TEXT
+            || !key_order_spec(state, sqlite3_value_text(argv[0]), sqlite3_value_bytes(argv[0]))) {
+            sqlite3_result_error(context, "sqlite_explorer_key_order: a spec that does not name each member", -1);
+            return;
+        }
+    } else if (argc - 1 != state->members) {
+        sqlite3_result_error(context, "sqlite_explorer_key_order: a row with another number of members", -1);
+        return;
+    }
+    /* after: the first member that differs from the previous row's differs upwards (downwards for DESC). */
+    int decided = 0, after = 0;
+    for (int i = 0; i < state->members; i++) {
+        sqlite3_value *value = argv[1 + i];
+        KeyOrderMember *member = &state->member[i];
+        int type = sqlite3_value_type(value);
+        if (type == SQLITE_NULL) {
+            /* A sound key holds no NULL member. */
+            state->bad = 1;
+            return;
+        }
+        const unsigned char *bytes = 0;
+        int length = 0;
+        if (type == SQLITE_TEXT || type == SQLITE_BLOB) {
+            const char *error = 0;
+            bytes = key_order_value_bytes(value, type, state->encoding, member->collation, &length, &error);
+            if (!bytes) {
+                if (error) sqlite3_result_error(context, error, -1);
+                else sqlite3_result_error_nomem(context);
+                return;
+            }
+        }
+        if (state->has_previous && !decided) {
+            int order = key_order_compare(type, value, bytes, length, member);
+            if (order != 0) {
+                decided = 1;
+                after = member->descending ? order < 0 : order > 0;
+            }
+        }
+        if (key_order_keep(member, type, value, bytes, length) != SQLITE_OK) {
+            sqlite3_result_error_nomem(context);
+            return;
+        }
+    }
+    if (state->has_previous && !after) state->bad = 1;
+    state->has_previous = 1;
+}
+
+/* Also how SQLite frees the state of a statement reset or interrupted mid-walk. */
+static void key_order_final(sqlite3_context *context) {
+    KeyOrderState *state = (KeyOrderState *) sqlite3_aggregate_context(context, 0);
+    int bad = state ? state->bad : 0;
+    if (state && state->member) {
+        for (int i = 0; i < state->members; i++) sqlite3_free(state->member[i].bytes);
+        sqlite3_free(state->member);
+        state->member = 0;
+    }
+    sqlite3_result_int(context, bad);
+}
+
 #ifdef _WIN32
 __declspec(dllexport)
 #endif
@@ -864,6 +1127,8 @@ int sqlite3_sqliteexplorer_init(sqlite3 *db, char **error, const sqlite3_api_rou
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_console_row", -1,
         SQLITE_UTF8 | SQLITE_DIRECTONLY | SQLITE_DETERMINISTIC, 0, console_row, 0, 0, 0);
 #endif
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_key_order", -1,
+        SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, 0, key_order_step, key_order_final, 0);
     /* Non-NULL user data: this SQLite's LIKE can match a BLOB. */
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_like_any", -1,
         SQLITE_UTF8 | SQLITE_DIRECTONLY | SQLITE_DETERMINISTIC,

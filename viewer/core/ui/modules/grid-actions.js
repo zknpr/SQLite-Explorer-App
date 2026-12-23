@@ -20,6 +20,7 @@ import {
     getOrderedRowIndices
 } from './data-utils.js';
 import { openCellPreview, startCellEdit, openCellInVsCode } from './edit.js';
+import { noteEditIntent } from './edit-intent.js';
 import {
     GLOBAL_MATCH_SCOPE,
     getPreferredMatchScope,
@@ -921,6 +922,7 @@ export function onRowNumberClick(event, rowId, rowIdx, allocationConfirmed = fal
         );
         if (guardResult !== SELECTION_ALLOWED_SYNCHRONOUSLY) return guardResult;
     }
+    noteEditIntent();
 
     // Clear cell selection
     state.selectedCells = [];
@@ -984,6 +986,7 @@ export function onSelectAllClick(event, allocationConfirmed = false) {
         );
         if (guardResult !== SELECTION_ALLOWED_SYNCHRONOUSLY) return guardResult;
     }
+    noteEditIntent();
 
     state.selectedCells = [];
     state.lastSelectedCell = null;

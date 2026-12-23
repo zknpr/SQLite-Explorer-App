@@ -68,10 +68,12 @@ const VACUUM_PREFIX = /^vacuum\b/i;
  * PRAGMA, EXPLAIN) is un-viewable BY DESIGN, so a probe failure on it is not a
  * failure at all -- it is the ladder's documented "[]" rung.
  *
- * Used only to decide whether a probe refusal is worth escalating (see
- * `withColumnProbeView`). Over-matching is harmless: `WITH ... INSERT` leads
- * with WITH and is not viewable, but it is refused for its own reasons long
- * before column names matter.
+ * Used to answer the probe of any other statement without compiling a view
+ * (SQLite refuses such a body as it parses the CREATE), and to decide whether
+ * a probe refusal is worth escalating (see `withColumnProbeView`).
+ * Over-matching is harmless: `WITH ... INSERT` leads with WITH and is not
+ * viewable, but it is refused for its own reasons long before column names
+ * matter.
  */
 const VIEWABLE_PREFIX = /^(?:select|values|with)\b/i;
 
@@ -189,13 +191,17 @@ const SCHEMA_PRAGMAS = new Set(['schema_version', 'writable_schema']);
  * connection moves it), the temp schema's own rows (only this connection
  * changes them, and a probe's own CREATE and DROP leave them as they were),
  * the two column-naming pragmas, and query_only, so a query_only armed by
- * something other than the shim is probed and refused as before.
+ * something other than the shim is probed and refused as before. Every name
+ * carries its schema: SQLite resolves a bare `pragma_query_only`, or
+ * `sqlite_temp_schema`, to a table or view of that name in the opened file
+ * first (a main view of the catalog's name is written under writable_schema),
+ * and the stamp must be SQLite's own answer.
  */
-const PROBE_STAMP_SQL = 'SELECT (SELECT schema_version FROM pragma_schema_version) AS m, '
-    + "(SELECT group_concat(type || char(31) || name || char(31) || tbl_name || char(31) || ifnull(sql, ''), char(30)) FROM sqlite_temp_schema) AS t, "
-    + '(SELECT full_column_names FROM pragma_full_column_names) AS f, '
-    + '(SELECT short_column_names FROM pragma_short_column_names) AS s, '
-    + '(SELECT query_only FROM pragma_query_only) AS q';
+const PROBE_STAMP_SQL = 'SELECT (SELECT schema_version FROM pragma.pragma_schema_version) AS m, '
+    + "(SELECT group_concat(type || char(31) || name || char(31) || tbl_name || char(31) || ifnull(sql, ''), char(30)) FROM temp.sqlite_schema) AS t, "
+    + '(SELECT full_column_names FROM pragma.pragma_full_column_names) AS f, '
+    + '(SELECT short_column_names FROM pragma.pragma_short_column_names) AS s, '
+    + '(SELECT query_only FROM pragma.pragma_query_only) AS q';
 
 /** How many probe answers a connection keeps, and the longest probe text it keeps one for. */
 const PROBE_CACHE_ENTRIES = 256;
@@ -627,7 +633,7 @@ function toSqlJsValue(value, useBigInt) {
  * statement whose text is empty, which is exactly `sqlite3_prepare_v2`
  * yielding a NULL statement.
  */
-function compileNext(backing, sql, from, describe, onSchemaUnsettled, { firstOnly = false, vetOnly = false } = {}) {
+function compileNext(backing, sql, from, describe, hooks, { firstOnly = false, vetOnly = false } = {}) {
     if (from >= sql.length) return null;
     const rest = sql.slice(from);
     // SECURITY: reject ATTACH/DETACH before it is ever compiled. `compileNext`
@@ -660,10 +666,13 @@ function compileNext(backing, sql, from, describe, onSchemaUnsettled, { firstOnl
     // here, before `backing.prepare` ever sees them (see PATH_PRAGMAS).
     const pragma = pragmaNameOf(leading);
     if (pragma !== null && PATH_PRAGMAS.has(pragma)) throw pathPragmaBlockedError(pragma);
-    if (pragma !== null && SCHEMA_PRAGMAS.has(pragma) && /[=(]/.test(leading)) onSchemaUnsettled?.();
+    if (pragma !== null && SCHEMA_PRAGMAS.has(pragma) && /[=(]/.test(leading)) hooks?.schemaUnsettled();
+    // The one statement that sets the connection's lock wait (read or set: a
+    // read costs only the next restoreLockWait setting it again).
+    if (pragma === 'busy_timeout') hooks?.lockWaitSet();
     // A rollback can put the schema cookie back, and a later change can then
     // bring it to a number a kept probe answer was read under.
-    if (ROLLBACK_PREFIX.test(head)) onSchemaUnsettled?.();
+    if (ROLLBACK_PREFIX.test(head)) hooks?.schemaUnsettled();
     // `vetOnly` (with firstOnly): the refusals above and the INTO check, and
     // nothing compiled here: the caller compiles the text where it runs it
     // (readFirstColumnAsync, on the runtime's thread pool, which compiles and
@@ -672,7 +681,7 @@ function compileNext(backing, sql, from, describe, onSchemaUnsettled, { firstOnl
         if (!firstOnly) throw new Error('Internal error: vetOnly needs firstOnly');
         if (leading === '') return null;
         if (VACUUM_PREFIX.test(head) && INTO_WORD.test(rest)) throw vacuumIntoBlockedError();
-        return { compiled: null, source: rest, expanded: undefined, end: sql.length };
+        return { compiled: null, source: rest, expanded: undefined, end: sql.length, setsLockWait: pragma === 'busy_timeout' };
     }
     let compiled;
     try {
@@ -700,7 +709,7 @@ function compileNext(backing, sql, from, describe, onSchemaUnsettled, { firstOnl
             finalizeQuietly(compiled);
             throw vacuumIntoBlockedError();
         }
-        return { compiled, source: rest, expanded: undefined, end: sql.length };
+        return { compiled, source: rest, expanded: undefined, end: sql.length, setsLockWait: pragma === 'busy_timeout' };
     }
     let text;
     try {
@@ -746,7 +755,7 @@ function compileNext(backing, sql, from, describe, onSchemaUnsettled, { firstOnl
     // `text` is captured HERE, before any bind: it is the source with every
     // parameter rendered as NULL. Read later it would inline the bound VALUES
     // instead, which is both non-deterministic and user data in SQL text.
-    return { compiled, source, expanded: text, end: from + length };
+    return { compiled, source, expanded: text, end: from + length, setsLockWait: pragma === 'busy_timeout' };
 }
 
 function finalizeQuietly(statement) {
@@ -768,10 +777,10 @@ function finalizeQuietly(statement) {
  * blocked vectors' effects land at step), and only runs at all when one of the
  * scanned keywords is present.
  */
-function rejectPathAuthorityViolationsInScript(backing, sql, describe, onSchemaUnsettled) {
+function rejectPathAuthorityViolationsInScript(backing, sql, describe, hooks) {
     let cursor = 0;
     for (;;) {
-        const next = compileNext(backing, sql, cursor, describe, onSchemaUnsettled);
+        const next = compileNext(backing, sql, cursor, describe, hooks);
         if (next === null) return;
         cursor = next.end;
         finalizeQuietly(next.compiled);
@@ -814,6 +823,11 @@ function watchLockRefusals(database, onRefused, onRunFailed) {
         prepare: (sql) => watchStatement(watch(() => database.prepare(sql))),
         exec: (sql) => watchRun(() => database.exec(sql)),
         vacuumInto: (target) => watch(() => database.vacuumInto(target)),
+        // Only where the runtime has it: native-host.js answers a held export
+        // ERR_EXPORT_FOLDER_UNSUPPORTED when it is absent.
+        ...(typeof database.vacuumIntoFolder === 'function'
+            ? { vacuumIntoFolder: (folder, identity, name) => watch(() => database.vacuumIntoFolder(folder, identity, name)) }
+            : {}),
         close: () => database.close(),
         get inTransaction() {
             return database.inTransaction;
@@ -833,6 +847,8 @@ function watchLockRefusals(database, onRefused, onRunFailed) {
                 throw error;
             }
         },
+        /** allAsync for a read whose failure the caller judges (backgroundReadAsync). */
+        allAsyncJudged: (sql, params, options) => database.allAsync(sql, params ?? [], options),
         setQueryDeadline: (ms) => database.setQueryDeadline?.(ms),
         clearQueryDeadline: () => database.clearQueryDeadline?.(),
         interrupt: () => database.interrupt?.()
@@ -846,7 +862,7 @@ function watchLockRefusals(database, onRefused, onRunFailed) {
  * live-statement registry, and the read-only escape hatch the column probe
  * needs.
  */
-function createShimStatement(context, compiled, source, expanded) {
+function createShimStatement(context, compiled, source, expanded, setsLockWait = false) {
     let backingStatement = compiled;
     let boundParameters;
     /** Materialised result: `{ columns, values }`, or null before first use. */
@@ -1125,12 +1141,17 @@ function createShimStatement(context, compiled, source, expanded) {
             const finalizing = backingStatement;
             backingStatement = null;
             context.forget(statement);
+            if (setsLockWait) context.lockWaitStatement(statement, false);
             finalizeQuietly(finalizing);
             return true;
         }
     };
 
     context.register(statement);
+    // A statement naming busy_timeout can be stepped in a later request than
+    // the one that compiled it: while it lives, every restoreLockWait sets the
+    // wait again (createShimDatabase lockWaitStatements).
+    if (setsLockWait) context.lockWaitStatement(statement, true);
     return statement;
 }
 
@@ -1169,10 +1190,12 @@ export function createShimDatabase(config = {}, deps = {}) {
     // `{}` fails with errno 14 on a missing path, where a bare
     // `new Database(path)` would have created it. `create` restores sql.js's
     // create-on-open behaviour, and is MUTUALLY EXCLUSIVE with `readOnly`
-    // (together they raise SQLITE_MISUSE/21). Both probed.
+    // (together they raise SQLITE_MISUSE/21). Both probed. `config.create ===
+    // false` opens writable with no create (`{}`): the native host's open of the
+    // file the shell admitted, which exists and is never to be created.
     const opened = config.path === undefined || config.path === null
         ? new sqlite.Database(':memory:')
-        : new sqlite.Database(config.path, readOnly ? { readOnly: true } : { create: true });
+        : new sqlite.Database(config.path, readOnly ? { readOnly: true } : config.create === false ? {} : { create: true });
 
     /**
      * busy_timeout currently set on the connection (a fresh connection has 0).
@@ -1194,6 +1217,8 @@ export function createShimDatabase(config = {}, deps = {}) {
         opened.close();
         throw error;
     }
+    /** While runQuietly runs: the transaction state it found ({ open }), else null. */
+    let quiet = null;
     const backing = watchLockRefusals(opened, () => {
         try {
             applyLockWait(0);
@@ -1202,7 +1227,11 @@ export function createShimDatabase(config = {}, deps = {}) {
             // stays armed costs time, not correctness.
             reportCleanupFailure(error, 'drop the lock wait after a refusal');
         }
-    }, () => unsettleProbeAnswers());
+    }, () => {
+        // A read run quietly that failed with the transaction as it found it
+        // rolled nothing back (runQuietly).
+        if (quiet === null || opened.inTransaction !== quiet.open) unsettleProbeAnswers();
+    });
 
     let closed = false;
     /** Live shim statements, freed together on close() (sql.js does the same). */
@@ -1229,8 +1258,26 @@ export function createShimDatabase(config = {}, deps = {}) {
      */
     const probeCache = new Map();
     let probeStampStatement = null;
+    /** schemaVersion()'s statement, prepared at its first use and kept until close. */
+    let schemaVersionStatement = null;
+    /** dataVersion()'s, the same way. */
+    let dataVersionStatement = null;
     let probeGeneration = 0;
     const unsettleProbeAnswers = () => { probeGeneration += 1; };
+    /**
+     * Set when a statement compiled through compileNext (or handed whole to
+     * backing.exec by run) names busy_timeout, the only SQL that sets the
+     * connection's lock wait: restoreLockWait then sets it whatever
+     * appliedLockWaitMs says, and otherwise only where that differs.
+     */
+    let lockWaitUnsure = false;
+    /** The live statements that name busy_timeout (createShimStatement): each may set it when stepped. */
+    const lockWaitStatements = new Set();
+    /** What compileNext reports to this connection. */
+    const compileHooks = {
+        schemaUnsettled: unsettleProbeAnswers,
+        lockWaitSet: () => { lockWaitUnsure = true; }
+    };
     /**
      * Set when read-only enforcement could not be restored after an internal
      * lift. The connection is then in an unknown write state, so every
@@ -1396,6 +1443,16 @@ export function createShimDatabase(config = {}, deps = {}) {
     const withColumnProbeView = (sql, reader) => {
         const body = stripLeadingTrivia(sql);
         if (body === '') return null;
+        // A body a view cannot hold: SQLite refuses the CREATE as it parses it,
+        // and the catch below answers null. Answered here without that compile.
+        // The refusal is an Error the runtime builds a stack for, and the
+        // runtime's first stack in this process reads and scans the whole
+        // bundle for a source map (tjs's sourcemap.js): about 0.75 ms, which
+        // every first open paid through the probe of its own PRAGMA.
+        if (!VIEWABLE_PREFIX.test(body)) {
+            if (poisoned !== null) throw poisoned;
+            return null;
+        }
         // Shim-generated, [A-Za-z0-9_] only: safe to embed as both an identifier
         // and a string literal without escaping. `pragma_table_info` takes its
         // argument as a STRING -- a double-quoted identifier there is only
@@ -1515,7 +1572,7 @@ export function createShimDatabase(config = {}, deps = {}) {
         try {
             statement = backing.prepare(
                 'SELECT count(*) AS c FROM ('
-                + 'SELECT name FROM sqlite_schema UNION ALL SELECT name FROM sqlite_temp_schema'
+                + 'SELECT name FROM main.sqlite_schema UNION ALL SELECT name FROM temp.sqlite_schema'
                 + ') WHERE name = ? COLLATE NOCASE'
             );
         } catch {
@@ -1540,8 +1597,8 @@ export function createShimDatabase(config = {}, deps = {}) {
         try {
             statement = backing.prepare(
                 'SELECT sql FROM ('
-                + 'SELECT name, type, sql FROM sqlite_schema '
-                + 'UNION ALL SELECT name, type, sql FROM sqlite_temp_schema'
+                + 'SELECT name, type, sql FROM main.sqlite_schema '
+                + 'UNION ALL SELECT name, type, sql FROM temp.sqlite_schema'
                 + ") WHERE type = 'view' AND name = ? COLLATE NOCASE LIMIT 1"
             );
         } catch {
@@ -1588,9 +1645,9 @@ export function createShimDatabase(config = {}, deps = {}) {
         return `${probeGeneration}\u001e${row.m}\u001e${row.f}\u001e${row.s}\u001e${row.t ?? ''}`;
     };
 
-    /** A probe view's column names, in column order. */
+    /** A probe view's column names, in column order (SQLite's pragma: a file's table of the name is not a function). */
     const viewColumnNames = (literal) => {
-        const statement = backing.prepare(`SELECT name FROM pragma_table_info(${literal})`);
+        const statement = backing.prepare(`SELECT name FROM pragma.pragma_table_info(${literal})`);
         try {
             return statement.all().map(row => row.name);
         } finally {
@@ -1607,6 +1664,7 @@ export function createShimDatabase(config = {}, deps = {}) {
         allAsync: (sql, params, signal) => backing.allAsync(sql, params, signal === undefined ? {} : { signal }),
         register: (statement) => liveStatements.add(statement),
         forget: (statement) => liveStatements.delete(statement),
+        lockWaitStatement: (statement, live) => (live ? lockWaitStatements.add(statement) : lockWaitStatements.delete(statement)),
         probeColumnNames: (sql) => withColumnProbeView(sql, ({ literal }) => {
             const names = viewColumnNames(literal);
             return names.length > 0 ? names : null;
@@ -1683,9 +1741,9 @@ export function createShimDatabase(config = {}, deps = {}) {
     };
 
     const prepareInternal = (sql) => {
-        const next = compileNext(backing, sql, 0, describeError, unsettleProbeAnswers);
+        const next = compileNext(backing, sql, 0, describeError, compileHooks);
         if (next === null) throw new Error('Nothing to prepare');
-        return createShimStatement(statementContext, next.compiled, next.source, next.expanded);
+        return createShimStatement(statementContext, next.compiled, next.source, next.expanded, next.setsLockWait);
     };
 
     const requireFs = () => {
@@ -1705,6 +1763,11 @@ export function createShimDatabase(config = {}, deps = {}) {
     const vacuumInto = (target) => withInternalWrites(() => {
         backing.vacuumInto(target);
     });
+    // The runtime's VACUUM INTO through a held folder (vacuumIntoFolder), where
+    // it has one; null where it has not.
+    const vacuumIntoFolder = typeof backing.vacuumIntoFolder === 'function'
+        ? (folder, identity, name) => withInternalWrites(() => backing.vacuumIntoFolder(folder, identity, name))
+        : null;
 
     const database = {
         /** `[{columns, values}]`, one entry per statement that produced rows. */
@@ -1713,10 +1776,10 @@ export function createShimDatabase(config = {}, deps = {}) {
             const results = [];
             let cursor = 0;
             for (;;) {
-                const next = compileNext(backing, sql, cursor, describeError, unsettleProbeAnswers);
+                const next = compileNext(backing, sql, cursor, describeError, compileHooks);
                 if (next === null) break;
                 cursor = next.end;
-                const statement = createShimStatement(statementContext, next.compiled, next.source, next.expanded);
+                const statement = createShimStatement(statementContext, next.compiled, next.source, next.expanded, next.setsLockWait);
                 try {
                     if (params != null) statement.bind(params);
                     // Resolve the columns BEFORE the first step, even though the
@@ -1765,11 +1828,12 @@ export function createShimDatabase(config = {}, deps = {}) {
                 // boundary, not worker.js, so close it unconditionally. Fast
                 // path: skip the scan entirely unless a scanned keyword appears.
                 if (PATH_AUTHORITY_SCAN_WORD.test(sql)) {
-                    rejectPathAuthorityViolationsInScript(backing, sql, describeError, unsettleProbeAnswers);
+                    rejectPathAuthorityViolationsInScript(backing, sql, describeError, compileHooks);
                 }
                 // Not compiled here, so not seen by compileNext: any mention
-                // counts (see SCHEMA_PRAGMAS and ROLLBACK_PREFIX).
+                // counts (see SCHEMA_PRAGMAS and ROLLBACK_PREFIX, and busy_timeout).
                 if (/\b(?:schema_version|writable_schema|rollback)\b/i.test(sql)) unsettleProbeAnswers();
+                if (/busy_timeout/i.test(sql)) lockWaitUnsure = true;
                 try {
                     backing.exec(sql);
                 } catch (error) {
@@ -1803,7 +1867,7 @@ export function createShimDatabase(config = {}, deps = {}) {
                     assertOpen();
                     let next;
                     try {
-                        next = compileNext(backing, sql, cursor, describeError, unsettleProbeAnswers);
+                        next = compileNext(backing, sql, cursor, describeError, compileHooks);
                     } catch (error) {
                         // Leave the cursor where it is so getRemainingSQL()
                         // reports the text that failed to compile, as sql.js does.
@@ -1815,7 +1879,7 @@ export function createShimDatabase(config = {}, deps = {}) {
                         return { done: true };
                     }
                     cursor = next.end;
-                    active = createShimStatement(statementContext, next.compiled, next.source, next.expanded);
+                    active = createShimStatement(statementContext, next.compiled, next.source, next.expanded, next.setsLockWait);
                     return { value: active, done: false };
                 },
                 getRemainingSQL() {
@@ -1921,6 +1985,22 @@ export function createShimDatabase(config = {}, deps = {}) {
         },
 
         /**
+         * `exportToPath` into the file `name` the runtime makes in `folder`
+         * through its own descriptor on that folder, which it opens with no
+         * link followed and checks against `identity` (`vacuumIntoFolder`:
+         * the file made exclusively, never through a link). Resolves the size
+         * written. Present only where the runtime has `vacuumIntoFolder`.
+         * Reachable, as `exportToPath` is, only from the sidecar's
+         * shell-originated export handler.
+         */
+        ...(vacuumIntoFolder ? {
+            async exportIntoFolder(folder, identity, name) {
+                assertOpen();
+                return vacuumIntoFolder(folder, identity, name);
+            }
+        } : {}),
+
+        /**
          * sql.js's row-callback cancellation hook. The fork's binding has no
          * per-row callback, so this records the handler and does nothing else;
          * cancellation on the native engine runs through `setQueryDeadline` /
@@ -1956,13 +2036,20 @@ export function createShimDatabase(config = {}, deps = {}) {
          * the sql.js surface: the sidecar calls it as each request arrives,
          * so a request waits for another connection's lock once and every
          * later statement of the same request fails at once (see
-         * `appliedLockWaitMs`). Set every time, so a `PRAGMA busy_timeout`
-         * run from the SQL console lasts until the end of its own request.
+         * `appliedLockWaitMs`). Set where that differs, where a statement
+         * named busy_timeout was compiled since (`lockWaitUnsure`), or while one
+         * that does lives (`lockWaitStatements`), so a `PRAGMA busy_timeout`
+         * run from the SQL console lasts until the end of its own request; else
+         * nothing runs (a statement each request cost about 1 us). SQL is the
+         * only way to set it: the runtime's tjs:sqlite registers no busy handler
+         * and has no call that sets a timeout, and `pragma_busy_timeout` takes no
+         * argument as a table-valued function.
          * Nothing to restore on a closed connection.
          */
         restoreLockWait() {
             if (closed || poisoned !== null) return;
-            applyLockWait(lockWaitMs, true);
+            applyLockWait(lockWaitMs, lockWaitUnsure || lockWaitStatements.size > 0);
+            lockWaitUnsure = false;
         },
 
         /** True while an explicit transaction is open on this connection. */
@@ -2079,7 +2166,7 @@ export function createShimDatabase(config = {}, deps = {}) {
          */
         readFirstColumn(sql, params) {
             assertOpen();
-            const next = compileNext(backing, sql, 0, describeError, unsettleProbeAnswers, { firstOnly: true });
+            const next = compileNext(backing, sql, 0, describeError, compileHooks, { firstOnly: true });
             if (next === null) throw new Error('Nothing to prepare');
             try {
                 let rows;
@@ -2101,6 +2188,34 @@ export function createShimDatabase(config = {}, deps = {}) {
         },
 
         /**
+         * The program EXPLAIN lists for `sql`'s first statement, as rows of
+         * [addr, opcode, p1, p2, p3, p4, p5], without the column probe: the
+         * columns are EXPLAIN's own, which SQLite names. Not part of the sql.js
+         * surface (worker.js explainProgram). Compiled through compileNext like
+         * every other statement, its first statement only, and refused when
+         * the listing has other columns. EXPLAIN runs nothing it lists.
+         */
+        explainProgram(sql) {
+            assertOpen();
+            const next = compileNext(backing, `EXPLAIN ${sql}`, 0, describeError, compileHooks, { firstOnly: true });
+            if (next === null) throw new Error('Nothing to prepare');
+            try {
+                let rows;
+                try {
+                    rows = next.compiled.all();
+                } catch (error) {
+                    throw describeBackingError(error, next.source, describeError);
+                }
+                if (rows.length > 0 && !('opcode' in rows[0] && 'p2' in rows[0] && 'p4' in rows[0])) {
+                    throw new Error('explainProgram needs an EXPLAIN listing');
+                }
+                return rows.map(row => [row.addr, row.opcode, row.p1, row.p2, row.p3, row.p4, row.p5]);
+            } finally {
+                finalizeQuietly(next.compiled);
+            }
+        },
+
+        /**
          * readFirstColumn on the runtime's thread pool (the fork's allAsync),
          * where `signal` can interrupt it and this thread stays free to read
          * the console's stop meanwhile (worker.js consoleStopControl), as
@@ -2111,7 +2226,7 @@ export function createShimDatabase(config = {}, deps = {}) {
          */
         async readFirstColumnAsync(sql, params, signal) {
             assertOpen();
-            const next = compileNext(backing, sql, 0, describeError, unsettleProbeAnswers, { firstOnly: true, vetOnly: true });
+            const next = compileNext(backing, sql, 0, describeError, compileHooks, { firstOnly: true, vetOnly: true });
             if (next === null) throw new Error('Nothing to prepare');
             let rows;
             try {
@@ -2127,6 +2242,107 @@ export function createShimDatabase(config = {}, deps = {}) {
             const values = new Array(rows.length);
             for (let index = 0; index < rows.length; index++) values[index] = rows[index][key];
             return values;
+        },
+
+        /**
+         * A read of the worker's own text on the runtime's thread pool, for
+         * work it does while no request is being served (worker.js
+         * startKeyOrderBackground): with no lock wait while it runs (the wait
+         * it found is put back after), so it never sits in the busy handler,
+         * and stopped by `signal`. A read that `signal` interrupted with the
+         * transaction as it found it is not a failed run: SQLite rolls back
+         * nothing for an interrupted read, so schemaGeneration and the column
+         * probes' answers stay. Any other failure is reported as any run's.
+         * Not part of the sql.js surface. The connection refuses every
+         * synchronous call while it runs.
+         */
+        async backgroundReadAsync(sql, signal) {
+            assertOpen();
+            const transactionBefore = backing.inTransaction;
+            const waitBefore = appliedLockWaitMs;
+            applyLockWait(0);
+            try {
+                return await backing.allAsyncJudged(sql, [], signal === undefined ? {} : { signal });
+            } catch (error) {
+                if (closed || backing.inTransaction !== transactionBefore) unsettleProbeAnswers();
+                throw error;
+            } finally {
+                if (!closed && poisoned === null) applyLockWait(waitBefore);
+            }
+        },
+
+        /**
+         * fn, the worker's own reads for work between requests, with no lock
+         * wait (the wait it found is put back after), so none sits in the busy
+         * handler while a request waits behind it; a read that fails with the
+         * transaction as it found it is not a failed run (backgroundReadAsync).
+         * Not part of the sql.js surface.
+         */
+        runQuietly(fn) {
+            assertOpen();
+            if (quiet !== null) return fn();
+            const waitBefore = appliedLockWaitMs;
+            applyLockWait(0);
+            quiet = { open: backing.inTransaction };
+            try {
+                return fn();
+            } finally {
+                quiet = null;
+                if (!closed && poisoned === null) applyLockWait(waitBefore);
+            }
+        },
+
+        /**
+         * main's schema_version, as text, through one statement kept for it: the
+         * worker reads it at every write by key and every page of a WITHOUT
+         * ROWID table (worker.js keyOrderTables), where exec's compile and
+         * column probe cost more than the read. Not part of the sql.js surface.
+         */
+        schemaVersion() {
+            assertOpen();
+            // The text exec ran before, so a refusal names it as exec's did.
+            const sql = 'SELECT schema_version FROM pragma.pragma_schema_version';
+            try {
+                schemaVersionStatement ??= backing.prepare(sql);
+                const row = schemaVersionStatement.all()[0];
+                return String(row === undefined ? undefined : Object.values(row)[0]);
+            } catch (error) {
+                throw describeBackingError(error, sql, describeError);
+            }
+        },
+
+        /**
+         * main's data_version, as text, through one statement kept for it, as
+         * schemaVersion(): a write by key reads it once it holds the write lock,
+         * to tell whether another program committed since its table's key order
+         * was read (worker.js keyOrderBeforeWrite). Not part of the sql.js surface.
+         */
+        dataVersion() {
+            assertOpen();
+            const sql = 'SELECT data_version FROM pragma.pragma_data_version';
+            try {
+                dataVersionStatement ??= backing.prepare(sql);
+                const row = dataVersionStatement.all()[0];
+                return String(row === undefined ? undefined : Object.values(row)[0]);
+            } catch (error) {
+                throw describeBackingError(error, sql, describeError);
+            }
+        },
+
+        /**
+         * The main database's journal mode, as the connection has it, read with
+         * no lock: `PRAGMA journal_mode` asks the pager and opens no read
+         * transaction, so another program's lock never refuses it and it holds
+         * none another program's commit waits on. Not part of the sql.js surface.
+         */
+        journalModeUnlocked() {
+            assertOpen();
+            const statement = opened.prepare('PRAGMA main.journal_mode');
+            try {
+                return String(Object.values(statement.all()[0] ?? {})[0] ?? '').toLowerCase();
+            } finally {
+                statement.finalize();
+            }
         },
 
         /**
@@ -2162,6 +2378,10 @@ export function createShimDatabase(config = {}, deps = {}) {
             changesStatement = null;
             finalizeQuietly(probeStampStatement);
             probeStampStatement = null;
+            finalizeQuietly(schemaVersionStatement);
+            schemaVersionStatement = null;
+            finalizeQuietly(dataVersionStatement);
+            dataVersionStatement = null;
             probeCache.clear();
             backing.close();
         },

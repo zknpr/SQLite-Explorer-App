@@ -1,0 +1,522 @@
+# Files: reading, saving and identity
+
+Which paths may be read or written, how a save is made, how a replaced file is noticed. Every rule here is a security invariant unless it says otherwise.
+
+## Security invariants
+
+- **No arbitrary-path FS.** The webview renders untrusted DB content; a webview compromise
+  must not become an arbitrary file read/write. Reads and in-place writes are restricted to
+  session-allowlisted (dialog-picked) paths; `save_file_as` writes only where the user picks.
+  Each allowlisted path keeps the route it reached its file by (`PickedRoute`: the deepest
+  component that was a link, and the real names below it), recorded at the pick, or at the
+  first read or native open of an OS-delivered path (`picked_location`). A read or native
+  open follows the links the path had then, wherever they point now, and no link swapped in
+  since: the path must still resolve where its route says (`ERR_FILE_LINKED`), the WASM read
+  opens that canonical location with no link followed on the way (`open_unlinked`:
+  `O_NOFOLLOW_ANY` on macOS 11 and later, `openat2` with `RESOLVE_NO_SYMLINKS` on Linux 5.6 and later,
+  GetFinalPathNameByHandleW compared but for case on Windows), and the native open is
+  `admit_file`'s (below). Compared by the file reached, never by spelling: a folder
+  renamed in case only is the same route (`a_folder_renamed_in_case_only_is_still_the_picked_route`).
+  A path delivered again (Open Recent, Finder) keeps the route it has. The route also records
+  the file the path reached; a file put in its place since that has more than one name is
+  refused by both engines (`native::assert_not_relinked`, `ERR_FILE_LINKED`): it may be
+  another file's second name, which is no symbolic link (macOS lets a user make a hard link
+  to a file they do not own). An ordinary save, download or restore
+  puts a file with one name in place, and the picked file itself may have any number.
+  `a_link_swapped_into_a_picked_path_after_the_pick_is_not_read`,
+  `a_folder_link_swapped_in_after_the_pick_does_not_bind_the_native_engine`,
+  `a_path_delivered_again_keeps_the_route_it_was_picked_by` and
+  `a_picked_file_replaced_by_another_files_second_name_is_not_opened` hold this.
+
+- **Atomic, symlink-safe writes.** `write_atomically` creates the temp file exclusively
+  (O_EXCL, so a planted symlink at the temp path fails closed), preserves the target's mode,
+  group and access list, and `fsync`s before rename. Over an existing file the temp file is
+  this user's alone from its creation (`0600`, `Prior::creation_mode`; on Windows an access
+  list naming this user alone, `windows_security::create_new_private`), so no one the
+  finished file keeps out can open it while the bytes go in. A network share that grants
+  Change but not Full Control refuses that open (it asks for WRITE_DAC), and the new file
+  can be given no list there. Over a file whose list is all its folder's (not protected, every
+  entry inherited: `folder_gives_its_list`) the temp file is then made as any new file is and
+  keeps what its folder gives it. Over one with a list of its own, or one that cannot be read,
+  the save, Save As or export is refused in a sentence for the user before anything is written
+  beside it (`own_list_refusal`), and again before the rename if the file there has one by
+  then (`keep_access_list_of`); a new name there works. The pinned export route stages where
+  it cannot read the replaced file's list, and the staged file stays this user's alone.
+  The private open and the read of the replaced file's list take the path verbatim
+  (`windows_security::wide_verbatim`), since the temp file's can pass MAX_PATH where the
+  file's own does not. On Unix it opens the target's
+  folder ONCE (`folder.rs`) and creates (`openat`, O_NOFOLLOW), gives attributes (through
+  the temp file's descriptor) and renames (`renameat`, refusing a temp name swapped since)
+  relative to that descriptor (one that only searches the folder where it may not be read:
+  a drop box, EACCES, or a folder macOS's privacy settings keep from the app, EPERM; an
+  export whose folder made there cannot be opened either is staged,
+  `writes_into_a_folder_the_system_refuses_to_read_still_land`), with the temp file identified through its own descriptor
+  after the write (FAT32 and exFAT give an empty file a stand-in inode number and its own
+  once it holds data: `live_saves_and_exports_reach_fat32_and_exfat`), so a rename or link
+  swapped in along the path after the open redirects nothing. The attributes come from the
+  replaced file as identified (device + inode) when the write began (`folder::Prior`; on
+  Linux held by an `O_PATH` descriptor so ext4 cannot hand its inode number to a file put
+  there meanwhile; on macOS only looked up, `stat` and `getattrlistat`, since APFS never
+  reuses one and an open could download an evicted iCloud file), read when the bytes are in,
+  never from another file put at the name (`Prior::give_attributes_to`): its group
+  (`fchown`, where this user may give it; where not, the mode gives the group the folder
+  gave the new file nothing), its access list (the macOS extended ACL, Linux's
+  `system.posix_acl_access`; none where it had none) and its mode, in that order;
+  set-user/group-ID only from a file this user owns. A file with this user's own group and
+  no access list comes out as before. On Windows the read-only attribute and the DACL
+  (`windows_security::Dacl`: the replaced file's descriptor copied as it is, with its
+  protected and automatically-inherited marks) go through the temp file's handle.
+  A native export takes the first route its destination folder admits
+  (`native::ExportRoutes`, `ExportStage::create`); a check that fails picks the next
+  route, never an error. **Direct**: on Unix, when `folder::open_closed` finds no account
+  but this user and root able to rename or remove anything along dest's folder (on macOS
+  each folder on dest's path, which the system gives from a descriptor opened on dest's
+  folder, judged from `/` down by a lookup that follows no final link, before the next
+  lookup goes through it, and dest's folder alone opened, tied to the last lookup by its
+  identity: `open_closed_by_lookup`, an open costing 6-15 us there; elsewhere reached
+  from `/` one folder at a time without following a link; every folder root's or this
+  user's, on a volume that enforces its owners and modes (`volume_refusal`: macOS refuses a
+  network volume, one mounted to ignore ownership and one another user mounted; Linux takes
+  local disk and memory file systems, and a gocryptfs, CryFS, securefs or Cryptomator vault
+  the mount table gives as this user's without `allow_other` (`on_private_fuse_mount`,
+  `VAULTS`): the kernel keeps every other account out of the mount, and what the vault keeps
+  behind it is encrypted and authenticated, where another FUSE file system (sshfs, bindfs,
+  mergerfs, rclone) may show files other accounts also reach; an export into a vault is so
+  written in it, not staged unencrypted), and none, dest's folder included, letting anyone
+  else rename or remove this user's entries: no write for others unless sticky, a Linux
+  group that is this user's private group proven from the local account files
+  (`is_private_group`), no macOS access entry letting others change its entries or remove
+  the next folder); on Windows, a FAT32 or exFAT volume reached by its drive letter, which
+  keeps no access lists, links, junctions or mount points (judged, as on the pinned route,
+  on dest's folder as the system resolves it from a handle held on it from the start,
+  sharing no deletion). The export is written by path
+  in a folder made in dest's folder as 0.4.1 made it (`.sqlite-export-<pid>-<seq>-<nanos>`,
+  0700) and renamed over dest from there (Unix: between the two folders' descriptors), as
+  0.4.1 did: no probe, no copy. **Pinned**: on macOS, on a local APFS or HFS+ volume that
+  enforces ownership and that this user or root mounted (`Folder::reachable_by_identity`),
+  the folder made in dest's folder is handed to the sidecar by its identity
+  (`/.vol/<device>/<inode>/export`), so no rename or link along the path redirects the
+  write; on Windows, on a local volume that keeps access lists (NTFS, ReFS), dest's folder
+  is held from the start sharing no deletion (`windows_security::hold_dest_folder`), the
+  folder made in it has an access list naming this user alone, protected from inheritance,
+  and is held the same way, the sidecar is told its path as the system resolves it from that
+  handle, the export, opened there without following a link and found there by the path the
+  system resolves from its handle, is renamed into dest's folder relative to the held handle, to the name
+  Win32 makes of dest's (`win32_final_name`: that call takes a trailing dot or space as part of the name)
+  (`rename_by_handle`: `NtSetInformationFile`'s FileRenameInformationEx relative to that handle, which `SetFileInformationByHandle` refuses; POSIX semantics where the volume has them) and the
+  folder's files and the folder are removed through handles (`dispose`). `EXPORT_PINNED`
+  turns the pinned route off. On both routes the folder made in dest's folder admits no one
+  else (one that inherits an access entry letting others in is removed and the next route
+  taken); over an existing file the export takes that file's group, access list and mode
+  (Windows: its access list, read at the start) before the rename, as a save does.
+  **Held** (macOS, a database export on a local APFS or HFS+ volume mounted to ignore
+  ownership by this user or root, as macOS mounts an external disk,
+  `Folder::ignores_ownership_locally`, asked first of dest's folder's path so an export to
+  another volume opens nothing for it; `native::HeldExport`): any account can rename,
+  replace or link anything there, so the sidecar writes the export in dest's folder itself
+  through a descriptor of its own on it (the runtime's `vacuumIntoFolder`): opened with no
+  link followed on its canonical path and checked against the identity of the descriptor
+  the shell holds on that folder, the file made under a name no one can guess
+  (`.sqlite-export-<32 hex>`, from `getentropy`) exclusively and never through a link, and
+  SQLite's journal beside it through the same descriptor. The export frame then carries
+  `held: {folder, dev, ino, name}` in place of a path. Before it is sent an empty file is
+  made in dest's folder and removed, as on the staged route, so a folder that cannot take a
+  file (a read-only volume) refuses the export with the words it always had. The shell checks the file and
+  renames it over dest through its own descriptor, as on the routes above; on every exit
+  it removes those two names, and nothing else, from dest's folder. A runtime without
+  `vacuumIntoFolder` answers `ERR_EXPORT_FOLDER_UNSUPPORTED` before it makes anything
+  (remembered for the sidecar's later exports), and one whose open of the folder fails or
+  reaches another folder `ERR_EXPORT_FOLDER_REFUSED`: the export is then staged. Read from
+  the answer's `error.code`; any other failure, a timeout or a failing sidecar is the
+  export's error. Table exports are staged there.
+  **Staged**, otherwise (Linux: a folder others can change, a network volume, any other
+  FUSE mount; macOS: volumes that ignore ownership where the held route does not apply, FAT32 and exFAT among them, which also
+  keep links, and network volumes; Windows: network shares and volumes mounted in a
+  folder): in a folder where no other
+  account can reach (`native::StagingRoot`): the
+  app's cache folder's `exports` (`~/Library/Caches/<id>`, `$XDG_CACHE_HOME/<id>`,
+  `%LOCALAPPDATA%\<id>`), else `<temp>/<id>-exports-<user>`, on Linux then
+  `/tmp/<id>-exports-<user>` and `/var/tmp/<id>-exports-<user>`: the first that has room for
+  the export at that moment (`StagingRoot::open`; a database export takes at most the size of
+  its file and of the `-wal` beside it, `export_size`; a table's size is not known, so the
+  first), and with room in none the one with the most, since that size is an upper bound.
+  Only the candidates looked at are made. When the disk fills up all the same
+  (`answer_says_disk_full`: SQLITE_FULL or ENOSPC in the answer's `error.errno` and
+  `error.code`) the user is told that this computer's own disk is too full to prepare the
+  export on, how much it needs where that is known, and in which folder
+  (`staging_disk_full`); a full destination keeps its own words. On Unix a candidate is taken
+  only as `folder::open_private` finds it: reached from `/` one folder at a time without
+  following a link, every folder on the way root's or this user's, on a volume that
+  enforces its owners and modes, and closed to everyone else's writes unless sticky (a
+  Linux group that is this user's private group is no one else's), on macOS with no access
+  entry letting anyone else change its entries or remove the next, the folder itself this
+  user's, then set to 0700 with no access list; on Windows it is made with, or given, an access list naming this user
+  alone, protected from inheritance (`windows_security::open_private_folder`), and refused
+  when another account owns it. None passing refuses the export. Each export gets a
+  fresh 0700 folder there (`export-<pid>-<seq>-<nanos>`, made by `mkdirat` and opened
+  without following a link; `flock`ed on Unix, held open sharing no deletion on Windows,
+  for as long as it lives), and the sidecar is handed `<that folder>/export`, so the
+  sidecar, and SQLite's VACUUM INTO with its journal and folder flush, write by path
+  where no other account can rename, replace or link anything. The export frame carries
+  that path alone (`tempPath`). Before the sidecar runs, dest's folder is opened once and an empty file
+  is made there and removed (`.sqlite-export-*`), so a folder that is gone or cannot take
+  a file refuses the export with the words it always had. The staged file must be a
+  regular file of the reported size with one name, opened through the staging folder's
+  descriptor; it reaches dest only through dest's folder's descriptor. On the staging
+  root's file system it is moved by `renameat` from the staging folder (no copy) when it
+  has what a file made in dest's folder would (the mode and group the folder gives, no
+  access list), measured on the probe file, or, over an existing file, once it has taken
+  that file's group, access list and mode there, as a save does
+  (`ExportStage::rename_into_place`). Otherwise the file is made in dest's folder: on
+  macOS as a clone (`fclonefileat`; APFS shares the data, so it costs no copy, and the
+  clone takes the group and access entries that folder gives a new file, as an export made
+  there did), taken for the clone only when it carries the random mark set on the staged
+  file just before (an extended attribute, then removed) and is this user's, with one
+  name and the export's size; elsewhere (another volume, FAT32, exFAT, HFS+ and network
+  volumes, a folder handing out a group or an access list, or a group this user cannot
+  give the file) as a copy into a file made there exclusively (`fcopyfile`,
+  `copy_file_range`); over an existing file that file then takes the replaced file's
+  group, access list and mode (the staged file is `0600` before it is cloned). Then
+  `fsync`, `renameat` over dest and a folder flush, as a save. On Windows
+  (`crate::publish_export`) the staged file is opened in the export's own folder and, through
+  that handle, given the DACL a file made in dest's folder gets (read from the empty file
+  made there at the start, which is removed when its handle closes), or over an existing
+  file that file's DACL, and flushed; then renamed over dest (which Windows refuses where
+  dest is read-only, as it always did). On another volume (the volume serial numbers of that empty file and of the staging folder
+  differ) it is copied into a file made in dest's folder exclusively. A
+  timed-out export's staging folder (or one whose sidecar is failing) stays parked on the
+  sidecar (`SidecarCore::park`) until the late answer (also one that took the request just
+  before the timeout, `settle_timed_out_export`) or until the process is reaped
+  (`release_parked`, after `wait_or_kill`), since the sidecar may still write to it; a
+  close waits at most `EXPORT_SETTLE_WAIT` (500 ms) for the folders its exports, the reader
+  thread or a late answer are removing (`settle_exports`). What an app that ended
+  mid-export left in the staging root (a crash, a forced quit, a close past that wait) is
+  removed at the next start (`StagingRoot::sweep`, once at start and once a minute later:
+  only folders named as an export's, a minute old, not held by a running export, and
+  only the files in them). The staging folder is emptied and removed only through its
+  own descriptor and its identity (never `remove_dir_all` by name). Folders are flushed
+  with `File::sync_all` (`F_FULLFSYNC` on Apple), as before. Failures an ordinary user can
+  meet keep the path-based code's messages.
+
+- **One editable copy per file, app-wide, on EVERY engine** (`native::OpenFiles`).
+  Per-window registries and the page-side host both dedupe within one window only; two
+  windows opening one file is silent data loss. One app-global registry, canonical path →
+  owning window, fed by two kinds of evidence: the shell OBSERVES the native open/close
+  pair, so `native_open` takes a `NativeHold` released by `Drop` on the sidecar handle (no
+  teardown path has to remember to unwind it); it sees no such pair for WASM, so each page
+  PUSHES its whole open-path set on `set_unsaved_state` and `sync_reported` installs it
+  wholesale — a close is simply an absence in the next push. `read_database_bytes` takes a
+  TTL-bounded provisional hold to cover the gap before that first push (and to refuse the
+  host's WASM fallback, which would otherwise launder a refused native open into the same
+  pair). A push can only ever narrow or widen its OWN window's set, never touch another's,
+  and never the native flag. Never claim on a read without an expiry: the shell has no
+  "the page closed this database" signal, and a hold with no release breaks
+  close-then-reopen-elsewhere for the session. The registry and the WASM save's
+  generations are keyed by canonical path, so a file whose location the volume will not
+  resolve (`canonicalize` failing with anything but NotFound: some Windows RAM disks never
+  answer) cannot be guarded and is refused by name (`resolved_for_guard`,
+  `ERR_FILE_UNRESOLVABLE`) at the WASM read, its in-place save and a Save As adoption; a
+  launch argument or a page-reported open path that cannot be resolved is told to the user
+  in a dialog rather than dropped on stderr. A Save As or export destination is refused
+  (`destination_refusal`) when its volume resolves it to an open database or to a journal
+  file (`-wal`, `-shm`, `-journal`) one has now, or resolves it minus a journal suffix to
+  an open database; and, whatever is open, when its name ends in a journal suffix (the
+  spelling rule below) and the name that suffix leaves is a regular file, or a link to
+  one (`ERR_DESTINATION_JOURNAL_NAME`), since SQLite reads such a file as part of that
+  database. Nothing there, a folder, or a link to nothing admits it (`trip-journal` with
+  no `trip`, `notes-journal` beside a folder `notes`); any other lookup failure refuses. Entries are looked up with no final-component follow and compared by
+  identity (device + inode, volume serial + file id; FAT32 and exFAT, which refuse
+  `FileIdInfo`, give the 32-bit serial + 64-bit file index instead), so for every EXISTING file the
+  volume's own case and Unicode folding decide (APFS folds U+017F onto s: `x.db-ſhm` is
+  the live `x.db-shm`). A journal name that does not exist yet is matched by
+  spelling: the suffix in any ASCII case, with U+017F also taken as s (the one non-ASCII
+  spelling APFS folds onto a suffix letter); why is in
+  `open_database_refusal`'s comment. On Windows every one of these rules judges the name
+  Win32 will write (`win32_final_name`): trailing dots and spaces dropped and a trailing
+  `::$DATA` taken as the file, so `x.db-shm.` is `x.db-shm`; a name with any other `:`
+  names a data stream and is refused (`ERR_DESTINATION_STREAM`); and when something is
+  already at the name, its long name (`GetLongPathNameW`) is judged too, so an 8.3 short
+  name of a journal file draws the journal file's refusal. Not on Unix, where those
+  characters are part of the name. Only NotFound clears a name; any
+  other lookup failure refuses (`ERR_DESTINATION_UNCHECKED`).
+
+- **Import sources are a READ-ONLY grant on their own list.** CSV/JSON import
+  (`pick_import_source` / `read_import_text`, `viewer/core/ui/modules/import-data.js`) keeps picked
+  files on `ImportSourceAllowlist`, never `SessionAllowlist` and never the recents: the
+  session list is a read-AND-write grant (`save_database` overwrites any path on it),
+  and an import source must not become a file a compromised page can rewrite or reopen
+  as a database. `read_import_text` reads only paths the import dialog returned, at
+  most `IMPORT_MAX_BYTES` (64 MiB, checked from the descriptor before allocating),
+  UTF-8-validated, through the same `O_NONBLOCK`+`fstat` gate as the database read.
+  The worker method behind it, `importRows`, carries a table name, row objects and
+  byte budgets — no path — which is why layer 3 admits it. `an_import_pick_never_
+  widens_the_database_allowlist` and `the_import_cap_matches_the_viewer_parser` hold
+  this.
+
+- **`settings.json` is the ONLY webview-writable file.** `recents.json` and
+  `window-state.json` are shell-written only — never add a command that writes them, and
+  never fold their contents into `settings.json`. The reason is an attack path, not
+  tidiness: a compromised page that could write a recent entry would only need one
+  innocent user click on the Open Recent menu to launder an arbitrary path (`/etc/…`)
+  into the read allowlist. Recent/association opens allowlist only OS- or
+  native-menu-delivered paths. The only webview-reachable command added for all of this
+  is `viewer_ready` — no arguments, its sole effect is flushing a path the OS already
+  delivered.
+
+- **External replacement is detected by the shell, keyed on the DbId — never by a
+  webview path.** `native_open` pins the bound file's identity (device + inode, from the
+  same lookup that enforces the size bound, which follows no link anywhere on the canonical
+  bound path: `admit_file`, `fstatat` with `AT_SYMLINK_NOFOLLOW_ANY` on macOS, an
+  `O_PATH` descriptor opened with `RESOLVE_NO_SYMLINKS` on Linux 5.6 and later, a handle whose final path
+  must be the bound path but for case on Windows) into the sidecar's `SidecarCore`, and hands
+  the pin to the sidecar (`--identity=<dev>:<ino>`, or the bind's `identity`). On Unix the
+  same lookup is made through the folder the file is in, opened to search only with no link
+  followed anywhere on its path (`folder::Folder::open_unlinked`), and the shell keeps that
+  folder's descriptor for the sidecar's life (`FolderPin`) and hands its identity on too
+  (`--folder=<dev>:<ino>`, the bind's `folder`); on Linux this takes `openat2` (5.6 and
+  later). A runtime whose
+  `tjs:sqlite` has `pinFolder` (feature-detected; the pinned runtime has it) is handed the
+  folder instead, except on macOS (the folder is named by its identity there: opening a
+  folder the privacy settings guard, Documents or Desktop, to pin it asks the user for the
+  whole folder, where opening the picked file in it does not; measured): the sidecar opens it (by `/.vol/<dev>/<ino>` where that answers, else by
+  path), checks it is the one the shell pinned, and pins it, so SQLite reaches the bound path
+  and its journals through that descriptor (openat, fstatat, faccessat, unlinkat) and keeps
+  the bound path as the name (native-host.js `pinDatabaseFolder`; a folder it cannot open to
+  read, or one the runtime does not pin, `pinFolder` answering false, takes the route below:
+  native lane `sidecar/opened-file-route/pin-declined-*`). Otherwise, where the system names a
+  folder by its identity (macOS volfs: APFS and HFS+) and the runtime's `tjs:sqlite` has
+  `pinFolderByIdentity` (feature-detected; the pinned runtime has it), the runtime holds the
+  folder by `/.vol/<dev>/<ino>` before the open (native-host.js `databaseOpenPath`,
+  `holdFolderByIdentity`; the folder lookup's rules are the ones below): SQLite opens, looks up
+  and removes the bound path and its `-wal`, `-shm` and `-journal` through that name, keeps
+  the bound path as the name (`PRAGMA database_list`, the journal names), and does not follow
+  a link at a name inside the folder (the held names are not resolved, and os_unix.c opens
+  every file `O_NOFOLLOW`); its flush of a journal's folder opens the bound folder by its path
+  (native lane `sidecar/opened-file-route/first-write-flush/the-folder-is-held-by-its-identity-*`).
+  The runtime makes no call on the folder's identity name alone (only the lookup does, as on
+  the route below) and picks each database's locking from a statfs of its own name under it,
+  as SQLite does for a database opened at that name: none on a read-only volume, POSIX locks
+  otherwise. A refused hold (logged) takes the next route. A folder on the bound path renamed,
+  or swapped for a link to another folder, after the open or between the shell's pin and the
+  open, sends neither a read nor a journal there (native lane `sidecar/journal-folder/*`, which
+  runs this route on the pinned runtime).
+  Otherwise (the pinned runtime comes here only when the hold is refused; native lane
+  `sidecar/opened-file-route/first-write-flush/hold-refused/*` forces that refusal on it and
+  checks this route's opens), with a runtime whose
+  `tjs:sqlite` has `mapFolderFlush` (a runtime without it opens the bound path, as 0.4.1 did:
+  native lane `sidecar/opened-file-route/first-write-flush/without-mapfolderflush-*`), where the system
+  names a folder by its identity (macOS volfs: APFS and HFS+), the sidecar opens the database as
+  `/.vol/<dev>/<ino>/<name>` (native-host.js `databaseOpenPath`, with opened-file.js
+  `folderByIdentity`'s rules: EACCES or another folder there refuses the open, every other
+  failure opens the bound path; a lookup that found the folder is kept while opens through
+  it succeed, `folderIdentityLookup`, and each open is still made and checked). SQLite keeps that name (it resolves each component and finds
+  no link) and names the `-wal`, `-shm` and `-journal` after it, so a folder on the bound
+  path renamed, or swapped for a link to another folder, after the open sends none of them
+  there: native lane `sidecar/journal-folder/*` on a runtime without `pinFolderByIdentity` (a read during such a swap gets the picked
+  rows, not the other folder's `-wal`; a write transaction's journal stays in the pinned
+  folder). Locking is SQLite's usual one on the same files, so another program using the
+  ordinary path shares it, WAL included (measured). SQLite flushes the folder of a journal
+  it has just made by opening the folder by name, read-only; on this route that flush opens
+  the bound folder by its path (`mapFolderFlush`), as for a database opened at the bound path, and
+  never the identity name (native-host.js `databaseOpenPath`; native lane
+  `sidecar/opened-file-route/first-write-flush/*`, which records the sidecar's opens).
+  The console's `PRAGMA database_list`
+  shows that name. The sidecar opens the database without creating it (`create: false`)
+  and, before any statement reads the file, refuses with `ERR_NATIVE_FILE_CHANGED` unless
+  the file SQLite opened is the pinned one (`opened-file.js`), and unless SQLite kept the
+  name it was handed (`PRAGMA database_list`,
+  `assertOpenedAtItsName`): a file or folder link swapped in for the open and back after it,
+  the pinned file hard-linked as another database's `-wal`, or a link at the file's name to a
+  second name of the pinned file, cannot bind the session elsewhere (native lane
+  `sidecar/opened-file/*`). The sidecar asks the runtime's `tjs:sqlite` `Database#mainFileIdentity` which file SQLite's
+  own descriptor holds (an `fstat` of that descriptor) and opens nothing for the check
+  (`openNamedFile`; native lane `sidecar/opened-file-route/*` records every file the sidecar
+  opens itself during an open). The runtime must have it: the build refuses a runtime binary
+  that does not name it (`viewer/scripts/build.mjs` `assertRuntimeNamesOpenedFile`, a byte
+  search, so it holds for every target), the native lane requires it
+  (`sidecar/runtime/names-the-file-sqlite-opened`), and an open on a runtime without it is
+  `ERR_NATIVE_FILE_UNCHECKED`, never passed. Ordinary concurrent opens all open
+  (`sidecar/opened-file/concurrent-opens-all-open`).
+  SQLite opens the database's `-wal`, `-shm` and `-journal` BY NAME later (a rollback
+  database looks for a `-wal` at the start of every read and keeps the one it finds; a write
+  transaction creates its `-journal`), so after every answer, before the page sees it, the
+  shell audits the files the sidecar holds (`assert_holds_only_its_files`, in `rpc_awaited`,
+  `page_awaited` and the export, before the identity re-`stat`): each regular file open in
+  it must be the pinned database, the database's own `-wal`, `-shm` or `-journal` with one
+  name, as a lookup that follows no link finds it in the pinned folder, through the
+  descriptor the shell holds (`SidecarCore::own_log`; beside the bound path where no folder
+  is pinned), or with one name more when that is its 8.3 short name on an NTFS volume, which
+  ntfs-3g counts as a name of the file (`Folder::has_only_a_short_name_more`: the attribute
+  `system.ntfs_dos_name`, read through a descriptor on the log, gives another name than the
+  log's own, which leads in the pinned folder to the same file, of two names in all; any
+  further name, or a second one that is not that, stays refused), one of SQLite's
+  own temporary files (no name left, the user's, mode 0600: os_unix.c's delete-on-close
+  files, as with `temp_store = FILE`; a volume that shows them otherwise, FAT32 or an NFS or
+  CIFS mount, is not given them: `sidecar_env` makes such a file once per app run in the
+  folder SQLite would take, TMPDIR or a system one, judges it by the same rule
+  (`HeldFile::is_temporary_of`), and where it fails hands every sidecar the first of the
+  staging root's folders that passes as its TMPDIR; otherwise TMPDIR stays the user's), a file the sidecar held when the shell started it
+  (inherited: a library in the shell can open one without close-on-exec; read before the
+  sidecar is registered, so before it opens any database), the session's journal once an
+  audit found it so (`SidecarCore::own_logs`: by identity for as long as the sidecar holds
+  it, whatever another program does to its name, since the edits are in the database file at
+  the commit; a `-wal` or `-shm` found so may be given more names but is refused once it is
+  not at its own, where a commit into it would be lost;
+  `live_a_session_whose_journal_is_deleted_moved_or_linked_still_saves`), or, while an
+  export runs, the file it writes in that export's own staging folder and the journal VACUUM INTO keeps
+  beside it (`export`, `export-journal`; on the held route the export's own name and that
+  name's `-journal` in dest's folder), each with one name, as a lookup through the
+  folder's descriptor finds them (`SidecarCore::exporting`: from before the export
+  frame is sent until its answer, which the sidecar sends after closing them; a timed-out
+  export's until its late answer or the reap). Without that, an answer audited while an
+  export queued behind it ran killed the sidecar (5 of 20 database exports, measured),
+  and so did a tab closed during an export; a close now shuts it down as before
+  (`live_an_export_in_flight_keeps_its_files_through_the_audit`,
+  `the_audit_admits_an_exports_own_files_only_while_it_runs`). macOS reads them with
+  `proc_pidfdinfo`, Linux through `/proc/<pid>/fd` (run on Ubuntu 24.04, kernel 6.8: the cargo
+  and live-sidecar tests and the native lane pass). A sidecar whose list cannot be read when it
+  starts (a ptrace or security-module setup that keeps the shell out of its child's
+  descriptors) is not used: its handshake refuses it before its DbId exists, as
+  `ERR_NATIVE_UNAVAILABLE`, and the page opens the database in the WebAssembly engine, whose
+  own size refusal then applies
+  (`a_sidecar_whose_files_cannot_be_listed_at_its_start_is_not_used`). A list that read at the
+  start and cannot be read later refuses each answer as `ERR_NATIVE_FILE_UNCHECKED` without
+  retiring anything (a write applied before such an answer is reported as failed and stays in
+  the session's transaction): the system changed under a running session, and admitting
+  answers unread would switch the audit off for it. A sidecar holding
+  anything else is KILLED, not shut down (on stdin EOF it closes its connection, and SQLite's
+  close of a WAL connection checkpoints the `-wal` it holds into the database file and
+  deletes the log by name: from SQLite's source), and the answer is refused with
+  `ERR_NATIVE_FILE_CHANGED`; a close audits the same first (`shutdown_handle`), for an answer
+  the shell stopped waiting for (`RPC_TIMEOUT`) or a call in flight. So an answer reaches the
+  page only from a sidecar whose open files are the ones listed above.
+  Measured: 6.5-7.5 us an answer for a WAL database's sidecar (debug build, macOS).
+  `live_a_session_caught_holding_another_databases_logs_is_stopped` holds this. Windows cannot ask that of a process, so there the shell keeps
+  the handle the pin was read from (`SidecarHandle::_pin_hold`), shared read and write but not
+  delete as SQLite's own is, for the sidecar's life: the file cannot be renamed or deleted, nor
+  a folder above it renamed (measured on NTFS, Windows 11 build 26200), before the sidecar's open has it. Every
+  `native_rpc`/`native_read_page`/export re-`stat`s the bound path BEFORE forwarding and AFTER the answer
+  and refuses with `ERR_NATIVE_FILE_CHANGED` on a mismatch, so a sidecar whose
+  descriptor points at an orphaned inode (atomic rename over the path, move, delete)
+  never executes another statement a request sends — least of all a COMMIT the user
+  would see reported as saved. The page retires the database on that refusal and offers Reload Database;
+  a refused `initializeDatabase` retires nothing, since the open or reload that sent it falls
+  back to WebAssembly.
+  Device + inode ONLY: size and mtime change on every ordinary SQLite write (another
+  process's DML, a WAL checkpoint, VACUUM), none of which orphan the handle. The WASM
+  lane is the opposite by design: it holds a SNAPSHOT, so `read_database_bytes` records
+  the descriptor's full generation (dev, ino, size, mtime, ctime) per window, with the path
+  as the page spelled it (`GenerationRecord`; a Save or Save As adoption records none), and
+  `save_database` refuses (`ERR_FILE_CHANGED`) unless the file is still exactly that
+  generation — writing a stale image back would discard another writer's changes — or
+  differs from it in its times alone and still holds the bytes it describes, the VS Code
+  host's rule for ctime, here for mtime as well: a change to the metadata alone (an extended
+  attribute, which LaunchServices writes on each open it delivers; a permission) moves
+  ctime, and a CIFS client that closes a saved file up to a second after the save moves
+  both, with nothing written; so each record also carries the
+  digest of its bytes (`ContentDigest`: SHA-256 over 1 MiB pieces on up to 8 threads, 2.7 ms
+  for 57 MiB, in the read's and the save's own blocking body) taken of the very bytes the read
+  handed the page or the
+  Save or Save As adoption wrote, never of the file afterwards: a hash taken after the command
+  answered missed every metadata change that came first and, within one tick of a coarse
+  clock, hashed a write the read never saw. A difference in the times alone passes when the
+  file hashes the same through a descriptor whose generation held (`holds_recorded_bytes`,
+  which `database_unchanged` applies too), read again at most `RECORDED_BYTES_READS` times
+  in all while the times still move; the record then takes the new generation. An equal
+  generation is checked by the bytes as well where the record was taken within
+  `COARSE_TICK` (10 s: FAT32's 2, and room for a server's clock) of a write time in whole
+  seconds, since a volume that keeps such times can give a later write the same one
+  (`GenerationRecord::tick_open`); a volume with finer times reads nothing for it
+  (`an_untouched_file_is_not_read_again_where_its_times_answer`). So is, on Unix, a save
+  after one whose folder was moved while it wrote and whose path names another file since
+  (`Published`, `record_written`). The
+  connection is not retired there; Export and Reload are the remedies. A WAL writer
+  changes only its `-wal` until it checkpoints, which no generation sees, so the WASM
+  read and save also refuse a file with a log beside it (`log_beside`: a `-wal` holding
+  frames, another process's WAL-mode connection — its shared lock on byte 128 of the
+  `-shm`, which a TRUNCATE checkpoint's empty `-wal` cannot show, or in EXCLUSIVE
+  locking mode, which keeps no `-shm`, a write lock on SQLite's shared byte range of
+  the main file (`0x40000002`, 510 bytes) under a header whose version bytes say WAL —
+  or a journal whose
+  header still has the magic; every log is opened without blocking and judged by its
+  descriptor), and `destination_refusal` refuses the same beside a Save As or export
+  destination's own name (`log_beside_destination`: the write replaces a link rather
+  than follow it): SQLite applies such a log to whatever file is next opened under that
+  name. The logs are looked for where SQLite names them: beside the canonical path on
+  Unix, beside the absolute path as given on Windows (`GetFullPathNameW`, which resolves
+  no link; `canonicalize` fails outright on some Windows volumes), and for a Windows
+  read through a file link beside its target as well, where a program that opened the
+  target by its own name keeps them (the read takes the target's bytes either way). Only NotFound means "no log": a log that exists but cannot be opened, a main
+  file that exists but cannot be opened for its lock probe, or (Unix) a destination
+  folder that cannot be resolved refuses as unchecked (`ERR_DATABASE_LOG_UNCHECKED`,
+  `ERR_DESTINATION_UNCHECKED`) wherever SQLite would read it (on the WASM read and save
+  a file whose location cannot be resolved is refused first, as `ERR_FILE_UNRESOLVABLE`); where sqlite3 3.54.1
+  ignores one (an empty `-wal` or `-journal`, or a `-shm` beside no non-empty `-wal`,
+  under a rollback header) it passes
+  (`a_log_that_cannot_be_opened_is_judged_as_sqlite_judges_it`). A lock query the volume
+  itself cannot answer is different: a failed `F_GETLK`, or a `LockFileEx` try that fails
+  with anything but a lock violation (logged on stderr), reads as "no lock held", because
+  SQLite needs those same locks to run a connection there, so no WAL-mode or EXCLUSIVE
+  connection can be holding one.
+
+- **A file this process may not write opens read-only on both engines.** The native engine
+  finds out from SQLite. For WebAssembly, which holds a copy, the page asks the shell beside
+  every read, and beside every reopen from a kept image, which reads nothing
+  (`database_writable`, bridge `databaseWritable`; `desktop-host.js` `writeAccess`): never
+  after the read, so it adds no wait. The command checks the session allowlist, then opens the
+  file where the read does (`picked_location`, `open_unlinked`) for writing, which changes
+  nothing in it (`cannot_be_written`). Only a refusal of permission or a read-only volume
+  counts; a sharing violation or any other failure answers "writable" and is left to the read
+  or the save to report, and so are a bridge without the method and a failed call. The same
+  check runs in `save_database` before the write (`read_only_refusal`: the file became
+  read-only while it was open; the edits stay), and in a Save As that would keep the database
+  at an existing read-only file (`adoption_refusal`), both as `ERR_FILE_READ_ONLY`. A plain
+  export over such a file is not checked: the user picked it in the system's dialog and the
+  database does not stay there. A folder that cannot be written is found only by the save,
+  which then writes nothing.
+  `a_read_only_file_is_known_before_an_edit_and_never_replaced_in_place` and
+  `wasm_reopen.test.ts` hold this.
+
+- **A WebAssembly reopen of an unchanged file opens the bytes its read took**
+  (`database_unchanged`, bridge `databaseUnchanged`; desktop-host.js `keptImages`,
+  `src/core/file-image.ts`). The worker keeps the bytes `read_database_bytes` handed the open
+  (sql.js opens a copy) and hands them back by transfer, on its own channel, at a close with
+  nothing unsaved and no transaction open; the page keeps them for the path as it opened it.
+  A reopen of that path asks the shell first. `database_unchanged` runs the read's own gate
+  (`admit_database_read`, which `read_database_bytes` runs too: the session allowlist, then
+  `admit_wasm_read` (another window's hold, a log beside the file, a location the volume will
+  not resolve, this window's provisional hold), then the descriptor open and the size bound),
+  so it refuses what the read refuses, with the read's sentence, and takes the same hold; then
+  it answers true only when this window's record for the file is a READ of the path spelled
+  exactly as asked, at the generation the file has now (or by the bytes the read took, where
+  the times alone do not answer: `still_recorded`). A Save or Save As adoption since, a
+  read through another spelling of the file, another program's or window's write, a
+  replacement, or no record (never read here; a new window) is false, and the page reads the
+  file as before; so is any refusal and a bridge without the method. One bit, which the read
+  already gives the page: no contents, generation or path. The reopened database is a new
+  connection (`initializeDatabase` on the kept bytes, in whichever worker the open takes): no
+  TEMP objects, history, pragmas, console state or stop words carry over. Memory: one image at
+  most 64 MiB and 128 MiB a window, open and closed together (the oldest closed one goes
+  first; past that an open keeps none), held by the worker while the database is open (one
+  more copy of the file: this sql.js build exports no exact copy of what it holds, since its
+  `export()` is a backup into a new file with a rewritten header (change counter, schema
+  cookie, version fields) and it has neither the `sqlite_dbpage` table nor its filesystem to
+  read the file through, and no header check proves an image unwritten: a journal_mode=OFF
+  write rolled back keeps its changes with no commit) and by the page for 5 minutes after the
+  close; a close with a call or console run in flight on the database takes nothing, and
+  otherwise waits at most 250 ms for the worker to hand it back. Dropped when the path
+  is read, opened or saved again. Opens in flight count against the budget from their admission
+  (`imageHolders`), so a Finder multi-selection cannot exceed it. In the shipped app the kept
+  bytes serve every reopen that reaches the WebAssembly engine: the native engine is absent or
+  its open fails, or it hands an FTS3/FTS4 file over (`wasmEntryForMissingModules`); a file
+  that stays native keeps nothing. `whether_a_database_is_unchanged_is_asked_behind_the_reads_own_gate`,
+  `a_database_is_unchanged_only_for_this_windows_read_of_it_under_the_same_spelling` and
+  `wasm_reopen.test.ts` hold this.
+
+- **maxFileSize is the shell's to enforce, on BOTH engines.** `native_open` (before
+  spawning) and `read_database_bytes` (on the open descriptor, before allocating) take
+  the page's bound and refuse with one `ERR_FILE_TOO_LARGE` sentence; the host never
+  falls back to WASM past it (a user-selected limit that changing engine cannot lift —
+  the VS Code host refuses before choosing an engine for the same reason). The desktop's
+  default is the setting's ceiling, 4000 MiB, not the extension's 200: the primary engine
+  maps the file, so a 400 MiB database is the flagship case (smoke 37). 0 = unlimited.
