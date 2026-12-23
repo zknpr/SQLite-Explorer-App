@@ -7639,6 +7639,31 @@ test('changes asked for right after a Save reach the engine in the order they we
   assert.deepEqual(reached, ['first', 'second', 'third']);
 });
 
+test('a change waits for the BEGIN of one asked for before it, though another has opened the session', async () => {
+  const { host, cell, hold, tick } = await cellHost('native');
+  const answered: string[] = [];
+  const change = (value: string) => host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'c', value }], undefined, 1048576])
+    .then(() => { answered.push(value); });
+  await change('saved');
+  const commit = hold('save');
+  const save = host.saveToDisk();
+  await tick();
+  // Sent behind the COMMIT: its own frame opens the next session.
+  const opens = change('opens the session');
+  const answer = hold('edit');
+  commit();
+  await save;
+  const begin = hold('begin');
+  const second = change('second');
+  answer();
+  await opens;
+  const third = change('third');
+  begin();
+  await Promise.all([second, third]);
+  assert.deepEqual(answered, ['saved', 'opens the session', 'second', 'third']);
+  assert.equal(cell.value, 'third');
+});
+
 for (const engine of ENGINES) {
   test(`undo pressed while a change is on its way takes back that change (${engine})`, async () => {
     const { cell, hold, tick, editTo, undo, redo, isDirty } = await cellHost(engine);

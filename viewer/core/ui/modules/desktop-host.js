@@ -1576,10 +1576,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     /**
      * Changes asked for at once share one BEGIN. With one each, the first
      * answer marked the session open, and a change asked for then was sent
-     * ahead of the ones whose own BEGIN still waited.
+     * ahead of the ones whose own BEGIN still waited. So one on its way is
+     * waited for even where the session is open: a change sent behind a Save
+     * opens it in its own frame (callMutationGuarded).
      */
     async function ensureSessionTxn(entry) {
-        if (entry.engine !== 'native' || entry.nativeTxnOpen) return;
+        if (entry.engine !== 'native' || (entry.nativeTxnOpen && entry.sessionBegin === null)) return;
         if (entry.sessionBegin === null) {
             const begin = beginSessionTxn(entry).finally(() => {
                 if (entry.sessionBegin === begin) entry.sessionBegin = null;

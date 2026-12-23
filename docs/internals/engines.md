@@ -34,7 +34,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   The session begins with
   a deferred `BEGIN`, the page's (`desktop-host.js` `ensureSessionTxn`) or the frame's, as on
   0.4.1. Changes asked for at once share the page's one `BEGIN`: with one each, a change asked for between
-  two of their answers was sent ahead of the ones still waiting. A write by key on a WITHOUT ROWID table first
+  two of their answers was sent ahead of the ones still waiting. A change waits for a `BEGIN` on its way even
+  where another change's own frame has opened the session. A write by key on a WITHOUT ROWID table first
   reads the table's key order (`worker.js` `primaryKeyOrder`) unless that is kept (below): one
   statement that walks the key's own b-tree in its order and hands each row to the runtime's
   `sqlite_explorer_key_order` (`src/runtime/query-plan.c`, both engines; DIRECTONLY, and it allocates
