@@ -3885,6 +3885,47 @@ describe('WASM worker views', () => {
         await worker.invoke('closeCellReadSession', textSession.sessionId);
     });
 
+    it('answers every chunk of a large value with its own bytes, in sequence and out of it', async () => {
+        const worker = await createWorkerHarness();
+        const mebibyte = 1024 * 1024;
+        const value = Uint8Array.from({ length: 11 * mebibyte + 4321 }, (_, index) => (index * 31 + (index >>> 11)) & 255);
+        await worker.invoke('runQuery', 'CREATE TABLE long_cells (value BLOB)');
+        await worker.invoke('insertRow', 'long_cells', { value });
+        const target = { table: 'long_cells', rowId: 1, column: 'value' };
+        const readAt = async (sessionId: string, bytes: Uint8Array, offset: number, maxBytes: number) => {
+            const chunk = await worker.invoke('readCellChunk', sessionId, offset, maxBytes);
+            const expected = bytes.slice(offset, offset + maxBytes);
+            const label = `${offset}+${maxBytes}`;
+            assert.strictEqual(chunk.byteOffset, offset, label);
+            assert.strictEqual(chunk.bytes.byteLength, expected.byteLength, label);
+            assert.strictEqual(chunk.bytes.buffer.byteLength, expected.byteLength, `${label} carries no other bytes`);
+            assert.ok(Buffer.from(chunk.bytes).equals(Buffer.from(expected)), label);
+            assert.strictEqual(chunk.done, offset + expected.byteLength >= bytes.byteLength, label);
+            return offset + expected.byteLength;
+        };
+
+        const session = await worker.invoke('openCellReadSession', target);
+        for (const size of [mebibyte, 700_001]) {
+            for (let offset = 0; offset < value.length;) offset = await readAt(session.sessionId, value, offset, size);
+        }
+        // Back, ahead, across where a sequence began or ended, and past the end.
+        for (const [offset, size] of [
+            [5, 10], [15, 10], [25, mebibyte], [20, 10], [24, 2], [8 * mebibyte + 20, 10], [8 * mebibyte + 30, mebibyte],
+            [9 * mebibyte + 30, mebibyte], [10 * mebibyte + 30, mebibyte], [11 * mebibyte + 30, mebibyte], [value.length - 1, 9], [value.length, 9], [value.length, 9],
+            [value.length + 5, 9], [0, 1], [1, 1], [1, mebibyte]
+        ]) await readAt(session.sessionId, value, offset, size);
+        await worker.invoke('closeCellReadSession', session.sessionId);
+
+        // Another session reads what the cell holds then, not what the last one kept.
+        const replaced = value.slice().reverse();
+        await worker.invoke('runQuery', 'DELETE FROM long_cells');
+        await worker.invoke('insertRow', 'long_cells', { value: replaced });
+        const later = await worker.invoke('openCellReadSession', target);
+        await readAt(later.sessionId, replaced, mebibyte, mebibyte);
+        for (let offset = 0; offset < replaced.length;) offset = await readAt(later.sessionId, replaced, offset, mebibyte);
+        await worker.invoke('closeCellReadSession', later.sessionId);
+    });
+
     it('answers getCellMetadata exactly, and refuses a target it cannot resolve', async () => {
         // Coverage gap closure: getCellMetadata had NO test on either engine,
         // despite being the gate desktop-api.js consults before every single

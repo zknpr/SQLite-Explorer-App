@@ -8,6 +8,7 @@ import { encodeTransferText as transferText, sliceTransferText as slicePieces } 
 import { HISTORY_VALUE_TAG } from '../../src/core/history-codec.ts';
 import { encodePackedPageFrame } from '../../core/native/packed-page-frame.js';
 import { PENDING_WORDS, PENDING_WORD_CHANNEL, SHARED_WORDS_PROBE } from '../../src/core/console-stop.ts';
+import { MAX_CELL_READ_CHUNK_BYTES, validateCellReadWindow } from '../../src/core/cell-read.ts';
 
 // Untyped UI modules: resolved through a path variable inside a hook, so tsc
 // does not demand declaration files for them — the same convention the other
@@ -6046,6 +6047,25 @@ test('stored-cell download preserves UTF-16 bytes and closes its snapshot before
   const result = await host.invoke('openCellEditor', [{ table: 't' }, 0, 'generated', {}, { download: true, type: { ext: 'txt' } }]);
   assert.deepEqual(result, { success: true, savedAs: 'exact.txt', mode: 'download' });
   assert.deepEqual(downloaded, bytes);
+});
+
+test('stored-cell download reads a large value in the largest chunks the worker answers', async () => {
+  const bytes = Uint8Array.from({ length: 2 * MAX_CELL_READ_CHUNK_BYTES + 12345 }, (_, index) => (index * 31 + (index >>> 9)) & 255);
+  const asked: unknown[] = [];
+  let downloaded: Uint8Array | undefined;
+  const { host } = makeHost({
+    openCellReadSession: () => ({ sessionId: 'raw', metadata: { storageClass: 'blob', byteLength: bytes.length } }),
+    readCellChunk: ([, offset, wanted]: any) => {
+      asked.push([offset, wanted]);
+      validateCellReadWindow(offset, wanted);
+      return { byteOffset: offset, bytes: bytes.slice(offset, offset + wanted), done: offset + wanted >= bytes.length };
+    },
+    closeCellReadSession: () => {}
+  }, { saveFileAs: async (_name: string, data: Uint8Array) => { downloaded = data; return '/tmp/large.bin'; } });
+  await host.start();
+  await host.invoke('openCellEditor', [{ table: 't' }, 1, 'value', {}, { download: true }]);
+  assert.deepEqual(asked, [[0, MAX_CELL_READ_CHUNK_BYTES], [MAX_CELL_READ_CHUNK_BYTES, MAX_CELL_READ_CHUNK_BYTES], [2 * MAX_CELL_READ_CHUNK_BYTES, 12345]]);
+  assert.ok(Buffer.from(downloaded!).equals(Buffer.from(bytes)));
 });
 
 for (const failure of ['oversized', 'truncated', 'offset', 'read', 'close']) {

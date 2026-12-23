@@ -211,6 +211,10 @@ function resolveDrainLimit(value, limit) {
 
 function bytesToBase64(bytes) {
     if (bytes.length === 0) return '';
+    // The runtime's own encoder where it has one (tjs does): the same text for
+    // about a twentieth of the work.
+    const nativeEncode = Uint8Array.prototype.toBase64;
+    if (typeof nativeEncode === 'function') return nativeEncode.call(bytes);
     const parts = [];
     for (let index = 0; index < bytes.length; index += BASE64_CHUNK) {
         parts.push(String.fromCharCode.apply(

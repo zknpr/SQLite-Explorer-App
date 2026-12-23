@@ -65,6 +65,7 @@ import {
     countPendingMessage
 } from '../../../src/core/console-stop.ts';
 import { FILE_IMAGE_CHANNEL } from '../../../src/core/file-image.ts';
+import { MAX_CELL_READ_CHUNK_BYTES } from '../../../src/core/cell-read.ts';
 import { findTablesWithMissingModules, WASM_ONLY_VIRTUAL_TABLE_MODULES } from '../../../src/core/virtual-table-modules.ts';
 import { MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES } from '../../../src/core/webview-transport.ts';
 // A plain grid page reaches the page as columns, which become its rows here.
@@ -3359,7 +3360,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 bytes = new Uint8Array(size);
                 let offset = 0;
                 while (offset < size) {
-                    const wanted = Math.min(64 * 1024, size - offset);
+                    // The most the worker answers at once: each call makes SQLite load the
+                    // whole value again, and the session ends 5 minutes after it opened.
+                    const wanted = Math.min(MAX_CELL_READ_CHUNK_BYTES, size - offset);
                     const chunk = await callWorker(entry, 'readCellChunk', [session.sessionId, offset, wanted]);
                     if (chunk.byteOffset !== offset || !(chunk.bytes instanceof Uint8Array)
                         || chunk.bytes.byteLength === 0 || chunk.bytes.byteLength > wanted

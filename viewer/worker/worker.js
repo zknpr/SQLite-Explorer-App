@@ -209,6 +209,7 @@ import {
   decodeCellMetadata,
   DEFAULT_CELL_READ_SESSION_ABSOLUTE_TIMEOUT_MS,
   DEFAULT_CELL_READ_SESSION_IDLE_TIMEOUT_MS,
+  MAX_CELL_READ_CHUNK_BYTES,
   normalizeCellReadTimeout,
   normalizeCellTextEncoding,
   validateCellReadTarget,
@@ -1590,7 +1591,9 @@ async function openCellReadSession(target) {
       lastAccessAt: now,
       absoluteExpiresAt: now + cellReadSessionAbsoluteTimeoutMs,
       expiresAt: now + cellReadSessionIdleTimeoutMs,
-      expiryTimer: undefined
+      expiryTimer: undefined,
+      nextOffset: 0,
+      window: undefined
     };
     activeCellReadSession = session;
     scheduleCellReadSessionExpiry(session);
@@ -1620,6 +1623,9 @@ async function openCellReadSession(target) {
   }
 }
 
+/** What readCellChunk keeps of a value read from end to end: at most this much, while its session is open. */
+const CELL_READ_WINDOW_BYTES = 8 * MAX_CELL_READ_CHUNK_BYTES;
+
 async function readCellChunk(sessionId, byteOffset, maxBytes) {
   validateCellReadWindow(byteOffset, maxBytes);
   const session = activeCellReadSession;
@@ -1634,10 +1640,21 @@ async function readCellChunk(sessionId, byteOffset, maxBytes) {
     closeActiveCellReadSession(sessionId);
     throw new Error(`Cell read session ${sessionId} is closed or expired`);
   }
+  // Each query makes SQLite load the whole value again. A chunk that begins
+  // where the last one ended (Save Full, Load more) therefore reads
+  // CELL_READ_WINDOW_BYTES, and the chunks after it come from those: the
+  // session's snapshot does not change, and its close lets go of them.
+  const { window } = session;
+  const goesOn = byteOffset > 0 && byteOffset === session.nextOffset;
+  session.nextOffset = Math.min(byteOffset + maxBytes, session.metadata.byteLength);
+  if (window && byteOffset >= window.byteOffset && session.nextOffset <= window.byteOffset + window.bytes.byteLength
+    && byteOffset < session.nextOffset) {
+    return cellChunkAnswer(session, byteOffset, window.bytes.subarray(byteOffset - window.byteOffset, session.nextOffset - window.byteOffset));
+  }
   const query = buildMainCellChunkQuery(session.sqlTarget);
   const result = db.exec(
     query.sql,
-    normalizeBindParams([byteOffset, maxBytes, ...query.params])
+    normalizeBindParams([byteOffset, goesOn ? Math.max(maxBytes, CELL_READ_WINDOW_BYTES) : maxBytes, ...query.params])
   );
   const rows = result[0]?.values ?? [];
   if (rows.length !== 1) {
@@ -1654,6 +1671,11 @@ async function readCellChunk(sessionId, byteOffset, maxBytes) {
       `SQLite returned a non-BLOB chunk for ${session.target.table}.${session.target.column}`
     );
   }
+  if (goesOn) session.window = { byteOffset, bytes };
+  return cellChunkAnswer(session, byteOffset, bytes.subarray(0, maxBytes));
+}
+
+function cellChunkAnswer(session, byteOffset, bytes) {
   session.lastAccessAt = Date.now();
   scheduleCellReadSessionExpiry(session);
   return {

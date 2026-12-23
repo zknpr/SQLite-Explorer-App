@@ -181,6 +181,29 @@ describe('native frame value codec', () => {
         }
     });
 
+    it('writes the same marker with the runtime\'s base64 encoder as without it', () => {
+        const values = [0, 1, 2, 3, 4, 255, 32_767, 32_768, 32_769, 100_000]
+            .map((length) => Uint8Array.from({ length }, (_, index) => (index * 73 + (index >>> 8)) & 255));
+        // A view into a larger buffer must encode its own bytes only.
+        values.push(new Uint8Array(new Uint8Array(64).fill(7).buffer, 5, 10));
+        const expected = values.map((bytes) => ({ __type: 'Uint8Array', base64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64') }));
+        const original = Object.getOwnPropertyDescriptor(Uint8Array.prototype, 'toBase64');
+        let calls = 0;
+        try {
+            Object.defineProperty(Uint8Array.prototype, 'toBase64', { configurable: true, writable: true, value: undefined });
+            assert.deepStrictEqual(values.map((bytes) => encodeFrameValue(bytes)), expected);
+            Object.defineProperty(Uint8Array.prototype, 'toBase64', { configurable: true, writable: true, value(this: Uint8Array) {
+                calls++;
+                return Buffer.from(this.buffer, this.byteOffset, this.byteLength).toString('base64');
+            } });
+            assert.deepStrictEqual(values.map((bytes) => encodeFrameValue(bytes)), expected);
+        } finally {
+            if (original) Object.defineProperty(Uint8Array.prototype, 'toBase64', original);
+            else delete (Uint8Array.prototype as { toBase64?: unknown }).toBase64;
+        }
+        assert.strictEqual(calls, values.length - 1, 'every value but the empty one');
+    });
+
     it('uses the repo-wide Uint8Array marker', () => {
         assert.deepStrictEqual(
             encodeFrameValue(new Uint8Array([0, 1, 255])),
