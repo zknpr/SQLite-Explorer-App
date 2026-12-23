@@ -45,6 +45,9 @@ export const VIRTUAL_ROW_OVERSCAN = 20;
 // materialized edge. Must be < VIRTUAL_ROW_OVERSCAN so a freshly centered
 // window never immediately re-triggers.
 export const VIRTUAL_EDGE_TRIGGER = 10;
+// Rows beyond each edge right after a jump that left no row of the window in
+// view. Must be < VIRTUAL_EDGE_TRIGGER so the next frame fills the window.
+export const VIRTUAL_JUMP_OVERSCAN = 4;
 // Pages up to this many viewports of rows render fully (no window overhead).
 export const VIRTUAL_SMALL_PAGE_FACTOR = 1.5;
 
@@ -1001,8 +1004,15 @@ function updateRowWindow(vw, container) {
     if (!virtualWindowNeedsUpdate(vw.start, vw.end, visible.first, visible.last, vw.totalUnpinned)) {
         return false;
     }
-    const next = windowFromVisible(visible, vw.totalUnpinned);
+    // A fling or a dragged scrollbar can leave the whole window behind on every
+    // frame, and none of its rows can be reused. Build what is in view first;
+    // the next frame, once the scroll slows down, builds the rest around it.
+    const jumped = visible.first >= vw.end || visible.last < vw.start;
+    const next = windowFromVisible(
+        visible, vw.totalUnpinned, jumped ? VIRTUAL_JUMP_OVERSCAN : VIRTUAL_ROW_OVERSCAN
+    );
     renderWindowRows(vw, next.start, next.end);
+    if (jumped) scheduleVirtualGridUpdate();
     return true;
 }
 

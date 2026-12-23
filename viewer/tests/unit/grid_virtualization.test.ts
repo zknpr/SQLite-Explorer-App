@@ -512,6 +512,50 @@ describe('grid row virtualization', () => {
             assert.ok(doc.getElementById('row-1300'));
         });
 
+        it('builds the rows in view first after a jump, and the rest of the window a frame later', async () => {
+            const { container } = installGridDom(520);
+            await primeState(2500);
+            const {
+                renderDataGrid, getVirtualWindowBounds, scheduleVirtualGridUpdate
+            } = await import(gridRenderModulePath);
+            const frames: (() => void)[] = [];
+            (globalThis as any).requestAnimationFrame = (callback: () => void) => frames.push(callback);
+            const frame = () => {
+                const due = frames.splice(0);
+                assert.strictEqual(due.length, 1, 'one update a frame');
+                due[0]();
+            };
+            try {
+                renderDataGrid(0, 0);
+                container.scrollTop = 1250 * ROW;
+                scheduleVirtualGridUpdate();
+                frame();
+                assert.deepStrictEqual(getVirtualWindowBounds(), { start: 1246, end: 1272 });
+
+                // Still flinging: the next frame jumps again.
+                container.scrollTop = 1500 * ROW;
+                scheduleVirtualGridUpdate();
+                frame();
+                assert.deepStrictEqual(getVirtualWindowBounds(), { start: 1496, end: 1522 });
+
+                // At rest, with no scroll event: the rows in view stay, the others join them.
+                const inView = (globalThis as any).document.getElementById('row-1500');
+                frame();
+                assert.deepStrictEqual(getVirtualWindowBounds(), { start: 1480, end: 1538 });
+                assert.strictEqual((globalThis as any).document.getElementById('row-1500'), inView);
+                assert.strictEqual(frames.length, 0, 'nothing more to do');
+
+                // An ordinary scroll keeps rows in view, so it fills the window at once.
+                container.scrollTop = 1515 * ROW;
+                scheduleVirtualGridUpdate();
+                frame();
+                assert.deepStrictEqual(getVirtualWindowBounds(), { start: 1495, end: 1553 });
+                assert.strictEqual(frames.length, 0);
+            } finally {
+                delete (globalThis as any).requestAnimationFrame;
+            }
+        });
+
         it('applies identity-keyed selection to rows that materialize after the fact', async () => {
             const { container } = installGridDom(520);
             const state = await primeState(2500);
