@@ -35,7 +35,7 @@ import { historyContentChange } from './desktop-history-change.js';
 import { ModificationTracker, estimateUndoMemoryBytes } from '../../../src/core/undo-history.ts';
 // Batch edits cross to the engine as one JSON text and their history stays
 // there (viewer/worker/engine-history.js): the page keeps a handle.
-import { encodeCellEdits, encodeRowIds } from '../../../src/core/history-codec.ts';
+import { CHANGED_CELL_CODE, encodeCellEdits, encodeRowIds } from '../../../src/core/history-codec.ts';
 import { encodeImportRows } from '../../../src/core/import-request.ts';
 import { validateRowId } from '../../../src/core/sql-utils.ts';
 import { isPrimaryKeyRecordId } from '../../../src/core/row-identity.ts';
@@ -2183,6 +2183,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // The connection lives on, holding the history of the entries made
         // before the last Save: dropped with the tracker.
         entry.nativeTxnOpen = false;
+        // Not where the engine ended it on purpose, holding no work (worker.js endEmptyTransaction).
+        if (inBandRefusalCodes.get(error) === CHANGED_CELL_CODE) return error;
         const discarded = unsaved ?? entry.tracker.hasUncommittedChanges();
         replaceTracker(entry, { dropOld: true });
         updateTitle();
@@ -4550,7 +4552,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // holes ahead of the undo budget; the JSON lane carries them as
                 // null, which the worker reads as absent.
                 const [table, rowId, column, value, originalValue, maxEditValueBytes] = args;
-                const updates = [{ rowId, column, value, originalValue }];
+                const updates = [{ rowId, column, value, originalValue, shown: originalValue }];
                 const outcomes = await invokeCellBatch(entry, table, updates, undefined, maxEditValueBytes);
                 return outcomes?.[0]?.newRowId ?? rowId;
             }

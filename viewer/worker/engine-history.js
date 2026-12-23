@@ -795,7 +795,8 @@ export function createEngineHistory(env) {
    * type, undefined when not found), editLimitBytes (only when the caller gave one), admit(valueBytes,
    * cellCount) (throws the undo-budget refusal, or null when no budget),
    * reservedBytes, oversized(column, class, bytes) (the refusal),
-   * missingRows(), mintRecordId(projectedRow)}.
+   * missingRows(), mintRecordId(projectedRow), refuseChangedCell(readPrior)
+   * (an edit of one cell: throws where the page showed another value)}.
    * Answers {id, bytes, cells, rows, moved: [[seqOfTheRowsFirstCell, newRowId], ...]}.
    */
   function editCells(request, ctx) {
@@ -880,6 +881,11 @@ export function createEngineHistory(env) {
           return first ? { column: columns[Number(first[0])] ?? null, rowId: first[1] } : null;
         });
       }
+      // The stored value as this transaction reads it. A write that then goes
+      // through means no other program committed since: SQLite refuses one
+      // from an older snapshot, and under a rollback journal the read keeps
+      // every other commit out.
+      if (ctx.refuseChangedCell) ctx.refuseChangedCell(() => st.rows('SELECT prior FROM ' + H, [])[0][0]);
       // The rows, and the bytes the new values and each cell's copy of its
       // row's identity take here: charged whatever the page's reservedBytes
       // claims (it carries the page's own estimate of them). The 24 bytes a

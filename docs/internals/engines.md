@@ -269,6 +269,21 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   that refusal is SQLITE_BUSY like a lock another program holds now. Extended result codes
   (`sqlite3_extended_result_codes`) in the runtime's next reship would let it refuse at once.
 
+- **An edited cell is held against what its page showed (native).** Another program can commit while a
+  page is on screen, and a row's identity can then name another row: `VACUUM` gives the rows of a table
+  with no key and no index new rowids, and a deleted last rowid is given out again. So an edit of one
+  cell (an editor's, not a batch) carries the value its editor opened on (`history-codec.ts`
+  `encodeShownValue`; nothing where the page may not hold the stored value: a file put in the cell, an
+  integer past 2^53, text that did not decode, bytes). The first change of a session compares it with
+  the stored value, in the write's own transaction, when `data_version` is no longer the one the
+  table's last page was read under (`pageDataVersions`, `cellChangeCheck`), and refuses the edit where
+  they differ (`ERR_CHANGED_CELL`). A moved `data_version` refuses nothing by itself: any commit in any
+  table moves it. The refused edit's transaction held no work and is ended (`endEmptyTransaction`), so
+  the table chosen again reads the file as it is and other programs can commit; the code tells the host
+  to keep its history (`reconcileTxnAfterMutationFailure`). It stays open where a console run or a
+  pragma change ran in it. Not compared: a batch, a row delete, an undo, and a row that holds the same
+  value in that column. The reading of `data_version` adds about 0.1 M instructions to a page
+  (December 23, 2026).
 - **The schema answer.** Natively SQLite writes `fetchSchema`'s answer as the JSON its frame carries
   (`row-identity.ts` `schemaAnswerJsonSql`, `worker.js` `readSchemaAnswerText`), and
   `native-host.js` puts that text into the frame as it is (`sendJsonAnswer`): with thousands of tables,

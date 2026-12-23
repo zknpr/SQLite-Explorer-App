@@ -183,6 +183,42 @@ export interface EncodedCellEdits extends EncodedRowIdentities {
   n: number;
   /** True when a cell is a JSON merge (operation 'json_patch'): element[5] is 1 for it. */
   patch?: boolean;
+  /** An edit of one cell: the value the page showed there (encodeShownValue), [tag, a?, b?]. */
+  shown?: unknown[];
+}
+
+/** The code of the answer to an edit refused because its cell no longer holds `shown` (worker.js cellChangeCheck). */
+export const CHANGED_CELL_CODE = 'ERR_CHANGED_CELL';
+
+/**
+ * The value an edited cell was shown with, for the engine to hold against the
+ * stored one where another program has committed since (worker.js
+ * cellChangeCheck); undefined where the page's value need not be the stored
+ * one: a file put in the cell (the grid may hold only the start of what it
+ * replaces), an integer past 2^53, which the page holds rounded, and text with
+ * bytes that did not decode. Bytes are not compared.
+ */
+export function encodeShownValue(value: CellValue, shown: CellValue | undefined): unknown[] | undefined {
+  if (shown === undefined || value instanceof Uint8Array) return undefined;
+  if (typeof shown === 'number' ? Number.isInteger(shown) && !Number.isSafeInteger(shown)
+    : typeof shown === 'string' ? /[\ufffd\ud800-\udfff]/u.test(shown)
+      : shown !== null) return undefined;
+  const encoded: unknown[] = [];
+  pushHistoryValue(encoded, shown);
+  return encoded;
+}
+
+/**
+ * Whether a stored value is the one the page showed. A cell shows what was
+ * typed until its page is read again, so a number and the text SQLite's
+ * affinity makes of it, or the reverse, are the same value.
+ */
+export function isShownValue(stored: unknown, shown: CellValue): boolean {
+  if (stored === null || shown === null) return stored === shown;
+  if (stored instanceof Uint8Array) return false;
+  if (typeof stored === typeof shown) return stored === shown;
+  const text = typeof stored === 'string' ? stored : String(shown);
+  return text.trim() !== '' && Number(stored) === Number(shown);
 }
 
 /**
@@ -249,13 +285,15 @@ export function encodeCellEdits(
   // Every new value, under the default limit when none is given (a null
   // limit is the JSON lane's absent one), as worker.js checked them.
   assertCellValuesWithinEditLimit(updates.map(update => update.value), maxEditValueBytes ?? undefined);
+  const shown = updates.length === 1 && !patch ? encodeShownValue(updates[0].value, updates[0].shown) : undefined;
   return {
     identity,
     ...(keyColumns ? { keyColumns } : {}),
     columns,
     edits: JSON.stringify(edits),
     n: updates.length,
-    ...(patch ? { patch: true } : {})
+    ...(patch ? { patch: true } : {}),
+    ...(shown ? { shown } : {})
   };
 }
 

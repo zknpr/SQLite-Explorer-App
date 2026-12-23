@@ -279,7 +279,7 @@ import {
   isEncodedImport
 } from '../src/core/import-request.ts';
 import { estimateUndoMemoryBytes } from '../src/core/undo-history.ts';
-import { encodeRowIds, HISTORY_VALUE_TAG, pushKeyMemberValue } from '../src/core/history-codec.ts';
+import { CHANGED_CELL_CODE, encodeRowIds, HISTORY_VALUE_TAG, isShownValue, pushKeyMemberValue } from '../src/core/history-codec.ts';
 import { assertHistoryId, createEngineHistory, hasNumericAffinity, HistoryEntryGoneError, negativeZeroSql } from './engine-history.js';
 
 // ============================================================================
@@ -2231,6 +2231,12 @@ function connectionInTransaction() {
  * open (onmessage), so it never outlives its transaction there.
  */
 let transactionHoldsWork = false;
+/**
+ * Whether a console run or a pragma change ran in the open transaction. What
+ * they leave is not all counted as work (a TEMP object, a pragma's own write),
+ * so endEmptyTransaction leaves such a transaction open. Cleared as transactionHoldsWork is.
+ */
+let transactionMayHoldMore = false;
 
 /** engine-history.js settleDrops, after a call that may have ended a transaction; logged, never thrown. */
 function settleHistoryDrops(context) {
@@ -5249,6 +5255,12 @@ function filteredSortOverIndex(table, key, plan, offset, limit, whereClauses, fi
 }
 
 /**
+ * Table -> main's data_version as its last page was read, natively
+ * (cellChangeCheck). A sidecar serves one database, so it is never emptied.
+ */
+const pageDataVersions = new Map();
+
+/**
  * Fetch table data with pagination and filtering.
  *
  * @param {string} table - Table name
@@ -5260,8 +5272,12 @@ async function fetchTableData(table, options = {}) {
 
   const read = async (uncollated) => {
     const snapshot = { open: false };
+    // Before the read: a commit between the two leaves the page the older one.
+    const version = import.meta.env.DESKTOP_NATIVE_ENGINE ? db.dataVersion() : undefined;
     try {
-      return await readTablePage(table, options, snapshot, uncollated);
+      const page = await readTablePage(table, options, snapshot, uncollated);
+      if (version !== undefined) pageDataVersions.set(table, version);
+      return page;
     } finally {
       // It wrote nothing: this ends the read, as a statement's own end does.
       if (snapshot.open && connectionInTransaction()) db.exec('COMMIT');
@@ -9636,11 +9652,17 @@ function keyOrderAfterFailure(entry, handler, payload, error, openAtStart) {
  * core/native/native-host.js runWithReplyTransfer, after a failed write's
  * reply savepoint rolled back (ROLLBACK TO and RELEASE both went through): the
  * key order the write found on entry holds again, when the write failed at
- * statement level. True when kept.
+ * statement level. True when kept. After an edit refused for a changed cell the
+ * session's transaction ends here instead (endEmptyTransaction): not sooner,
+ * or the host would find no reply savepoint to go back to.
  */
 function keyOrderAfterSavepointRollback() {
   const entry = keyOrderBeforeFailure;
   keyOrderBeforeFailure = null;
+  if (changedCellRefused) {
+    endEmptyTransaction();
+    return false;
+  }
   return entry !== null && keepKeyOrderFrom(entry);
 }
 
@@ -10942,6 +10964,53 @@ function aliasedKeyProjection(identity, alias) {
   ].join(', ');
 }
 
+/** Whether the running message, or the one that just ran, is an edit refused by cellChangeCheck. */
+let changedCellRefused = false;
+
+/**
+ * The check of a one-cell edit against the value the page showed, for
+ * engine-history.js editCells; undefined where none is made. Another program
+ * can delete, reload or renumber rows while a page is on screen (VACUUM gives
+ * the rows of a table with no index new rowids, and a deleted last rowid is
+ * given out again), and the identity the edit names is then another row, or
+ * the cell has a newer value. Only the first change of a session can meet
+ * that: from then on the write lock keeps other programs out. And only where
+ * data_version has moved since the page was read; that alone refuses nothing,
+ * as any other program's commit, in any table, moves it. Never on WebAssembly,
+ * which edits its own copy of the file.
+ */
+function cellChangeCheck(table, request, textEncoding) {
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || transactionHoldsWork || request.n !== 1 || !Array.isArray(request.shown)) return undefined;
+  const readAt = pageDataVersions.get(table);
+  if (readAt === undefined) return undefined;
+  const shown = decodeHistoryValueForJs(request.shown, 0, textEncoding);
+  return (readPrior) => {
+    if (db.dataVersion() === readAt || isShownValue(readPrior(), shown)) return;
+    changedCellRefused = true;
+    throw new Error(
+      'Another program changed this row after it was read: "' + request.columns[0] + '" no longer holds the value shown. ' +
+      'Nothing was changed. Select the table again to reload it, then edit the cell.'
+    );
+  };
+}
+
+/**
+ * Ends the session transaction an edit refused for a changed cell was sent in.
+ * It holds no work (cellChangeCheck), but it would keep reading the file as it
+ * was, the table read again included, and under a rollback journal keep other
+ * programs from committing. The answer's CHANGED_CELL_CODE tells the host that
+ * nothing went with it.
+ */
+function endEmptyTransaction() {
+  if (connectionInTransaction() !== true || transactionMayHoldMore) return;
+  try {
+    db.run('ROLLBACK');
+    settleHistoryDrops('endEmptyTransaction');
+  } catch (error) {
+    console.error('[Worker] Could not end the empty session transaction:', getErrorMessage(error));
+  }
+}
+
 async function updateCellBatchWithEngineHistory(table, request, maxEditValueBytes, maxUndoSnapshotBytes) {
   if (!db) throw new Error('No database initialized');
   assertWritableMutation('Batch cell updates');
@@ -10975,6 +11044,7 @@ async function updateCellBatchWithEngineHistory(table, request, maxEditValueByte
     ? changedIdentityUndoBytes(decodeCellEditsForJs(request, identity, textEncoding), identity, aliasColumn)
     : 0;
   const answer = engineHistory.editCells(request, {
+    refuseChangedCell: cellChangeCheck(table, request, textEncoding),
     table,
     identity,
     aliasColumn,
@@ -11545,9 +11615,11 @@ self.onmessage = async (event) => {
   // A console run keeps it too when none of its statements drops it.
   const consoleDropsAtStart = keyOrderConsoleDrops;
   const openAtStart = connectionInTransaction() === true;
+  changedCellRefused = false;
   // What a failure of this message may keep (keyOrderAfterFailure).
   const keyOrderAtEntry = keyOrderOnEntry(handler, payload);
-  if (!openAtStart) transactionHoldsWork = false;
+  if (!openAtStart) transactionHoldsWork = transactionMayHoldMore = false;
+  if (handler === runConsole || handler === setPragma) transactionMayHoldMore = true;
   try {
     // A read of the key order between requests stops for this one
     // (holdKeyOrderBackground; released in the finally below); natively
@@ -11607,7 +11679,7 @@ self.onmessage = async (event) => {
 
     let errorData;
     try {
-      errorData = toCellEditRpcErrorData(error);
+      errorData = changedCellRefused ? { code: CHANGED_CELL_CODE } : toCellEditRpcErrorData(error);
     } catch {
       // Hostile rejection objects are reported as bounded scalar errors only.
     }
@@ -11642,7 +11714,7 @@ self.onmessage = async (event) => {
       && !(handler === closeCellReadSession && cellReadSessionEndedItsTransaction)) {
       keyOrderEpoch += 1;
     }
-    if (openAtEnd !== true) transactionHoldsWork = false;
+    if (openAtEnd !== true) transactionHoldsWork = transactionMayHoldMore = false;
     keyOrderOwed.clear();
     if (!import.meta.env.DESKTOP_NATIVE_ENGINE) releaseKeyOrderBackground();
   }

@@ -741,6 +741,8 @@ export interface CellUpdate {
   column: string;
   value: CellValue;
   originalValue?: CellValue;
+  /** The value the cell's editor was opened on (history-codec.ts encodeShownValue); only an edit of one cell sends it. */
+  shown?: CellValue;
   operation?: CellUpdateOperation;
 }
 
