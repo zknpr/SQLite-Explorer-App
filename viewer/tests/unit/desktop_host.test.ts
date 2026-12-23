@@ -3729,6 +3729,28 @@ test('a console statement whose failure rolled back the session says which chang
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
+test('a statement that meets damage while changes are unsaved says that a Save may be refused', async () => {
+  const damage = 'database disk image is malformed (SQLITE_CORRUPT)';
+  const { host } = makeNativeHost({
+    updateCell: () => 1,
+    fetchTableData: () => { throw new Error(damage); },
+    runConsole: () => ({ results: [], error: `statement 1: ${damage}`, mutated: false, changes: 0, rolledBack: false })
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  const look = () => host.invoke('fetchTableData', ['log', {}]) as Promise<unknown>;
+  const run = () => host.invoke('runConsole', ['SELECT * FROM log']) as Promise<{ notice?: string }>;
+  await assert.rejects(look(), { message: damage });
+  assert.equal((await run()).notice, undefined);
+  await host.invoke('updateCell', ['t', 1, 'c', 'v1', 'o', 1048576]);
+  const warning = 'The file is damaged, and SQLite may now refuse to save the unsaved changes to y.db. '
+    + 'A SELECT in the SQL console still reads them: copy what you need before you save.';
+  await assert.rejects(look(), { message: `${damage}. ${warning}` });
+  assert.equal((await run()).notice, warning);
+  assert.equal(host.hasUnsavedChanges(), true);
+});
+
 // The probe must CLASSIFY, not blanket-discard: a statement-level failure
 // (constraint violation et al.) keeps the transaction open and edits 1..N-1
 // validly pending — discarding them here would be the opposite data-loss bug.

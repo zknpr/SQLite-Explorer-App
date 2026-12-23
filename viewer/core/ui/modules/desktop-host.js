@@ -2163,6 +2163,21 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         );
     }
 
+    /**
+     * What the user has to know besides `message` when a statement met a damaged
+     * page while the native session holds unsaved changes, or null. SQLite
+     * then refuses every write of that transaction and turns its COMMIT into a
+     * ROLLBACK; the grid cannot read other tables either (its column probe
+     * writes a TEMP view), but a console SELECT can. Damage inside a full-text index reads the same here and does
+     * not do that, so it is only said that a Save may be refused.
+     */
+    function damageWarning(entry, message) {
+        if (entry?.engine !== 'native' || !entry.nativeTxnOpen || !entry.tracker.hasUncommittedChanges()
+            || !String(message).includes('(SQLITE_CORRUPT)')) return null;
+        return `The file is damaged, and SQLite may now refuse to save the unsaved changes to ${entry.currentName}. `
+            + 'A SELECT in the SQL console still reads them: copy what you need before you save.';
+    }
+
     /** What SQLite's own rollback of the native session transaction took from the user. */
     const unsavedDiscarded = (entry) => 'SQLite rolled back the open transaction: '
         + `the unsaved changes to ${entry.currentName} were discarded, back to the last Save.`;
@@ -4354,12 +4369,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // follow it (the reconciliation above).
                     if (result?.stopped === true) return { ...result, notice: consoleStopNotice(entry, result, run) };
                     // So does a statement whose failure made SQLite roll back
-                    // the session: its error names only itself.
-                    if (result?.error && entry.engine === 'native' && run.unsaved
-                        && result.rolledBack === true && result.rolledBackTo === 'transaction') {
-                        return { ...result, notice: [result.notice, unsavedDiscarded(entry)].filter(Boolean).join(' ') };
-                    }
-                    return result;
+                    // the session, or may keep it from being saved: its error
+                    // names only itself.
+                    const loss = !result?.error ? null
+                        : entry.engine === 'native' && run.unsaved
+                            && result.rolledBack === true && result.rolledBackTo === 'transaction' ? unsavedDiscarded(entry)
+                            : damageWarning(entry, result.error);
+                    return loss === null ? result : { ...result, notice: [result.notice, loss].filter(Boolean).join(' ') };
                 } catch (error) {
                     throw await retireIfSessionEnded(entry, error, issuedTo);
                 } finally {
@@ -4729,6 +4745,17 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             ? { running: false }
             : { running: true, stoppable: consoleRun.engine === 'native' ? typeof bridge.nativeStopConsole === 'function' : consoleRun.words !== null }),
         currentFilename: () => activeEntry()?.currentName ?? null
+    };
+    const { invoke } = host;
+    host.invoke = async (method, args) => {
+        const entry = activeEntry();
+        try {
+            return await invoke(method, args);
+        } catch (error) {
+            const warning = damageWarning(entry, error?.message);
+            if (warning === null) throw error;
+            throw new Error(`${error.message}. ${warning}`, { cause: error });
+        }
     };
     return host;
 }

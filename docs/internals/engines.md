@@ -13,7 +13,11 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   transaction with some failures (`SQLITE_FULL`, `SQLITE_IOERR`), so a refused change and a refused
   `COMMIT` say in their own answer whether one is still open (`refusalNamesSession`): asked after it,
   the engine could answer for the one a change queued behind had opened. A change whose failure ended the
-  transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). A Save whose transaction ended
+  transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). A
+  statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
+  refuses its writes and rolls it back at the `COMMIT`: with unsaved changes, that statement's error
+  says so (`damageWarning`). A console SELECT still reads the changes, which is why the native column
+  probe goes on answering "no columns" there. A Save whose transaction ended
   without committing takes the history back to the last Save at once (`commitEndedTransaction`), and a
   `COMMIT` that finds none open while the history holds unsaved changes is a failed Save, never "Saved".
   A WebAssembly Save writes the image the worker exports, and marks as saved the history as it stood when
