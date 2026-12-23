@@ -80,6 +80,7 @@ function makePage(options: { hasTriggers?: boolean } = {}) {
       state,
       invalidateAllCounts: record('invalidateAllCounts'),
       keepTableRowCounts: record('keepTableRowCounts'),
+      keepPageStart: record('keepPageStart'),
       persistState: record('persistState'),
       updateMutationControlCapabilities: () => {},
       applyConnectionResult: (result: Record<string, unknown>) => {
@@ -146,6 +147,19 @@ test('a cell edit\'s undo/redo keeps table row counts only when the last schema 
     const page = makePage(hasTriggers === undefined ? {} : { hasTriggers });
     assert.deepEqual(await counted(page, connection, change), [['invalidateAllCounts']],
       JSON.stringify({ hasTriggers, connection: !!connection, change }));
+  }
+});
+
+test('a database whose rows did not move while another was in front keeps the place its page starts at', async () => {
+  for (const [connection, kept] of [
+    [{ ...CONNECTION, rowsUnmoved: true }, true],
+    [CONNECTION, false],
+    [undefined, false]
+  ] as const) {
+    const page = makePage();
+    await page.refreshContentOnce('qa.db', connection);
+    const order = page.names().filter(name => ['invalidateAllCounts', 'keepPageStart', 'loadTableData'].includes(name));
+    assert.deepEqual(order, kept ? ['invalidateAllCounts', 'keepPageStart', 'loadTableData'] : ['invalidateAllCounts', 'loadTableData']);
   }
 });
 

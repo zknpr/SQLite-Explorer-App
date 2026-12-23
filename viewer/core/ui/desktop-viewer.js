@@ -68,7 +68,7 @@ import {
     initDragAndDrop
 } from './modules/dnd.js';
 import { initViews } from './modules/views.js';
-import { syncPageSizeNote, setOwnEditsEchoed } from './modules/grid-data.js';
+import { keepPageStart, syncPageSizeNote, setOwnEditsEchoed } from './modules/grid-data.js';
 import {
     applyConnectionResult,
     updateMutationControlCapabilities
@@ -413,6 +413,7 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
         keepTableRowCounts(state.schemaCache.tables.map(table => table.name));
     } else {
         invalidateAllCounts();
+        if (connectionResult?.rowsUnmoved === true) keepPageStart();
     }
     // That answer described the schema before this change; an overlapping
     // refresh must not trust it until the reload below replaces it.

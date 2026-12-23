@@ -423,8 +423,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   page's own first row, and only while the page knows of no change after which that row can stand at
   another place (`currentRowOrder`, `count-cache.js`; stamped on the anchors as the load starts): a
   full page read from there would number its rows wrongly, which its length cannot show. Every
-  refresh, tab switches included, and every edit counts as such a change, but one cell's edit in the
-  grid whose column no sort or filter reads (`editKeepsRowOrder`); the next reload then reads by
+  refresh and every edit counts as such a change, but one cell's edit in the grid whose column no sort or
+  filter reads (`editKeepsRowOrder`), and a switch back to a database whose history and connection stayed
+  as they were behind the other (`desktop-host.js` `rowsMark`, `keepPageStart`); the next reload then reads by
   OFFSET and takes new anchors. A trigger's writes and another program's are not known, so a page a
   seek read is still checked against the count (`keysetResultNeedsOffsetRetry`). The anchors, and an exact
   rowid past 2^53, need the identity column headed `rowid`; SQLite heads a bare rowid with the name of an

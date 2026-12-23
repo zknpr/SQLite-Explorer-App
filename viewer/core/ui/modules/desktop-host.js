@@ -31,6 +31,7 @@ import {
     noteLostAnswer
 } from '../../native/native-transfer.js';
 import { createPerDbStateSnapshot, restorePerDbState, snapshotPerDbState } from './db-ui-state.js';
+import { currentRowOrder } from './count-cache.js';
 import { historyContentChange } from './desktop-history-change.js';
 import { ModificationTracker, estimateUndoMemoryBytes } from '../../../src/core/undo-history.ts';
 // Batch edits cross to the engine as one JSON text and their history stays
@@ -577,6 +578,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             turns: new Set(),
             // The changes the page is about to ask for (host.changeComing).
             comingChanges: new Set(),
+            // What its rows stood by as another database was put in front (rowsMark), or null.
+            parkedRows: null,
             // Replica of the worker dispatch's cell-read-session guard, tracked
             // here because the sidecar serves exportDatabase ABOVE that guard:
             // the host refuses native exports while a session is open, with the
@@ -2570,7 +2573,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return discard === true && databases.get(entry.dbId) === entry;
     }
 
-    async function refreshUi(entry, contentChange) {
+    /**
+     * What tells later that no row of the database has moved since: its
+     * history and its connection. Null while a change is on its way.
+     */
+    const rowsMark = (entry) => (entry.turns.size > 0 || entry.comingChanges.size > 0 ? null
+        : { tracker: entry.tracker, revision: entry.tracker.getMutationRevision(), connection: entry.connectionGeneration });
+
+    /** `rowsUnmoved`: it was behind another database, and nothing changed it meanwhile (activateEntry). */
+    async function refreshUi(entry, contentChange, rowsUnmoved = false) {
         if (entry.dbId !== activeId) return;
         if (contentChange) {
             // An undo or redo leaves the connection as it was. Like the VS Code
@@ -2587,7 +2598,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 engine: entry.engine,
                 connectionGeneration: entry.connectionGeneration,
                 ...entry.connectionInfo,
-                ...reloadRequired(entry)
+                ...reloadRequired(entry),
+                ...(rowsUnmoved ? { rowsUnmoved } : {})
             }
         ]);
     }
@@ -3010,6 +3022,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // Sent now, while `outgoing` is active: no cell editor survives the swap.
             notifyWebview('leavingDatabase', []).catch(error => console.warn('leavingDatabase notification failed:', error));
             outgoing.uiState = snapshotPerDbState();
+            // Only where its page was read after the last change.
+            outgoing.parkedRows = outgoing.uiState.keysetAnchors?.rowOrder === currentRowOrder() ? rowsMark(outgoing) : null;
         }
         activeId = entry.dbId;
         restorePerDbState(entry.uiState);
@@ -3029,7 +3043,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         } catch (error) {
             console.warn('databaseSwitched notification failed:', error);
         }
-        await refreshUi(entry);
+        // The refresh drops the counts, and with them the word that the page on
+        // screen starts where it did. Kept where nothing changed, since a page
+        // deep in a table is read many times faster from its own first row.
+        const [parked, now] = [entry.parkedRows, rowsMark(entry)];
+        entry.parkedRows = null;
+        await refreshUi(entry, undefined, parked !== null && now !== null
+            && parked.tracker === now.tracker && parked.revision === now.revision && parked.connection === now.connection);
     }
 
     /** Boots the empty in-memory database the app starts (and ends) with. */

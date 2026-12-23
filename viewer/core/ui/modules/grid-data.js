@@ -174,6 +174,14 @@ function buildKeysetRequest(nav, pageIndex, pageCount, recordCount, countIsExact
 }
 
 /**
+ * After a refresh that dropped the counts (invalidateAllCounts) but moved no
+ * row: the page on screen still starts at its own first row.
+ */
+export function keepPageStart() {
+    if (state.keysetAnchors) state.keysetAnchors = { ...state.keysetAnchors, rowOrder: currentRowOrder() };
+}
+
+/**
  * Whether an edit of one cell of `table` left every row of the page in its
  * place: the row kept its key, and neither the sort nor a filter reads the
  * column, nor a generated column that could.

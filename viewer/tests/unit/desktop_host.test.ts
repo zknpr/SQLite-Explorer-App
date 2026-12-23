@@ -18,6 +18,7 @@ import { MAX_CELL_READ_CHUNK_BYTES, validateCellReadWindow } from '../../src/cor
 // the same live instances the host mutates.
 const stateModulePath = '../../core/ui/modules/state.js';
 const dbUiStateModulePath = '../../core/ui/modules/db-ui-state.js';
+const countCacheModulePath = '../../core/ui/modules/count-cache.js';
 /** The live viewer state singleton the desktop host swaps per database. */
 let state: Record<string, any>;
 let PER_DB_STATE_FIELDS: readonly string[];
@@ -4052,6 +4053,42 @@ test('two open databases keep independent undo history, dirty state and session 
   // …and B's history was never consumed by A's undo.
   await host.setActiveDb(dbB);
   assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+});
+
+test('a database that comes back says whether its rows can have moved while another was in front', async () => {
+  const { currentRowOrder, noteCellValuesChanged } = await import(countCacheModulePath);
+  let slow: Promise<unknown> | null = null;
+  const { host } = makeMultiNativeHost({ updateCell: () => (slow === null ? 1 : slow.then(() => 1)) });
+  await host.start();
+  let unmoved: unknown;
+  host.setWebviewMethods({
+    refreshContent: async (_name: unknown, connection: any) => { unmoved = connection?.rowsUnmoved; return { success: true }; }
+  });
+  await host.openFromShellPath('/tmp/a.db');
+  const a = host.activeDatabaseId()!;
+  await host.openFromShellPath('/tmp/b.db');
+  const b = host.activeDatabaseId()!;
+  const edit = (dbId: string) => host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576], dbId);
+  /** Leaves a.db with a page read just now, does `meanwhile`, and comes back. */
+  const awayAndBack = async (meanwhile: () => unknown = () => {}, leave: () => unknown = () => {}) => {
+    await host.setActiveDb(a);
+    state.keysetAnchors = { rowOrder: currentRowOrder() };
+    await leave();
+    await host.setActiveDb(b);
+    await meanwhile();
+    await host.setActiveDb(a);
+    return unmoved;
+  };
+  assert.equal(await awayAndBack(), true, 'nothing changed');
+  assert.equal(await awayAndBack(() => edit(b)), true, 'the other database changed');
+  assert.equal(await awayAndBack(() => edit(a)), undefined, 'a change made behind the other');
+  assert.equal(await awayAndBack(undefined, () => noteCellValuesChanged('t')), undefined, 'a page older than the last change');
+  let answer!: () => void;
+  let late: Promise<unknown> | null = null;
+  const leaveWithAnEdit = () => { slow = new Promise<void>(resolve => { answer = resolve; }); late = edit(a); slow = null; };
+  assert.equal(await awayAndBack(async () => { answer(); await late; }, leaveWithAnEdit), undefined, 'a change answered behind the other');
+  assert.equal(await awayAndBack(() => host.invoke('triggerUndo', [], a)), undefined, 'an undo behind the other');
+  assert.equal(await awayAndBack(), true, 'nothing changed since');
 });
 
 test('the page is told before another database takes the place of the one in front, and what it writes then goes to that one', async () => {

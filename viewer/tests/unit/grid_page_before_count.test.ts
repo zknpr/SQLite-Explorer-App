@@ -17,9 +17,9 @@ const countCacheModulePath = '../../core/ui/modules/count-cache.js';
 async function harness() {
     // Variable specifiers keep tsc from demanding declarations for the plain-JS modules.
     const load = (name: string) => import(`../../core/ui/modules/${name}.js`);
-    const [{ state }, { backendApi }, { loadTableData }, { invalidateAllCounts }, { goToPage }, { updateStatus }] =
+    const [{ state }, { backendApi }, { keepPageStart, loadTableData }, { invalidateAllCounts }, { goToPage }, { updateStatus }] =
         await Promise.all(['state', 'api', 'grid-data', 'count-cache', 'grid-actions', 'ui'].map(load));
-    return { state, backendApi, loadTableData, invalidateAllCounts, goToPage, updateStatus };
+    return { state, backendApi, keepPageStart, loadTableData, invalidateAllCounts, goToPage, updateStatus };
 }
 
 /** Lets every settled promise run on. */
@@ -373,6 +373,16 @@ describe('a page read before its count', () => {
         it('is its own first row while nothing changed', async () => {
             assert.strictEqual(await loadTableData(false), true);
             assert.deepStrictEqual(calls, ['atOrAfter 10']);
+            assert.deepStrictEqual(shown(), place());
+        });
+
+        it('is its own first row after a refresh that says no row moved', async () => {
+            const { keepPageStart } = await harness();
+            counts.invalidateAllCounts();
+            keepPageStart();
+            assert.strictEqual(await loadTableData(false), true);
+            await settle();
+            assert.deepStrictEqual(calls, ['atOrAfter 10', 'count']);
             assert.deepStrictEqual(shown(), place());
         });
 

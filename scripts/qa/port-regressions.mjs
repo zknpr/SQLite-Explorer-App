@@ -910,6 +910,31 @@ try {
         await menu('theme:dark');
         assert.equal(await page.locator('html').evaluate(el => getComputedStyle(el).colorScheme), 'dark');
     });
+    await step('a later page is read from its own first row after a look at another database', async () => {
+        await table('bulk');
+        await page.locator('#pageSizeSelect').selectOption('100');
+        for (const at of [2, 3]) {
+            await page.locator('#btnNext').click();
+            await page.waitForFunction(at => document.querySelector('#pageIndicator')?.textContent.startsWith(at + ' /')
+                && document.querySelector('.data-row')?.dataset.rowid === String(at * 100 - 99), at);
+        }
+        await page.evaluate(() => {
+            const send = Worker.prototype.postMessage;
+            window.__qaPages = [];
+            Worker.prototype.postMessage = function (message, ...rest) {
+                const { targetMethod, payload } = message?.content ?? {};
+                if (targetMethod === 'fetchTableData' && payload[0] === 'bulk') window.__qaPages.push(payload[1].keyset?.mode ?? 'offset ' + payload[1].offset);
+                return send.call(this, message, ...rest);
+            };
+        });
+        await page.locator('.db-tab-select').filter({ hasText: 'secondary.sqlite' }).click();
+        await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Second database'));
+        await page.locator('.db-tab-select').filter({ hasText: 'primary.sqlite' }).click();
+        await page.waitForFunction(() => document.querySelector('.data-row')?.dataset.rowid === '201');
+        assert.deepEqual(await page.evaluate(() => window.__qaPages), ['atOrAfter']);
+        await page.locator('#pageSizeSelect').selectOption('5000');
+        await table('people');
+    });
     await step('dirty database close prompts in-page, cancellation preserves edits, confirmation closes only its tab', async () => {
         await page.locator('.db-tab-select').filter({ hasText: 'secondary.sqlite' }).click();
         await table('people');
