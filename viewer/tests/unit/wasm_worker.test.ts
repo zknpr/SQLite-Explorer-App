@@ -12202,6 +12202,58 @@ describe('engine history keeps its texts to the table and schema they were made 
     });
 });
 
+/**
+ * runConsole reads its change counters before the first statement that may
+ * write, and none for a run that only reads (worker.js COUNTERS_NOT_READ).
+ */
+describe('console runs count what they change, whatever reads come first', () => {
+    const seeded = async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'one')");
+        return worker;
+    };
+    const outcome = async (worker: WorkerHarness, sql: string) => {
+        const run = await worker.invoke('runConsole', sql, {});
+        return [run.mutated, run.changes, run.error === undefined, run.pendingAtEnd];
+    };
+
+    it('reports a run of reads as changing nothing, one that fails included', async () => {
+        const worker = await seeded();
+        assert.deepStrictEqual(await outcome(worker, 'SELECT * FROM t; VALUES (1)'), [false, 0, true, false]);
+        assert.deepStrictEqual(await outcome(worker, 'SELECT * FROM missing'), [false, 0, false, false]);
+        assert.deepStrictEqual(await outcome(worker, 'SELECT 1; SELECT abs(-9223372036854775808)'), [false, 0, false, false]);
+        await worker.invoke('runConsole', "BEGIN; INSERT INTO t VALUES (2, 'two')", {});
+        assert.deepStrictEqual(await outcome(worker, 'SELECT * FROM t'), [false, 0, true, false]);
+        assert.deepStrictEqual(await outcome(worker, 'SELECT 1; SELECT abs(-9223372036854775808)'), [false, 0, false, false]);
+    });
+
+    it('counts a write that follows reads, and only its own changes', async () => {
+        const worker = await seeded();
+        assert.deepStrictEqual(await outcome(worker, "SELECT 1; INSERT INTO t VALUES (2, 'two'), (3, 'three'); SELECT * FROM t"), [true, 2, true, false]);
+        assert.deepStrictEqual(await outcome(worker, "SELECT 1; WITH n(x) AS (SELECT 4) INSERT INTO t SELECT x, 'n' FROM n"), [true, 1, true, false]);
+        assert.deepStrictEqual(await outcome(worker, "SELECT 1; INSERT INTO t VALUES (5, 'five'); SELECT * FROM missing"), [true, 1, false, false]);
+        assert.deepStrictEqual(await outcome(worker, 'SELECT 1; CREATE TABLE u (x)'), [true, 0, true, false]);
+        assert.deepStrictEqual(await outcome(worker, 'SELECT 1; PRAGMA main.user_version = 3'), [true, 0, true, false]);
+        assert.deepStrictEqual(await outcome(worker, "SELECT 1; BEGIN; INSERT INTO t VALUES (6, 'six')"), [true, 1, true, true]);
+        assert.deepStrictEqual(await outcome(worker, 'SELECT 1; WITH n(x) AS (SELECT 1) SELECT x FROM n'), [false, 0, true, false]);
+        const back = await worker.invoke('runConsole', 'SELECT 1; ROLLBACK', {});
+        assert.deepStrictEqual([back.rolledBack, back.rolledBackTo, back.mutated], [true, 'transaction', false]);
+    });
+
+    it('stops at the statement whose counters cannot be read, before it runs', async () => {
+        const worker = await seeded();
+        await worker.invoke('runConsole', "ATTACH ':memory:' AS pragma");
+        await worker.invoke('runConsole', "CREATE VIEW pragma.pragma_user_version (user_version) AS SELECT '1,2'");
+        // Setting a flag has SQLite compile the kept counters again, now against the view.
+        await worker.invoke('runConsole', 'PRAGMA foreign_keys = 1');
+        assert.deepStrictEqual(await outcome(worker, 'SELECT * FROM t'), [false, 0, true, false], 'a read needs none');
+        const run = await worker.invoke('runConsole', 'SELECT 1; DELETE FROM t');
+        assert.match(run.error, /^statement 2: .*mutation counters read as/);
+        assert.equal(run.mutated, false);
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM t'), 1);
+    });
+});
+
 // The second review (5bb55f1, scratchpad review-eh r2-out-*): each finding on
 // the WebAssembly worker; the native lane holds the same (review2-* cases).
 describe('engine history under its second review', () => {
@@ -12770,7 +12822,8 @@ describe('web demo worker reads SQLite\'s pragmas and catalog, never the file\'s
     it('reads the console counters under the query deadline', async () => {
         // Qualified, the counters can only be shadowed by a schema the user
         // attached under the name pragma (the native engine refuses ATTACH):
-        // the run's first read of them is under the deadline as well.
+        // a run's first read of them, before a statement that may write, is
+        // under the deadline as well.
         const worker = await createWorkerHarness({ queryTimeout: 200 });
         await worker.invoke('runConsole', "ATTACH ':memory:' AS pragma");
         await worker.invoke('runConsole', `CREATE VIEW pragma.pragma_schema_version (schema_version) AS ${endless(30000000)}`);
@@ -12778,8 +12831,9 @@ describe('web demo worker reads SQLite\'s pragmas and catalog, never the file\'s
         // read sets query_only, which has SQLite compile every kept statement again.
         assert.strictEqual((await worker.invoke('runConsole', 'SELECT 1')).mutated, false);
         const started = Date.now();
-        await assert.rejects(worker.invoke('runConsole', 'SELECT 1'), /timed out after 200ms/);
+        await assert.rejects(worker.invoke('runConsole', 'PRAGMA main.application_id = 9'), /timed out after 200ms/);
         assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
+        assert.strictEqual(Number(await workerScalar(worker, 'PRAGMA main.application_id')), 0);
     });
 
     it('runs nothing when the counters read before a run are malformed', async () => {

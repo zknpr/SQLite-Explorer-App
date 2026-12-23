@@ -2961,7 +2961,7 @@ let consoleMarkRun = 0;
  * `pendingAtEnd` the run's changes still uncommitted in the transaction
  * open at its end.
  */
-function trackConsoleTransaction(countersAtStart = readConsoleCounters()) {
+function trackConsoleTransaction(countersAtStart) {
   const atStart = connectionInTransaction();
   let startLive = atStart === true;
   let inTxn = atStart;
@@ -2972,8 +2972,10 @@ function trackConsoleTransaction(countersAtStart = readConsoleCounters()) {
   let kept = false;
   let pending = false;
   // The counters as they stood before the next statement: read once at the
-  // start (the caller's baseline when it read them just before, with nothing
-  // run since) and then after each statement (nothing runs between two of them).
+  // start (the caller's baseline, just read, with nothing run since) and then
+  // after each statement (nothing runs between two of them). COUNTERS_NOT_READ
+  // until the caller reads them (rebase): every statement so far was a read
+  // under query_only, which moves none.
   let counters = countersAtStart;
   const state = { known: atStart !== null, ended: null, partial: false };
   const lastIndexOf = (name) => {
@@ -3006,13 +3008,15 @@ function trackConsoleTransaction(countersAtStart = readConsoleCounters()) {
       const ended = inTxn === true && now === false;
       const rollbackTo = succeeded && keyword === 'ROLLBACK' && /^ROLLBACK(\s+TRANSACTION)?\s+TO\b/i.test(text);
       const undoing = keyword === 'ROLLBACK' || (ended && !succeeded);
-      const after = refusedWrites && succeeded && counters !== null ? counters : readConsoleCounters();
+      const after = counters === COUNTERS_NOT_READ || (refusedWrites && succeeded && counters !== null)
+        ? counters
+        : readConsoleCounters();
       // The statement's own change, unless it took changes back.
       // Statements that write pages no counter sees (statistics, rebuilt
       // indexes) count as changes when they succeed.
       const writesUncounted = succeeded && (keyword === 'ANALYZE' || keyword === 'REINDEX'
         || (keyword === 'PRAGMA' && /^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?(?:optimize|incremental_vacuum)\b/i.test(text)));
-      const changed = counters === null || after === null
+      const changed = counters === COUNTERS_NOT_READ ? false : counters === null || after === null
         ? !undoing
         : !undoing && (writesUncounted || after.changes > counters.changes || after.schema !== counters.schema || after.header !== counters.header);
       counters = after;
@@ -3058,6 +3062,9 @@ function trackConsoleTransaction(countersAtStart = readConsoleCounters()) {
     }
   };
 }
+
+/** trackConsoleTransaction's counters while a run has only read (no counter is read for it). */
+const COUNTERS_NOT_READ = Symbol('console counters not read');
 
 /** readCounters' counters; null when unreadable. */
 function readConsoleCounters() {
@@ -3368,7 +3375,8 @@ function readCountersLine() {
 /**
  * The counters MUTATION_COUNTERS_SQL reads; throws when they cannot be read or
  * do not read as four integers (readConsoleCounters' callers count either as
- * a change; runConsole's first read, before anything runs, refuses the run).
+ * a change; runConsole's own read, before the first statement that may write,
+ * refuses that statement, and with it the run when nothing ran before it).
  * Under the query deadline: a run's reads are under its runner's
  * (watchProgress), and a read outside every runner arms one of its own, never
  * one inside another (its end would disarm the run's).
@@ -3380,6 +3388,11 @@ function readCounters() {
   }
   const [changes, schema, user, application] = line.split(',');
   return { changes: Number(changes), schema: Number(schema), header: user + ':' + application };
+}
+
+/** Whether a script's first statement is one of PURE_READ_KEYWORDS'. */
+function startsAsPureRead(sql) {
+  return typeof sql === 'string' && PURE_READ_KEYWORDS.has(String(nextStatementKeyword(sql) ?? '').toUpperCase());
 }
 
 async function runConsole(sql, options = {}, cancellationFlag) {
@@ -3412,19 +3425,24 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   // may write (the loop below); a run that only reads needs none.
   let mark = null;
   let markDue = options.explain !== true && !readOnlyMode;
-  const countersBefore = readCounters();
-  let { changes: changesBefore } = countersBefore;
-  const { schema: schemaBefore } = countersBefore;
+  // The counters before the run changed anything, read before the first
+  // statement that may write compiles: here when the run starts with it (one
+  // whose counters cannot be read is refused before anything runs), else in
+  // the loop below. SELECT and VALUES run under query_only and move none, so a
+  // run of them alone reads none and changed nothing.
+  let countersBefore = null;
+  if (options.explain === true || !startsAsPureRead(sql)) countersBefore = readCounters();
 
   // Read AFTER execution on both the success and the failure path, from the
   // before-values captured above: a script that failed halfway still changed
   // whatever its earlier statements changed.
   // `countersNow`: counters read since the last statement ran, if any.
   const mutationMetadata = (countersNow = null) => {
+    if (countersBefore === null) return { mutated: false, changes: 0, durationMs: Date.now() - startedAt };
     const { changes: changesAfter, schema: schemaAfter } = countersNow ?? readCounters();
     return {
-      mutated: changesAfter - changesBefore > 0 || schemaAfter !== schemaBefore,
-      changes: changesAfter - changesBefore,
+      mutated: changesAfter - countersBefore.changes > 0 || schemaAfter !== countersBefore.schema,
+      changes: changesAfter - countersBefore.changes,
       durationMs: Date.now() - startedAt
     };
   };
@@ -3480,8 +3498,8 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   const transactionAtStart = connectionInTransaction() === true;
   // Work earlier messages left in that transaction, whatever the page knew.
   const transactionWorkAtStart = transactionAtStart && transactionHoldsWork;
-  // The baseline just read, with nothing run since.
-  const consoleTransaction = trackConsoleTransaction(countersBefore);
+  // The baseline just read, with nothing run since, or none yet.
+  const consoleTransaction = trackConsoleTransaction(countersBefore ?? COUNTERS_NOT_READ);
   // The mark's write is not the run's change: the baseline and the tracker
   // move past it. (A TEMP table's CREATE leaves main's schema_version.)
   const markRun = () => {
@@ -3490,7 +3508,9 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     if (mark === null) return;
     const was = consoleTransaction.lastCounters;
     const now = readConsoleCounters();
-    if (was !== null && now !== null) changesBefore += now.changes - was.changes;
+    if (was !== null && now !== null) {
+      countersBefore = { ...countersBefore, changes: countersBefore.changes + now.changes - was.changes };
+    }
     consoleTransaction.rebase(now);
   };
   // The statement running, for the transaction tracker when it fails.
@@ -3558,8 +3578,14 @@ async function runConsole(sql, options = {}, cancellationFlag) {
         // takes nothing back without the transaction saying so
         // (trackConsoleTransaction), so a run of them needs no mark: its two
         // TEMP reads and two writes were a third of a native COUNT(*)'s.
-        if (markDue && nextKeyword !== '' && !PURE_READ_KEYWORDS.has(String(nextKeyword ?? '').toUpperCase())) markRun();
+        const mayWrite = nextKeyword !== '' && !PURE_READ_KEYWORDS.has(String(nextKeyword ?? '').toUpperCase());
         statementIndex++;
+        // The baseline first: the mark moves it past its own write.
+        if (mayWrite && countersBefore === null) {
+          countersBefore = readCounters();
+          consoleTransaction.rebase(countersBefore);
+        }
+        if (mayWrite && markDue) markRun();
         // A statement that may change a key b-tree's order or take back what
         // a key-order read saw, counted before it compiles (a pragma acts while
         // it is prepared) and again below from its compiled text: a run that
@@ -3714,6 +3740,12 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           else script = null;
           boundedReadText = text.slice(statementStart(text));
           read = isReadStatement(boundedReadText);
+          // Compiled as a read's first word starts it, and not one: it runs
+          // with writes allowed, so it is measured as a write is.
+          if (!read && countersBefore === null) {
+            countersBefore = readCounters();
+            consoleTransaction.rebase(countersBefore);
+          }
           if (!consoleStatementKeepsKeyOrder(boundedReadText, writableSchemaOn)) keyOrderConsoleDrops += 1;
           currentStatementText = boundedReadText;
           // Compiled (it starts as a read can) but never stepped: a WITH that

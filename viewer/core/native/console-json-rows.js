@@ -89,8 +89,23 @@ function concatSql(parts) {
   return concatSql(groups);
 }
 
+/** Cells per sqlite_explorer_console_row call (the runtime's CONSOLE_ROW_MAX_CELLS). */
+const ROW_FUNCTION_CELLS = 100;
+
+/** The line as the native runtime's sqlite_explorer_console_row writes it (consoleRowFunctionSql). */
+function rowFunctionLine(columnCount) {
+  const calls = [];
+  for (let start = 0; start < columnCount; start += ROW_FUNCTION_CELLS) {
+    const end = Math.min(columnCount, start + ROW_FUNCTION_CELLS);
+    const flags = (start === 0 ? 1 : 0) | (end === columnCount ? 2 : 0);
+    const cells = Array.from({ length: end - start }, (_, index) => `c${start + index}`).join(', ');
+    calls.push(`sqlite_explorer_console_row(${flags}, (SELECT encoding FROM pragma.pragma_encoding), ${cells})`);
+  }
+  return calls.length === 1 ? calls[0] : `concat(${calls.join(', ')})`;
+}
+
 /**
- * The column list and the line expression for `columnCount` columns, kept for
+ * The column list and the line expressions for `columnCount` columns, kept for
  * the last few counts: they depend on the count alone, and building the 40 KB
  * of a 51-column line was a tenth of a one-row read.
  */
@@ -105,7 +120,7 @@ function linesOfColumns(columnCount) {
       parts.push(cellSql(name));
     });
     parts.push("']'");
-    entry = { names: names.join(', '), line: concatSql(parts) };
+    entry = { names: names.join(', '), line: concatSql(parts), rowFunction: rowFunctionLine(columnCount) };
     if (linesByColumnCount.size >= 8) linesByColumnCount.delete(linesByColumnCount.keys().next().value);
     linesByColumnCount.set(columnCount, entry);
   }
@@ -141,9 +156,6 @@ export function consoleJsonRowSql(body, columnCount, limit, { bytes = false } = 
     `FROM (SELECT ${line} AS l FROM "${ROWS_NAME}" LIMIT -1 OFFSET 0)`;
 }
 
-/** Cells per sqlite_explorer_console_row call (the runtime's CONSOLE_ROW_MAX_CELLS). */
-const ROW_FUNCTION_CELLS = 100;
-
 /**
  * consoleJsonRowSql's statement with each line written by the native
  * runtime's sqlite_explorer_console_row (src/runtime/query-plan.c), one call
@@ -155,17 +167,9 @@ const ROW_FUNCTION_CELLS = 100;
 export function consoleRowFunctionSql(body, columnCount, limit) {
   if (!Number.isSafeInteger(columnCount) || columnCount < 1) throw new RangeError('console rows need at least one column');
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('console rows need a positive row limit');
-  const { names } = linesOfColumns(columnCount);
-  const calls = [];
-  for (let start = 0; start < columnCount; start += ROW_FUNCTION_CELLS) {
-    const end = Math.min(columnCount, start + ROW_FUNCTION_CELLS);
-    const flags = (start === 0 ? 1 : 0) | (end === columnCount ? 2 : 0);
-    const cells = Array.from({ length: end - start }, (_, index) => `c${start + index}`).join(', ');
-    calls.push(`sqlite_explorer_console_row(${flags}, (SELECT encoding FROM pragma.pragma_encoding), ${cells})`);
-  }
-  const line = calls.length === 1 ? calls[0] : `concat(${calls.join(', ')})`;
+  const { names, rowFunction } = linesOfColumns(columnCount);
   return `WITH "${ROWS_NAME}"(${names}) AS (SELECT * FROM (\n${body}\n) LIMIT ${limit} OFFSET 0) ` +
-    `SELECT CAST(${line} AS BLOB) AS "${LINE_NAME}" FROM "${ROWS_NAME}"`;
+    `SELECT CAST(${rowFunction} AS BLOB) AS "${LINE_NAME}" FROM "${ROWS_NAME}"`;
 }
 
 /** The runtime's refusal of a database that is not UTF-8. */

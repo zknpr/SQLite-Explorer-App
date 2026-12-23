@@ -357,7 +357,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   lives with the session: a Save (COMMIT) keeps it; a ROLLBACK takes back the entries made
   since the last Save, and the host follows a console one (`reconcileConsoleRollback`, from
   the worker's `trackConsoleTransaction`, which reads the transaction and the change counters
-  statement by statement so a rollback inside a run cannot mask a change after it, and
+  statement by statement so a rollback inside a run cannot mask a change after it (the counters
+  from the run's first statement that is not a SELECT or VALUES on, before it compiles: those two
+  run under `query_only` and move none, `COUNTERS_NOT_READ`), and
   `markConsoleRun`'s TEMP mark, written before a run's first statement that is not a SELECT or VALUES), takes a console COMMIT as a Save, and marks the database clean
   only once it is the file again (`reconcileConsoleRun`'s `settle`); a drop that a
   rollback took back is made again (`settleDrops`); a reopen, Refresh From Disk or
