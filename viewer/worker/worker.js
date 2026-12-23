@@ -5133,6 +5133,52 @@ function updateRowIdAliasCellBatchWithinSavepoint(
 }
 
 /**
+ * What gives SQLite a rowid table's rows in the order (column, rowid) without
+ * a sorter, so that it stops at a page's last row: 'index', an index on the
+ * column; 'table', its own b-tree (the column is its INTEGER PRIMARY KEY);
+ * null when it has to sort.
+ */
+const factSortOrderSource = (table, column) => schemaFact(schemaFactKey('sorted by index', table, column), () => {
+  const plan = db.exec(`EXPLAIN QUERY PLAN SELECT ${escapeIdentifier(column)}, "rowid" FROM ${escapeMainIdentifier(table)} ` +
+    `ORDER BY ${escapeIdentifier(column)}, "rowid" LIMIT 1`)[0]?.values ?? [];
+  const steps = plan.map(row => String(row[3]));
+  if (steps.length === 0 || steps.some(step => step.startsWith('USE TEMP B-TREE'))) return null;
+  return / USING (COVERING )?INDEX /.test(steps[0]) ? 'index' : 'table';
+});
+
+/**
+ * Below this OFFSET an unfiltered page an index orders is read by OFFSET when
+ * its seek would have to sort the page's keys: skipping an index entry costs
+ * 120 to 210 instructions, sorting a 5,000-row page's TEXT keys 24 million
+ * natively and 50 million in sql.js.
+ */
+const INDEX_OFFSET_MAX = 200_000;
+
+/**
+ * A rowid table's seek plan where an index supplies the sort. A walk down has
+ * the NULL run ahead of an anchor outside it, and a walk up every value ahead
+ * of one inside it: the plan then tells the seek to read index ranges only
+ * (plan.sortIndex, buildKeysetRanges). offset is the page's when no filter is
+ * active, else Infinity: near the start, a page whose seek sorts keys (one
+ * read backwards, one of two ranges) answers undefined and is read by OFFSET.
+ */
+function keysetPlanOverIndex(table, plan, offset) {
+  if (!plan.nullableSortKey || !plan.values) return plan;
+  const down = (plan.direction === 'DESC') !== (plan.mode === 'before');
+  const inNulls = plan.values[0] === null;
+  const column = plan.keyColumns[0];
+  if (down === inNulls && plan.mode !== 'before') return plan;
+  const sortedBy = factSortOrderSource(table, column);
+  if (sortedBy === null) return plan;
+  if (sortedBy === 'index' && offset <= INDEX_OFFSET_MAX) return undefined;
+  if (down === inNulls) return plan;
+  const hasNulls = inNulls || Number(readRefusingWrites(() => executeWithProgressHandler(() => db.exec(
+    `SELECT EXISTS (SELECT 1 FROM ${escapeMainIdentifier(table)} WHERE ${escapeIdentifier(column)} IS NULL)`
+  )))[0]?.values?.[0]?.[0]) !== 0;
+  return { ...plan, sortIndex: { hasNulls } };
+}
+
+/**
  * Fetch table data with pagination and filtering.
  *
  * @param {string} table - Table name
@@ -5195,7 +5241,11 @@ async function fetchTableData(table, options = {}) {
     : (isRowIdTable ? tableIdentity : undefined);
   const keysetKey = computeKeysetKey(options, keysetIdentity);
   const keysetTag = keysetKey ? computeKeysetQueryTag(table, options) : undefined;
-  const keysetPlan = keysetKey ? resolveKeysetPlan(table, options, keysetIdentity) : undefined;
+  // An ordinary rowid table's sorted page sorts only its keys and reads its
+  // rows by rowid, as the extension's engines do (buildRowIdLookupSelect).
+  // A virtual table need not serve rowid IN without a scan.
+  const rowIdLookup = isRowIdTable && rowIdTableType !== 'virtual';
+  const seekPlan = keysetKey ? resolveKeysetPlan(table, options, keysetIdentity) : undefined;
 
   const splitSyntheticRowId = isRowIdTable
     && projectionColumns?.[0]?.toLowerCase() === 'rowid'
@@ -5223,6 +5273,9 @@ async function fetchTableData(table, options = {}) {
   const { conditions: whereClauses, params: filterParams } = buildDemoFilterConditions(
     filters, globalFilter, columns, globalFilterColumns
   );
+  const keysetPlan = seekPlan && rowIdLookup
+    ? keysetPlanOverIndex(table, seekPlan, whereClauses.length === 0 ? offset : Infinity)
+    : seekPlan;
   let params;
 
   const buildPageQuery = (selectListSql, rowIdLookupSelectListSql) => {
@@ -5283,10 +5336,6 @@ async function fetchTableData(table, options = {}) {
     querySql += pageSql;
     return { sql: querySql, params: filterParams };
   };
-  // An ordinary rowid table's sorted page sorts only its keys and reads its
-  // rows by rowid, as the extension's engines do (buildRowIdLookupSelect).
-  // A virtual table need not serve rowid IN without a scan.
-  const rowIdLookup = isRowIdTable && rowIdTableType !== 'virtual';
   const lookupColumn = column => `${ROW_ID_LOOKUP_ROW}.${escapeIdentifier(column)}`;
   // The identity slot is named "rowid" here too, as in columnList: SQLite
   // names a bare one after an INTEGER PRIMARY KEY, and a page whose header has

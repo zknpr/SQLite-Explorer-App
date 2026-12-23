@@ -4599,6 +4599,38 @@ describe('WASM worker views', () => {
         assert.ok(scansTo(resized.sql, 18), `old page size: did not fall back:\n${resized.sql}`);
     });
 
+    it('walks a sort back over ranges of the index that orders it, and an unindexed one in one scan', async () => {
+        const observed: string[] = [];
+        const worker = await createWorkerHarness({ onSql: (_kind, sql) => observed.push(sql) });
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE demo_back (id INTEGER PRIMARY KEY, s TEXT, u TEXT, k TEXT NOT NULL); ' +
+            'WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 40) ' +
+            "INSERT INTO demo_back SELECT n, nullif('v' || (n % 7), 'v3'), nullif('v' || (n % 7), 'v3'), 'k' || (n % 7) FROM seq; " +
+            'CREATE INDEX demo_back_s ON demo_back(s); CREATE INDEX demo_back_k ON demo_back(k)'
+        );
+        // A page near the start is read by OFFSET, so the seeks are asked for far from it.
+        const page = async (orderBy: string, pageIndex: number, keyset?: object, offset = pageIndex * 8) => {
+            observed.length = 0;
+            const answer = await worker.invoke('fetchTableData', 'demo_back', {
+                columns: ['rowid', 'id', 's', 'u', 'k'], globalFilterColumns: ['id', 's', 'u', 'k'],
+                orderBy, orderDir: 'ASC', limit: 8, pageSize: 8, offset, ...(keyset ? { keyset } : {})
+            });
+            return { rows: JSON.stringify(answer.rows), anchors: answer.keysetAnchors, sql: observed.find(sql => /"page_row"/.test(sql))! };
+        };
+        for (const [orderBy, ranges, one] of [['s', true, false], ['k', false, false], ['u', false, true]] as const) {
+            const third = await page(orderBy, 2);
+            const keyset = { mode: 'before', anchor: third.anchors.first };
+            const back = await page(orderBy, 1, keyset, 1_000_000);
+            const near = await page(orderBy, 1, keyset);
+            assert.strictEqual(back.rows, (await page(orderBy, 1)).rows, orderBy);
+            assert.strictEqual(near.rows, back.rows, orderBy);
+            assert.strictEqual(/ OFFSET 8\)/.test(near.sql), !one, `${orderBy}: ${near.sql}`);
+            assert.strictEqual(/"page_near"/.test(back.sql), ranges, `${orderBy}: ${back.sql}`);
+            assert.strictEqual(/ OR "\w" IS NULL/.test(back.sql), one, `${orderBy}: ${back.sql}`);
+        }
+    });
+
     it('seeks int64 anchors beyond 2^53 exactly on NONE-affinity sort columns', async () => {
         const worker = await createWorkerHarness();
         await worker.invoke(

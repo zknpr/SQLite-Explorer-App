@@ -353,6 +353,17 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   (`mintKeysetAnchors`), so a page's cost does not grow with its number. The anchors, and an exact
   rowid past 2^53, need the identity column headed `rowid`; SQLite heads a bare rowid with the name of an
   INTEGER PRIMARY KEY, so every select list names it.
+- **NULLs on the way of a seek.** A walk down an order (Next under DESC, Prev under ASC) has the
+  column's NULLs ahead of it, and one up from inside them has every value. As one predicate that is an
+  OR, for which SQLite reads the index from its end up to the anchor: a Prev near the start of an
+  ascending sort read nearly all of it. Where an index supplies the order (`factSortOrderSource`:
+  SQLite's plan for the bare sorted read has no sorter; kept with the table's schema facts) the seek
+  reads ranges instead (`keysetPlanOverIndex`, `buildKeysetRanges`): the anchor's side alone when the
+  column holds no NULL, asked of the index before each such page, else that side and then the other for
+  the rows the page still lacks. Without an index two ranges would be two scans, so the OR stays, as it
+  does on a WITHOUT ROWID table. A page read backwards, or from two ranges, sorts its keys before the
+  join; up to OFFSET `INDEX_OFFSET_MAX` skipping index entries costs less, so an unfiltered page there
+  is read by OFFSET.
 
 ## Undo history
 

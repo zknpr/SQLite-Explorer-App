@@ -52,13 +52,14 @@ async function walkSortedPages(engine, table, sort, expected) {
     expect(answer.keysetAnchors?.first && answer.keysetAnchors?.last, `${label}: ${how} page ${index} has the anchors ${show(answer.keysetAnchors)}`);
     return answer;
   };
-  // A seek is asked for at OFFSET 0, so one that fell back reads page 0.
-  let at = same(await page({ keyset: { mode: 'first' } }), 0, 'first');
-  for (let index = 1; index < count; index++) at = same(await page({ keyset: { mode: 'after', anchor: at.keysetAnchors.last } }), index, 'after');
-  at = same(await page({ keyset: { mode: 'last', lastPageRowCount: rows - (count - 1) * PAGE } }), count - 1, 'last');
+  // A seek is asked for at an OFFSET past every row, so one that fell back is empty.
+  const seek = (keyset) => page({ offset: 1e6, keyset });
+  let at = same(await seek({ mode: 'first' }), 0, 'first');
+  for (let index = 1; index < count; index++) at = same(await seek({ mode: 'after', anchor: at.keysetAnchors.last }), index, 'after');
+  at = same(await seek({ mode: 'last', lastPageRowCount: rows - (count - 1) * PAGE }), count - 1, 'last');
   for (let index = count - 2; index >= 0; index--) {
-    at = same(await page({ keyset: { mode: 'before', anchor: at.keysetAnchors.first } }), index, 'before');
-    same(await page({ keyset: { mode: 'atOrAfter', anchor: at.keysetAnchors.first } }), index, 'atOrAfter');
+    at = same(await seek({ mode: 'before', anchor: at.keysetAnchors.first }), index, 'before');
+    same(await seek({ mode: 'atOrAfter', anchor: at.keysetAnchors.first }), index, 'atOrAfter');
   }
 }
 
@@ -71,6 +72,7 @@ export const TABLE_READ_CASES = [
           for (const pageTransport of engine.transports) {
             const sort = { orderBy, orderDir, pageTransport };
             await walkSortedPages(engine, table, sort, ROWS);
+            // A page of two ranges binds its filters twice.
             await walkSortedPages(engine, table, { ...sort, filters: [{ column: 'x', value: '1' }] });
             await walkSortedPages(engine, table, { ...sort, filters: [{ column: 'x', value: 'x' }], globalFilter: '4' });
           }

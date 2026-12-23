@@ -12,6 +12,7 @@ import {
   resolveKeysetPlan,
   type ResolvedKeysetPlan
 } from '../../src/core/keyset-pagination';
+import initSqlJs from '../../vendor/sql.js/sql-wasm.js';
 import { buildSelectQuery } from '../../src/core/query-builder';
 import type { TableIdentity, TableQueryOptions } from '../../src/core/types';
 
@@ -794,6 +795,45 @@ describe('mintKeysetAnchors', () => {
     assert.strictEqual(minted?.first, undefined);
     assert.ok(minted?.last);
     assert.deepStrictEqual(decodeKeysetAnchor(minted.last).values, ['small', 2]);
+  });
+});
+
+describe('seeks over an index', () => {
+  it('reads index ranges where the NULL run lies ahead, and the rows the one predicate reads', async () => {
+    const SQL = await initSqlJs();
+    const db = new SQL.Database();
+    db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT, n INTEGER NOT NULL);' +
+      "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 400) INSERT INTO t SELECT i, CASE WHEN i % 8 = 0 THEN NULL ELSE 'v' || (i % 20) END, i % 9 FROM c;" +
+      'CREATE INDEX t_s ON t(s); CREATE INDEX t_n ON t(n);');
+    const plansOf = (sql: string, params: any[]) => (db.exec(`EXPLAIN QUERY PLAN ${sql}`, params)[0]?.values ?? []).map((row: any[]) => String(row[3]));
+    let ranges = 0;
+    for (const [column, anchors] of [['s', [['v11', 91], ['v0', 20], [null, 200], [null, 8]]], ['n', [[4, 40], [0, 9]]]] as [string, any[][]][]) {
+      for (const direction of ['ASC', 'DESC'] as const) for (const mode of ['after', 'before', 'atOrAfter'] as const) {
+        for (const filtered of [false, true]) for (const values of anchors) for (const limit of [10, 390]) {
+          const assemble = (sortIndex?: { hasNulls: boolean }) => assembleKeysetSelect({
+            selectListSql: '"rowid" AS "rowid", "s", "n"',
+            rowIdLookupSelectListSql: '"page_row"."rowid" AS "rowid", "page_row"."s", "page_row"."n"',
+            escapedTable: 'main."t"',
+            whereClauses: filtered ? ['"n" <> ?'] : [],
+            filterParams: filtered ? [3] : [],
+            plan: { mode, keyColumns: [column, 'rowid'], nullableSortKey: true, direction, values, limit, ...(sortIndex ? { sortIndex } : {}) }
+          });
+          const label = JSON.stringify({ column, direction, mode, filtered, values, limit });
+          const one = assemble();
+          const split = assemble({ hasNulls: column === 's' });
+          assert.deepStrictEqual(db.exec(split.sql, split.params as any[]), db.exec(one.sql, one.params as any[]), label);
+          // What differs is the predicate that had to be one: nothing else changes for an index.
+          const down = (direction === 'DESC') !== (mode === 'before');
+          assert.strictEqual(split.sql !== one.sql, down !== (values[0] === null), label);
+          if (split.sql !== one.sql) {
+            ranges++;
+            assert.deepStrictEqual(plansOf(split.sql, split.params as any[]).filter(step => /^SCAN t\b/.test(step)), [], label);
+          }
+        }
+      }
+    }
+    assert.ok(ranges > 40, `${ranges} seeks were split`);
+    db.close();
   });
 });
 
