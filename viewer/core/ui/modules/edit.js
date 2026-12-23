@@ -3,7 +3,7 @@
  */
 import { state } from './state.js';
 import { backendApi } from './api.js';
-import { getErrorMessage, validateRowId, formatCellValueAsText, parseGridInputValue } from './utils.js';
+import { getErrorMessage, validateRowId, formatCellValueAsText, parseGridInputValue, storedEditValue } from './utils.js';
 import { updateStatus } from './ui.js';
 import { updateSelectionStates, clearSelection } from './grid-selection.js';
 import { editKeepsRowOrder, loadTableData, ownEditGenerationBaseline } from './grid-data.js';
@@ -445,7 +445,7 @@ async function saveCellEditOnce() {
         renameDisplayedRow(targetTable, rowId, updatedRowId);
         editSession.updatedRowId = updatedRowId;
         if (currentCell) {
-            state.gridData[currentCell.rowIdx][currentCell.colIdx + getRowDataOffset()] = valueToSave;
+            state.gridData[currentCell.rowIdx][currentCell.colIdx + getRowDataOffset()] = storedEditValue(valueToSave, column);
             clearExactIntegerText(currentCell.rowIdx, currentCell.colIdx);
             clearOversizedCellMetadata(currentCell.rowIdx, currentCell.colIdx);
         }
@@ -1063,7 +1063,7 @@ async function saveCellPreviewOnce() {
         remapDisplayedRowIdentity(targetTable, rowId, updatedRowId, currentCell);
         renameDisplayedRow(targetTable, rowId, updatedRowId);
         if (currentCell) {
-            state.gridData[currentCell.rowIdx][currentCell.colIdx + getRowDataOffset()] = valueToSave;
+            state.gridData[currentCell.rowIdx][currentCell.colIdx + getRowDataOffset()] = storedEditValue(valueToSave, column);
             clearExactIntegerText(currentCell.rowIdx, currentCell.colIdx);
             clearOversizedCellMetadata(currentCell.rowIdx, currentCell.colIdx);
         }

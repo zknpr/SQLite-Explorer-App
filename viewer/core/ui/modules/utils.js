@@ -201,23 +201,45 @@ export function hasIntegerOrNumericAffinity(declaredType) {
     return true;
 }
 
-/** Apply declared affinity without destroying lexical TEXT or unsafe integer input. */
+/**
+ * The value to send for text typed in any of the editors. Only a number typed
+ * exactly as JavaScript writes it is sent as a number. All other text (hex,
+ * leading zeros, a plus sign, digits a double cannot hold) goes to SQLite as
+ * typed, and the column's affinity decides what is stored.
+ */
 export function parseGridInputValue(value, column, usesDeclaredPrimaryKey = false) {
     const declaredType = (column?.type ?? '').toUpperCase();
     if (/(CHAR|CLOB|TEXT)/.test(declaredType)) {
         return value;
     }
     const numericValue = Number(value);
-    if (
-        hasIntegerOrNumericAffinity(declaredType)
-        && /^[+-]?\d+$/.test(value.trim())
-        && !Number.isSafeInteger(numericValue)
-    ) {
-        // Binding exact decimal text lets SQLite apply INTEGER/NUMERIC affinity
-        // without first rounding through JavaScript's binary64 Number.
-        return value.trim();
-    }
+    if (!Number.isFinite(numericValue) || String(numericValue) !== value) return value;
+    // 1234567890123456800 reads back as typed, but the double is ...768.
+    if (/^-?\d+$/.test(value) && !Number.isSafeInteger(numericValue)) return value;
     return numericValue;
+}
+
+/** Text that SQLite's numeric affinities convert to a number. */
+const SQLITE_NUMBER_TEXT = /^[\t-\r ]*([+-]?)(\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[\t-\r ]*$/;
+
+/**
+ * The value a column holds after `value` was sent to it, for a grid cell that
+ * is updated without reading the row again. Integers a double cannot hold are
+ * exact decimal text, as the engines send them. ANY converts nothing in a
+ * STRICT table, the only place where it is a type of its own.
+ */
+export function storedEditValue(value, column) {
+    if (typeof value !== 'string') return value;
+    const type = String(column?.type ?? '').toUpperCase();
+    const integers = hasIntegerOrNumericAffinity(type) && type !== 'ANY';
+    const real = !/(INT|CHAR|CLOB|TEXT|BLOB)/.test(type) && /(REAL|FLOA|DOUB)/.test(type);
+    const match = integers || real ? SQLITE_NUMBER_TEXT.exec(value) : null;
+    if (!match) return value;
+    const numericValue = Number(value) || 0;
+    if (real || !Number.isInteger(numericValue) || Number.isSafeInteger(numericValue)) return numericValue;
+    const digits = /[.eE]/.test(value) ? '' : match[2].replace(/^0+/, '');
+    const exact = digits && digits.length <= 19 ? BigInt(match[1] + digits) : BigInt(numericValue);
+    return exact >= -9223372036854775808n && exact <= 9223372036854775807n ? exact.toString() : numericValue;
 }
 
 /**

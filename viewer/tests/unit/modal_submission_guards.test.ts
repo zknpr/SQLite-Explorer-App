@@ -335,6 +335,29 @@ describe('modal submission re-entry guards', () => {
         });
     }
 
+    it('shows the stored number, not the typed text, after a preview save into a numeric column', async () => {
+        installSubmissionDocument();
+        const { getElementById } = (globalThis as any).document;
+        (globalThis as any).document.getElementById = (id: string) =>
+            (id === 'cellPreviewTextarea' ? { value: '007' } : getElementById(id));
+        const state = await prepareSubmissionState();
+        state.gridData = [[1, 'before']];
+        state.renderedTable = 'items';
+        state.tableColumns = [{ name: 'value', type: 'INTEGER', notnull: 0 }];
+        const { backendApi } = await import(apiModulePath);
+        const { saveCellPreview } = await import(editModulePath);
+        const originalUpdateCell = backendApi.updateCell;
+        let sent: unknown;
+        backendApi.updateCell = async (...args: unknown[]) => { sent = args[3]; return undefined; };
+        try {
+            await saveCellPreview();
+        } finally {
+            backendApi.updateCell = originalUpdateCell;
+        }
+        assert.strictEqual(sent, '007', 'SQLite converts the text itself');
+        assert.deepStrictEqual(state.gridData, [[1, 7]]);
+    });
+
     it('traps Tab inside the active modal and restores the opener on close', async () => {
         const documentListeners = new Map<string, (event: any) => void>();
         let activeElement: any;
