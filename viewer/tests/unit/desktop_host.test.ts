@@ -7551,6 +7551,30 @@ async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, u
   return { ...made, cell, hold, tick, editTo, undo, redo, isDirty };
 }
 
+test('changes asked for right after a Save reach the engine in the order they were asked for', async () => {
+  const reached: unknown[] = [];
+  let begun = 0;
+  const { host } = await hostOn('native', (exec) => ({
+    runQuery: async ([sql]: unknown[]) => {
+      if (sql === 'BEGIN') await new Promise(resolve => setTimeout(resolve, 20));
+      try { return exec(sql); } finally { if (sql === 'BEGIN') begun += 1; }
+    },
+    updateCellBatch: (args) => {
+      const [change] = decodeCellEditsForTest(args[1] as Parameters<typeof decodeCellEditsForTest>[0]);
+      reached.push(change.value);
+      return { history: { id: reached.length, bytes: 100, cells: 1, rows: 1 }, moved: [] };
+    }
+  }));
+  const change = (value: string) => host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'c', value }], undefined, 1048576]);
+  const asked = [change('first'), change('second')];
+  while (begun === 0) await new Promise(resolve => setTimeout(resolve, 1));
+  // The session is open now, and the second change may not have been sent yet.
+  await new Promise(resolve => setTimeout(resolve, 5));
+  asked.push(change('third'));
+  await Promise.all(asked);
+  assert.deepEqual(reached, ['first', 'second', 'third']);
+});
+
 for (const engine of ENGINES) {
   test(`undo pressed while a change is on its way takes back that change (${engine})`, async () => {
     const { cell, hold, tick, editTo, undo, redo, isDirty } = await cellHost(engine);

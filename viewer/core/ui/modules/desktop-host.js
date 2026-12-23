@@ -566,6 +566,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // transaction — first mutation BEGINs, Save COMMITs, refresh/close
             // ROLLBACK. WASM gets the same contract from its in-memory image.
             nativeTxnOpen: false,
+            // The session BEGIN on its way (ensureSessionTxn), or null.
+            sessionBegin: null,
             // Native: why a COMMIT failed whose changes the grid still shows
             // although they are not pending any more (failedCommit), or null.
             failedCommit: null,
@@ -1513,6 +1515,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // opens a fresh engine session with no transaction.
         entry.cellReadSessionOpen = false;
         entry.nativeTxnOpen = false;
+        entry.sessionBegin = null;
         entry.failedCommit = null;
         return result;
     }
@@ -1568,8 +1571,23 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return false;
     }
 
+    /**
+     * Changes asked for at once share one BEGIN. With one each, the first
+     * answer marked the session open, and a change asked for then was sent
+     * ahead of the ones whose own BEGIN still waited.
+     */
     async function ensureSessionTxn(entry) {
         if (entry.engine !== 'native' || entry.nativeTxnOpen) return;
+        if (entry.sessionBegin === null) {
+            const begin = beginSessionTxn(entry).finally(() => {
+                if (entry.sessionBegin === begin) entry.sessionBegin = null;
+            });
+            entry.sessionBegin = begin;
+        }
+        await entry.sessionBegin;
+    }
+
+    async function beginSessionTxn(entry) {
         try {
             await callWorker(entry, 'runQuery', ['BEGIN']);
         } catch (error) {
