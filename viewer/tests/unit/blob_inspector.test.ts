@@ -1479,6 +1479,108 @@ describe('BlobInspector oversized containment', () => {
         }
     });
 
+    describe('replacing a TEXT cell from a file', () => {
+        const utf16 = (text: string, encoding: 'utf-16le' | 'utf-16be') => {
+            const bytes = new Uint8Array(text.length * 2);
+            const view = new DataView(bytes.buffer);
+            for (let i = 0; i < text.length; i++) view.setUint16(i * 2, text.charCodeAt(i), encoding === 'utf-16le');
+            return bytes;
+        };
+        const utf8 = (text: string) => new TextEncoder().encode(text);
+
+        /** Replace one TEXT cell through uploadFile; `encoding` is the database's, `known` whether the cell was read from it. */
+        async function replace(file: Uint8Array, { current = utf8('old'), encoding = 'utf-8', known = true } = {}) {
+            const { BlobInspector } = await import(inspectorModulePath);
+            const { backendApi } = await import(apiModulePath);
+            const { state } = await import(stateModulePath);
+            const originals = {
+                updateCell: backendApi.updateCell,
+                openCellReadSession: backendApi.openCellReadSession,
+                closeCellReadSession: backendApi.closeCellReadSession
+            };
+            const status = { textContent: '' };
+            const consoleError = mock.method(console, 'error', () => {});
+            const stored: unknown[] = [];
+            const sessions: string[] = [];
+            backendApi.updateCell = async (...args: unknown[]) => { stored.push(args[3]); return 1; };
+            backendApi.openCellReadSession = async () => {
+                sessions.push('open');
+                return { sessionId: 's', metadata: { storageClass: 'text', byteLength: current.byteLength, textEncoding: encoding } };
+            };
+            backendApi.closeCellReadSession = async () => { sessions.push('close'); };
+            Object.assign(state, {
+                isReadOnly: false, selectedTable: 'items', selectedTableType: 'table',
+                tableColumns: [{ name: 'body', type: 'TEXT' }], gridData: [[1, 'old']], gridExactIntegerTexts: {}, gridOversizedCells: {}
+            });
+            (globalThis as any).document = { getElementById: (id: string) => (id === 'statusText' ? status : null) };
+            const inspector = Object.create(BlobInspector.prototype);
+            Object.assign(inspector, {
+                currentData: current, currentType: { type: 'text' }, currentStorageClass: 'text', currentRowId: 1, currentColName: 'body',
+                currentCellInfo: { rowIdx: 0, colIdx: 0 }, isUploading: false, setUploadState() {}, inspect() {},
+                currentOversizedMetadata: known
+                    ? { storageClass: 'text', byteLength: current.byteLength, textEncoding: encoding } : null
+            });
+            try {
+                await inspector.uploadFile({
+                    name: 't.txt', size: file.byteLength,
+                    arrayBuffer: async () => file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength)
+                });
+            } finally {
+                Object.assign(backendApi, originals);
+                consoleError.mock.restore();
+            }
+            return { stored, status: status.textContent, sessions };
+        }
+
+        for (const encoding of ['utf-16le', 'utf-16be'] as const) {
+            for (const known of [true, false]) {
+                it(`stores the text of an exported ${encoding} value, ${known ? 'read' : 'not read'} from the database before`, async () => {
+                    for (const text of ['plain ascii '.repeat(50), 'caff\u00e8 \ud83d\ude00\n'.repeat(50), '\u4e2d\u6587 \u4e00\u4e8c\r\n'.repeat(50), 'x']) {
+                        const { stored, sessions } = await replace(utf16(text, encoding), { current: utf16('old', encoding), encoding, known });
+                        assert.deepStrictEqual(stored, [text]);
+                        assert.deepStrictEqual(sessions, known ? [] : ['open', 'close']);
+                    }
+                });
+            }
+        }
+
+        it('reads a file with a UTF-16 byte order mark in that encoding, in any database', async () => {
+            for (const encoding of ['utf-16le', 'utf-16be'] as const) {
+                const { stored, sessions } = await replace(utf16('\ufeffcaff\u00e8', encoding), { known: false });
+                assert.deepStrictEqual(stored, ['caff\u00e8']);
+                assert.deepStrictEqual(sessions, []);
+            }
+        });
+
+        it('keeps a leading U+FEFF where the value it replaces has one, and drops a byte order mark elsewhere', async () => {
+            assert.deepStrictEqual((await replace(utf8('\ufeffline'), { current: utf8('\ufeffold') })).stored, ['\ufeffline']);
+            assert.deepStrictEqual((await replace(utf16('\ufeffline', 'utf-16le'),
+                { current: utf16('\ufeffold', 'utf-16le'), encoding: 'utf-16le' })).stored, ['\ufeffline']);
+            assert.deepStrictEqual((await replace(utf8('\ufeffline'))).stored, ['line']);
+        });
+
+        it('keeps UTF-8 text, with or without NUL characters, as it is', async () => {
+            for (const encoding of ['utf-8', 'utf-16le', 'utf-16be']) {
+                for (const text of ['caff\u00e8', 'first\0second\0', 'a\0', '']) {
+                    if (text === 'a\0' && encoding === 'utf-16le') continue; // the bytes of 'a' in that database
+                    assert.deepStrictEqual((await replace(utf8(text), { encoding })).stored, [text]);
+                }
+            }
+        });
+
+        it('refuses a file it cannot read as text and says which encodings it reads', async () => {
+            for (const file of [
+                Uint8Array.of(0x63, 0x61, 0x66, 0xe9), // Latin-1
+                utf16('caff\u00e8 '.repeat(9), 'utf-16be'), // the other byte order
+                Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d) // a PNG header
+            ]) {
+                const { stored, status } = await replace(file, { encoding: 'utf-16le' });
+                assert.deepStrictEqual(stored, []);
+                assert.match(status, /t\.txt is not valid UTF-8 and cannot replace a TEXT cell\. Save it as UTF-8, or as UTF-16 with a byte order mark/);
+            }
+        });
+    });
+
     it('does not retarget a pending file picker after the inspector is reopened', async () => {
         const { BlobInspector } = await import(inspectorModulePath);
         const { backendApi } = await import(apiModulePath);

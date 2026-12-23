@@ -222,6 +222,59 @@ export function decodeCellTextPrefix(bytes, encoding, complete) {
     }
 }
 
+/** The encoding a byte order mark at the start of `bytes` names, or null without one. */
+function byteOrderMarkEncoding(bytes) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le';
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be';
+    return bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 'utf-8' : null;
+}
+
+/**
+ * Whether bytes decoded as UTF-16 read as text in that byte order: no control
+ * characters but white space, and more characters below U+0100 than ones that
+ * would be below it in the other order. For bytes that are valid UTF-8 too,
+ * more than half must be below U+0100.
+ */
+function readsAsUtf16(text, validUtf8) {
+    let low = 0;
+    let swapped = 0;
+    for (let i = 0; i < text.length; i++) {
+        const unit = text.charCodeAt(i);
+        if (unit < 0x20 && !(unit >= 0x09 && unit <= 0x0d)) return false;
+        if (unit < 0x100) low++;
+        else if ((unit & 0xff) === 0) swapped++;
+    }
+    return validUtf8 ? low * 2 > text.length : low > swapped;
+}
+
+/**
+ * The text of a file that replaces a TEXT cell. Save Full and Download write
+ * the stored bytes, so in a UTF-16 database such a file is UTF-16 without a
+ * byte order mark. Every other file is UTF-8, or UTF-16 with a mark. A mark is
+ * dropped unless the value being replaced starts with one as well.
+ */
+async function decodeReplacementText(bytes, fileName, currentBytes, readStoredEncoding) {
+    const decode = (encoding) => {
+        try {
+            return new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(bytes);
+        } catch {
+            return null; // Not valid in this encoding.
+        }
+    };
+    const marked = byteOrderMarkEncoding(bytes);
+    let text = decode(marked ?? 'utf-8');
+    if (!marked && bytes.includes(0)) {
+        const stored = await readStoredEncoding();
+        const utf16 = stored === 'utf-8' ? null : decode(stored);
+        if (utf16 !== null && readsAsUtf16(utf16, text !== null)) text = utf16;
+    }
+    if (text === null) {
+        throw new Error(`${fileName} is not valid UTF-8 and cannot replace a TEXT cell. `
+            + 'Save it as UTF-8, or as UTF-16 with a byte order mark.');
+    }
+    return marked && !byteOrderMarkEncoding(currentBytes ?? []) ? text.slice(1) : text;
+}
+
 function validateCellReadMetadata(metadata) {
     if (!metadata || (metadata.storageClass !== 'text' && metadata.storageClass !== 'blob')) {
         throw new Error('Cell changed to a storage class that the inspector cannot stream');
@@ -514,6 +567,7 @@ export class BlobInspector {
             targetColumn: this.currentColName,
             targetCell: { ...this.currentCellInfo },
             originalValue: this.currentData,
+            textEncoding: this.currentOversizedMetadata?.textEncoding,
             targetStorageClass:
                 this.currentOversizedMetadata?.storageClass
                 ?? this.currentStorageClass
@@ -641,6 +695,17 @@ export class BlobInspector {
         }
     }
 
+    /** The database's own TEXT encoding, asked of the engine unless this cell was already read from it. */
+    async readStoredTextEncoding(operation) {
+        if (operation.textEncoding) return operation.textEncoding;
+        const session = await backendApi.openCellReadSession({
+            table: operation.targetTable, rowId: operation.targetRowId, column: operation.targetColumn
+        });
+        await backendApi.closeCellReadSession(session.sessionId);
+        validateCellReadMetadata(session.metadata);
+        return session.metadata.textEncoding;
+    }
+
     async uploadFile(file, operation = this.beginReplacementOperation()) {
         if (!operation || state.isReadOnly || this.isUploading) return;
         if (!this.isReplacementOperationCurrent(operation)) return;
@@ -685,14 +750,13 @@ export class BlobInspector {
             }
             let replacementValue = uint8Array;
             if (operation.targetStorageClass === 'text') {
-                try {
-                    replacementValue = new TextDecoder('utf-8', { fatal: true }).decode(uint8Array);
-                } catch (error) {
-                    throw new Error(
-                        `${file.name} is not valid UTF-8 and cannot replace a TEXT cell`,
-                        { cause: error }
-                    );
-                }
+                replacementValue = await decodeReplacementText(
+                    uint8Array,
+                    file.name,
+                    originalValue,
+                    () => this.readStoredTextEncoding(operation)
+                );
+                if (!this.isReplacementOperationCurrent(operation)) return;
             }
             const sizeMB = uint8Array.length / (1024 * 1024);
 
