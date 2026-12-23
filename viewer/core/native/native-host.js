@@ -45,6 +45,7 @@ import {
   assertOpenedAtItsName,
   folderByIdentity,
   isPinnedFolder,
+  namesPinnedFile,
   openNamedFile,
   parseFolderArgument,
   parseIdentityArgument,
@@ -86,6 +87,13 @@ export const UNBOUND_ARGUMENT = '--unbound';
 /** Mirrors DEFAULT_QUERY_TIMEOUT_MS in worker.js (which the seam cannot export). */
 const DEFAULT_QUERY_TIMEOUT_MS = 30000;
 const PPID_WATCHDOG_INTERVAL_MS = 1000;
+/**
+ * The longest an exit waits for the statement it has just interrupted to let go
+ * of the connection (closeDatabaseForExit). Within the two seconds the shell
+ * waits before it kills the sidecar (native.rs SHUTDOWN_WAIT), with room for the
+ * rollback after it.
+ */
+const EXIT_INTERRUPT_WAIT_MS = 1000;
 
 /**
  * busy_timeout for the sidecar's connection, in milliseconds. With SQLite's
@@ -676,6 +684,20 @@ async function walIsAbsent(ioPath) {
 }
 
 /**
+ * True unless another file, or none, is at the name the active database was
+ * opened by. Windows is not asked: SQLite's own handle there keeps the file from
+ * being renamed or deleted while it is open.
+ */
+async function boundNameHoldsOpenedFile() {
+  if (!checksOpenedFile) return true;
+  try {
+    return namesPinnedFile(await tjs.lstat(activeIoPath), pinnedIdentity);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Called before every deliberate exit (stdin EOF, a fatal transport error,
  * the orphan watchdog). It closes the database only when doing so restores
  * the folder this session found.
@@ -688,10 +710,18 @@ async function walIsAbsent(ioPath) {
  * -- a -wal some other program left behind, or one that now holds this
  * session's committed edits -- closing would rewrite the main file, so the
  * connection is left for the process exit to drop and all files stay
- * untouched, which is what every exit did before. A rollback-journal database
- * has no -wal and is never closed here. An empty -wal closes in a millisecond
- * or two, far inside the two seconds the shell waits before it kills the
- * sidecar.
+ * untouched, which is what every exit did before. An empty -wal closes in a
+ * millisecond or two, far inside the two seconds the shell waits before it
+ * kills the sidecar.
+ *
+ * A rollback-journal database has no -wal, and is closed when a transaction is
+ * open: the close rolls it back. Once a change outgrows the page cache part of
+ * it is in the main file, and only the -journal beside it takes it back; left
+ * so, a copy of the file alone is damaged, and another file put at its name is
+ * overwritten from that journal. Not when another file is at the name by now:
+ * SQLite removes the -journal by name, and it may be the other file's. A
+ * rollback the shell's kill ends leaves the -journal, as a crash does, and the
+ * next program that opens the file finishes it.
  *
  * Never throws: the exit that follows must happen regardless.
  */
@@ -700,6 +730,12 @@ export async function closeDatabaseForExit() {
   // (every synchronous call, close included, is refused as busy until it
   // ends): interrupt it. The exit that follows happens either way.
   for (const run of consoleRuns.values()) stopConsoleRun(run);
+  if (consoleRuns.size > 0) {
+    let timer;
+    const waited = new Promise((resolve) => { timer = setTimeout(resolve, EXIT_INTERRUPT_WAIT_MS); });
+    await Promise.race([frameChain, waited]);
+    clearTimeout(timer);
+  }
   // The same for a key-order read between requests (worker.js
   // holdKeyOrderBackground); none starts after this.
   try {
@@ -709,16 +745,16 @@ export async function closeDatabaseForExit() {
   }
   const db = activeDb;
   if (db === null || !activeOpenFoundNoWal) return;
-  let walBytes;
+  let walBytes = null;
   try {
     walBytes = (await tjs.stat(`${activeIoPath}-wal`)).size;
   } catch (error) {
     if (error?.code !== 'ENOENT') {
       console.error(`[native-worker] leaving the database open at exit: ${error?.message ?? error}`);
+      return;
     }
-    return;
   }
-  if (walBytes !== 0) return;
+  if (walBytes === null ? !db.inTransaction || !(await boundNameHoldsOpenedFile()) : walBytes !== 0) return;
   try {
     db.close();
   } catch (error) {

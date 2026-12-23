@@ -157,7 +157,13 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   are read where sql.js reports the failure, `recordSqlJsFailures`, since its errors carry neither). Every
   rollback drops it, but a cell read session's, which takes back only its own reads (its close
   ends the transaction its `SAVEPOINT` began: `cellReadSessionEndedItsTransaction`). A sidecar ends on stdin EOF, else on its orphan watchdog
-  (`parent-watch.js`). On Windows every sidecar is also in one app-wide kill-on-close
+  (`parent-watch.js`). Before it exits it interrupts what runs on the thread pool and takes an unsaved
+  change back (`native-host.js` `closeDatabaseForExit`): under a rollback journal the close rolls the
+  open transaction back, so the main file, which holds part of a change larger than the page cache
+  (16 MiB), is the one the session opened and no `-journal` stays beside it. It leaves the files alone
+  where another file is at the database's name, and in WAL mode where the `-wal` was there before the
+  session or holds a commit. A rollback longer than the shell's wait (`SHUTDOWN_WAIT`, 2 s) is ended by
+  its kill, which leaves the `-journal` for the next program that opens the file, as a crash does. On Windows every sidecar is also in one app-wide kill-on-close
   job object (`native::SidecarJob`); only sidecars go in, never the shell.
   When an open becomes likely (the Open dialog is shown, `pick_database`; a path the OS
   delivered, by Finder, an association, Open Recent or a launch argument, or a drop, is delivered
