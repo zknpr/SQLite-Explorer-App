@@ -1235,6 +1235,100 @@ test('open → edit → saveToDisk writes exported bytes to the opened path and 
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
+/**
+ * A WebAssembly host over one cell that keeps its value, whose file writes
+ * wait for `write()`: whether the database is unsaved can be held to what the
+ * file holds. `tick` lets everything already answered settle.
+ */
+async function hostWithSlowWrites(bridgeOverrides: Record<string, unknown> = {}, engine: Record<string, (args: unknown[]) => unknown> = {}) {
+  const cell = { value: 'original', file: 'original' };
+  const undo: string[] = [];
+  const redo: string[] = [];
+  const writes: Array<{ image: string; done: () => void; fail: (error: Error) => void }> = [];
+  const write = (bytes: Uint8Array, target: string | undefined) => new Promise<string | undefined>((resolve, reject) => {
+    const image = new TextDecoder().decode(bytes);
+    writes.push({ image, done: () => { cell.file = image; resolve(target); }, fail: reject });
+  });
+  const made = makeHost({
+    updateCell: (args) => { undo.push(cell.value); redo.length = 0; cell.value = String(args[3]); return 1; },
+    undoModification: () => { redo.push(cell.value); cell.value = undo.pop()!; return { success: true }; },
+    redoModification: () => { undo.push(cell.value); cell.value = redo.pop()!; return { success: true }; },
+    exportDatabase: () => new TextEncoder().encode(cell.value),
+    ...engine
+  }, {
+    saveDatabase: (_path: string, bytes: Uint8Array) => write(bytes, undefined),
+    saveDatabaseAs: (_name: string, bytes: Uint8Array) => write(bytes, '/tmp/as.db'),
+    ...bridgeOverrides
+  });
+  await made.host.start();
+  made.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  const tick = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  const editTo = (value: string) => made.host.invoke('updateCell', ['t', 1, 'c', value, null, 1048576]);
+  const isDirty = () => made.host.listDatabases()[0].isDirty;
+  return { ...made, cell, writes, tick, editTo, isDirty };
+}
+
+test('an edit made while a Save writes the file stays unsaved, and the next Save writes it', async () => {
+  const { host, cell, writes, tick, editTo, isDirty } = await hostWithSlowWrites();
+  await host.openFromShellPath('/tmp/a.db');
+  await editTo('first');
+  const save = host.saveToDisk();
+  await tick();
+  assert.equal(writes[0].image, 'first');
+  await editTo('second');
+  writes[0].done();
+  assert.equal((await save).success, true);
+  assert.deepEqual([cell.file, isDirty()], ['first', true]);
+  const next = host.saveToDisk();
+  await tick();
+  writes[1].done();
+  await next;
+  assert.deepEqual([cell.file, isDirty()], ['second', false]);
+});
+
+test('more edits than the history holds, made while a Save writes the file, stay unsaved', async () => {
+  const { host, cell, writes, tick, editTo, isDirty } = await hostWithSlowWrites();
+  await host.openFromShellPath('/tmp/a.db');
+  await editTo('first');
+  const save = host.saveToDisk();
+  await tick();
+  for (let edit = 1; edit <= 101; edit++) await editTo(`later ${edit}`);
+  writes[0].done();
+  await save;
+  assert.equal(isDirty(), true);
+  while ((await host.invoke('triggerUndo', []) as { performed: boolean }).performed) { /* all that is left */ }
+  assert.deepEqual([cell.file, cell.value, isDirty()], ['first', 'later 1', true]);
+});
+
+test('an edit made while a database without a file is being saved to a new one stays unsaved', async () => {
+  const { host, cell, writes, tick, editTo, isDirty } = await hostWithSlowWrites();
+  await editTo('first');
+  const save = host.saveToDisk();
+  await tick();
+  await editTo('second');   // while the save dialog is open
+  writes[0].done();
+  assert.deepEqual(await save, { success: true, savedAs: 'as.db' });
+  assert.deepEqual([cell.file, isDirty()], ['first', true]);
+});
+
+test('Saves on each edit write the file one after another, the newest image last', async () => {
+  const { host, cell, writes, tick, editTo, isDirty } = await hostWithSlowWrites({ loadSettings: async () => ({ instantCommit: 'always' }) });
+  await host.openFromShellPath('/tmp/a.db');
+  const first = editTo('first');
+  await tick();
+  const second = editTo('second');
+  await tick();
+  assert.deepEqual(writes.map(write => write.image), ['first'], 'the second waits for the first');
+  // A refused write keeps its edit unsaved and holds up nothing.
+  writes[0].fail(new Error('disk full'));
+  await assert.rejects(first, /disk full/);
+  await tick();
+  assert.deepEqual(writes.map(write => write.image), ['first', 'second']);
+  writes[1].done();
+  await second;
+  assert.deepEqual([cell.file, isDirty()], ['second', false]);
+});
+
 // The maxFileSize bound is the SHELL's to enforce (read_database_bytes refuses
 // before it allocates, native_open before it spawns): the host's job is to
 // hand the configured bound to both lanes and surface the refusal sentence.

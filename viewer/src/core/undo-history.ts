@@ -640,12 +640,14 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    * Mark a previously captured absolute timeline position as the saved state.
    *
    * The position is translated back into the retained timeline, clamped when
-   * old entries were evicted or when callers provide a future position.
+   * old entries were evicted or when callers provide a future position. Entries
+   * recorded after the position and evicted since are not in what was saved, so
+   * they stay counted as unsaved.
    */
   createCheckpointAt(position: number): void {
     const relativePosition = position - this.timelineOffset;
     this.checkpointIndex = Math.max(0, Math.min(this.timeline.length, relativePosition));
-    this.uncommittedEntriesEvicted = 0;
+    this.uncommittedEntriesEvicted = Math.max(0, -relativePosition);
     this.currentSize -= this.revertOnRestoreSizes.reduce((a, b) => a + b, 0);
     const reverted = this.revertOnRestore;
     this.revertOnRestore = [];

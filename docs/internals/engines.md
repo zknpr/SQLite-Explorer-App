@@ -15,6 +15,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   the engine could answer for the one a change queued behind had opened. A Save whose transaction ended
   without committing takes the history back to the last Save at once (`commitEndedTransaction`), and a
   `COMMIT` that finds none open while the history holds unsaved changes is a failed Save, never "Saved".
+  A WebAssembly Save writes the image the worker exports, and marks as saved the history as it stood when
+  that image was taken (`exportForSave`): a change made while the file is written, or while the user
+  picks one, stays unsaved. One image is written at a time (`fileWrite`), so the newest ends in the file.
   The session begins with
   a deferred `BEGIN`, the page's (`desktop-host.js` `ensureSessionTxn`) or the frame's, as on
   0.4.1: what the page sends, and when, is 0.4.1's. A write by key on a WITHOUT ROWID table first

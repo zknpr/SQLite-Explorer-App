@@ -566,6 +566,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // transaction — first mutation BEGINs, Save COMMITs, refresh/close
             // ROLLBACK. WASM gets the same contract from its in-memory image.
             nativeTxnOpen: false,
+            // WASM: the write of the file under way (saveToDisk), or null.
+            fileWrite: null,
             // Replica of the worker dispatch's cell-read-session guard, tracked
             // here because the sidecar serves exportDatabase ABOVE that guard:
             // the host refuses native exports while a session is open, with the
@@ -2612,24 +2614,54 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             updateTitle();
             return true;
         }
-        // The file is about to change: the image read from it is not it any more.
-        dropWorkerImage(entry);
-        const bytes = await callWorker(entry, 'exportDatabase', [entry.currentName]);
+        // One write at a time: two images of one database written side by side
+        // could leave the older one in the file and call the newer one saved.
+        const ahead = entry.fileWrite;
+        let written;
+        const write = new Promise((resolve) => { written = resolve; });
+        entry.fileWrite = write;
         try {
-            await bridge.saveDatabase(entry.currentPath, bytes);
-        } catch (error) {
-            // The shell refuses to write over a file whose on-disk generation
-            // moved since this window read (or last wrote) it — the in-memory
-            // image predates another writer's changes, and writing it back
-            // would silently discard them. The image and its history are
-            // intact; only the write was refused, and the sentence names
-            // both remedies (export a copy, or reload). A file that became
-            // read-only since it was opened is refused the same way.
-            throw saveError(error);
+            if (ahead) await ahead;
+            // The file is about to change: the image read from it is not it any more.
+            dropWorkerImage(entry);
+            const { bytes, checkpoint } = await exportForSave(entry);
+            try {
+                await bridge.saveDatabase(entry.currentPath, bytes);
+            } catch (error) {
+                // The shell refuses to write over a file whose on-disk generation
+                // moved since this window read (or last wrote) it — the in-memory
+                // image predates another writer's changes, and writing it back
+                // would silently discard them. The image and its history are
+                // intact; only the write was refused, and the sentence names
+                // both remedies (export a copy, or reload). A file that became
+                // read-only since it was opened is refused the same way.
+                throw saveError(error);
+            }
+            checkpoint();
+        } finally {
+            written();
+            if (entry.fileWrite === write) entry.fileWrite = null;
         }
-        await entry.tracker.createCheckpoint();
         updateTitle();
         return true;
+    }
+
+    /**
+     * The WebAssembly image a Save writes, and `checkpoint` to call once it is
+     * in the file: it marks as saved the history as it stood when the image was
+     * taken. A change made while the file is being written, or while the user
+     * picks one, is not in that image and stays unsaved. The engine answers in
+     * order, so every change in the image is recorded by the time it arrives.
+     */
+    async function exportForSave(entry) {
+        const bytes = await callWorker(entry, 'exportDatabase', [entry.currentName]);
+        const tracker = entry.tracker;
+        const position = tracker.getCurrentPosition();
+        return {
+            bytes,
+            // A Refresh meanwhile replaced the database and its history.
+            checkpoint: () => { if (entry.tracker === tracker) tracker.createCheckpointAt(position); }
+        };
     }
 
     /**
@@ -2667,7 +2699,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             );
         }
         dropWorkerImage(entry);
-        const bytes = await callWorker(entry, 'exportDatabase', [entry.currentName]);
+        const { bytes, checkpoint } = await exportForSave(entry);
         let target;
         try {
             target = await bridge.saveDatabaseAs(entry.currentName, bytes);
@@ -2699,7 +2731,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // next open would see a clean `isScratch` entry and `commitEntry` would
         // delete the database the user just saved.
         entry.isScratch = false;
-        await entry.tracker.createCheckpoint();
+        checkpoint();
         updateTitle();
         return { success: true, savedAs: name };
     }
