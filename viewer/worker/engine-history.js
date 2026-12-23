@@ -1686,6 +1686,7 @@ export function createEngineHistory(env) {
     deleteRows,
     unheldKeys,
     keepRows,
+    decodeTagged,
     replayRows,
     keepJsCells,
     readJsCells,

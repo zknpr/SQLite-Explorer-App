@@ -29,7 +29,10 @@
  *      (`scripts/lib/native-history-lifetime.mjs`).
  *   6. JSON SHADOW — engine history in a file with its own json_each and
  *      jsonb_each (`scripts/lib/native-history-json-shadow.mjs`).
- *   7. KEY ORDER — writes, replays and cell reads by key on WITHOUT ROWID
+ *   7. IMPORT — an import written by one statement stores, answers, refuses and
+ *      undoes what the same rows do a row at a time
+ *      (`scripts/lib/native-import-set-based.mjs`).
+ *   8. KEY ORDER — writes, replays and cell reads by key on WITHOUT ROWID
  *      tables whose key b-tree a crafted file left out of order
  *      (`scripts/lib/native-key-twins.mjs`).
  *
@@ -52,6 +55,7 @@ import { runStorageLockstepCase } from './lib/native-storage-lockstep.mjs';
 import { runHistoryOracleCase } from './lib/native-history-oracle.mjs';
 import { runHistoryLifetimeCase } from './lib/native-history-lifetime.mjs';
 import { runHistoryZeroSignCase } from './lib/native-history-zero-sign.mjs';
+import { runImportSetBasedCases } from './lib/native-import-set-based.mjs';
 import { runKeyTwinCases } from './lib/native-key-twins.mjs';
 import { runHistoryJsonShadowCases } from './lib/native-history-json-shadow.mjs';
 import { IMAGE_ONLY_SWITCH } from './lib/native-image.mjs';
@@ -162,6 +166,7 @@ let lifetimeChecks = 0;
 let zeroSignChecks = 0;
 let keyTwinChecks = 0;
 let jsonShadowChecks = 0;
+let importChecks = 0;
 const note = (ok, label, detail) => {
     if (!ok) failures += 1;
     console.log(`${ok ? '  ok  ' : ' FAIL '} ${label}${detail ? ` -- ${detail}` : ''}`);
@@ -241,6 +246,9 @@ try {
         console.log('\n-- engine-side history beside a file\'s own json_each and jsonb_each --');
         jsonShadowChecks = await runHistoryJsonShadowCases({ binary, scratch, note });
 
+        console.log('\n-- an import as one statement stores what a row at a time stores --');
+        importChecks = await runImportSetBasedCases({ binary, scratch, note });
+
         console.log('\n-- writes by key on a WITHOUT ROWID key b-tree out of order --');
         keyTwinChecks = await runKeyTwinCases({ binary, scratch, note });
 
@@ -251,7 +259,7 @@ try {
             `${sidecarChecks} sidecar checks, ${sweepChecks} method-sweep checks, ${textChecks} text checks, ` +
             `${lockstepChecks} engine lockstep checks, ${oracleChecks} history oracle checks, ` +
             `${lifetimeChecks} history lifetime checks, ${zeroSignChecks} history zero-sign checks, ` +
-            `${jsonShadowChecks} history json-shadow checks, ${keyTwinChecks} key-order checks`
+            `${jsonShadowChecks} history json-shadow checks, ${importChecks} import checks, ${keyTwinChecks} key-order checks`
         );
         if (failures > 0) process.exitCode = 1;
     }

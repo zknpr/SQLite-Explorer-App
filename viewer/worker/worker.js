@@ -261,6 +261,17 @@ import {
   IMPORT_MAX_COLUMNS,
   IMPORT_MAX_ROWS
 } from '../src/core/bulk-import.ts';
+import {
+  assertEncodedImport,
+  decodeImportRows,
+  IMPORT_COLUMN_NEGATIVE_ZERO,
+  IMPORT_COLUMN_SCALED,
+  IMPORT_COLUMN_TAGGED,
+  IMPORT_SCALE_SHIFT,
+  IMPORT_SCALES,
+  importRowWidth,
+  isEncodedImport
+} from '../src/core/import-request.ts';
 import { estimateUndoMemoryBytes } from '../src/core/undo-history.ts';
 import { encodeRowIds, HISTORY_VALUE_TAG, pushKeyMemberValue } from '../src/core/history-codec.ts';
 import { assertHistoryId, createEngineHistory, hasNumericAffinity, HistoryEntryGoneError, negativeZeroSql } from './engine-history.js';
@@ -6909,6 +6920,188 @@ function assertWriteAnswerFits(what, answer, hostAddedBytes = 0) {
 }
 
 /**
+ * The import's rows, each its own INSERT: rows of any column sets (a JSON row
+ * without a key takes that column's DEFAULT), one statement prepared per
+ * column/placeholder signature and bound again per row. Returns the rows'
+ * identities, in order.
+ */
+function importRowsOneAtATime(table, rows, rowColumns, identity) {
+  const textEncoding = getCellTextEncoding();
+  const rowIds = new Array(rows.length);
+  const statements = new Map();
+  const fold = negativeZeroFold(table);
+  // A file's rows name the same columns: the statement key's part for them
+  // is made once per run of such rows.
+  let keyedColumns = null;
+  let columnsKey = '';
+  let identityStatement = null;
+  try {
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index];
+      const columns = rowColumns[index];
+      const values = new Array(columns.length);
+      for (let k = 0; k < columns.length; k++) {
+        const value = row[columns[k]];
+        // negativeZeroFold's own first test, made here for every value of the file.
+        values[k] = (typeof value === 'string' ? value < '.' && value !== '' : value === 0 && 1 / value < 0) ? fold(columns[k], value) : value;
+      }
+      const placeholders = values.map(bindPlaceholder);
+      let sameColumns = keyedColumns !== null && keyedColumns.length === columns.length;
+      for (let k = 0; sameColumns && k < columns.length; k++) sameColumns = keyedColumns[k] === columns[k];
+      if (!sameColumns) {
+        columnsKey = JSON.stringify(columns);
+        keyedColumns = columns;
+      }
+      const signature = `${columnsKey}|${placeholders.join(',')}`;
+      let statement = statements.get(signature);
+      if (!statement) {
+        // A trigger program writing the target table behind the insert would
+        // make its post-image unreliable; refused once per column set.
+        assertMutationHasNoUntrackedPrograms('INSERT', table, columns);
+        statement = db.prepare(buildImportInsertSql(table, columns, placeholders, identity));
+        statements.set(signature, statement);
+      }
+      statement.bind(normalizeBindParams(values));
+      if (identity.kind === 'primaryKey') {
+        if (!statement.step()) {
+          throw new Error(`Import into ${table} did not return a primary-key identity`);
+        }
+        const returned = statement.get(null, { useBigInt: true });
+        if (!returned || statement.step()) {
+          throw new Error(
+            `Import into ${table} did not return exactly one primary-key identity`
+          );
+        }
+        statement.reset();
+        const candidateId = encodeByteFaithfulPrimaryKeyRecordId(
+          identity,
+          returned,
+          textEncoding,
+          `Cannot import into ${table}`
+        );
+        rowIds[index] = readPrimaryKeyRecordId(
+          table,
+          identity,
+          buildRecordIdentityPredicate(candidateId, identity)
+        );
+        continue;
+      }
+      statement.step();
+      statement.reset();
+      identityStatement ??= db.prepare('SELECT changes(), CAST(last_insert_rowid() AS TEXT)');
+      identityStatement.step();
+      const metadata = identityStatement.get(null, { useBigInt: true });
+      identityStatement.reset();
+      if (!metadata || Number(metadata[0]) !== 1) {
+        throw new Error(`Import into ${table} did not create exactly one row for row ${index + 1}`);
+      }
+      rowIds[index] = validateRowId(metadata[1]);
+    }
+  } finally {
+    for (const statement of statements.values()) statement.free();
+    identityStatement?.free();
+  }
+  return rowIds;
+}
+
+const SQLITE_BUSY_CODE = 5;
+const SQLITE_FULL_CODE = 13;
+const SQLITE_CONSTRAINT_CODE = 19;
+
+/**
+ * An import's request (src/core/import-request.ts) written by one
+ * INSERT ... SELECT over its JSON text, or null, with nothing written, where
+ * the rows have to go in one at a time. The rows' identities, in order.
+ *
+ * What one statement stores is what an INSERT a row stores: the rows go in in
+ * the request's order, each value takes its column's affinity as a bound one
+ * does, and no trigger runs (assertMutationHasNoUntrackedPrograms refuses a
+ * table with one before anything is written). What could differ is left to
+ * the row-at-a-time import:
+ *   - a WITHOUT ROWID table, whose rows are named by the key read back;
+ *   - a foreign key to the table itself: SQLite checks it as a statement ends,
+ *     so one statement would take a row that references a row after it;
+ *   - a virtual table, whose rowid RETURNING does not read;
+ *   - a DEFAULT or CHECK that asks changes() or total_changes(), which count
+ *     whole statements;
+ *   - a row the SELECT leaves out: not an array of the request's width, or
+ *     over the edit limit as a whole (each of its values may be within it);
+ *   - a refusal whose wording or order the row's own INSERT decides.
+ *
+ * RETURNING answers the rows as SQLite wrote them in: it keeps them in the
+ * order of the inserts and reads them back so (insert.c, returning in
+ * trigger.c). The SQLite documentation does not promise it, so
+ * import_set_based.test.ts and the native lane hold it on both engines.
+ */
+function importRowsInOneStatement(table, request, identity, maxEditValueBytes, savepointName) {
+  if (identity.kind !== 'rowid') return null;
+  const [foreignKeys, ownForeignKeys] = db.exec(
+    "SELECT count(*), coalesce(sum(\"table\" = ?1 COLLATE NOCASE), 0) FROM pragma.pragma_foreign_key_list(?1, 'main')", [table]
+  )[0].values[0].map(Number);
+  if (ownForeignKeys > 0) return null;
+  const { columns, kinds } = request;
+  assertMutationHasNoUntrackedPrograms('INSERT', table, columns);
+
+  let place = 0;
+  const values = columns.map((column, index) => {
+    const tagged = (kinds[index] & IMPORT_COLUMN_TAGGED) !== 0;
+    const value = tagged ? `(${engineHistory.decodeTagged('e.value', place)})` : `(e.value ->> ${place})`;
+    place += tagged ? 3 : 1;
+    const numeric = () => hasNumericAffinity(factDeclaredColumnTypes(table)(column));
+    if (kinds[index] >= IMPORT_COLUMN_SCALED) {
+      // The number as it is bound: whole and within int32 INTEGER, else REAL,
+      // which a numeric affinity makes the same of either.
+      const scale = String(IMPORT_SCALES[kinds[index] >> IMPORT_SCALE_SHIFT]);
+      const real = `${value} / CAST(${scale} AS REAL)`;
+      return numeric() ? real
+        : `CASE WHEN ${value} % ${scale} = 0 AND ${value} / ${scale} BETWEEN -2147483648 AND 2147483647 THEN ${value} / ${scale} ELSE ${real} END`;
+    }
+    // negativeZeroFold, by SQLite, only in a column that holds such a value.
+    return (kinds[index] & IMPORT_COLUMN_NEGATIVE_ZERO) !== 0 && numeric()
+      ? `CASE WHEN ${negativeZeroSql(value)} THEN 0 ELSE ${value} END`
+      : value;
+  });
+  const sql = `INSERT OR ABORT INTO ${escapeMainIdentifier(table)} (${columns.map(escapeIdentifier).join(', ')}) ` +
+    `SELECT ${values.join(', ')} FROM pragma.jsonb_each(?1) AS e ` +
+    `WHERE e.type = 'array' AND json_array_length(e.value) = ${importRowWidth(request)} AND octet_length(e.value) <= ?2 ` +
+    'RETURNING rowid';
+
+  const rowIds = [];
+  let statement = null;
+  let failure = null;
+  try {
+    // EXPLAIN's columns are addr, opcode, p1, p2, p3, p4.
+    const program = db.exec('EXPLAIN ' + sql)[0]?.values ?? [];
+    if (program.some(row => row[1] === 'VUpdate' || /^(?:total_)?changes\(/.test(String(row[5])))) return null;
+    statement = db.prepare(sql);
+    statement.bind([request.rows, assertCellValuesWithinEditLimit([], maxEditValueBytes)]);
+    while (statement.step()) {
+      const rowId = statement.get(null, { useBigInt: true })[0];
+      const number = Number(rowId);
+      rowIds.push(Number.isSafeInteger(number) ? number : validateRowId(rowId));
+    }
+  } catch (error) {
+    // A constraint names itself, and the first row that meets it is the same
+    // one, unless a foreign key was waiting for the statement's end. A lock
+    // another program holds is not waited for twice, nor a full disk filled
+    // twice.
+    const code = sqliteCodeOf(error);
+    if ((code === SQLITE_CONSTRAINT_CODE && foreignKeys === 0) || code === SQLITE_BUSY_CODE || code === SQLITE_FULL_CODE) throw error;
+    failure = error;
+  } finally {
+    statement?.free();
+  }
+  if (failure === null && rowIds.length === request.n) return rowIds;
+  try {
+    runSingleStatement(`ROLLBACK TO ${savepointName}`);
+  } catch (error) {
+    // The transaction went with the failure: nothing is left to import into.
+    throw failure ?? error;
+  }
+  return null;
+}
+
+/**
  * Insert many rows as ONE guarded edit.
  *
  * Why a method of its own rather than N insertRowWithHistory calls: a
@@ -6920,14 +7113,15 @@ function assertWriteAnswerFits(what, answer, hostAddedBytes = 0) {
  * history entry (`importedRows`). Undo deletes those exact states and redo
  * re-inserts them through the same row-history paths `deleteRows` uses.
  *
- * Rows are plain `{column: value}` objects, already mapped by the page from a
- * CSV or JSON source; the worker never sees a file or a path. Rows may carry
- * different column sets (a JSON row without a key takes that column's
- * DEFAULT), so one statement is prepared per column/placeholder signature and
- * re-bound per row.
+ * Rows were mapped by the page from a CSV or JSON source; the worker never
+ * sees a file or a path. Rows that name the same columns cross as one JSON
+ * text (src/core/import-request.ts), written by one statement where that
+ * stores what an INSERT a row does (importRowsInOneStatement). Any others, and
+ * every import that statement did not take, are plain `{column: value}`
+ * objects written a row at a time (importRowsOneAtATime).
  *
  * @param {string} table
- * @param {Array<Record<string, CellValue>>} rows
+ * @param {Array<Record<string, CellValue>> | import('../src/core/import-request.ts').EncodedImportRows} source
  * @param {{
  *   maxEditValueBytes?: number,
  *   maxUndoSnapshotBytes?: number | {limitBytes: number, reservedBytes: number},
@@ -6941,12 +7135,20 @@ function assertWriteAnswerFits(what, answer, hostAddedBytes = 0) {
  *   released, so a refused import leaves no rows behind.
  * @returns {Promise<{ rowCount: number, snapshots: ImportedRowSnapshots }>}
  */
-async function importRows(table, rows, options = {}) {
+async function importRows(table, source, options = {}) {
   if (!db) throw new Error('No database initialized');
   assertWritableMutation('Row import');
   assertUsableSqlIdentifier(table, 'Table name');
   const limits = resolveImportOptions(options ?? {});
-  const rowColumns = validateImportRows(rows, limits.maxEditValueBytes);
+  const request = isEncodedImport(source) ? source : null;
+  let rowColumns = null;
+  if (request) {
+    assertEncodedImport(request);
+    for (const column of request.columns) assertUsableSqlIdentifier(column, 'Column name');
+  } else {
+    rowColumns = validateImportRows(source, limits.maxEditValueBytes);
+  }
+  const rowCount = request ? request.n : source.length;
 
   const savepointName = createViewSavepointName('sp_import_rows');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
@@ -6957,80 +7159,10 @@ async function importRows(table, rows, options = {}) {
     const identity = await resolveTableIdentity(table);
     // Its rows are found, and their history names them, by `rowid`.
     if (identity.kind === 'rowid' && !rowIdIsTheRowsOwn(table)) throw rowIdNotTheRowsOwnError(table);
-    const textEncoding = getCellTextEncoding();
-    const rowIds = new Array(rows.length);
-    const statements = new Map();
-    const fold = negativeZeroFold(table);
-    // A file's rows name the same columns: the statement key's part for them
-    // is made once per run of such rows.
-    let keyedColumns = null;
-    let columnsKey = '';
-    let identityStatement = null;
-    try {
-      for (let index = 0; index < rows.length; index++) {
-        const row = rows[index];
-        const columns = rowColumns[index];
-        const values = new Array(columns.length);
-        for (let k = 0; k < columns.length; k++) {
-          const value = row[columns[k]];
-          // negativeZeroFold's own first test, made here for every value of the file.
-          values[k] = (typeof value === 'string' ? value < '.' && value !== '' : value === 0 && 1 / value < 0) ? fold(columns[k], value) : value;
-        }
-        const placeholders = values.map(bindPlaceholder);
-        let sameColumns = keyedColumns !== null && keyedColumns.length === columns.length;
-        for (let k = 0; sameColumns && k < columns.length; k++) sameColumns = keyedColumns[k] === columns[k];
-        if (!sameColumns) {
-          columnsKey = JSON.stringify(columns);
-          keyedColumns = columns;
-        }
-        const signature = `${columnsKey}|${placeholders.join(',')}`;
-        let statement = statements.get(signature);
-        if (!statement) {
-          // A trigger program writing the target table behind the insert would
-          // make its post-image unreliable; refused once per column set.
-          assertMutationHasNoUntrackedPrograms('INSERT', table, columns);
-          statement = db.prepare(buildImportInsertSql(table, columns, placeholders, identity));
-          statements.set(signature, statement);
-        }
-        statement.bind(normalizeBindParams(values));
-        if (identity.kind === 'primaryKey') {
-          if (!statement.step()) {
-            throw new Error(`Import into ${table} did not return a primary-key identity`);
-          }
-          const returned = statement.get(null, { useBigInt: true });
-          if (!returned || statement.step()) {
-            throw new Error(
-              `Import into ${table} did not return exactly one primary-key identity`
-            );
-          }
-          statement.reset();
-          const candidateId = encodeByteFaithfulPrimaryKeyRecordId(
-            identity,
-            returned,
-            textEncoding,
-            `Cannot import into ${table}`
-          );
-          rowIds[index] = readPrimaryKeyRecordId(
-            table,
-            identity,
-            buildRecordIdentityPredicate(candidateId, identity)
-          );
-          continue;
-        }
-        statement.step();
-        statement.reset();
-        identityStatement ??= db.prepare('SELECT changes(), CAST(last_insert_rowid() AS TEXT)');
-        identityStatement.step();
-        const metadata = identityStatement.get(null, { useBigInt: true });
-        identityStatement.reset();
-        if (!metadata || Number(metadata[0]) !== 1) {
-          throw new Error(`Import into ${table} did not create exactly one row for row ${index + 1}`);
-        }
-        rowIds[index] = validateRowId(metadata[1]);
-      }
-    } finally {
-      for (const statement of statements.values()) statement.free();
-      identityStatement?.free();
+    let rowIds = request ? importRowsInOneStatement(table, request, identity, limits.maxEditValueBytes, savepointName) : null;
+    if (rowIds === null) {
+      const rows = request ? decodeImportRows(request) : source;
+      rowIds = importRowsOneAtATime(table, rows, rowColumns ?? validateImportRows(rows, limits.maxEditValueBytes), identity);
     }
     // The rows' images stay in the engine (engine-history.js keepRows). The
     // answer names the rows when the page could use their names (its refresh
@@ -7043,11 +7175,11 @@ async function importRows(table, rows, options = {}) {
       if (identityChars > MAX_ANSWERED_IMPORT_IDENTITY_CHARS) break;
     }
     const answer = {
-      rowCount: rows.length,
+      rowCount,
       history,
       ...(identityChars <= MAX_ANSWERED_IMPORT_IDENTITY_CHARS ? { rowIds } : {})
     };
-    assertWriteAnswerFits(`Importing ${rows.length} rows into ${table}`, answer);
+    assertWriteAnswerFits(`Importing ${rowCount} rows into ${table}`, answer);
     runSingleStatement(`RELEASE ${savepointName}`);
     return answer;
   } catch (error) {
