@@ -100,6 +100,7 @@ import {
 // Desktop-only: CSV/JSON import needs the shell's file dialog and bounded file
 // read, which only this build has. Pinned by tests/unit/import_data.test.ts.
 import { initImportData, openImportDialog } from './modules/import-data.js';
+import { showChangeNotSaved, syncChangeNotSaved } from './modules/unsaved-notice.js';
 
 // Like the demo, ordinary edits get no host-echoed refreshContent, so
 // optimistic count reuse stays off, and a refresh that began while an edit was
@@ -581,8 +582,12 @@ const webviewMethods = {
      */
     async databasesChanged(list) {
         renderDatabaseTabs(list);
+        syncChangeNotSaved(list);
         return { success: true };
     },
+
+    /** Auto-Commit could not save a change; the change itself is answered as made. */
+    changeNotSaved(notice) { showChangeNotSaved(notice); },
 
     /** Another database is about to take this one's place: store what is typed in an open cell editor. */
     leavingDatabase() { leaveCellEdit(); },

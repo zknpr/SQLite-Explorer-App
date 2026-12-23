@@ -1094,6 +1094,13 @@ button.section-title:focus-visible,
     gap: 4px 12px;
 }
 
+/* A row of its own above the status line; the reason wraps. */
+.unsaved-notice {
+    flex: 1 0 100%;
+    color: var(--error-color);
+    overflow-wrap: anywhere;
+}
+
 .footer-left {
     display: flex;
     align-items: center;

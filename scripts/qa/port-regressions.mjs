@@ -171,7 +171,10 @@ try {
             readImportText: path => window.__qaImportRead(path),
             readDatabaseBytes: async path => Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)),
             databaseWritable: path => window.__qaWritable(path),
-            saveDatabase: (path, bytes) => window.__qaSave('database', path, '', Array.from(bytes)),
+            saveDatabase: async (path, bytes) => {
+                if (window.__QA_REFUSE_SAVE__) throw new Error(window.__QA_REFUSE_SAVE__);
+                return window.__qaSave('database', path, '', Array.from(bytes));
+            },
             saveFileAs: (name, bytes) => window.__qaSave('export', '', name, Array.from(bytes)),
             saveDatabaseAs: (name, bytes) => window.__qaSave('export', '', name, Array.from(bytes)),
             loadSettings: async () => settings,
@@ -358,6 +361,44 @@ try {
         errors.length = 0;
         await page.locator('.cell-input').press('Escape');
         assert.equal(await cell(2, 1).innerText(), 'on its way');
+    });
+    await step('Auto-Commit: a change whose Save is refused is made once, kept as unsaved and said so until it is saved', async () => {
+        const refuse = reason => page.evaluate(reason => { window.__QA_REFUSE_SAVE__ = reason; }, reason);
+        const autoCommit = async on => {
+            await page.locator('#btnOpenSettings').click();
+            await page.locator('.setting-extension[data-key="autoCommit"]').setChecked(on);
+            await page.locator('#settingsModal .modal-footer .modal-cancel').click();
+        };
+        const notice = page.locator('#unsavedNotice');
+        const before = saves.length;
+        await table('codes');
+        await autoCommit(true);
+        await refuse('ERR_FILE_CHANGED: another program changed the file.');
+        await page.locator('#btnAddRow').click();
+        await page.locator('#addRowForm textarea').first().waitFor();
+        await page.locator('#btnSubmitAddRow').click();
+        await page.locator('#addRowModal').waitFor({ state: 'hidden' });
+        await page.waitForFunction(() => /^Row inserted/.test(document.querySelector('#statusText')?.textContent ?? ''));
+        assert.equal(await notice.innerText(),
+            'Auto-Commit could not save to primary.sqlite: another program changed the file. The change is kept as unsaved.');
+        assert.match(await page.title(), /Edited/);
+        assert.equal(saves.length, before);
+        assert.equal(sqlite(primaryDb, 'SELECT count(*) FROM codes;'), '2');
+        await page.screenshot({ path: join(evidence, '03-auto-commit-refused.png') });
+        // The undo is a change of its own: saved, it leaves nothing unsaved.
+        await refuse('');
+        await page.keyboard.press('ControlOrMeta+z');
+        await notice.waitFor({ state: 'hidden' });
+        assert.doesNotMatch(await page.title(), /Edited/);
+        assert.equal(sqlite(primaryDb, 'SELECT count(*) FROM codes;'), '2');
+        await page.keyboard.press('ControlOrMeta+Shift+z');
+        await page.waitForFunction(() => document.querySelectorAll('.data-row').length === 3);
+        assert.equal(sqlite(primaryDb, 'SELECT count(*) FROM codes;'), '3');
+        await page.keyboard.press('ControlOrMeta+z');
+        await page.waitForFunction(() => document.querySelectorAll('.data-row').length === 2);
+        assert.equal(sqlite(primaryDb, 'SELECT count(*) FROM codes;'), '2');
+        assert.doesNotMatch(await page.title(), /Edited/);
+        await autoCommit(false);
     });
     await step('a click on another table stores the value typed in a cell, and stays at one that is refused', async () => {
         const type = async (text) => {

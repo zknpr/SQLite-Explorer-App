@@ -312,10 +312,13 @@ export interface DesktopHost {
     invoke(method: string, args: unknown[], dbId?: string | null): Promise<unknown>;
     /**
      * Registers webview-side callbacks the host notifies. Beyond
-     * `refreshContent` / `updateCellEditBehavior` / `updateColorScheme`, two
-     * are multi-database hooks and both are optional:
+     * `refreshContent` / `updateCellEditBehavior` / `updateColorScheme`, these
+     * are all optional:
      * - `databasesChanged(list: OpenDatabase[])` — the registry, the active
      *   pointer, or a dirty flag changed; the tab strip renders from it.
+     * - `changeNotSaved({ dbId, name, reason })` — Auto-Commit could not save a
+     *   change that is in the database and stays unsaved. The change's own call
+     *   answers as made, so this is the only place that says so.
      * - `leavingDatabase()` — fired inside `setActiveDb` and an open, BEFORE the
      *   swap, for what cannot survive it: a call it makes synchronously goes to
      *   the outgoing database.

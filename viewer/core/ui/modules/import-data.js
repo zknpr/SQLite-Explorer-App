@@ -608,8 +608,10 @@ async function submitImport() {
         );
     } catch (error) {
         console.error('Import failed:', error);
-        // Nothing changed (the worker rolled every row back), so the modal
-        // stays open for the user to adjust the mapping or pick another table.
+        // No row is pending (the worker rolled them back, or the reason says
+        // that their Save failed and ended them; one that kept them is no
+        // failure here, desktop-host.js saveOnChange), so the modal stays open
+        // for the user to adjust the mapping or pick another table.
         // The reason goes in its notice too: the status bar sits behind it.
         if (session === current && isCurrentConnection(current)) {
             updateStatus(`Import failed: ${describeImportFailure(error)}`);

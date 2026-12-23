@@ -671,6 +671,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     // The code of a rejected call's in-band response, for its outcome
     // (runOutcomeUnknown); native-transfer.js marks a lost answer.
     const inBandRefusalCodes = new WeakMap();
+    /** The errors of a Save that left its changes pending, so the next one writes them (saveOnChange). */
+    const keptPending = new WeakSet();
 
     function settleFromEnvelope(envelope, sourceDbId) {
         if (envelope?.channel !== 'rpc' || envelope.content?.kind !== 'response') return;
@@ -1676,6 +1678,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             const open = isNativeSessionState(session) ? session.open : !none && await probeTxnOpen(entry);
             if (open) {
                 entry.nativeTxnOpen = true;
+                keptPending.add(error);
                 throw error;
             }
             if (statement === 'COMMIT' && (!none || unsaved())) {
@@ -2438,9 +2441,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             entry.tracker.record(modification);
         }
 
-        if (settings.instantCommit === 'always' && entry.currentPath) {
-            await saveToDisk(entry);
-        }
+        await saveOnChange(entry);
         updateTitle();
         return result;
     }
@@ -2810,9 +2811,16 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             if (ahead) await ahead;
             // The file is about to change: the image read from it is not it any more.
             dropWorkerImage(entry);
-            const { bytes, checkpoint } = await exportForSave(entry);
+            let image;
             try {
-                await bridge.saveDatabase(entry.currentPath, bytes);
+                image = await exportForSave(entry);
+            } catch (error) {
+                // The worker answered with a refusal, so it still has the changes.
+                if (inBandRefusalCodes.has(error)) keptPending.add(error);
+                throw error;
+            }
+            try {
+                await bridge.saveDatabase(entry.currentPath, image.bytes);
             } catch (error) {
                 // The shell refuses to write over a file whose on-disk generation
                 // moved since this window read (or last wrote) it — the in-memory
@@ -2821,15 +2829,41 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // intact; only the write was refused, and the sentence names
                 // both remedies (export a copy, or reload). A file that became
                 // read-only since it was opened is refused the same way.
-                throw saveError(error);
+                const named = saveError(error);
+                const refused = named instanceof Error ? named : new Error(errorText(named));
+                if (entry.worker !== null && !entry.workerFailure) keptPending.add(refused);
+                throw refused;
             }
-            checkpoint();
+            image.checkpoint();
         } finally {
             written();
             if (entry.fileWrite === write) entry.fileWrite = null;
         }
         updateTitle();
         return true;
+    }
+
+    /**
+     * The Save on every change (instantCommit), in that change's own turn, once
+     * the history holds it. A refused one that left the change pending is not
+     * the change's failure: answered as one, the user made the change again and
+     * the next Save wrote both. The page is told apart from the change's answer
+     * (changeNotSaved), and the caller's updateTitle tells the title and the
+     * shell. Any other failure rejects: the change may be lost. An undo or a
+     * redo can lead back to what the file holds, which leaves nothing to write
+     * but, natively, a transaction to end.
+     */
+    async function saveOnChange(entry) {
+        if (settings.instantCommit !== 'always' || !entry.currentPath) return;
+        if (!entry.nativeTxnOpen && !entry.tracker.hasUncommittedChanges()) return;
+        try {
+            await saveToDisk(entry);
+        } catch (error) {
+            if (!keptPending.has(error)) throw error;
+            if (!entry.tracker.hasUncommittedChanges()) return;
+            notifyWebview('changeNotSaved', [{ dbId: entry.dbId, name: entry.currentName, reason: errorText(error) }])
+                .catch(notifyError => console.warn('changeNotSaved notification failed:', notifyError));
+        }
     }
 
     /**
@@ -3990,6 +4024,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     }
                     throw error;
                 }
+                // Past the replay: a refused Save does not put the step back.
+                await saveOnChange(entry);
                 return { performed: true, modification: entryToUndo };
             });
             if (!step.performed) return step;
@@ -4022,6 +4058,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     }
                     throw error;
                 }
+                await saveOnChange(entry);
                 return { performed: true, modification: entryToRedo };
             });
             if (!step.performed) return step;
@@ -4418,7 +4455,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         // The barrier first: a run that committed what it wrote
                         // leaves the file the database, barrier included.
                         if (outcome.settle) await entry.tracker.createCheckpoint();
-                        if (settings.instantCommit === 'always' && entry.currentPath) await saveToDisk(entry);
+                        await saveOnChange(entry);
                         updateTitle();
                         await refreshUi(entry);
                     } else {
@@ -4558,8 +4595,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 if (method === 'setPragma' && wasClean && !pragmaChangePending(entry, args[0], result)) {
                     await entry.tracker.createCheckpoint();
                 }
-                if (settings.instantCommit === 'always' && entry.currentPath
-                    && entry.tracker.hasUncommittedChanges()) await saveToDisk(entry);
+                await saveOnChange(entry);
                 updateTitle();
                 return result;
             });

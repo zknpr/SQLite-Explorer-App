@@ -270,6 +270,14 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   that refusal is SQLITE_BUSY like a lock another program holds now. Extended result codes
   (`sqlite3_extended_result_codes`) in the runtime's next reship would let it refuse at once.
 
+- **Auto-Commit** (`instantCommit`, `desktop-host.js` `saveOnChange`). Each change is saved in its own turn
+  once the history holds it: a grid change, a schema or pragma change, a console run that wrote, an undo and a
+  redo. The change's answer is its own. A Save refused with the change still pending (a COMMIT that left the
+  transaction open, a file the shell would not write, `keptPending`) does not make it a failure, or the user
+  would make it again: the title, the tab and the shell say unsaved, and a line of its own in the footer names
+  the reason until that database has nothing unsaved (`changeNotSaved`, `unsaved-notice.js`). The next change or Save
+  writes both. The change is refused only where it may be lost: a COMMIT that ended the transaction, a
+  database that is gone.
 - **An edited cell is held against what its page showed (native).** Another program can commit while a
   page is on screen, and a row's identity can then name another row: `VACUUM` gives the rows of a table
   with no key and no index new rowids, and a deleted last rowid is given out again. So an edit of one

@@ -1331,9 +1331,10 @@ test('Saves on each edit write the file one after another, the newest image last
   const second = editTo('second');
   await tick();
   assert.deepEqual(writes.map(write => write.image), ['first'], 'the second waits for the first');
-  // A refused write keeps its edit unsaved and holds up nothing.
+  // A refused write keeps its edit, which is answered as made, and holds up nothing.
   writes[0].fail(new Error('disk full'));
-  await assert.rejects(first, /disk full/);
+  await first;
+  assert.equal(isDirty(), true);
   await tick();
   assert.deepEqual(writes.map(write => write.image), ['first', 'second']);
   writes[1].done();
@@ -2280,6 +2281,134 @@ test("instantCommit='always' on native commits each mutation immediately", async
   await host.invoke('updateCell', ['t', 1, 'c', 'v2', 'v1', 1048576]);
   assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
   assert.equal(host.hasUnsavedChanges(), false);
+});
+
+/**
+ * A database with Auto-Commit on whose Saves are refused while `refusal.now`
+ * holds a reason, the change staying pending: natively the COMMIT, on
+ * WebAssembly the shell's write.
+ */
+async function autoCommitHost(engine: 'native' | 'wasm') {
+  const refusal: { now: string | null } = { now: null };
+  const notices: Array<{ dbId: string; name: string; reason: string }> = [];
+  const shell: Array<[boolean, number]> = [];
+  let title = '';
+  let refreshes = 0;
+  const changes = {
+    updateCell: () => 1,
+    undoModification: () => ({ success: true }),
+    redoModification: () => ({ success: true }),
+    addColumn: () => undefined,
+    runConsole: () => ({ results: [], mutated: true, changes: 1, durationMs: 1 })
+  };
+  const bridge = {
+    loadSettings: async () => ({ instantCommit: 'always' }),
+    setTitle: async (text: string) => { title = text; },
+    setUnsavedState: async (unsaved: boolean, count: number) => { shell.push([unsaved, count]); }
+  };
+  const made = engine === 'native'
+    ? makeNativeHost((exec) => ({
+      ...changes,
+      runQuery: ([sql]) => {
+        if (sql === 'COMMIT' && refusal.now) throw new Error(refusal.now);
+        return exec(sql);
+      }
+    }), {}, bridge, { reportsSession: true })
+    : makeHost({ ...changes, exportDatabase: () => new Uint8Array([1]) }, {
+      ...bridge,
+      saveDatabase: async () => { if (refusal.now) throw new Error(refusal.now); }
+    });
+  const { host } = made;
+  await host.start();
+  host.setWebviewMethods({
+    refreshContent: async () => { refreshes += 1; return { success: true }; },
+    changeNotSaved: (notice: any) => { notices.push(notice); }
+  });
+  await host.openFromShellPath('/tmp/y.db');
+  const edit = () => host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  /** What the title, the shell and the tab say: all three, or a list of what differs. */
+  const unsaved = () => {
+    const said = [title.includes('Edited'), shell.at(-1)![0], host.listDatabases()[0].isDirty];
+    return said.every(value => value === said[0]) ? said[0] : said;
+  };
+  return { host, refusal, notices, edit, unsaved, refreshes: () => refreshes };
+}
+
+for (const engine of ['native', 'wasm'] as const) {
+  test(`Auto-Commit (${engine}): a change whose Save is refused is answered as made, stays unsaved, and the page is told why`, async () => {
+    const { host, refusal, notices, edit, unsaved, refreshes } = await autoCommitHost(engine);
+    const steps: Array<[string, () => Promise<unknown>, unknown]> = [
+      ['a cell edit', edit, 1],
+      ['an undo', () => host.invoke('triggerUndo', []), { performed: true }],
+      ['a redo', () => host.invoke('triggerRedo', []), { performed: true }],
+      ['a schema change', () => host.invoke('addColumn', ['t', 'd', 'TEXT', null]), undefined]
+    ];
+    // An undo or redo has something to replay, saved before it.
+    await edit();
+    assert.equal(unsaved(), false);
+    for (const [what, change, answer] of steps) {
+      refusal.now = null;
+      await host.saveToDisk();
+      refusal.now = 'database is locked';
+      const before = notices.length;
+      assert.deepEqual(await change(), answer, what);
+      assert.equal(unsaved(), true, what);
+      assert.deepEqual(notices.slice(before), [{ dbId: notices.at(-1)?.dbId, name: 'y.db', reason: 'database is locked' }], what);
+      refusal.now = null;
+      await host.saveToDisk();
+      assert.equal(unsaved(), false, what);
+    }
+    refusal.now = 'database is locked';
+    const refreshed = refreshes();
+    const run = await host.invoke('runConsole', ['UPDATE t SET c = 1', {}]) as { mutated: boolean };
+    assert.deepEqual([run.mutated, unsaved(), notices.length, refreshes()], [true, true, steps.length + 1, refreshed + 1]);
+  });
+
+  test(`Auto-Commit (${engine}) saves an undo and a redo as it saves the change`, async () => {
+    const { host, edit, unsaved, notices } = await autoCommitHost(engine);
+    await edit();
+    assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+    assert.equal(unsaved(), false, 'after the undo');
+    assert.deepEqual(await host.invoke('triggerRedo', []), { performed: true });
+    assert.equal(unsaved(), false, 'after the redo');
+    assert.deepEqual(notices, []);
+  });
+}
+
+test('Auto-Commit: a change whose COMMIT ended the transaction is refused, since it may be lost', async () => {
+  const notices: unknown[] = [];
+  const { host, txn } = makeNativeHost({ updateCell: () => 1 }, {}, { loadSettings: async () => ({ instantCommit: 'always' }) },
+    { reportsSession: true });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }), changeNotSaved: (notice) => { notices.push(notice); } });
+  await host.openFromShellPath('/tmp/y.db');
+  txn.autoRollbackNextCommit = true;
+  await assert.rejects(host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]), /may or may not be in the database file/);
+  assert.deepEqual([host.hasUnsavedChanges(), notices], [false, []]);
+});
+
+test('Auto-Commit: an undo back to what the file holds ends the transaction its refused Save left open', async () => {
+  const { host, refusal, edit, unsaved, notices } = await autoCommitHost('native');
+  refusal.now = 'database is locked';
+  await edit();
+  refusal.now = null;
+  await host.invoke('triggerUndo', []);
+  assert.deepEqual([unsaved(), notices.length], [false, 1]);
+});
+
+test('Auto-Commit: a WebAssembly database whose worker died while its file was written refuses the change', async () => {
+  let workers: FakeWorker[] = [];
+  const notices: unknown[] = [];
+  const made = makeHost({ updateCell: () => 1, exportDatabase: () => new Uint8Array([1]) }, {
+    loadSettings: async () => ({ instantCommit: 'always' }),
+    saveDatabase: async () => { workers.at(-1)!.onerror?.({ message: 'gone' }); throw new Error('disk full'); }
+  });
+  workers = made.workers;
+  await made.host.start();
+  made.host.setWebviewMethods({ refreshContent: async () => ({ success: true }), changeNotSaved: (notice) => { notices.push(notice); } });
+  await made.host.openFromShellPath('/tmp/y.db');
+  await assert.rejects(made.host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]), /disk full/);
+  assert.deepEqual(notices, []);
 });
 
 test('undo/redo replay through the native engine inside the open session transaction', async () => {
