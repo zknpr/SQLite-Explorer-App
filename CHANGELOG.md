@@ -72,7 +72,7 @@ another program has open in WAL mode.
 - When a copied cell could start a formula, the copy also carries an HTML
   table, so spreadsheets that read it paste that cell as text. This covers
   cells selected in the grid, text selected with the mouse and text selected in
-  the cell inspector.
+  the cell inspector's preview. Text copied from an edit box stays plain text.
 - Select All in the cell inspector's text preview selects the text shown there,
   also when it fits on one page.
 - CSV export quotes values that hold a semicolon or a tab.

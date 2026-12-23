@@ -377,6 +377,18 @@ try {
         assert.match(past.selected, /records/);
         assert.match(past.text, /^=1\+1\tx\t[^\t\n]*\t\n2\tp\tq\tNULL\n[^\n]*records/);
         assert.match(past.html, /<tr><td style="[^"]*" sdnum="[^"]*">=1\+1<\/td><td>x<\/td><td>[^<]*<\/td><td><\/td><\/tr><tr><td>2<\/td><td>p<\/td><td>q<\/td><td>NULL<\/td><\/tr>/);
+        // The same where the browser selects the row numbers too, as WebKitGTK
+        // 2.52 does: they are in the selection's text and not in the copy.
+        const numbers = await page.addStyleTag({ content: '.data-cell.row-number, .header-cell { user-select: text !important; }' });
+        const numbered = await copyOfDrag(text(1, 1), text(2, 1));
+        assert.match(numbered.selected, /\s2\s+2\s+p/);
+        assert.deepEqual([numbered.text, numbered.html], [rows.text, rows.html]);
+        const numberedPast = await copyOfDrag(text(1, 1), page.locator('#statusText'));
+        assert.deepEqual([numberedPast.text, numberedPast.html], [past.text, past.html]);
+        const toNumber = await copyOfDrag(text(1, 1), page.locator('.data-cell.row-number').nth(1));
+        assert.match(toNumber.selected, /\s2\s*$/);
+        assert.match(toNumber.text, /^=1\+1\tx(\t[^\t\n]*)+$/, 'one row, and no row for the number');
+        await numbers.evaluate(style => style.remove());
         await page.evaluate(() => document.getSelection().removeAllRanges());
 
         // The cell inspector: Select All in a preview of one page is the value.

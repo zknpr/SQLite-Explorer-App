@@ -652,9 +652,10 @@ function cellsOfPlainText(text) {
  * those as they lie in it, and the text outside it in rows of its own. Null
  * when it holds none, or not a table's cells in one piece. Read from the table:
  * the selection's own text has a line break, not a tab, between two of the
- * grid's cells, whose text is in a block of its own. A tab or line break in a
- * cell is a space, as in the grid's own copy, so the text splits back into the
- * cells.
+ * grid's cells, whose text is in a block of its own. The grid's row numbers and
+ * headers are left out, also where the browser selects them: WebKitGTK 2.52
+ * does, whatever their user-select says. A tab or line break in a cell is a
+ * space, as in the grid's own copy, so the text splits back into the cells.
  */
 function selectedTableRows(selection, selected) {
     if (selection.rangeCount !== 1) return null;
@@ -667,25 +668,30 @@ function selectedTableRows(selection, selected) {
         // A row that is not shown (a closed console's) is not in the selected text.
         if (!range.intersectsNode(row) || row.getClientRects().length === 0) continue;
         const cells = [];
+        let everything = '';
         for (const cell of row.cells) {
-            if (!range.intersectsNode(cell) || cell.matches('.row-number, .header-cell, .virtual-column-spacer')) continue;
+            if (!range.intersectsNode(cell)) continue;
             const part = document.createRange();
             part.selectNodeContents(cell);
             if (range.compareBoundaryPoints(Range.START_TO_START, part) > 0) part.setStart(range.startContainer, range.startOffset);
             if (range.compareBoundaryPoints(Range.END_TO_END, part) < 0) part.setEnd(range.endContainer, range.endOffset);
             const text = part.toString();
+            everything += text;
+            if (cell.matches('.row-number, .header-cell, .virtual-column-spacer')) continue;
             // The selection only touches this cell, at its start or end.
             if (text === '' && cell.textContent !== '') continue;
             cells.push(text.replace(/\r\n|[\t\r\n]/g, ' '));
         }
-        if (cells.length === 0) continue;
         const table = row.closest('table');
-        if (!tables.has(table)) tables.set(table, []);
-        tables.get(table).push(cells);
+        if (!tables.has(table)) tables.set(table, { rows: [], everything: '' });
+        const found = tables.get(table);
+        if (cells.length > 0) found.rows.push(cells);
+        found.everything += everything;
     }
 
     // Each table's cells are found in the selected text by their characters,
-    // white space aside, which the browser writes its own way.
+    // white space aside, which the browser writes its own way: with the row
+    // numbers and headers, or else without them.
     const letters = text => text.replace(/\s+/g, '');
     const all = letters(selected);
     let taken = 0;
@@ -697,9 +703,14 @@ function selectedTableRows(selection, selected) {
     };
     const outside = text => (text.trim() === '' ? [] : cellsOfPlainText(text.trim()));
     const result = [];
-    for (const rows of tables.values()) {
-        const inTable = letters(rows.flat().join(''));
-        const from = all.indexOf(inTable, taken);
+    for (const { rows, everything } of tables.values()) {
+        if (rows.length === 0) continue;
+        let inTable = letters(everything);
+        let from = all.indexOf(inTable, taken);
+        if (from === -1) {
+            inTable = letters(rows.flat().join(''));
+            from = all.indexOf(inTable, taken);
+        }
         if (from === -1) return null;
         result.push(...outside(take(from - taken)), ...rows);
         take(inTable.length);

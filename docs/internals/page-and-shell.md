@@ -214,7 +214,8 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   which the browser makes itself with HTML of its own, goes the same way when a piece of it needs the mark
   (`guardSelectedTextCopy`, on the document's `copy` event, from the keyboard or a menu): its cells are the
   selected cells of the table it lies in (`selectedTableRows`, read from the table: the selection's own text has a line
-  break, not a tab, between two grid cells; row numbers and grid headers are left out), with the selected text outside the
+  break, not a tab, between two grid cells; row numbers and grid headers are left out, also where the browser has
+  them in the selection's text, as WebKitGTK 2.52 does and Chromium, WebView2 and macOS 27's WebKit do not), with the selected text outside the
   table in rows of its own, or, when the selected text does not hold a table's cells in one piece, the text cut at its
   tabs and line breaks; short rows are filled with empty cells. The cell inspector's
   copy is the selected text exactly, as one cell. For both, the event writes the two flavors itself
