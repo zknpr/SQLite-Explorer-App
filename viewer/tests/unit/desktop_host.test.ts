@@ -50,6 +50,7 @@ type Envelope = {
  * replying would hide a closed database still serving.
  */
 function makeFakeWorker(handlers: Record<string, (args: unknown[]) => unknown>, posted: Envelope[]) {
+  let busy: Promise<void> | null = null;
   const worker = {
     terminated: false,
     onmessage: null as null | ((ev: { data: unknown }) => void),
@@ -61,21 +62,30 @@ function makeFakeWorker(handlers: Record<string, (args: unknown[]) => unknown>, 
       if (msg?.channel !== 'rpc') return;
       posted.push(msg);
       const { messageId, targetMethod, payload } = msg.content;
-      queueMicrotask(() => {
+      const answer = (data: unknown) => {
+        if (data === NO_REPLY) return;   // stays in flight on purpose
+        worker.onmessage?.({ data: { channel: 'rpc', content: { kind: 'response', messageId, success: true, data } } });
+      };
+      const refuse = (error: unknown) => worker.onmessage?.({ data: { channel: 'rpc', content: {
+        kind: 'response', messageId, success: false,
+        errorMessage: error instanceof Error ? error.message : String(error)
+      } } });
+      const run = () => {
         if (worker.terminated) return;
         try {
           const handler = handlers[targetMethod];
           if (!handler) throw new Error(`no fake for ${targetMethod}`);
           const data = handler(payload);
-          if (data === NO_REPLY) return;   // stays in flight on purpose
-          worker.onmessage?.({ data: { channel: 'rpc', content: { kind: 'response', messageId, success: true, data } } });
+          // A handler that answers later holds up the calls behind it, as a
+          // worker busy with a statement does.
+          if (data instanceof Promise) busy = data.then(answer, refuse);
+          else answer(data);
         } catch (error) {
-          worker.onmessage?.({ data: { channel: 'rpc', content: {
-            kind: 'response', messageId, success: false,
-            errorMessage: error instanceof Error ? error.message : String(error)
-          } } });
+          refuse(error);
         }
-      });
+      };
+      if (busy) busy = busy.then(run);
+      else queueMicrotask(run);
     },
     terminate() { worker.terminated = true; }
   };
@@ -1763,7 +1773,8 @@ function makeNativeBridgeMembers(
       const saysSession = session !== undefined && (inSession || (targetMethod === 'runQuery' && payload[0] === 'COMMIT'));
       try {
         if (session && inSession && !session.isOpen()) session.begin();
-        const answer = handler(payload, dbId);
+        const given = handler(payload, dbId);
+        const answer = given instanceof Promise ? await given : given;
         return answer instanceof WithContent ? respond(true, answer.data, undefined, answer.more) : respond(true, answer);
       } catch (error) {
         return respond(false, undefined, error instanceof Error ? error.message : String(error), {
@@ -7354,6 +7365,166 @@ async function hostOn(
   return made;
 }
 const ENGINES = ['native', 'wasm'] as const;
+
+/**
+ * A host over one cell on the named engine, with a history, a file that only
+ * a Save changes, and calls a test can hold back: `hold` stops the next edit,
+ * undo, redo or save before it does anything and returns what lets it go on, or
+ * fail. An engine takes one call after another, so what is sent behind a held
+ * call waits for it.
+ */
+async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, unknown> = {}) {
+  const cell = { value: 'original' as unknown, file: 'original' as unknown };
+  const history = new Map<number, { before: unknown; after: unknown }>();
+  const held = new Map<string, Promise<void>>();
+  const hold = (call: 'edit' | 'undo' | 'redo' | 'save') => {
+    let release!: (error?: Error) => void;
+    held.set(call, new Promise<void>((resolve, reject) => { release = (error) => (error ? reject(error) : resolve()); }));
+    return release;
+  };
+  const gated = (call: string, run: () => unknown) => {
+    const gate = held.get(call);
+    held.delete(call);
+    return gate ? gate.then(run) : run();
+  };
+  const move = (id: unknown, from: 'before' | 'after', to: 'before' | 'after') => {
+    const entry = history.get(id as number)!;
+    if (cell.value !== entry[from]) throw new Error('the cell no longer holds what the history recorded');
+    cell.value = entry[to];
+    return { success: true };
+  };
+  const { exec } = makeTxnFake();
+  const made = await hostOn(engine, {
+    updateCellBatch: (args) => gated('edit', () => {
+      const [edit] = decodeCellEditsForTest(args[1] as Parameters<typeof decodeCellEditsForTest>[0]);
+      const id = history.size + 1;
+      history.set(id, { before: cell.value, after: edit.value });
+      cell.value = edit.value;
+      return { history: { id, bytes: 100, cells: 1, rows: 1 }, moved: [] };
+    }),
+    undoHistoryEntry: ([id]) => gated('undo', () => move(id, 'after', 'before')),
+    redoHistoryEntry: ([id]) => gated('redo', () => move(id, 'before', 'after')),
+    runConsole: () => ({ results: [], mutated: false, rolledBack: false }),
+    exportDatabase: () => new TextEncoder().encode(JSON.stringify(cell.value)),
+    ...(engine === 'native' ? {
+      runQuery: ([sql]: unknown[]) => (sql === 'COMMIT'
+        ? gated('save', () => { exec(sql); cell.file = cell.value; return []; })
+        : exec(sql))
+    } : {})
+  }, {
+    saveDatabase: async (_path: string, bytes: Uint8Array) => {
+      await gated('save', () => { cell.file = JSON.parse(new TextDecoder().decode(bytes)); });
+    },
+    nativeStopConsole: async () => 'idle'
+  }, hostOptions);
+  const tick = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  const editTo = (value: unknown, label?: string) =>
+    made.host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'c', value }], label, 1048576]);
+  const undo = () => made.host.invoke('triggerUndo', []);
+  const redo = () => made.host.invoke('triggerRedo', []);
+  const isDirty = () => made.host.hasUnsavedChanges();
+  return { ...made, cell, hold, tick, editTo, undo, redo, isDirty };
+}
+
+for (const engine of ENGINES) {
+  test(`undo pressed while a change is on its way takes back that change (${engine})`, async () => {
+    const { cell, hold, tick, editTo, undo, redo, isDirty } = await cellHost(engine);
+    await editTo('first');
+    const release = hold('edit');
+    const clear = editTo(null, 'Clear cells');
+    const pressed = undo();
+    await tick();
+    release();
+    await clear;
+    assert.deepEqual(await pressed, { performed: true });
+    assert.deepEqual([cell.value, isDirty()], ['first', true]);
+    await undo();
+    assert.deepEqual([cell.value, isDirty()], ['original', false]);
+    await redo();
+    await redo();
+    assert.deepEqual([cell.value, isDirty()], [null, true]);
+    // A change that was refused leaves the one before it to undo.
+    const refuse = hold('edit');
+    const refused = assert.rejects(editTo('third'), /no space/);
+    const next = undo();
+    await tick();
+    refuse(new Error('no space'));
+    await refused;
+    assert.deepEqual(await next, { performed: true });
+    assert.equal(cell.value, 'first');
+  });
+
+  test(`undo and redo pressed while a Save runs leave a database that differs from its file (${engine})`, async () => {
+    const { host, cell, hold, tick, editTo, undo, redo, isDirty } = await cellHost(engine);
+    await editTo('first');
+    await editTo('second');
+    const during = async (press: () => Promise<unknown>) => {
+      const release = hold('save');
+      const save = host.saveToDisk();
+      await tick();
+      const step = press();
+      await tick();
+      release();
+      assert.equal((await save).success, true);
+      assert.deepEqual(await step, { performed: true });
+    };
+    await during(undo);
+    assert.deepEqual([cell.file, cell.value, isDirty()], ['second', 'first', true]);
+    await undo();
+    await during(redo);
+    assert.deepEqual([cell.file, cell.value, isDirty()], ['original', 'first', true]);
+    await host.saveToDisk();
+    assert.deepEqual([cell.file, cell.value, isDirty()], ['first', 'first', false]);
+  });
+
+  test(`a Save asked for while an undo runs saves what the undo leaves (${engine})`, async () => {
+    const { host, cell, hold, tick, editTo, undo, isDirty } = await cellHost(engine);
+    await editTo('first');
+    await editTo('second');
+    const refuse = hold('undo');
+    const refused = assert.rejects(undo(), /refused/);
+    const first = host.saveToDisk();
+    await tick();
+    refuse(new Error('refused'));
+    await refused;
+    await first;
+    assert.deepEqual([cell.file, cell.value, isDirty()], ['second', 'second', false]);
+    const release = hold('undo');
+    const step = undo();
+    const second = host.saveToDisk();
+    await tick();
+    release();
+    await Promise.all([step, second]);
+    assert.deepEqual([cell.file, cell.value, isDirty()], ['first', 'first', false]);
+  });
+
+  test(`what waits for an undo does not reach a database closed meanwhile (${engine})`, async () => {
+    const { host, cell, hold, tick, editTo, undo } = await cellHost(engine);
+    await editTo('first');
+    hold('undo');
+    const waiting = [undo(), editTo('second'), host.saveToDisk()].map(call => assert.rejects(call, /closed/));
+    await tick();
+    await host.closeDatabase(host.activeDatabaseId()!);
+    await Promise.all(waiting);
+    assert.deepEqual([cell.file, cell.value], ['original', 'first']);
+  });
+}
+
+test('a console run that waits for an undo can be stopped, and none of it runs', async () => {
+  const { host, hold, tick, editTo, undo, nativeLog } = await cellHost('native');
+  await editTo('first');
+  const release = hold('undo');
+  const step = undo();
+  const run = host.invoke('runConsole', ['DELETE FROM t']) as Promise<{ stopped: boolean; notice: string }>;
+  await tick();
+  assert.equal((await host.stopConsoleRun(false)).outcome, 'stopped');
+  const { stopped, notice } = await run;
+  assert.deepEqual([stopped, notice], [true, 'Stopped. The run was waiting for an earlier call on this database, and none of it ran.']);
+  release();
+  await step;
+  await tick();
+  assert.equal(nativeMethods(nativeLog!).includes('runConsole'), false);
+});
 
 for (const engine of ENGINES) {
   test(`a database whose oldest unsaved edits left the history stays Edited when the rest are undone (${engine})`, async () => {

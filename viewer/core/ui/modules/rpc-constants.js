@@ -40,7 +40,11 @@ const INTERACTIVE_RPC_METHODS = new Set([
     // stopConsoleRun). A client deadline here rejected the run at 60 s while
     // it went on, so the console showed an error, its Stop vanished, and the
     // run's real outcome reached nobody.
-    'runConsole'
+    'runConsole',
+    // Undo and redo wait for the changes and Saves asked for before them
+    // (desktop-host.js takeTurn), and those above take as long as they need.
+    'triggerUndo',
+    'triggerRedo'
 ]);
 
 /**

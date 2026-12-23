@@ -568,6 +568,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             nativeTxnOpen: false,
             // WASM: the write of the file under way (saveToDisk), or null.
             fileWrite: null,
+            // The changes, undo and redo steps and Saves asked for and not ended (takeTurn).
+            turns: new Set(),
             // Replica of the worker dispatch's cell-read-session guard, tracked
             // here because the sidecar serves exportDatabase ABOVE that guard:
             // the host refuses native exports while a session is open, with the
@@ -750,6 +752,70 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     const closedEntryError = (entry, method) => new Error(
         `Cannot run ${method}: the database "${entry.currentName}" is closed`
     );
+
+    /**
+     * The turn of one operation on a database: a 'change' (an edit, DDL, an
+     * import, a console run), a 'step' (an undo or a redo) or a 'save'. A step
+     * takes the newest change the history holds, and a change or a Save on its
+     * way is not in it yet: undo would take back the change before it, or have
+     * its result called saved. So a step waits for everything asked for before
+     * it to end, and what is asked for after a step waits for that step. Changes
+     * and Saves do not wait for each other, and begin in the order they were
+     * asked for.
+     *
+     * `ready` is null when nothing is waited for, and otherwise rejects when
+     * the database was closed, retired or reloaded meanwhile: the operation was
+     * meant for what the page showed then. The caller calls `begun` once it has
+     * issued its call and `end` when it is over, however it ended. A turn must
+     * not ask for another: a Save on every change is part of that change's
+     * (saveToDisk).
+     */
+    function takeTurn(entry, kind, method) {
+        const waits = [...entry.turns]
+            .map(turn => (kind === 'step' || turn.kind === 'step' ? turn.ended : turn.waiting))
+            .filter(wait => wait !== null);
+        const generation = entry.connectionGeneration;
+        let begun = () => {};
+        let end;
+        const turn = {
+            kind,
+            waiting: waits.length === 0 ? null : new Promise(resolve => { begun = resolve; }),
+            ended: new Promise(resolve => { end = resolve; })
+        };
+        entry.turns.add(turn);
+        return {
+            ready: waits.length === 0 ? null : Promise.all(waits).then(() => {
+                // A Save says itself what a retired database means for it.
+                if (entry.invalidatedError && kind !== 'save') throw entry.invalidatedError;
+                if (databases.get(entry.dbId) !== entry) throw closedEntryError(entry, method);
+                if (entry.connectionGeneration !== generation && !entry.invalidatedError) {
+                    throw new Error(`Cannot run ${method}: the database "${entry.currentName}" was reloaded meanwhile`);
+                }
+            }),
+            begun() {
+                turn.waiting = null;
+                begun();
+            },
+            end() {
+                entry.turns.delete(turn);
+                begun();
+                end();
+            }
+        };
+    }
+
+    /** `run` in its turn (takeTurn): called at once when nothing is waited for. */
+    async function inTurn(entry, kind, method, run) {
+        const turn = takeTurn(entry, kind, method);
+        try {
+            if (turn.ready) await turn.ready;
+            const running = run();
+            turn.begun();
+            return await running;
+        } finally {
+            turn.end();
+        }
+    }
 
     /**
      * The boot placeholder whose worker a WebAssembly open can take, or null:
@@ -2240,7 +2306,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         });
     }
 
-    async function invokeMutation(entry, method, args, callOptions, readAnswer) {
+    /** One undoable change, in its turn, recorded in the history once the engine applied it. */
+    function invokeMutation(entry, method, args, callOptions, readAnswer) {
+        return inTurn(entry, 'change', method, () => applyMutation(entry, method, args, callOptions, readAnswer));
+    }
+
+    async function applyMutation(entry, method, args, callOptions, readAnswer) {
         await ensureSessionTxn(entry);
         const answer = await callMutationGuarded(entry, method, args, callOptions);
         const result = readAnswer ? readAnswer(answer) : answer;
@@ -3589,7 +3660,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         confirmLabel: 'Save and export'
                     });
                     if (saveFirst !== true) return { success: false, cancelled: true };
-                    await saveToDisk(entry);
+                    await inTurn(entry, 'save', 'exportDb', () => saveToDisk(entry));
                 }
                 // Out-of-band file route: the sidecar VACUUM INTOs the whole-DB
                 // image to a shell-owned temp and the shell atomically moves it
@@ -3744,81 +3815,89 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             return connectionResult();
         },
         async triggerUndo(entry) {
-            // A barrier and an empty stack both refuse the step, and until the
-            // page could tell them apart ⌘Z on a DDL/console change looked
-            // exactly like a keystroke that did nothing. `reason` is what lets
-            // the viewer name the operation that walled the history off.
-            const blocking = entry.tracker.undoBlockingEntry;
-            const entryToUndo = entry.tracker.stepBack();
-            if (!entryToUndo) {
-                return blocking
-                    ? {
-                        performed: false,
-                        reason: 'barrier',
-                        barrierDescription: blocking.description ?? blocking.modificationType
-                    }
-                    : { performed: false, reason: 'empty' };
-            }
-            // Replay is a mutation like any other: it runs inside the open
-            // session transaction, or opens a fresh one after a save. A BEGIN
-            // failure means the replay never executed — put the history entry
-            // back so tracker and database stay in step.
-            try {
-                await ensureSessionTxn(entry);
-            } catch (error) {
-                entry.tracker.stepForward();
-                throw error;
-            }
-            // A failed replay composes TWO compensations, order-sensitive:
-            // the txn reconcile runs first (inside callMutationGuarded)
-            // because on auto-rollback it REPLACES the tracker — the whole
-            // history died with the discarded session, and pushing the
-            // stepped entry into the fresh tracker would resurrect a
-            // phantom. Identity (not the nativeTxnOpen flag) decides,
-            // so the WASM path — no txn model, but a failed replay still
-            // means the entry was not applied — puts its history back too.
-            // A replay of unknown outcome settled the history itself: its
-            // barrier dropped the stepped entry with the redo stack, so the
-            // entry is not put back on a side it may have left.
-            const trackerBeforeReplay = entry.tracker;
-            try {
-                if (entryToUndo.history) await callMutationGuarded(entry, 'undoHistoryEntry', [entryToUndo.history.id]);
-                else await callMutationGuarded(entry, 'undoModification', [entryToUndo]);
-            } catch (error) {
-                if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
-                    entry.tracker.stepForward();
+            const step = await inTurn(entry, 'step', 'undo', async () => {
+                // A barrier and an empty stack both refuse the step, and until the
+                // page could tell them apart ⌘Z on a DDL/console change looked
+                // exactly like a keystroke that did nothing. `reason` is what lets
+                // the viewer name the operation that walled the history off.
+                const blocking = entry.tracker.undoBlockingEntry;
+                const entryToUndo = entry.tracker.stepBack();
+                if (!entryToUndo) {
+                    return blocking
+                        ? {
+                            performed: false,
+                            reason: 'barrier',
+                            barrierDescription: blocking.description ?? blocking.modificationType
+                        }
+                        : { performed: false, reason: 'empty' };
                 }
-                throw error;
-            }
+                // Replay is a mutation like any other: it runs inside the open
+                // session transaction, or opens a fresh one after a save. A BEGIN
+                // failure means the replay never executed — put the history entry
+                // back so tracker and database stay in step.
+                try {
+                    await ensureSessionTxn(entry);
+                } catch (error) {
+                    entry.tracker.stepForward();
+                    throw error;
+                }
+                // A failed replay composes TWO compensations, order-sensitive:
+                // the txn reconcile runs first (inside callMutationGuarded)
+                // because on auto-rollback it REPLACES the tracker — the whole
+                // history died with the discarded session, and pushing the
+                // stepped entry into the fresh tracker would resurrect a
+                // phantom. Identity (not the nativeTxnOpen flag) decides,
+                // so the WASM path — no txn model, but a failed replay still
+                // means the entry was not applied — puts its history back too.
+                // A replay of unknown outcome settled the history itself: its
+                // barrier dropped the stepped entry with the redo stack, so the
+                // entry is not put back on a side it may have left.
+                const trackerBeforeReplay = entry.tracker;
+                try {
+                    if (entryToUndo.history) await callMutationGuarded(entry, 'undoHistoryEntry', [entryToUndo.history.id]);
+                    else await callMutationGuarded(entry, 'undoModification', [entryToUndo]);
+                } catch (error) {
+                    if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
+                        entry.tracker.stepForward();
+                    }
+                    throw error;
+                }
+                return { performed: true, modification: entryToUndo };
+            });
+            if (!step.performed) return step;
             updateTitle();
-            await refreshUi(entry, historyContentChange(entryToUndo, 'undo'));
+            await refreshUi(entry, historyContentChange(step.modification, 'undo'));
             return { performed: true };
         },
         async triggerRedo(entry) {
-            const entryToRedo = entry.tracker.stepForward();
-            // No barrier case: a barrier clears the future stack when it is
-            // recorded, so "nothing to redo" is the only refusal here.
-            if (!entryToRedo) return { performed: false, reason: 'empty' };
-            try {
-                await ensureSessionTxn(entry);
-            } catch (error) {
-                entry.tracker.stepBack();
-                throw error;
-            }
-            // Mirror of triggerUndo's composition — see the comment there. A
-            // redo of unknown outcome stays applied behind its barrier.
-            const trackerBeforeReplay = entry.tracker;
-            try {
-                if (entryToRedo.history) await callMutationGuarded(entry, 'redoHistoryEntry', [entryToRedo.history.id]);
-                else await callMutationGuarded(entry, 'redoModification', [entryToRedo]);
-            } catch (error) {
-                if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
+            const step = await inTurn(entry, 'step', 'redo', async () => {
+                const entryToRedo = entry.tracker.stepForward();
+                // No barrier case: a barrier clears the future stack when it is
+                // recorded, so "nothing to redo" is the only refusal here.
+                if (!entryToRedo) return { performed: false, reason: 'empty' };
+                try {
+                    await ensureSessionTxn(entry);
+                } catch (error) {
                     entry.tracker.stepBack();
+                    throw error;
                 }
-                throw error;
-            }
+                // Mirror of triggerUndo's composition — see the comment there. A
+                // redo of unknown outcome stays applied behind its barrier.
+                const trackerBeforeReplay = entry.tracker;
+                try {
+                    if (entryToRedo.history) await callMutationGuarded(entry, 'redoHistoryEntry', [entryToRedo.history.id]);
+                    else await callMutationGuarded(entry, 'redoModification', [entryToRedo]);
+                } catch (error) {
+                    if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
+                        entry.tracker.stepBack();
+                    }
+                    throw error;
+                }
+                return { performed: true, modification: entryToRedo };
+            });
+            if (!step.performed) return step;
             updateTitle();
-            await refreshUi(entry, historyContentChange(entryToRedo, 'forward'));
+            await refreshUi(entry, historyContentChange(step.modification, 'forward'));
             return { performed: true };
         }
     };
@@ -4078,7 +4157,31 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // database (retireIfSessionEnded): the run's writes and every
                 // pending edit went with its session transaction.
                 const issuedTo = entry.nativeDbId;
+                // The run's stop channel (stopConsoleRun), from here until
+                // its answer arrives.
+                const turn = takeTurn(entry, 'change', method);
+                const run = startConsoleRun(entry);
+                // Natively a Stop while the run waits its turn takes it out
+                // of the queue (stopConsoleRun): it answers at once, and
+                // its turn sends nothing.
+                const takenOut = entry.engine === 'native'
+                    ? new Promise((resolve) => { run.takeOutOfQueue = () => resolve(QUEUED_RUN_STOPPED); })
+                    : null;
+                const stoppedBeforeSent = {
+                    results: [], error: 'Stopped before statement 1', stopped: true, rolledBack: false,
+                    committed: false, mutated: false, changes: 0,
+                    notice: 'Stopped. The run was waiting for an earlier call on this database, and none of it ran.'
+                };
                 try {
+                    if (turn.ready) {
+                        const ready = takenOut === null ? turn.ready : Promise.race([turn.ready, takenOut]);
+                        if (await ready === QUEUED_RUN_STOPPED) {
+                            turn.ready.catch(() => {});
+                            return stoppedBeforeSent;
+                        }
+                        // The history as the run finds it (startConsoleRun).
+                        run.unsaved = entry.tracker.hasUncommittedChanges();
+                    }
                     // EXPLAIN compiles and lists; it never executes (worker
                     // readQueryPlan). So no session transaction is opened for it —
                     // a plan lookup must not take a SHARED lock on the real file
@@ -4110,16 +4213,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     if (bracketed && !inFrame) await ensureSessionTxn(entry);
                     let session;
                     let result;
-                    // The run's stop channel (stopConsoleRun), from here until
-                    // its answer arrives.
-                    const run = startConsoleRun(entry);
                     const runArgs = withConsoleStop(args, run);
-                    // Natively a Stop while the run waits its turn takes it out
-                    // of the queue (stopConsoleRun): it answers at once, and
-                    // its turn sends nothing.
-                    const takenOut = entry.engine === 'native'
-                        ? new Promise((resolve) => { run.takeOutOfQueue = () => resolve(QUEUED_RUN_STOPPED); })
-                        : null;
                     try {
                         const call = callWorker(entry, method, inFrame
                             ? [runArgs[0], { ...(runArgs[1] ?? {}), nativeSession: { begin: true } }, ...runArgs.slice(2)]
@@ -4133,15 +4227,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                                 }
                             })
                         });
+                        turn.begun();
                         result = takenOut === null ? await call : await Promise.race([call, takenOut]);
                         if (result === QUEUED_RUN_STOPPED) {
                             // Its turn throws, unawaited by anyone now.
                             call.catch(() => {});
-                            return {
-                                results: [], error: 'Stopped before statement 1', stopped: true, rolledBack: false,
-                                committed: false, mutated: false, changes: 0,
-                                notice: 'Stopped. The run was waiting for an earlier call on this database, and none of it ran.'
-                            };
+                            return stoppedBeforeSent;
                         }
                     } catch (error) {
                         // A refusal from the frame still says what it left open
@@ -4224,6 +4315,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     return result;
                 } catch (error) {
                     throw await retireIfSessionEnded(entry, error, issuedTo);
+                } finally {
+                    endConsoleRun(run);
+                    turn.end();
                 }
             }
             if (method === 'fetchTableCount') return countRows(entry, args);
@@ -4265,7 +4359,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     pageTransport: 'columns'
                 }]).then(withGridPageRows);
             }
-            if (BARRIER_METHODS.has(method)) {
+            if (BARRIER_METHODS.has(method)) return inTurn(entry, 'change', method, async () => {
                 // setPragma stays outside the session transaction: journal_mode
                 // cannot change inside one and foreign_keys is a silent no-op
                 // there — pragmas are connection/file-level engine actions, not
@@ -4332,7 +4426,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     && entry.tracker.hasUncommittedChanges()) await saveToDisk(entry);
                 updateTitle();
                 return result;
-            }
+            });
             if (method === 'updateCell') {
                 // Single-cell edits ride updateCellBatch so the history entry
                 // carries the worker's exact prior/post states (see
@@ -4506,41 +4600,43 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         async saveToDisk(dbId = null) {
             const entry = dbId === null ? activeEntry() : databases.get(dbId) ?? null;
             if (!entry) return { success: false, reason: 'no-database' };
-            // A database with no file on disk yet (the boot placeholder, a
-            // dropped file) goes to the save dialog instead of quietly doing
-            // nothing — it is editable, it reports dirty, and the close prompt
-            // asks about it, so it must have a way to reach disk.
-            if (!entry.currentPath) return saveEntryAs(entry);
-            // Retired (its file was replaced underneath the engine): nothing
-            // is pending — the history died with the connection — and the
-            // engine is gone. ⌘S names the reason and the remedy, never
-            // "Saved".
-            if (entry.invalidatedError) {
-                return {
-                    success: false,
-                    reason: 'read-only',
-                    savedAs: entry.currentName,
-                    message: entry.invalidatedError.message
-                };
-            }
-            // A read-only database has nothing to commit: every mutation was
-            // refused before it reached the engine, so the native COMMIT below
-            // would close a transaction that was never opened and report
-            // "Saved <file>" for an operation that never happened — on exactly
-            // the file where the user most needs to know it did not. Refuse by
-            // name instead, quoting the engine's own reason. Export Database
-            // still copies it somewhere writable.
-            if (entry.connectionInfo.isReadOnly === true) {
-                return {
-                    success: false,
-                    reason: 'read-only',
-                    savedAs: entry.currentName,
-                    message: entry.connectionInfo.readOnlyReason
-                        ?? `"${entry.currentName}" is open read-only, so there is nothing to save.`
-                };
-            }
-            await saveToDisk(entry);
-            return { success: true, savedAs: entry.currentName };
+            return inTurn(entry, 'save', 'Save', async () => {
+                // A database with no file on disk yet (the boot placeholder, a
+                // dropped file) goes to the save dialog instead of quietly doing
+                // nothing — it is editable, it reports dirty, and the close prompt
+                // asks about it, so it must have a way to reach disk.
+                if (!entry.currentPath) return saveEntryAs(entry);
+                // Retired (its file was replaced underneath the engine): nothing
+                // is pending — the history died with the connection — and the
+                // engine is gone. ⌘S names the reason and the remedy, never
+                // "Saved".
+                if (entry.invalidatedError) {
+                    return {
+                        success: false,
+                        reason: 'read-only',
+                        savedAs: entry.currentName,
+                        message: entry.invalidatedError.message
+                    };
+                }
+                // A read-only database has nothing to commit: every mutation was
+                // refused before it reached the engine, so the native COMMIT below
+                // would close a transaction that was never opened and report
+                // "Saved <file>" for an operation that never happened — on exactly
+                // the file where the user most needs to know it did not. Refuse by
+                // name instead, quoting the engine's own reason. Export Database
+                // still copies it somewhere writable.
+                if (entry.connectionInfo.isReadOnly === true) {
+                    return {
+                        success: false,
+                        reason: 'read-only',
+                        savedAs: entry.currentName,
+                        message: entry.connectionInfo.readOnlyReason
+                            ?? `"${entry.currentName}" is open read-only, so there is nothing to save.`
+                    };
+                }
+                await saveToDisk(entry);
+                return { success: true, savedAs: entry.currentName };
+            });
         },
         async refreshFromDisk() {
             const entry = activeEntry();

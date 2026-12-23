@@ -606,7 +606,8 @@ test('the import methods route through host.invoke: pick/read are bare, importRo
   // A client deadline on importRows that rejected while the worker went on to
   // release the import would leave rows with no history entry; the pick is a
   // dialog and the read may come off a slow volume.
-  for (const method of ['importRows', 'pickImportSource', 'readImportSource']) {
+  // Undo and redo wait for an import asked for before them.
+  for (const method of ['importRows', 'pickImportSource', 'readImportSource', 'triggerUndo', 'triggerRedo']) {
     assert.equal(getRpcTimeoutMs(method), undefined, `${method} must not have a client deadline`);
   }
 });
