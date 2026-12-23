@@ -392,6 +392,38 @@ test('a switch waits for the open cell editor, and does not happen when its valu
     assert.deepEqual(host.calls, [['setActiveDb', 'b'], ['setActiveDb', 'b']]);
 });
 
+test('a close stores the text of the open cell editor first, and asks as for any unsaved change', async () => {
+    const elements = installDocument();
+    const active = db('a', { isActive: true });
+    const drafts = new Set<string>();
+    const host = Object.assign(makeHost([active, db('b')]), { hasCellDraft: (dbId: string) => drafts.has(dbId) });
+    const { initDatabaseTabs, renderDatabaseTabs } = await import(dbTabsModulePath);
+    const asked: string[] = [];
+    let leaving: () => Promise<boolean> | null = () => null;
+    initDatabaseTabs({ host, leaveDatabase: () => leaving(), confirmClose: async () => { asked.push('close?'); return false; } });
+    renderDatabaseTabs(host.listDatabases());
+    const close = async (index: number) => { findAllByClass(elements.dbTabStrip, 'db-tab-close')[index].click(); await flush(); };
+
+    leaving = async () => false;
+    await close(0);
+    assert.deepEqual([asked, host.calls], [[], []], 'refused: the user stays in the editor');
+    leaving = async () => { active.isDirty = true; return true; };
+    await close(0);
+    assert.deepEqual([asked, host.calls], [['close?'], []], 'stored: an unsaved change');
+    active.isDirty = false;
+    leaving = async () => { drafts.add('a'); return true; };
+    await close(0);
+    assert.deepEqual([asked, host.calls], [['close?', 'close?'], []], 'not answered yet: it may be one');
+    // The other tab: its editor is not the open one, and nothing of it is on its way.
+    leaving = () => assert.fail('asked to leave a database that is not in front');
+    await close(1);
+    assert.deepEqual([asked.length, host.calls], [2, [['closeDatabase', 'b']]]);
+    drafts.clear();
+    leaving = () => null;
+    await close(0);
+    assert.deepEqual([asked.length, host.calls.at(-1)], [2, ['closeDatabase', 'a']], 'an unchanged editor asks nothing');
+});
+
 test('clicking a sidebar entry switches to that database', async () => {
     const elements = installDocument();
     const host = makeHost([db('a', { isActive: true }), db('b')]);

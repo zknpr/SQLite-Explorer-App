@@ -88,6 +88,9 @@ I/O via the bridge.
   each, and a cell read session stays with the database that opened it. The host refuses an id that
   is not open; it never takes the active database in its place. A question is asked only while its
   own database is in front: later, the operation is cancelled and the status line says so.
+  An answer changes the page only if its database is still in front: compare `state.dbId`, never the
+  table's name alone, for another database can have a table of that name with the same row ids. An
+  answer that comes after a switch says in the status line which database it is about.
 - **Leaving a cell stores what was typed in it** (`edit.js` `leaveCellEdit`). A click on another cell,
   table or database, Refresh and Reload finish the open editor, inline or large, before they go on
   (`finishCellEdit`, as Save does); a refused value keeps the user there with the reason in the
@@ -100,9 +103,12 @@ I/O via the bridge.
   (`releaseCellEdit`); when its table or the connection is gone, the status line tells the text.
   A text field turns CRLF and CR into LF, so what it shows of a stored text is what an edit is
   compared with, and an edit is stored with the breaks the text had (`keepLineBreaks`).
-  An answer changes the page only if its database is still in front: compare `state.dbId`, never the
-  table's name alone, for another database can have a table of that name with the same row ids. An
-  answer that comes after a switch says in the status line which database it is about.
+- **A typed cell text is unsaved work** before the engine holds it: from the first character that
+  differs until it is stored, refused after a switch, dropped with Escape or back to the stored text.
+  The page tells the host (`noteCellDraft`), which counts the database in `set_unsaved_state` and
+  pushes only when the answer changes, so the shell's questions at a window's close, Quit, a reload
+  and an update cover it. Closing its tab stores the text first, as leaving the cell does, and then
+  asks about it like any unsaved change (`requestCloseDatabase`).
 
 ## Commands
 

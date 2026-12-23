@@ -145,6 +145,7 @@ export function saveVsCodeState(_stateObj) {}
 // Backend API proxy
 export const backendApi = {
     databaseName,
+    noteCellDraft: (dbId, hasDraft) => host?.noteCellDraft?.(dbId, hasDraft),
     initialize: () => sendRpcRequest('initialize', []),
     // (side, position) — ui.js calls it that way and api.js forwards both, but
     // this lane declared ONE parameter, so the width was dropped on the floor

@@ -136,12 +136,21 @@ export function handleDatabaseShortcut(event) {
  */
 async function requestCloseDatabase(dbId) {
     if (!host) return false;
-    const database = host.listDatabases().find(entry => entry.dbId === dbId);
+    const closing = () => host?.listDatabases().find(entry => entry.dbId === dbId);
+    let database = closing();
     // Already gone (a double click on ×, a close raced with the shell's own):
     // closeDatabase would reject on the unknown id, which is right for a
     // programmatic caller and noise for this one.
     if (!database) return false;
-    if (database.isDirty) {
+    // A text still in its cell editor is stored first, as for a click elsewhere,
+    // and is an unsaved change below; so is one whose answer is not here yet.
+    const leaving = database.isActive ? leaveDatabase() : null;
+    if (leaving) {
+        if (!await leaving) return false;
+        database = closing();
+        if (!database) return false;
+    }
+    if (database.isDirty || host.hasCellDraft?.(dbId)) {
         const askingHost = host;
         const activeId = host.activeDatabaseId();
         // Browser confirm is unavailable in the desktop webview. Reuse the

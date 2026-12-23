@@ -248,6 +248,82 @@ describe('leaving a cell editor', () => {
         assert.equal(status(), 'people.name was not changed: its table is gone. Typed text: "typed"');
     });
 
+    it('tells the host when a typed text starts and stops being unsaved work', async () => {
+        const told: Array<[string, boolean]> = [];
+        // As the host does: only a change of the answer counts.
+        const drafts = new Map<string, boolean>();
+        stub('noteCellDraft', (dbId: string, has: boolean) => {
+            if ((drafts.get(dbId) ?? false) === has) return;
+            drafts.set(dbId, has);
+            told.push([dbId, has]);
+        });
+        const since = () => told.splice(0);
+        const listeners: Record<string, () => void> = {};
+        const type = (text: string) => { state.activeCellInput.value = text; listeners.input(); };
+        const { createElement } = (globalThis as any).document;
+        (globalThis as any).document.createElement = () => Object.assign(createElement(), {
+            addEventListener: (name: string, listener: () => void) => { listeners[name] = listener; }
+        });
+        const open = () => { state.gridData = [[1, 'one\r\n'], [2, null]]; editor.startCellEdit(0, 0, 1); };
+
+        open();
+        editor.cancelCellEdit();
+        assert.deepEqual(since(), [], 'opened and left');
+        open();
+        for (const text of ['one\nt', 'one\nty', 'one\ntyp']) type(text);
+        assert.deepEqual(since(), [['db-a', true]], 'once, not on every key');
+        type('one\n');
+        assert.deepEqual(since(), [['db-a', false]], 'back to the stored text');
+        type('typed');
+        editor.cancelCellEdit();
+        assert.deepEqual(since(), [['db-a', true], ['db-a', false]], 'Escape');
+        open();
+        type('typed');
+        since();
+        editor.releaseCellEdit('its table is gone');
+        assert.deepEqual(since(), [['db-a', false]]);
+
+        // Stored: it is unsaved work until the answer, also after a switch.
+        const update = createDeferred<unknown>();
+        answer = () => update.promise;
+        open();
+        type('typed');
+        since();
+        const saving = editor.saveCellEdit();
+        Object.assign(state, { dbId: 'db-b', editingCellInfo: null, activeCellInput: null });
+        await settle();
+        assert.deepEqual(since(), []);
+        update.resolve(1);
+        await saving;
+        assert.deepEqual(since(), [['db-a', false]]);
+        state.dbId = 'db-a';
+
+        // The large editor.
+        const { closeModal } = await import(modules + 'modals.js');
+        editor.initEdit();
+        const large = () => elements.get('cellPreviewTextarea');
+        state.gridData = [[1, 'one\r\n'], [2, null]];
+        editor.openCellPreview(0, 0, 1);
+        const typeLarge = (text: string) => { large().value = text; large().oninput(); };
+        for (const text of ['one\nt', 'one\nty']) typeLarge(text);
+        assert.deepEqual(since(), [['db-a', true]]);
+        typeLarge('one\n');
+        assert.deepEqual(since(), [['db-a', false]]);
+        writes = [];
+        assert.equal(await editor.finishCellEdit(), true);
+        assert.deepEqual(writes, [], 'the stored text again is no edit');
+        editor.openCellPreview(0, 0, 1);
+        typeLarge('typed');
+        closeModal('cellPreviewModal');
+        assert.deepEqual(since(), [['db-a', true], ['db-a', false]]);
+        editor.openCellPreview(1, 0, 2);
+        editor.setCellPreviewNull();
+        assert.deepEqual(since(), [], 'NULL is what the cell holds');
+        editor.setCellPreviewEmpty();
+        assert.deepEqual(since(), [['db-a', true]]);
+        closeModal('cellPreviewModal');
+    });
+
     it('stores the text of a blur once the press that caused it is over', async () => {
         editor.initEdit();
         typeInline('typed');

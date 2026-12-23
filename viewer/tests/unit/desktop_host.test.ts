@@ -5158,6 +5158,44 @@ test('the unsaved summary is pushed to the shell on every dirty-state and regist
   assert.equal(host.hasUnsavedChanges(), true);
 });
 
+test('a typed cell text counts as unsaved work in the push while it lasts, once for each database', async () => {
+  const pushes: Array<[boolean, number]> = [];
+  const { host } = makeHost({ updateCell: () => 7 }, {
+    setUnsavedState: async (hasUnsaved: boolean, count: number) => { pushes.push([hasUnsaved, count]); }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/a.db');
+  const dbA = host.activeDatabaseId()!;
+  pushes.length = 0;
+  for (const has of [true, true, true]) host.noteCellDraft(dbA, has);
+  assert.deepEqual(pushes, [[true, 1]], 'pushed when it starts, not on every key');
+  assert.equal(host.hasCellDraft(dbA), true);
+  assert.equal(host.hasUnsavedChanges(), true);
+  assert.equal(host.listDatabases()[0].isDirty, false, 'the engine holds no change');
+  host.noteCellDraft(dbA, false);
+  host.noteCellDraft(dbA, false);
+  assert.deepEqual(pushes.splice(0), [[true, 1], [false, 0]]);
+
+  // Stored: the change takes its place with no moment between them.
+  host.noteCellDraft(dbA, true);
+  await host.invoke('updateCell', ['t', 7, 'c', 'v', 'o', 1048576]);
+  host.noteCellDraft(dbA, false);
+  assert.deepEqual([...new Set(pushes.splice(0).map(String))], ['true,1']);
+
+  // One left behind with its answer due stays counted until it comes, or its database is closed.
+  await host.openFromShellPath('/tmp/b.db');
+  const dbB = host.activeDatabaseId()!;
+  host.noteCellDraft(dbB, true);
+  assert.deepEqual(pushes.at(-1), [true, 2]);
+  await host.setActiveDb(dbA);
+  assert.deepEqual(pushes.at(-1), [true, 2]);
+  await host.closeDatabase(dbB);
+  assert.deepEqual(pushes.at(-1), [true, 1]);
+  host.noteCellDraft(dbB, true);
+  assert.deepEqual(pushes.at(-1), [true, 1], 'a closed database has none');
+});
+
 test('the same push reports which files this window has open', async () => {
   // The shell refuses a second window opening a file this one already has —
   // two editable copies of one database silently overwrite each other — and

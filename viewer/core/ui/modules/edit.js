@@ -29,7 +29,7 @@ import { revealGridCell } from './grid-reveal.js';
 import { resetMatchNav } from './match-nav.js';
 import { ensureGridCellMaterialized, scheduleVirtualGridUpdate } from './grid-render.js';
 import { noteEditIntent } from './edit-intent.js';
-import { closeModal, openModal, showModalError } from './modals.js';
+import { closeModal, openModal, registerModalCloseHandler, showModalError } from './modals.js';
 import { saveHint } from './platform.js';
 import { operationDatabase } from './operation-database.js';
 
@@ -64,6 +64,7 @@ export function initEdit() {
     const previewTextarea = document.getElementById('cellPreviewTextarea');
     previewTextarea?.addEventListener('keydown', onCellPreviewKeydown);
     previewTextarea?.addEventListener('blur', () => resetTextareaTabFocusEscape(previewTextarea));
+    registerModalCloseHandler('cellPreviewModal', () => noteCellDraft());
 
     for (const [type, isDown] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) {
         document.addEventListener?.(type, () => { isPointerDown = isDown; }, true);
@@ -192,6 +193,7 @@ export function startCellEdit(rowIdx, colIdx, rowId) {
     // Event listeners
     input.addEventListener('keydown', onCellInputKeydown);
     input.addEventListener('blur', onCellInputBlur);
+    input.addEventListener('input', () => noteCellDraft());
     input.addEventListener('click', e => e.stopPropagation());
 
     state.isTransitioningEdit = true;
@@ -244,6 +246,7 @@ async function trackSave(saves, save) {
         return await save;
     } finally {
         if (saves.get(dbId) === save) saves.delete(dbId);
+        noteCellDraft(dbId);
     }
 }
 
@@ -271,6 +274,24 @@ function hasInlineDraft() {
         && state.activeCellInput.value !== originalTextOf(state.editingCellInfo);
 }
 
+/** Whether the open large editor holds something else than its cell. */
+function hasPreviewDraft() {
+    const session = state.cellPreviewInfo;
+    if (!session?.dirty) return false;
+    if (session.originalValue === null || session.valueMode === 'null') return (session.valueMode === 'null') !== (session.originalValue === null);
+    return keepLineBreaks(document.getElementById('cellPreviewTextarea').value, session.originalValue) !== originalTextOf(session);
+}
+
+/**
+ * Tells the host whether `dbId` has a text in a cell editor, or on its way,
+ * that the engine does not hold yet: it is unsaved work when a tab, the window
+ * or the app is closed. The host passes on only a change of the answer.
+ */
+function noteCellDraft(dbId = state.dbId) {
+    backendApi.noteCellDraft?.(dbId, inlineSaves.has(dbId) || previewSaves.has(dbId)
+        || (dbId === state.dbId && (hasInlineDraft() || hasPreviewDraft())));
+}
+
 /**
  * Before the page goes from an open cell editor to another cell, table or
  * database. Null when nothing was typed and nothing is on its way: the editor
@@ -279,7 +300,7 @@ function hasInlineDraft() {
  */
 export function leaveCellEdit() {
     const { dbId, editingCellInfo: session } = state;
-    if (!hasInlineDraft() && !state.cellPreviewInfo?.dirty && !inlineSaves.has(dbId) && !previewSaves.has(dbId)) return null;
+    if (!hasInlineDraft() && !hasPreviewDraft() && !inlineSaves.has(dbId) && !previewSaves.has(dbId)) return null;
     clearTimeout(blurCommit);
     const finished = finishCellEdit();
     return (async () => {
@@ -326,6 +347,7 @@ export function releaseCellEdit(gone = null) {
     if (draft !== null && gone === null) return;
     state.editingCellInfo = null;
     state.activeCellInput = null;
+    noteCellDraft();
     // One on its way tells its own end.
     if (draft !== null && !state.isSavingCell) tellNotChanged(session, gone, draft);
 }
@@ -333,7 +355,7 @@ export function releaseCellEdit(gone = null) {
 /** As releaseCellEdit with a reason, for a cell preview the caller closes. */
 export function releaseCellPreview(gone) {
     const session = state.cellPreviewInfo;
-    if (!session?.dirty || previewSaves.has(state.dbId)) return;
+    if (!hasPreviewDraft() || previewSaves.has(state.dbId)) return;
     tellNotChanged(session, gone, document.getElementById('cellPreviewTextarea')?.value ?? '');
 }
 
@@ -597,6 +619,7 @@ function cleanupCellEdit() {
         state.activeCellInput = null;
     }
     state.editingCellInfo = null;
+    noteCellDraft();
     // The virtualized window stays frozen while an inline edit is active so
     // the <textarea> can't be rebuilt away; catch up now in case the user
     // scrolled during the edit or a background commit replaced the page.
@@ -936,6 +959,7 @@ export function onCellPreviewKeydown(event) {
 
 function updateCellPreviewCharCount() {
     const textarea = document.getElementById('cellPreviewTextarea');
+    noteCellDraft(); // every change of the text ends here
     const charCountEl = document.getElementById('cellPreviewCharCount');
     const len = textarea.value.length;
     charCountEl.textContent = `${len.toLocaleString()} character${len !== 1 ? 's' : ''}`;
@@ -977,11 +1001,11 @@ async function saveCellPreviewOnce() {
     const origStr = originalText ?? (originalValue === null ? '' : String(originalValue));
     const valueMode = previewSession.valueMode ?? 'value';
     const explicitlyUnchanged = previewSession.dirty === false;
-    const legacyUnchanged = previewSession.dirty === undefined
+    const textUnchanged = (previewSession.dirty === undefined || originalValue !== null)
         && valueMode === 'value'
         && newValue === origStr;
     const nullUnchanged = valueMode === 'null' && originalValue === null;
-    if (explicitlyUnchanged || legacyUnchanged || nullUnchanged) {
+    if (explicitlyUnchanged || textUnchanged || nullUnchanged) {
         closeCellPreview();
         state.selectedCells = [];
         state.lastSelectedCell = null;

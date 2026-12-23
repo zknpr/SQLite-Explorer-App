@@ -344,6 +344,10 @@ export interface DesktopHost {
     activeDatabaseId(): string | null;
     /** Whether the active database has tables that could not be read here once its file is in WAL mode. */
     walHidesTables(): boolean;
+    /** The page's word that `dbId` has a typed cell text the engine does not hold, or has none any more. */
+    noteCellDraft(dbId: string | null, hasDraft: boolean): void;
+    /** The last such word: unsaved work, as `isDirty` is. */
+    hasCellDraft(dbId: string): boolean;
     /**
      * Makes `dbId` active, swapping the viewer's per-database UI state out of
      * the outgoing database and into the incoming one. Resolves false when it

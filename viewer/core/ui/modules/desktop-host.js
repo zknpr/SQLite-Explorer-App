@@ -585,6 +585,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // The boot placeholder: an empty in-memory database nobody asked
             // for. Replaced (not accumulated) by the first real open.
             isScratch: isScratch === true,
+            // A typed cell text the engine does not hold yet; see noteCellDraft.
+            hasCellDraft: false,
             // This database's slice of the viewer's `state` singleton, parked
             // here while another database is active. See setActiveDb. `dbId` is
             // stamped into it so asynchronous UI work can tell which database
@@ -2477,6 +2479,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return undefined;
     }
 
+    const hasUnsavedWork = (entry) => entry.hasCellDraft || entry.tracker.hasUncommittedChanges();
+
     /**
      * The registry changed shape, active pointer, or dirty state. Optional
      * webview hook: the tab strip and the sidebar overview render from it.
@@ -2492,9 +2496,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         //
         // unsaved — the shell needs it SYNCHRONOUSLY when the OS asks whether
         // a window may close (it cannot await the page at that moment), so the
-        // answer has to already be there. Counting `isDirty` over the whole
-        // list matches `hasUnsavedChanges` exactly — both walk every entry,
-        // including the retained scratch placeholder that no tab can reach.
+        // answer has to already be there. A text still in a cell editor counts
+        // as an edit does. This matches `hasUnsavedChanges` exactly — both walk
+        // every entry, including the retained scratch placeholder that no tab
+        // can reach.
         //
         // paths — which files this window has open, whichever engine serves
         // them. The shell has no visible open/close pair for the WASM engine,
@@ -2503,7 +2508,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // editable copies of one database silently overwrite each other. A
         // path-less database (the boot placeholder, a dropped file) reports
         // null and is dropped here — it has no file to collide over.
-        const unsaved = list.filter(database => database.isDirty).length;
+        const unsaved = [...databases.values()].filter(hasUnsavedWork).length;
         const paths = list
             .map(database => database.path)
             .filter(path => typeof path === 'string' && path.length > 0);
@@ -4781,7 +4786,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
          * listDatabases()[].isDirty.
          */
         hasUnsavedChanges: () => [...databases.values()]
-            .some(entry => entry.tracker.hasUncommittedChanges()),
+            .some(hasUnsavedWork),
+        hasCellDraft: (dbId) => databases.get(dbId)?.hasCellDraft === true,
+        noteCellDraft(dbId, hasDraft) {
+            const entry = databases.get(dbId);
+            // Asked on every key, passed on when the answer changes.
+            if (!entry || entry.hasCellDraft === hasDraft) return;
+            entry.hasCellDraft = hasDraft;
+            notifyDatabasesChanged();
+        },
         /** Stop the console run in flight; see stopConsoleRun. */
         stopConsoleRun,
         /** Whether a console run is in flight, and whether it can be stopped. */
