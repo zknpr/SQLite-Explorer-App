@@ -226,7 +226,12 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   break, not a tab, between two grid cells; row numbers and grid headers are left out, also where the browser has
   them in the selection's text, as WebKitGTK 2.52 does and Chromium, WebView2 and macOS 27's WebKit do not), with the selected text outside the
   table in rows of its own, or, when the selected text does not hold a table's cells in one piece, the text cut at its
-  tabs and line breaks; short rows are filled with empty cells. The cell inspector's
+  tabs and line breaks; short rows are filled with empty cells. A selection that spans rows a large console result
+  leaves out of its table (`architecture.md`, "A large console result") is always written by the page, whether or not a
+  cell needs the mark, for the browser has only the rows in the table: the rows between its ends come from the result
+  (`unmountedRows`), the mark is decided over all of them, and where none needs it the event gets the text as the
+  browser joins it, tabs and line breaks in cells kept, and an HTML table. A drag of such a selection gets the same
+  (`completeSelectedTextDrag`). The cell inspector's
   copy is the selected text exactly, as one cell. For both, the event writes the two flavors itself
   (`writeSelectedTextCopy`), and the shell's route is taken only once the shell has issued the ticket, while the page has
   focus and no other copy or cut was made in it; otherwise the event's flavors stay. Any other such copy is the

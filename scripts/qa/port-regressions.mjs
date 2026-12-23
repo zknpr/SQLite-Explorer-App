@@ -110,6 +110,18 @@ async function sql(statement, params = '') {
     await page.waitForFunction(() => document.querySelector('.sql-console-results-status-text, .sql-console-results-error'));
     assert.equal(await page.locator('.sql-console-results-error').count(), 0, await page.locator('#consoleResults').innerText());
 }
+// The event is the page's own, so the machine's clipboard is neither read nor
+// written; its target is where the browser would send it.
+const copyOfSelection = () => page.evaluate(() => {
+    const clipboardData = new DataTransfer();
+    const selection = document.getSelection();
+    const node = selection.anchorNode;
+    const event = new ClipboardEvent('copy', { clipboardData, bubbles: true, cancelable: true });
+    (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement).dispatchEvent(event);
+    return { selected: selection.toString(), taken: event.defaultPrevented,
+        text: clipboardData.getData('text/plain'), html: clipboardData.getData('text/html') };
+});
+const MARKED = `<td style="mso-number-format:'\\@'" sdnum="1033;0;@">`;
 async function saveDb() {
     const before = saves.length;
     await menu('save-db');
@@ -380,17 +392,6 @@ try {
     await step('a copy of text selected with the mouse marks a cell that could be a formula, and leaves any other alone', async () => {
         await menu('sql-console');
         await sql("SELECT '=1+1' AS a, 'x' AS b UNION ALL SELECT 'y', 'z'", '');
-        // The event is the page's own, so the machine's clipboard is neither
-        // read nor written; its target is where the browser would send it.
-        const copyOfSelection = () => page.evaluate(() => {
-            const clipboardData = new DataTransfer();
-            const selection = document.getSelection();
-            const node = selection.anchorNode;
-            const event = new ClipboardEvent('copy', { clipboardData, bubbles: true, cancelable: true });
-            (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement).dispatchEvent(event);
-            return { selected: selection.toString(), taken: event.defaultPrevented,
-                text: clipboardData.getData('text/plain'), html: clipboardData.getData('text/html') };
-        });
         // A real drag makes the selection.
         const copyOfDrag = async (from, to) => {
             // A press on text already selected would drag it instead.
@@ -402,7 +403,6 @@ try {
             await page.mouse.up();
             return copyOfSelection();
         };
-        const MARKED = `<td style="mso-number-format:'\\@'" sdnum="1033;0;@">`;
         const result = text => page.locator('#consoleResults td').filter({ hasText: text }).first();
         const formula = await copyOfDrag(result('=1+1'), result('z'));
         assert.equal(formula.taken, true);
@@ -454,6 +454,234 @@ try {
         assert.equal(value.html.split('<td').length, 2, 'one cell');
         await page.keyboard.press('Escape');
         await page.locator('#blob-inspector-modal').waitFor({ state: 'hidden' });
+    });
+    await step('a large SQL result shows, scrolls and copies every row, though its table holds those in view', async () => {
+        await menu('sql-console');
+        const run = async statement => {
+            await page.evaluate(() => { window.__qaBefore = document.querySelector('#consoleResults').firstChild; });
+            await page.locator('.cm-content').fill(statement);
+            await page.locator('.sql-console-run').click();
+            await page.waitForFunction(() => {
+                const shown = document.querySelector('#consoleResults').firstChild;
+                return shown && shown !== window.__qaBefore;
+            });
+            await frames();
+        };
+        const frames = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+        const numbers = count => `WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<${count - 1})`;
+        const large = (count, formula = -1) => `${numbers(count)} SELECT x AS id, 'name '||x AS name,
+            CASE WHEN x%5=0 THEN 'two'||char(10)||'lines '||x ELSE 'one line' END AS note,
+            CASE WHEN x=2600 THEN 'the widest cell of its column, far from the first row' WHEN x=${formula} THEN '=1+1' END AS far FROM n`;
+        const rowText = (x, formula = -1, space = '\n') => [x, `name ${x}`, x % 5 ? 'one line' : `two${space}lines ${x}`,
+            x === 2600 ? 'the widest cell of its column, far from the first row' : x === formula ? '=1+1' : 'NULL'].join('\t');
+        const rowTexts = (from, to, ...rest) => Array.from({ length: to - from + 1 }, (_, i) => rowText(from + i, ...rest));
+        // What the shown pane holds and what of it is in view, below the sticky header.
+        const look = () => page.evaluate(() => {
+            const pane = document.querySelector('.sql-console-results-pane:not([hidden])');
+            const box = pane.getBoundingClientRect();
+            const header = pane.querySelector('thead tr');
+            const below = header.cells[0].getBoundingClientRect().bottom;
+            const inView = [...pane.querySelectorAll('tbody tr')].filter(tr => {
+                const { top, bottom } = tr.getBoundingClientRect();
+                return bottom > below + 1 && top < box.bottom - 1;
+            });
+            return {
+                cells: pane.querySelectorAll('td').length, scrollTop: pane.scrollTop,
+                height: pane.scrollHeight, view: pane.clientHeight, headerAt: Math.round(header.cells[0].getBoundingClientRect().top - box.top),
+                widths: [...header.cells].map(th => th.getBoundingClientRect().width),
+                rowCount: pane.querySelector('table').getAttribute('aria-rowcount'),
+                rows: inView.map(tr => tr.getAttribute('aria-rowindex')).map(Number),
+                gaps: inView.filter(tr => tr.matches('.sql-console-results-gap')).length,
+                first: inView[0]?.textContent, last: inView.at(-1)?.textContent
+            };
+        });
+        const scrollTo = async top => {
+            await page.evaluate(top => { document.querySelector('.sql-console-results-pane:not([hidden])').scrollTop = top; }, top);
+            await frames();
+        };
+        // The view shows consecutive rows and no gap.
+        const wholeView = shown => {
+            assert.equal(shown.gaps, 0, JSON.stringify(shown));
+            assert.deepEqual(shown.rows, shown.rows.map((_, i) => shown.rows[0] + i));
+            assert.equal(shown.headerAt, 0, 'the header stays at the top');
+        };
+        const cellOf = (id, column) => page.locator(`.sql-console-results-pane:not([hidden]) tr[aria-rowindex="${id + 2}"] td`).nth(column);
+        const press = async (id, column, atEnd, options) => {
+            const box = await cellOf(id, column).evaluate(td => {
+                const range = document.createRange();
+                range.selectNodeContents(td);
+                const { left, right, top } = range.getBoundingClientRect();
+                return { left, right, top };
+            });
+            await page.mouse.move(atEnd ? box.right - 1 : box.left + 1, box.top + 7);
+            await page.mouse.down(options);
+        };
+        const deselect = () => page.evaluate(() => document.getSelection().removeAllRanges());
+        const rowTop = id => id * 21 + Math.ceil(id / 5) * 14;
+
+        await run(large(5000));
+        const top = await look();
+        wholeView(top);
+        assert.equal(top.rows[0], 2);
+        assert.equal(top.rowCount, '5001');
+        assert.ok(top.cells < 600, `${top.cells} cells in the page`);
+        for (const at of [10_000, 60_000, 58_000, 1e7, 30_000]) {
+            await scrollTo(at);
+            const shown = await look();
+            wholeView(shown);
+            assert.deepEqual([shown.widths, shown.height], [top.widths, top.height], 'columns and height stay as they are');
+            assert.ok(shown.cells < 600, `${shown.cells} cells in the page`);
+            if (at === 1e7) assert.equal(shown.rows.at(-1), 5001);
+        }
+        await page.screenshot({ path: join(evidence, '02-large-result.png') });
+
+        // A drag that starts in one place and ends where the scroll led it.
+        const dragged = async (from, to) => {
+            await deselect();
+            await scrollTo(rowTop(from) - 40);
+            await press(from, 1, from > to);
+            await page.mouse.move(400, 700, { steps: 3 });
+            await scrollTo(30_000);
+            await scrollTo(rowTop(to) - 40);
+            const box = await cellOf(to, 1).evaluate(td => { const range = document.createRange(); range.selectNodeContents(td); const { left, right, top } = range.getBoundingClientRect(); return { left, right, top }; });
+            await page.mouse.move(from > to ? box.left + 1 : box.right - 1, box.top + 7, { steps: 4 });
+            await page.mouse.up();
+        };
+        const cut = texts => texts.with(0, texts[0].slice(texts[0].indexOf('\t') + 1)).with(-1, texts.at(-1).split('\t').slice(0, 2).join('\t'));
+        for (const [from, to] of [[40, 3000], [3000, 40]]) {
+            await dragged(from, to);
+            const copy = await copyOfSelection();
+            assert.equal(copy.taken, true);
+            assert.equal(copy.text, cut(rowTexts(40, 3000)).join('\n'));
+            assert.equal(copy.html.split('<tr>').length - 1, 2961);
+            assert.ok(!copy.html.includes('mso-number-format'));
+        }
+        // Scrolled away from, the selection is the same; a click elsewhere ends it.
+        await scrollTo(100_000);
+        assert.equal((await copyOfSelection()).text, cut(rowTexts(40, 3000)).join('\n'));
+        // A shift click extends from where the last click was.
+        await deselect();
+        await scrollTo(rowTop(12) - 40);
+        await press(12, 1, false);
+        await page.mouse.up();
+        await scrollTo(rowTop(4321) - 40);
+        await page.keyboard.down('Shift');
+        await press(4321, 1, true);
+        await page.mouse.up();
+        await page.keyboard.up('Shift');
+        assert.equal((await copyOfSelection()).text, cut(rowTexts(12, 4321)).join('\n'));
+        // Rows that are all in the table are the browser's to copy.
+        await deselect();
+        await scrollTo(rowTop(4321) - 40);
+        await press(4321, 1, false);
+        const near = await cellOf(4323, 1).boundingBox();
+        await page.mouse.move(near.x + 20, near.y + 8, { steps: 4 });
+        await page.mouse.up();
+        assert.equal((await copyOfSelection()).taken, false);
+
+        // The browser scrolls by keyboard from the row clicked, long out of view.
+        await deselect();
+        await scrollTo(rowTop(4321) - 40);
+        await press(4321, 1, false);
+        await page.mouse.up();
+        // Each scroll ends first: Chromium drops a key pressed as the one before ends.
+        const scrollKey = async key => {
+            await page.evaluate(() => {
+                window.__qaScrolled = new Promise(done => {
+                    document.querySelector('.sql-console-results-pane').addEventListener('scrollend', () => done(), { once: true });
+                });
+            });
+            await page.keyboard.press(key);
+            await page.evaluate(() => window.__qaScrolled);
+            await frames();
+            const shown = await look();
+            wholeView(shown);
+            return shown;
+        };
+        let place = await scrollKey('Home');
+        assert.equal(place.scrollTop, 0);
+        for (let i = 0; i < 6; i++) {
+            const { scrollTop } = await scrollKey('PageDown');
+            assert.ok(scrollTop > place.scrollTop + 300, `page ${i}: ${place.scrollTop} to ${scrollTop}`);
+            place = { scrollTop };
+        }
+        assert.equal((await scrollKey('End')).rows.at(-1), 5001);
+
+        // A formula in a row out of the page is marked, and Select All takes every row.
+        await run(large(5000, 1500));
+        assert.equal((await look()).scrollTop, 0, 'a new result starts at its top');
+        await scrollTo(90_000);
+        const all = await page.evaluate(() => { document.activeElement.blur(); document.getSelection().removeAllRanges(); return document.execCommand('selectAll'); });
+        assert.equal(all, true);
+        const everything = await copyOfSelection();
+        const lines = everything.text.split('\n');
+        const header = lines.indexOf('id\tname\tnote\tfar');
+        assert.ok(header > 0, 'the header row, after the text above the table');
+        assert.deepEqual(lines.slice(header + 1, header + 5001), rowTexts(0, 4999, 1500, ' '));
+        assert.equal(everything.html.split(MARKED).length, 2, 'one marked cell');
+        assert.ok(everything.html.includes(`<tr><td>1500</td><td>name 1500</td><td>two lines 1500</td>${MARKED}=1+1</td></tr>`));
+        await dragged(1400, 1600);
+        assert.ok((await copyOfSelection()).html.includes(`${MARKED}=1+1</td>`));
+
+        // The text dragged out of the page is the selection's, as a copy's is.
+        const drag = await page.evaluate(() => {
+            const dataTransfer = new DataTransfer();
+            document.getSelection().anchorNode.dispatchEvent(new DragEvent('dragstart', { dataTransfer, bubbles: true }));
+            return dataTransfer.getData('text/plain');
+        });
+        assert.equal(drag, cut(rowTexts(1400, 1600, 1500)).join('\n'));
+        await deselect();
+
+        // Closed and opened again, it is where it was.
+        await scrollTo(50_000);
+        const shown = await look();
+        await menu('sql-console');
+        await menu('sql-console');
+        await frames();
+        assert.deepEqual(await look(), shown);
+
+        const before = saves.length;
+        await page.locator('.sql-console-results-export').click();
+        await page.waitForFunction(() => document.querySelector('#statusText')?.textContent.includes('Exported 5000 rows'));
+        assert.equal(saves.length, before + 1);
+        assert.equal((await readFile(saves.at(-1).path, 'utf8')).match(/^"?\d+"?,/gm).length, 5000);
+
+        // Several sets, each built when chosen; an error; and the smallest and widest results.
+        await run(`${large(3000)}; SELECT 'one' AS only; ${large(4000)}`);
+        const panes = () => page.evaluate(() => [...document.querySelectorAll('.sql-console-results-pane')].map(pane => pane.querySelector('table')?.getAttribute('aria-rowcount') ?? pane.querySelectorAll('td').length));
+        assert.deepEqual(await panes(), ['3001', 0, 0]);
+        await scrollTo(20_000);
+        await page.locator('.sql-console-results-tab').nth(2).click();
+        await frames();
+        assert.deepEqual(await panes(), ['3001', 0, '4001']);
+        wholeView(await look());
+        await scrollTo(1e7);
+        assert.equal((await look()).rows.at(-1), 4001);
+        await page.locator('.sql-console-results-tab').nth(1).click();
+        assert.deepEqual(await panes(), ['3001', 1, '4001']);
+        await page.locator('.sql-console-results-tab').nth(0).click();
+        await frames();
+        const back = await look();
+        assert.equal(back.scrollTop, 20_000);
+        wholeView(back);
+        await run(`${large(3000)}; SELECT nope`);
+        assert.match(await page.locator('.sql-console-results-error').innerText(), /nope/);
+        assert.equal(await page.locator('.sql-console-results-pane').count(), 0);
+        for (const [statement, cells] of [
+            ['SELECT 1 AS a WHERE 0', 0], ['SELECT 1 AS a', 1], [`${numbers(90)} SELECT x FROM n`, 90],
+            [`SELECT ${Array.from({ length: 2000 }, (_, i) => `${i} AS c${i}`).join()}`, 2000]
+        ]) {
+            await run(statement);
+            const { cells: built, rowCount } = await look();
+            assert.deepEqual([built, rowCount], [cells, null], 'a small result is built whole');
+        }
+        await run(`${numbers(5000)} SELECT x FROM n`);
+        await scrollTo(1e7);
+        const narrow = await look();
+        wholeView(narrow);
+        assert.deepEqual([narrow.rows.at(-1), narrow.cells < 150], [5001, true]);
+        await page.locator('.cm-content').fill('');
+        await menu('sql-console');
     });
     await step('create WITHOUT ROWID table with literal default', async () => {
         await page.locator('#btnOpenCreateTable').click();

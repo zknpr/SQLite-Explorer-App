@@ -7,6 +7,7 @@ import {
     copyCellsToClipboard,
     copySelectedRowsToClipboard,
     clearSelectedCellValues,
+    completeSelectedTextDrag,
     guardSelectedTextCopy
 } from './clipboard.js';
 
@@ -40,6 +41,7 @@ function isGridNavigationContext(target) {
 /** Register shortcuts shared by the VS Code viewer and standalone web demo. */
 export function setupGlobalShortcuts() {
     document.addEventListener('copy', guardSelectedTextCopy);
+    document.addEventListener('dragstart', completeSelectedTextDrag);
     document.addEventListener('keydown', async event => {
         const shortcutKey = typeof event.key === 'string' ? event.key.toLowerCase() : '';
         const modalOpen = hasOpenModal();

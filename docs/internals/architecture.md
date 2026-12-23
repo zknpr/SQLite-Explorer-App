@@ -58,6 +58,23 @@ What the parts are, every command with its details, and how the repository came 
   (`console_desktop_wiring.test.ts`); the history's shape check is apart for that reason
   (`console-history.js`).
 
+- **A large console result** (`result-window.js`; `console-results.js` builds the rest). From 101 rows and
+  2,001 cells a result set's table holds the rows around the view, the rows a selection or the last press
+  ends in, and the first and last row, with one gap row (`.sql-console-results-gap`, `aria-hidden`) for
+  each run of rows left out; the table says how many there are (`aria-rowcount`, `aria-rowindex`). A smaller
+  set, and one of over 200 columns up to 500 rows, is built whole. A set's table is built when its tab is
+  first chosen. What must hold:
+  - A row that stays in the table is never moved or built again, or the browser would lose the end of a
+    selection, or the element its keyboard scrolling starts from.
+  - The first and last row stay, so a Select All ends outside every gap. Anything that reads a selection's
+    rows takes a gap's from `unmountedRows` (`page-and-shell.md`, "A grid copy's HTML").
+  - Column widths are the browser's, from `data-widest` on each header cell, so whatever changes how a cell
+    is shown must change `measureRows` with it. Row heights are reckoned from lines at the windowed table's own
+    `line-height`, and read back from each row built; the scroll moves by the difference.
+  - Nothing is built for a pane that is not shown (a run that ends with the console closed) beyond the first rows.
+  - Not in the page, so not found by a browser's own find (Ctrl+F in WebView2): the rows left out, as in the grid.
+  `test:gui` drives it with a mouse and keys; `result_window.test.ts` holds the window itself.
+
 The UI's only backend seam is `viewer/core/ui/modules/api.js`; the build swaps in
 `desktop-api.js` (esbuild `onResolve`), which calls an in-page `desktop-host.js` that owns
 the worker, the `ModificationTracker` undo/redo history (handles to the engine's), and file

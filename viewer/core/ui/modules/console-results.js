@@ -12,6 +12,7 @@
  * the suite rather than shipping an XSS sink into the desktop webview.
  */
 import { formatCellValueAsText } from './utils.js';
+import { needsWindow, windowRows } from './result-window.js';
 
 /** Separator between status segments — middle dot, spaced. */
 const STATUS_SEPARATOR = ' · ';
@@ -102,8 +103,35 @@ function buildPane() {
 }
 
 /**
+ * Builds one result row.
+ *
+ * @param {unknown[]} row
+ * @returns {HTMLElement}
+ */
+function buildRow(row) {
+    const tr = document.createElement('tr');
+    for (const value of row) {
+        const td = document.createElement('td');
+        // Same NULL class the grid uses (grid-render.js), so console NULLs
+        // pick up the one existing null-cell rule instead of a parallel
+        // style. Deliberately WITHOUT the grid's `data-cell` class: that
+        // class carries the grid's own layout rules (fixed --row-height,
+        // relative positioning) which do not belong to console output, and
+        // omitting it keeps console cells inert to the grid's cell-edit and
+        // drop handlers, which match `.data-cell` via closest(). Those
+        // handlers are bound to #gridContainer today (dnd.js:36-38,
+        // grid-events.js:53-59), so this is defense against a future
+        // re-scoping, not a live exposure.
+        if (value === null || value === undefined) td.className = 'null-value';
+        td.textContent = formatCellValueAsText(value);
+        tr.appendChild(td);
+    }
+    return tr;
+}
+
+/**
  * Puts one result set's table, whose `<thead>` the stylesheet makes sticky,
- * into its pane.
+ * into its pane: every row, or a window of a large set's (result-window.js).
  *
  * @param {HTMLElement} pane
  * @param {{ headers: string[], rows: unknown[][] }} set
@@ -122,30 +150,13 @@ function fillPane(pane, set) {
     thead.appendChild(headerRow);
 
     const tbody = document.createElement('tbody');
-    for (const row of set.rows) {
-        const tr = document.createElement('tr');
-        for (const value of row) {
-            const td = document.createElement('td');
-            // Same NULL class the grid uses (grid-render.js), so console NULLs
-            // pick up the one existing null-cell rule instead of a parallel
-            // style. Deliberately WITHOUT the grid's `data-cell` class: that
-            // class carries the grid's own layout rules (fixed --row-height,
-            // relative positioning) which do not belong to console output, and
-            // omitting it keeps console cells inert to the grid's cell-edit and
-            // drop handlers, which match `.data-cell` via closest(). Those
-            // handlers are bound to #gridContainer today (dnd.js:36-38,
-            // grid-events.js:53-59), so this is defense against a future
-            // re-scoping, not a live exposure.
-            if (value === null || value === undefined) td.className = 'null-value';
-            td.textContent = formatCellValueAsText(value);
-            tr.appendChild(td);
-        }
-        tbody.appendChild(tr);
-    }
+    const windowed = needsWindow(set);
+    if (!windowed) for (const row of set.rows) tbody.appendChild(buildRow(row));
 
     table.appendChild(thead);
     table.appendChild(tbody);
     pane.appendChild(table);
+    if (windowed) windowRows(pane, table, headerRow, tbody, set.rows, buildRow);
 }
 
 /**

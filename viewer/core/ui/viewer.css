@@ -2269,6 +2269,9 @@ input[type="checkbox"]:focus-visible {
     flex: 1;
     min-height: 0;
     overflow: auto;
+    /* As the grid's: the browser must not correct the scroll when the rows
+       between two gaps change. */
+    overflow-anchor: none;
 }
 
 .sql-console-results-pane[hidden] {
@@ -2307,6 +2310,31 @@ input[type="checkbox"]:focus-visible {
     border-bottom: 1px solid var(--border-color);
     white-space: pre;
     vertical-align: top;
+}
+
+/* A large result's table holds the rows around the view (result-window.js).
+   Its rows are as high as their lines, whatever font a glyph comes from, and
+   each column as wide as its widest line, which its header cell lays out with
+   no height. */
+.sql-console-results-table.windowed td {
+    line-height: 14px;
+}
+
+.sql-console-results-table.windowed th::after {
+    content: attr(data-widest);
+    display: block;
+    height: 0;
+    overflow: hidden;
+    visibility: hidden;
+    font-weight: normal;
+    white-space: pre;
+}
+
+/* The rows left out, as one of their height. */
+.sql-console-results-table.windowed .sql-console-results-gap td {
+    padding: 0;
+    border: 0;
+    user-select: none;
 }
 
 /* Mirrors .data-cell.null-value: console cells carry `null-value` WITHOUT
