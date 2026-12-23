@@ -583,6 +583,8 @@ const webviewMethods = {
     async databasesChanged(list) {
         renderDatabaseTabs(list);
         syncChangeNotSaved(list);
+        // A reload can move a database to the other engine.
+        updateEngineBadge(list.find(database => database.isActive)?.engine);
         return { success: true };
     },
 

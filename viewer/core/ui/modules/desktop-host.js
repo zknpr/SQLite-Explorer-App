@@ -3982,6 +3982,16 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         if (!(error instanceof DatabaseFileChangedError)) throw error;
                         await retireEntry(entry, error);
                         await reopenRetiredEntry(entry);
+                        return connectionResult();
+                    }
+                    try {
+                        // The file may have got tables only the WebAssembly
+                        // engine can read since it was opened.
+                        await reopenOnWasmForMissingModules(entry, entry.currentPath, entry.currentName);
+                    } catch (error) {
+                        // Neither engine has it any more.
+                        await retireEntry(entry, error instanceof Error ? error : new Error(String(error)));
+                        throw error;
                     }
                     updateTitle();
                     return connectionResult();

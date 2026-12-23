@@ -225,7 +225,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   footprint, 10-14 MB measured, mostly WebKit Malloc, and about 20 MB of RSS, only while one
   is open; it holds no database); an open with no clean boot placeholder to take takes it, and a
   WebAssembly open starts its worker while the shell reads the file unless it will take one
-  of those. The FTS3/FTS4 handover (`wasmEntryForMissingModules`), which is how a database
+  of those. The FTS3/FTS4 handover (`wasmEntryForMissingModules`; in place, after a Refresh From Disk or a
+  reload, `reopenOnWasmForMissingModules`), which is how a database
   reaches WebAssembly while the native engine is there, takes its worker the same way. A file in
   WAL mode stays native, where those tables cannot be read, so Configuration asks before it puts
   such a database in WAL mode (`desktop-api.js` `setPragma`, `walHidesTables`); the console's

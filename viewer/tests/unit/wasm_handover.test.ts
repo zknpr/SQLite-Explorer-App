@@ -94,7 +94,7 @@ function handoverHost(options: Record<string, unknown> = {}, workerOptions: { fa
     const host: any = createDesktopHost({ bridge, createWorker, confirmAction: async () => true, ...options } as any);
     host.setWebviewMethods(new Proxy({}, { get: () => async () => ({ success: true }) }) as any);
     const engines = () => host.listDatabases().map((entry: any) => [entry.name, entry.engine]);
-    return { host, log, made, engines };
+    return { host, log, made, engines, bridge };
 }
 
 describe('the FTS3/FTS4 handover to WebAssembly', () => {
@@ -142,6 +142,44 @@ describe('the FTS3/FTS4 handover to WebAssembly', () => {
         await host.openFromShellPath('/tmp/plain.db');
         await host.openFromShellPath('/tmp/handover-a.db');
         assert.deepEqual(engines(), [['handover-a.db', 'wasm'], ['plain.db', 'native']]);
+    });
+
+    it('is chosen by Refresh From Disk when another program added such a table, native kept where WebAssembly cannot open it', async () => {
+        for (const [name, engine] of [['later.db', 'wasm'], ['later-bad.db', 'native']]) {
+            const { host, log, engines } = handoverHost({}, { failInit: 'later-bad.db' });
+            await host.start();
+            await host.openFromShellPath('/tmp/' + name);
+            const opened = host.activeDatabaseId();
+            await host.refreshFromDisk();
+            assert.deepEqual(engines(), [[name, 'native']]);
+            FTS.add('/tmp/' + name);
+            await host.refreshFromDisk();
+            FTS.delete('/tmp/' + name);
+            assert.deepEqual(engines(), [[name, engine]]);
+            assert.equal(host.activeDatabaseId(), opened);
+            const { connected, reloadRequiredReason } = await host.invoke('initialize', []);
+            assert.deepEqual([connected, reloadRequiredReason], [true, undefined]);
+            await host.invoke('fetchSchema', []);
+            const left = log.filter(line => line.startsWith('native open')).length - log.filter(line => line.startsWith('native close')).length;
+            assert.equal(left, engine === 'native' ? 1 : 0, log.join('\n'));
+        }
+    });
+
+    it('that leaves a refreshed database on neither engine keeps its tab, to reload', async () => {
+        const { host, engines, bridge } = handoverHost({}, { failInit: 'later-bad.db' });
+        await host.start();
+        await host.openFromShellPath('/tmp/later-bad.db');
+        FTS.add('/tmp/later-bad.db');
+        const { nativeOpen } = bridge;
+        bridge.nativeOpen = async () => { throw new Error('ERR_NATIVE_SPAWN_FAILED: no more processes'); };
+        await assert.rejects(host.refreshFromDisk(), /file is not a database/);
+        assert.deepEqual(engines().map(([name]: string[]) => name), ['later-bad.db']);
+        assert.match((await host.invoke('initialize', [])).reloadRequiredReason, /file is not a database/);
+        FTS.delete('/tmp/later-bad.db');
+        bridge.nativeOpen = nativeOpen;
+        await host.refreshFromDisk();
+        assert.deepEqual(engines(), [['later-bad.db', 'native']]);
+        assert.equal((await host.invoke('initialize', [])).reloadRequiredReason, undefined);
     });
 
     it('is what a change to WAL mode is asked about: only such a database would lose tables here', async () => {
