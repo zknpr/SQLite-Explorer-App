@@ -56,6 +56,9 @@ another program has open in WAL mode.
 
 - After a cell edit the status bar says that the change is not saved yet, and
   names the key that saves it.
+- Save includes the value you are still typing in a cell. Before, the app could
+  say "Saved" without it. If the database refuses the value, nothing is saved
+  and the message says why.
 - Windows: Ctrl+S and Ctrl+O also work while you type in the SQL editor or
   another text field.
 - Editing by key is refused in a damaged `WITHOUT ROWID` table whose keys are
@@ -94,6 +97,9 @@ another program has open in WAL mode.
 - Windows: if the app is open when you run the installer or the uninstaller
   yourself, it asks you to save your changes and close the app, and waits.
   Before, it offered to end the app, and unsaved changes were lost.
+- Windows: an update started in the app does the same for other copies of the
+  app that are open, such as one for each file opened from Explorer. Before, it
+  ended them, and their unsaved changes were lost.
 
 ### Native engine
 

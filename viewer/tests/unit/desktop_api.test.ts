@@ -103,6 +103,26 @@ test('backendApi methods route through host.invoke with the web-api payload shap
   assert.equal(update.args.length, 6); // table,rowId,column,value,original,DEFAULT_MAX_CELL_EDIT_BYTES
 });
 
+test('a cell is not written when another database became active before its write was sent', async () => {
+  for (const switches of [false, true]) {
+    const sent: string[] = [];
+    let active = 'db-1';
+    initDesktopApi({
+      activeDatabaseId: () => active,
+      invoke: async (method: string) => {
+        sent.push(method + ' ' + active);
+        if (method !== 'getCellMetadata') return 1;
+        if (switches) active = 'db-2';
+        return { storageClass: 'text', byteLength: 10 };
+      }
+    } as never);
+    const edit = backendApi.updateCell('people', 1, 'name', 'x', 'y');
+    if (switches) await assert.rejects(edit, /Nothing was changed/);
+    else assert.equal(await edit, 1);
+    assert.deepEqual(sent, switches ? ['getCellMetadata db-1'] : ['getCellMetadata db-1', 'updateCell db-1']);
+  }
+});
+
 test('the VS Code view-state seam is inert on the desktop, and writes NOTHING', () => {
   // It used to write persistState()'s snapshot into localStorage that nothing
   // read back (getVsCodeState has exactly one caller, the VS Code entry), so

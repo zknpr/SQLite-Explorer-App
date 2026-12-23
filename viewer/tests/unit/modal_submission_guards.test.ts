@@ -241,6 +241,100 @@ describe('modal submission re-entry guards', () => {
         assert.deepStrictEqual(shown, ['Updating cell...', `Cell updated - ${saveHint()}`]);
     });
 
+    /** An inline editor on the one cell, whose save answers what `update` does. */
+    async function openInlineEditor(update: () => Promise<unknown>) {
+        installSubmissionDocument();
+        const { getElementById } = (globalThis as any).document;
+        const status = { textContent: '' };
+        (globalThis as any).document.getElementById = (id: string) => (id === 'statusText' ? status : getElementById(id));
+        const state = await prepareSubmissionState();
+        state.cellPreviewInfo = null;
+        state.isSavingCell = false;
+        state.editingCellInfo = {
+            rowIdx: 0, colIdx: 0, rowId: 1, columnName: 'value', table: 'items', tableType: 'table',
+            column: { name: 'value', type: 'TEXT' }, identityKind: null, originalValue: 'before', originalText: 'before'
+        };
+        state.activeCellInput = { value: 'typed', isConnected: true, removeEventListener() {} };
+        const { backendApi } = await import(apiModulePath);
+        const { finishCellEdit, saveCellEdit } = await import(editModulePath);
+        const original = { updateCell: backendApi.updateCell, error: console.error };
+        const sent: unknown[] = [];
+        backendApi.updateCell = async (...args: unknown[]) => { sent.push(args[3]); return update(); };
+        console.error = () => {};
+        const restore = () => {
+            backendApi.updateCell = original.updateCell;
+            console.error = original.error;
+            state.editingCellInfo = null;
+            state.activeCellInput = null;
+        };
+        return { state, status, sent, finishCellEdit, saveCellEdit, restore };
+    }
+
+    it('finishes an open cell edit before a Save, and says when there is none', async () => {
+        const editor = await openInlineEditor(async () => undefined);
+        try {
+            assert.strictEqual(await editor.finishCellEdit(), true);
+            assert.deepStrictEqual(editor.sent, ['typed']);
+            assert.strictEqual(editor.state.editingCellInfo, null);
+            assert.strictEqual(await editor.finishCellEdit(), true);
+            assert.deepStrictEqual(editor.sent, ['typed'], 'nothing more to write');
+        } finally {
+            editor.restore();
+        }
+    });
+
+    it('stops a Save at a refused cell edit, whose reason and editor stay', async () => {
+        const editor = await openInlineEditor(async () => { throw new Error('UNIQUE constraint failed'); });
+        try {
+            assert.strictEqual(await editor.finishCellEdit(), false);
+            assert.strictEqual(editor.status.textContent, 'Save failed: UNIQUE constraint failed');
+            assert.strictEqual(editor.state.activeCellInput?.value, 'typed');
+        } finally {
+            editor.restore();
+        }
+    });
+
+    for (const refused of [false, true]) {
+        it(`waits for a cell edit already on its way before a Save, ${refused ? 'refused' : 'stored'}`, async () => {
+            const answer = createDeferred<undefined>();
+            const editor = await openInlineEditor(() => answer.promise);
+            try {
+                const first = editor.saveCellEdit();
+                let finished: boolean | null = null;
+                const finish = editor.finishCellEdit().then((done: boolean) => { finished = done; });
+                await new Promise(resolve => setTimeout(resolve, 5));
+                assert.strictEqual(finished, null, 'the edit has not been answered');
+                if (refused) answer.reject(new Error('refused')); else answer.resolve(undefined);
+                assert.strictEqual(await first, !refused);
+                await finish;
+                assert.strictEqual(finished, !refused);
+                assert.deepStrictEqual(editor.sent, ['typed'], 'written once');
+            } finally {
+                editor.restore();
+            }
+        });
+    }
+
+    for (const refused of [false, true]) {
+        it(`finishes the large cell editor before a Save, ${refused ? 'refused' : 'stored'}`, async () => {
+            const editor = await openInlineEditor(async () => { if (refused) throw new Error('refused'); return undefined; });
+            try {
+                editor.state.editingCellInfo = null;
+                editor.state.activeCellInput = null;
+                const preview = { rowIdx: 0, colIdx: 0, rowId: 1, columnName: 'value', originalValue: 'before', dirty: false };
+                editor.state.cellPreviewInfo = preview;
+                assert.strictEqual(await editor.finishCellEdit(), true);
+                assert.deepStrictEqual([editor.sent, editor.state.cellPreviewInfo], [[], preview], 'nothing typed: it stays open');
+                preview.dirty = true;
+                assert.strictEqual(await editor.finishCellEdit(), !refused);
+                assert.deepStrictEqual(editor.sent, ['after']);
+                assert.strictEqual(editor.state.cellPreviewInfo, refused ? preview : null);
+            } finally {
+                editor.restore();
+            }
+        });
+    }
+
     it('traps Tab inside the active modal and restores the opener on close', async () => {
         const documentListeners = new Map<string, (event: any) => void>();
         let activeElement: any;

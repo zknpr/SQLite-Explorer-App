@@ -123,6 +123,16 @@ export const backendApi = {
 
     // Database operations
     updateCell: async (table, rowId, column, value, originalValue) => {
+        // Each request goes to the database that is active when it is sent, and
+        // the write is sent after an answer: a switch in between would write the
+        // value to a row of the other database.
+        const database = host?.activeDatabaseId?.();
+        const write = (method, args) => {
+            if (host.activeDatabaseId?.() !== database) {
+                throw new Error('Another database was opened before the cell was written. Nothing was changed.');
+            }
+            return sendRpcRequest(method, args);
+        };
         // Bounded like web-api.js: a prior that keeps changing under the
         // confirmation is reported, not chased forever.
         for (let attempt = 1; attempt <= MAX_OVERSIZED_CELL_REPLACEMENT_ATTEMPTS; attempt++) {
@@ -144,7 +154,7 @@ export const backendApi = {
                     throw new Error('Oversized cell replacement cancelled');
                 }
                 try {
-                    return await sendRpcRequest('replaceOversizedCell', [
+                    return await write('replaceOversizedCell', [
                         table,
                         rowId,
                         column,
@@ -166,7 +176,7 @@ export const backendApi = {
                 }
             }
             try {
-                return await sendRpcRequest('updateCell', [
+                return await write('updateCell', [
                     table,
                     rowId,
                     column,

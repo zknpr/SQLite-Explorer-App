@@ -28,42 +28,73 @@
   ${EndIf}
 !macroend
 
-; Asks until the app is closed, or runs onCancel. Asks nothing in an update the app
-; started (/P /UPDATE): it asked about unsaved work itself and is exiting. Nor in a
-; silent run (/S), which has nobody to ask.
-!macro WaitUntilAppIsClosed onCancel
+; $R5: 1 in an update the app started (/P, /UPDATE).
+!macro AppStartedThis
+  StrCpy $R5 1
   ClearErrors
-  ${GetOptions} $CMDLINE "/P" $R5
+  ${GetOptions} $CMDLINE "/P" $0
   ${If} ${Errors}
-    ${GetOptions} $CMDLINE "/UPDATE" $R5
+    ClearErrors
+    ${GetOptions} $CMDLINE "/UPDATE" $0
     ${If} ${Errors}
-    ${AndIfNot} ${Silent}
-      ${Do}
-        !insertmacro AppIsOpen
-        ${If} $R5 = 0
-          ${ExitDo}
-        ${EndIf}
-        ${If} ${Cmd} `MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION|MB_SETFOREGROUND "SQLite Explorer is open.$\n$\nSave your changes and close it, then click Retry.$\nTo stop without closing it, click Cancel." IDCANCEL`
-          ${onCancel}
-        ${EndIf}
-      ${Loop}
+      StrCpy $R5 0
     ${EndIf}
   ${EndIf}
 !macroend
 
+; Asks until the app is closed, or runs onCancel. A silent run (/S) has nobody to ask.
+!macro WaitUntilAppIsClosed onCancel
+  ${IfNot} ${Silent}
+    ${Do}
+      !insertmacro AppIsOpen
+      ${If} $R5 = 0
+        ${ExitDo}
+      ${EndIf}
+      ${If} ${Cmd} `MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION|MB_SETFOREGROUND "SQLite Explorer is open.$\n$\nSave your changes and close it, then click Retry.$\nTo stop without closing it, click Cancel." IDCANCEL`
+        ${onCancel}
+      ${EndIf}
+    ${Loop}
+  ${EndIf}
+!macroend
+
+; In an update, the app that started it asked about its own unsaved work and is
+; exiting: gives it up to ten seconds to go. A file opened from Explorer runs in a
+; process of its own, which nobody has asked: what is open after that is asked about.
+!macro WaitForTheUpdatedApp
+  !insertmacro AppStartedThis
+  ${If} $R5 = 1
+  ${AndIfNot} ${Silent}
+    Push $5
+    ${For} $5 1 40
+      !insertmacro AppIsOpen
+      ${If} $R5 = 0
+        ${ExitFor}
+      ${EndIf}
+      Sleep 250
+    ${Next}
+    Pop $5
+  ${EndIf}
+!macroend
+
 ; Before the first page: the page that offers to uninstall an older version runs that
-; version's own uninstaller, whose question is still Tauri's.
+; version's own uninstaller, whose question is still Tauri's. An update shows no such
+; page and is asked before the files are replaced.
 !define MUI_CUSTOMFUNCTION_GUIINIT WaitUntilAppIsClosedAtStart
 Function WaitUntilAppIsClosedAtStart
-  !insertmacro WaitUntilAppIsClosed "Quit"
+  !insertmacro AppStartedThis
+  ${If} $R5 = 0
+    !insertmacro WaitUntilAppIsClosed "Quit"
+  ${EndIf}
 FunctionEnd
 
 ; Again before files are replaced or removed: the app can have been opened since, and
 ; the uninstaller has no check at its start.
 !macro NSIS_HOOK_PREINSTALL
+  !insertmacro WaitForTheUpdatedApp
   !insertmacro WaitUntilAppIsClosed 'Abort "SQLite Explorer is still open. Close it, then try again."'
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro WaitForTheUpdatedApp
   !insertmacro WaitUntilAppIsClosed 'Abort "SQLite Explorer is still open. Close it, then try again."'
 !macroend

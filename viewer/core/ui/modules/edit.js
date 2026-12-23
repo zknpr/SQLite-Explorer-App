@@ -34,6 +34,10 @@ import { saveHint } from './platform.js';
 
 let blobInspector;
 let isSavingCellPreview = false;
+// The save each editor has on its way, for finishCellEdit to wait for.
+// state.isSavingCell cannot stand in for it: a database switch resets it.
+let inlineSave = null;
+let previewSave = null;
 // Engine transport limits do not bound browser editable-text layout work.
 const MAX_EMBEDDED_TEXT_CODE_UNITS = 64 * 1024;
 
@@ -209,7 +213,29 @@ export function onCellInputBlur() {
 export async function saveCellEdit() {
     if (state.isSavingCell) return false;
     if (!state.editingCellInfo || !state.activeCellInput) return false;
+    const save = saveCellEditOnce();
+    inlineSave = save;
+    try {
+        return await save;
+    } finally {
+        if (inlineSave === save) inlineSave = null;
+    }
+}
 
+/**
+ * Writes what the user typed in an open cell editor, inline or large, before
+ * a Save of the file: "Saved" must not leave out a value on the screen. False
+ * when the value was refused; the editor then says why, and the file must not
+ * be saved. A large editor nothing was typed in stays open.
+ */
+export async function finishCellEdit() {
+    if (inlineSave && !await inlineSave) return false;
+    if (state.editingCellInfo && !await saveCellEdit()) return false;
+    const preview = previewSave ?? (state.cellPreviewInfo?.dirty ? saveCellPreview() : null);
+    return preview === null || await preview;
+}
+
+async function saveCellEditOnce() {
     const editSession = state.editingCellInfo;
     // Target and typing rules come from the snapshot taken at edit start, not
     // from live selection state: a deferred blur commit may run after the user
@@ -793,27 +819,30 @@ export async function saveCellPreview() {
     if (isSavingCellPreview) return;
     isSavingCellPreview = true;
     try {
-        return await saveCellPreviewOnce();
+        previewSave = saveCellPreviewOnce();
+        return await previewSave;
     } finally {
+        previewSave = null;
         isSavingCellPreview = false;
     }
 }
 
+/** False when the value was refused, with the reason in the preview. */
 async function saveCellPreviewOnce() {
     const previewSession = state.cellPreviewInfo;
-    if (!previewSession) return;
+    if (!previewSession) return true;
     showModalError('cellPreviewModal', '');
     if (previewSession.documentReadOnly ?? state.isReadOnly) {
         reportInPreview('Document is read-only');
-        return;
+        return false;
     }
     if (previewSession.readOnlyReason) {
         reportInPreview(previewSession.readOnlyReason);
-        return;
+        return false;
     }
     if ((previewSession.tableType ?? state.selectedTableType) !== 'table') {
         reportInPreview('Views are read-only');
-        return;
+        return false;
     }
 
     const targetTable = previewSession.table ?? state.selectedTable;
@@ -833,7 +862,7 @@ async function saveCellPreviewOnce() {
         state.selectedCells = [];
         state.lastSelectedCell = null;
         updateSelectionStates();
-        return;
+        return true;
     }
 
     const column = previewSession.column ?? state.tableColumns[colIdx];
@@ -842,7 +871,7 @@ async function saveCellPreviewOnce() {
     if (valueMode === 'null') {
         if (column?.notnull === 1) {
             reportInPreview(`Column ${columnName} does not allow SQL NULL`);
-            return;
+            return false;
         }
         valueToSave = null;
     } else if (newValue === '') {
@@ -887,7 +916,7 @@ async function saveCellPreviewOnce() {
 
         if (state.cellPreviewInfo === previewSession) closeCellPreview();
         if (currentCell) updateCellDom(currentCell.rowIdx, currentCell.colIdx, valueToSave);
-        if (state.selectedTable !== targetTable) return;
+        if (state.selectedTable !== targetTable) return true;
         if (state.matchNav.scope !== null) resetMatchNav();
 
         state.selectedCells = [];
@@ -895,12 +924,14 @@ async function saveCellPreviewOnce() {
         updateSelectionStates();
 
         updateStatus(`Cell updated - ${saveHint()}`);
+        return true;
     } catch (err) {
         console.error('Save failed:', err);
         updateStatus(`Save failed: ${getErrorMessage(err)}`);
         if (state.cellPreviewInfo === previewSession) {
             showModalError('cellPreviewModal', `Save failed: ${getErrorMessage(err)}`);
         }
+        return false;
     }
 }
 

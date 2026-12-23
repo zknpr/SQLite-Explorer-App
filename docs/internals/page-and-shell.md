@@ -89,7 +89,11 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   SQL Console, Minimize) and swallows the browser's reload keys. It sees real key
   presses only, so the page gains nothing it can call. The viewer's handler takes Save and
   Open while the user types too (`desktop-viewer.js`, `isMenuKey`): there no menu would.
-  Undo and redo stay the text field's own.
+  Undo and redo stay the text field's own. Save, by key or menu, first writes what is typed
+  in an open cell editor, inline or large (`finishCellEdit`, `edit.js`), and waits for a cell
+  edit already on its way. A refused value stops it: the editor stays open with its reason and
+  the file is not written. A switch to another database meanwhile stops it too: the host saves
+  the active one.
 
 - **Windows request pin** (`request_pin.rs`): WebView2 SENDS a refused navigation's request.
   `NavigationStarting` is cancelled synchronously and the page stays, but `location.href`,
