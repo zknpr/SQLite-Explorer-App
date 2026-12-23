@@ -919,10 +919,7 @@ export function createEngineHistory(env) {
         }
       }
       if (ordered) {
-        // g: the row, as the seq of its first cell (an integer the trigger keys on).
-        st.run(rows === n ? 'UPDATE ' + H + ' SET g = seq'
-          : 'UPDATE ' + H + ' AS h SET g = r.first FROM (SELECT ' + ks.join(', ') + ', min(seq) AS first FROM ' + H + ' GROUP BY ' + ks.join(', ') + ') AS r WHERE ' +
-            ks.map((k) => 'r.' + k + ' = h.' + k).join(' AND '), []);
+        nameRows(st, H, ks, rows === n);
         if (rowGrouped) {
           st.run('UPDATE ' + H + ' AS h SET o = x.r FROM (SELECT seq, row_number() OVER (ORDER BY g, seq) AS r FROM ' + H + ') AS x WHERE x.seq = h.seq', []);
         }
@@ -970,6 +967,13 @@ export function createEngineHistory(env) {
   const CLASSED_COMPARE_ROWS = 64;
   /** The column form writes one UPDATE per column: a single-column batch, or one too wide for the CASE form. */
   const useColumnForm = (C) => C === 1 || C > 64;
+  /** Each cell's row, in g: the seq of the row's first cell (an integer the unit triggers key on). */
+  function nameRows(st, H, ks, oneCellRows) {
+    st.run(oneCellRows ? 'UPDATE ' + H + ' SET g = seq'
+      : 'UPDATE ' + H + ' AS h SET g = r.first FROM (SELECT ' + ks.join(', ') + ', min(seq) AS first FROM ' + H + ' GROUP BY ' + ks.join(', ') + ') AS r WHERE ' +
+        ks.map((k) => 'r.' + k + ' = h.' + k).join(' AND '), []);
+  }
+
   /**
    * What orderedPass joins the history to itself for, one copy a column: at
    * least ten rows (under that, compiling a join of 60 copies costs more than
@@ -1050,8 +1054,7 @@ export function createEngineHistory(env) {
     const ks = kCols(idn);
     let perCell = (phase === 'edit' && (ctx.identity.kind === 'rowid')) || meta.rows === meta.n;
     // Whole rows, each named cell after cell in the columns' order (cells
-    // selected row by row): one unit a row, every column in it. A NULL g (an
-    // entry the edit wrote set based) is no such row.
+    // selected row by row): one unit a row, every column in it.
     const wholeRows = !perCell && meta.n === meta.rows * C && unitJoinPays(meta.rows, C, idn.width)
       && st.rows('SELECT count(*), coalesce(sum(o IS NOT g + c), 0) FROM ' + H, [])[0].map(Number).join() === meta.n + ',0';
     // No two cells of a row adjacent (whole columns selected): every run is one cell.
@@ -1215,6 +1218,11 @@ export function createEngineHistory(env) {
         // One cell of a rowid table, as editCells writes it.
         const oneCell = meta.n === 1 && !meta.moves && ctx.identity.kind === 'rowid';
         ordered = !oneCell && (meta.moves || ctx.identity.kind === 'primaryKey' || !setBasedAllowed);
+        // An entry the edit wrote set based names no rows: what orders this
+        // replay (an index made since) came after it.
+        if (ordered && Number(st.rows('SELECT EXISTS (SELECT 1 FROM ' + H + ' WHERE g IS NULL)', [])[0][0]) === 1) {
+          nameRows(st, H, kCols(idn), meta.rows === meta.n);
+        }
         if (ordered) orderedPass(st, H, meta, full, phase);
         else setBasedPass(st, H, meta, full, phase);
         // Every cell now holds exactly what the replay wrote.

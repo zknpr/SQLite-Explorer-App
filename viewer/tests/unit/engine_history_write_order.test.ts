@@ -9,7 +9,7 @@ import vm from 'node:vm';
 import initSqlJs from '../../vendor/sql.js/sql-wasm.js';
 import { encodeCellEdits } from '../../src/core/history-codec';
 // @ts-expect-error -- a plain ESM helper shared with the native lane.
-import { UPDATE_PROBE, WRITE_ORDER_CASES, runWriteOrderCase, withoutTriggerPrograms } from './helpers/history-write-order-cases.mjs';
+import { LATER_INDEX_SCHEMA, UPDATE_PROBE, WRITE_ORDER_CASES, runLaterIndexCases, runWriteOrderCase, withoutTriggerPrograms } from './helpers/history-write-order-cases.mjs';
 
 /**
  * The ordered write's units and their order, on WebAssembly: every case of
@@ -71,6 +71,16 @@ async function workerInvoker(smallEntryLimit?: number) {
 it('the write order fixture holds every case', () => {
     assert.equal(WRITE_ORDER_CASES.length, expected.cases);
     assert.deepEqual(WRITE_ORDER_CASES.map((kase: any) => kase.name), expected.wasm.map((entry: any) => entry.name));
+});
+
+it('a UNIQUE index made after an edit leaves its undo and redo as they were (WebAssembly)', async () => {
+    const invoke = await workerInvoker();
+    await invoke('runQuery', LATER_INDEX_SCHEMA);
+    const got: Record<string, unknown> = {};
+    const want: Record<string, unknown> = {};
+    await runLaterIndexCases(invoke, encodeCellEdits, (name: string, actual: unknown, expectedValue: unknown) => { got[name] = actual; want[name] = expectedValue; });
+    assert.ok(Object.keys(want).length > 20);
+    assert.deepStrictEqual(got, want);
 });
 
 // Each entry where its size puts it, then each in a TEMP table of its own.

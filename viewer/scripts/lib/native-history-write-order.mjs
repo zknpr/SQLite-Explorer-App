@@ -12,7 +12,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { LOADER_PATH, startSidecar } from './native-sidecar-lane.mjs';
-import { UPDATE_PROBE, WRITE_ORDER_CASES, runWriteOrderCase, withoutTriggerPrograms } from '../../tests/unit/helpers/history-write-order-cases.mjs';
+import { LATER_INDEX_SCHEMA, UPDATE_PROBE, WRITE_ORDER_CASES, runLaterIndexCases, runWriteOrderCase, withoutTriggerPrograms } from '../../tests/unit/helpers/history-write-order-cases.mjs';
 import { encodeCellEdits } from '../../src/core/history-codec.ts';
 
 const VIEWER = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -40,29 +40,38 @@ export async function runHistoryWriteOrderCase({ binary, scratch, note }) {
     fs.writeFileSync(script, lettingTriggersRun);
     note(WRITE_ORDER_CASES.length === expected.cases, 'history-write-order/holds-every-case', WRITE_ORDER_CASES.length + ' cases, fixture ' + expected.cases);
     checks++;
-    for (const [index, kase] of WRITE_ORDER_CASES.entries()) {
-        const dbPath = path.join(directory, 'case-' + index + '.sqlite');
+    /** What run(invoke) answers on a fresh file of `schema`, or the error that ended it. */
+    const onItsOwnFile = async (name, schema, options, run) => {
+        const dbPath = path.join(directory, name + '.sqlite');
         fs.rmSync(dbPath, { force: true });
         const seed = new DatabaseSync(dbPath);
-        seed.exec(kase.schema);
+        seed.exec(schema);
         seed.close();
-        const session = startSidecar(binary, dbPath, 'rw', { script });
+        const session = startSidecar(binary, dbPath, 'rw', options);
         const invoke = async (method, ...payload) => {
             const reply = await session.invoke(method, payload, 120000);
             if (!reply.content?.success) throw new Error(reply.content?.errorMessage ?? JSON.stringify(reply.content?.error));
             return reply.content.data;
         };
-        let trace;
         try {
             await invoke('initializeDatabase', path.basename(dbPath), { path: dbPath, readOnlyMode: false, queryTimeout: 60000 });
             await invoke('runQuery', 'BEGIN');
-            trace = await runWriteOrderCase(invoke, kase, encodeCellEdits);
+            return await run(invoke);
         } catch (error) {
-            trace = [['driver', String(error?.message ?? error).slice(0, 200)]];
+            return [['driver', String(error?.message ?? error).slice(0, 200)]];
         } finally {
             session.endStdin();
             await session.untilExit();
         }
+    };
+    const later = await onItsOwnFile('later-index', LATER_INDEX_SCHEMA, {}, (invoke) => runLaterIndexCases(invoke, encodeCellEdits, (name, got, want) => {
+        note(got === want, 'history-write-order/a UNIQUE index made after the edit/' + name, got === want ? '' : String(got).slice(0, 200) + ' instead of ' + String(want).slice(0, 200));
+        checks++;
+    }));
+    note(later === undefined, 'history-write-order/a UNIQUE index made after the edit/ran to its end', later ? JSON.stringify(later) : '');
+    checks++;
+    for (const [index, kase] of WRITE_ORDER_CASES.entries()) {
+        const trace = await onItsOwnFile('case-' + index, kase.schema, { script }, (invoke) => runWriteOrderCase(invoke, kase, encodeCellEdits));
         const want = expected.native[kase.name] ?? expected.wasm[index].trace;
         const at = want.findIndex((step, i) => JSON.stringify(step) !== JSON.stringify(trace[i]));
         const same = JSON.stringify(trace) === JSON.stringify(want);

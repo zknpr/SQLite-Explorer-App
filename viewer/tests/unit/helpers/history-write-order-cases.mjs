@@ -193,6 +193,40 @@ for (const kind of ['rowid', 'keyed']) {
   }
 }
 
+export const LATER_INDEX_SCHEMA = 'CREATE TABLE t (id INTEGER PRIMARY KEY, c0 TEXT, c1 TEXT, c2 TEXT)';
+
+/**
+ * An edit of a table whose writes nothing orders, then a UNIQUE index made in
+ * the console, which orders its undo and redo: both still find the edit's
+ * cells, and still refuse one changed since. In each shape, in a shared history
+ * table and in one of its own. Calls check(name, got, want) for each step.
+ */
+export async function runLaterIndexCases(invoke, encodeCellEdits, check) {
+  const all = async () => (await invoke('runQuery', "SELECT group_concat(concat_ws(',', id, c0, c1, c2), ' ' ORDER BY id) FROM t"))[0].rows[0][0];
+  for (const [shape, cellsOf] of Object.entries(SHAPES)) {
+    for (const R of [4, 90]) {
+      const name = shape + ', ' + R + ' rows';
+      await invoke('runQuery', 'DROP INDEX IF EXISTS later; DELETE FROM t; INSERT INTO t WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ' + R + ") SELECT i, 'a' || i, 'b' || i, 'c' || i FROM n");
+      const before = await all();
+      const edits = cellsOf(R, 3).map(([r, c]) => ({ rowId: r + 1, column: 'c' + c, value: 'new ' + r + '/' + c }));
+      const { history } = await invoke('updateCellBatch', 't', encodeCellEdits('t', edits), null, null, null, null, null);
+      const after = await all();
+      await invoke('runConsole', 'CREATE UNIQUE INDEX later ON t(c0)', {});
+      const step = async (method) => {
+        try { await invoke(method, history.id); } catch (error) { return String(error?.message ?? error); }
+        return all();
+      };
+      check(name + ', undone', await step('undoHistoryEntry'), before);
+      check(name + ', redone', await step('redoHistoryEntry'), after);
+      const { rowId, column } = edits[edits.length - 1];
+      await invoke('runQuery', 'UPDATE t SET ' + column + " = 'since' WHERE id = " + rowId);
+      const since = await all();
+      check(name + ', a cell changed since', /changed outside SQLite Explorer history/.test(await step('undoHistoryEntry')), true);
+      check(name + ', nothing written by the refusal', await all(), since);
+    }
+  }
+}
+
 /**
  * Run one case through invoke(method, ...payload), which answers the method's
  * data or throws with the worker's message; the schema is already in place.

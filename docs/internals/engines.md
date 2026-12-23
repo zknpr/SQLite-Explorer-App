@@ -364,7 +364,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   of a row's adjacent cells, and `orderedPass` reads the units by the batch's shape: one value
   column where every unit is one cell (whole columns selected), the history joined to itself on
   its key, a copy a column, where every unit is a whole row (`unitJoinPays`: from 10 rows, to 60
-  columns), else two aggregates a column over each run. The units and their order are the same by
+  columns), else two aggregates a column over each run. A replay that has to be ordered where the edit was not (an index
+  made since) names the entry's rows first (`nameRows`). The units and their order are the same by
   each: `engine_history_write_order.test.ts` and the native lane's `history-write-order/*` hold
   every write of each shape, logged by triggers, to the traces of the one query there was before. TEMP is transactional, so the history
   lives with the session: a Save (COMMIT) keeps it; a ROLLBACK takes back the entries made
