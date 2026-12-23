@@ -10,7 +10,9 @@
  * it, and transports lists the values of pageTransport the engine's host sends.
  * WebAssembly's also has scans(), the COUNT(*) statements run so far.
  */
+import { formatCellValueAsText } from '../../../core/ui/modules/utils.js';
 import { encodeRowIds } from '../../../src/core/history-codec.ts';
+import { resultCsv } from '../../../src/core/sql-workspace.ts';
 
 const expect = (condition, message) => { if (!condition) throw new Error(message); };
 const show = (value) => String(JSON.stringify(value, (_key, item) => (typeof item === 'bigint' ? `${item}n` : item))).slice(0, 300);
@@ -265,6 +267,38 @@ const COUNT_CASES = [
   }
 ].map((kase) => ({ schema: TABLE_COUNT_SCHEMA, ...kase }));
 
+/**
+ * A console answer as the page gets it, and the text its CSV and its cells
+ * hold: an INTEGER past 2^53 keeps its digits and a REAL stays a REAL.
+ */
+const CONSOLE_INTEGERS = [
+  ['9007199254740991', 9007199254740991], ['9007199254740992', 9007199254740992n], ['9007199254740993', 9007199254740993n],
+  ['-9007199254740993', -9007199254740993n], ['9223372036854775807', 9223372036854775807n], ['-9223372036854775807 - 1', -9223372036854775808n],
+  ['9007199254740992.0', 9007199254740992], ['1e300', 1e300], ['-5', -5], ["'9007199254740993'", '9007199254740993'], ['NULL', null]
+];
+const consoleIntegerCase = (encoding) => ({
+  name: `the console shows and exports an integer past 2^53 as stored (${encoding})`,
+  schema: `PRAGMA encoding = '${encoding}'; CREATE TABLE big (id INTEGER PRIMARY KEY, v); ` +
+    `INSERT INTO big (v) VALUES ${CONSOLE_INTEGERS.map(([sql]) => `(${sql})`).join(', ')};`,
+  async run(engine) {
+    const values = CONSOLE_INTEGERS.map(([, value]) => value);
+    const text = values.map((value) => (value === null ? 'NULL' : String(value)));
+    const runs = {
+      'a read': 'SELECT v FROM big ORDER BY id',
+      'a read of one row': `SELECT ${CONSOLE_INTEGERS.map(([sql]) => sql).join(', ')}`,
+      'a RETURNING clause': 'UPDATE big SET v = v RETURNING v'
+    };
+    for (const [what, sql] of Object.entries(runs)) {
+      const { results: [result], error } = await engine.invoke('runConsole', sql);
+      expect(!error, `${what}: ${error}`);
+      expect(show(result.rows.flat()) === show(values), `${what} answers ${show(result.rows.flat())}`);
+      expect(show(result.rows.flat().map((value) => formatCellValueAsText(value))) === show(text), `${what} shows other text`);
+      const csv = resultCsv(result, result.rows.length).split('\r\n').slice(1).join(',');
+      expect(csv === text.map((cell) => `"${cell}"`).join(','), `${what} exports ${csv}`);
+    }
+  }
+});
+
 export const TABLE_READ_CASES = [
   ...['alias', 'plain'].map((table) => ({
     name: `sorted pages of the table ${table} seek to the rows OFFSET reads`,
@@ -332,5 +366,7 @@ export const TABLE_READ_CASES = [
     }
   },
   ...COUNT_CASES,
-  ...COLUMN_NAME_CASES
+  ...COLUMN_NAME_CASES,
+  consoleIntegerCase('UTF-8'),
+  consoleIntegerCase('UTF-16le')
 ];

@@ -223,7 +223,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   in a UTF-8 database each line is the runtime's `sqlite_explorer_console_row` (`src/runtime/query-plan.c`,
   native builds only; `scripts/test-runtime-sanitizers.mjs` fuzzes it against the SQL expression it
   replaced), with the cells it cannot write marked and resolved in JavaScript; any other encoding is
-  read the usual way.
+  read the usual way. On both engines and by either read an INTEGER past 2^53 reaches the page as a
+  BigInt (`worker.js` `consoleRow`), so the cells, a copy and the CSV hold its digits; a number would round it.
   SQLite applies a pragma that sets a flag while it compiles the statement, under EXPLAIN as
   well, so a run refuses an EXPLAIN of any pragma that is not known to only read
   (`worker.js` `explainsSettingPragma`, `pragmaOnlyReads`) before the statement is compiled.

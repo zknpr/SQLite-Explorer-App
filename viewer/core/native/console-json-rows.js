@@ -33,8 +33,8 @@
  *   and one that starts with '~' gains one, as escapeJsonSafeNumberString
  *   writes it.
  *
- * Marked: an INTEGER past 2^53 (its decimal: get() returns the Number of the
- * binding's BigInt), any other REAL (the bytes of its double, from
+ * Marked: an INTEGER past 2^53 (its decimal, which the row's get() returns as
+ * a BigInt: worker.js consoleRow), any other REAL (the bytes of its double, from
  * sqlite_explorer_cell_pack), a BLOB (its bytes) and TEXT that is not plain
  * UTF-8 (its bytes as the database stores them): the string the binding makes
  * of such bytes is its own, so the binding makes it, of a TEXT cast from the
@@ -203,7 +203,7 @@ function realOfPack(bytes) {
  * binding made of the marks' bytes, in the order the marks come.
  */
 function markedValue(kind, payload, texts) {
-  if (kind === 'i') return DECIMAL.test(payload) ? Number(BigInt(payload)) : undefined;
+  if (kind === 'i') return DECIMAL.test(payload) ? BigInt(payload) : undefined;
   if (!HEX.test(payload)) return undefined;
   if (kind === 'b') return bytesOfHex(payload);
   if (kind === 'r') return realOfPack(bytesOfHex(payload));

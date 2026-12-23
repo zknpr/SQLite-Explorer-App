@@ -3704,7 +3704,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
               // statement may still be mutating rows (e.g. UPDATE ...
               // RETURNING), so total_changes must reflect the full run,
               // not just the collected prefix.
-              if (rows.length < maxRows) rows.push(statement.get());
+              if (rows.length < maxRows) rows.push(consoleRow(statement));
               else truncated = true;
               hasRow = statement.step();
             }
@@ -3755,7 +3755,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
             let truncated = false;
             await settle(bounded);
             while (bounded.step()) {
-              const row = bounded.get();
+              const row = consoleRow(bounded);
               // The subquery is the statement's own columns; anything else is
               // not the statement this reads for.
               if (row.length !== columnCount) return null;
@@ -3963,6 +3963,21 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
   settleHistoryDrops('runConsole');
   return fitConsoleAnswer({ results, statementsSkipped, ...metadata, ...untimedWriteNotice(untimedPastDeadlineMs), ...rollback });
+}
+
+/**
+ * The row a console statement stands on: get()'s values, with an INTEGER past
+ * 2^53, which a number would round, as a BigInt. The page shows, copies and
+ * exports its digits as they are.
+ */
+function consoleRow(statement) {
+  // The runtime's binding makes only those a BigInt.
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE) return statement.get(null, { useBigInt: true });
+  const row = statement.get();
+  if (!row.some(value => Number.isInteger(value) && !Number.isSafeInteger(value))) return row;
+  // sql.js makes every INTEGER of the row a BigInt; a REAL stays a number.
+  const exact = statement.get(null, { useBigInt: true });
+  return row.map((value, index) => typeof exact[index] === 'bigint' && !Number.isSafeInteger(value) ? exact[index] : value);
 }
 
 /**
