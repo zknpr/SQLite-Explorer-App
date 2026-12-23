@@ -844,8 +844,25 @@ globalThis.postMessage = (message, _transferList) => {
     sendPackedPage(messageIdOf(message), packed);
     return;
   }
+  const json = message?.channel === 'rpc' ? message.content?.data?.[NATIVE_JSON_ANSWER] : undefined;
+  if (json !== undefined) {
+    sendJsonAnswer(messageIdOf(message), json);
+    return;
+  }
   sendGuarded(message);
 };
+
+/** The key of an answer worker.js has as its frame's JSON text already (fetchSchema). */
+const NATIVE_JSON_ANSWER = Symbol.for('sqlite-explorer.native-json-answer');
+
+/** Such an answer, written into its frame as it is; one over the cap is answered as sendGuarded answers it. */
+function sendJsonAnswer(messageId, json) {
+  try {
+    transport.postFrame(encodeResponseFrame(messageId, json));
+  } catch (error) {
+    sendGuarded(frameErrorResponse(nameEngineFailure(error), messageId));
+  }
+}
 
 /** The key of worker.js's native packed page answer (fetchTableData, pageTransport 'packed'). */
 const NATIVE_PACKED_PAGE = Symbol.for('sqlite-explorer.native-packed-page');

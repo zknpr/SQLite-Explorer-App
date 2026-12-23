@@ -152,6 +152,7 @@ import {
   primaryKeyColumnsFromTableInfo,
   replacePrimaryKeyRecordIdValues,
   TABLE_IDENTITY_METADATA_SQL,
+  schemaAnswerJsonSql,
   unresolvableTriggeredRowIdUpdateError
 } from '../src/core/row-identity.ts';
 import {
@@ -6033,6 +6034,25 @@ async function fetchTableCount(table, options = {}) {
   return { count: results[0].values[0][0], isExact: true };
 }
 
+/** The key native-host.js finds an answer under that is already the JSON of its frame's data. */
+const NATIVE_JSON_ANSWER = Symbol.for('sqlite-explorer.native-json-answer');
+
+/**
+ * schemaAnswerJsonSql's text, or null where the answer has to be read as
+ * rows: SQLite found an item it does not write as the frame would, a name is
+ * not well formed text, or the statement failed (the rows then name the
+ * failure as they always did).
+ */
+function readSchemaAnswerText() {
+  let text;
+  try {
+    [text] = db.readFirstColumn(schemaAnswerJsonSql());
+  } catch {
+    return null;
+  }
+  return typeof text === 'string' && text.isWellFormed() && !text.includes('\ufffd') ? text : null;
+}
+
 /**
  * Fetch database schema (tables, views, indexes).
  *
@@ -6040,6 +6060,10 @@ async function fetchTableCount(table, options = {}) {
  */
 async function fetchSchema() {
   if (!db) throw new Error('No database initialized');
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
+    const text = readSchemaAnswerText();
+    if (text !== null) return { [NATIVE_JSON_ANSWER]: text };
+  }
 
   // Get tables
   // Note: Property names must match VS Code extension format (identifier, parentTable, etc.)

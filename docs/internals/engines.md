@@ -234,6 +234,14 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   that refusal is SQLITE_BUSY like a lock another program holds now. Extended result codes
   (`sqlite3_extended_result_codes`) in the runtime's next reship would let it refuse at once.
 
+- **The schema answer.** Natively SQLite writes `fetchSchema`'s answer as the JSON its frame carries
+  (`row-identity.ts` `schemaAnswerJsonSql`, `worker.js` `readSchemaAnswerText`), and
+  `native-host.js` puts that text into the frame as it is (`sendJsonAnswer`): with thousands of tables,
+  an object for each name was three quarters of the time. The bytes are those the frame gave the
+  objects. Where they would not be (a name that begins with `~`, which the frame escapes, or is not
+  valid text), where a table has no identity to give, and where the statement fails, the answer is
+  read as rows, as on WebAssembly, and refused in the same words.
+
 ## The sidecar's bytecode image
 
 - **What runs.** The shell starts the native sidecar on `native/native-worker-loader.js`

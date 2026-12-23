@@ -30,8 +30,10 @@ import { encodeCellEdits, encodeRowIds } from '../../src/core/history-codec';
 import {
     encodePrimaryKeyRecordId,
     isPrimaryKeyRecordId,
-    isReadOnlyPrimaryKeyRecordId
+    isReadOnlyPrimaryKeyRecordId,
+    schemaAnswerJsonSql
 } from '../../src/core/row-identity';
+import { encodeFrameValue } from '../../core/native/frame-codec.js';
 import { validateRowId } from '../../src/core/sql-utils';
 import type { CellUpdate, CellValue, PrimaryKeyColumn, RecordId } from '../../src/core/types';
 
@@ -5287,6 +5289,42 @@ describe('WASM worker views', () => {
             0,
             'schema identity must use one set-based metadata query'
         );
+    });
+
+    it('has its schema answer written by SQLite as the native frame writes it, or not at all', async () => {
+        const quoted = (name: string) => '"' + name.replace(/"/g, '""') + '"';
+        const written = async (statements: string[]) => {
+            const worker = await createWorkerHarness();
+            if (statements.length > 0) await worker.invoke('runQuery', statements.join(';\n'));
+            const answer = JSON.parse(JSON.stringify(await worker.invoke('fetchSchema')));
+            return { text: await workerScalar(worker, schemaAnswerJsonSql()), frame: JSON.stringify(encodeFrameValue(answer)), answer };
+        };
+        const names = ['plain', 'Üñí', '日本', '😀 smile', 'a"b', "it's", 'back`tick', 'back\\slash', 'tab\there', 'nl\nline', 'cr\rx',
+            'bs\bff\f', 'ctl\x01\x1f\x7f', 'ls\u2028ps\u2029', '', '  ', 'sqliteXname', '{"kind":1}', 'null', '__proto__',
+            'a.b', '</script>', 'pragma_table_list', 'pragma_table_info', 'pragma_index_list', 'pragma_index_xinfo', 'json_quote', 'listed'];
+        const all = await written(names.flatMap(name => [
+            `CREATE TABLE ${quoted(name)} (id INTEGER PRIMARY KEY, value)`,
+            `CREATE INDEX ${quoted('i ' + name)} ON ${quoted(name)} (value)`,
+            `CREATE VIEW ${quoted('v ' + name)} AS SELECT 1 AS a`,
+            // A key of three columns out of their order, one descending, two with a collation, one of a type to escape.
+            `CREATE TABLE ${quoted('w ' + name)} (a, ${quoted(name || 'x')} TEXT COLLATE NOCASE, c "ty""pe", d "IN""T", e BLOB COLLATE RTRIM, ` +
+                `g AS (a || 1), PRIMARY KEY (d, ${quoted(name || 'x')} DESC, e)) WITHOUT ROWID`
+        ]).concat('CREATE VIRTUAL TABLE docs USING fts4(body)'));
+        // "sqliteXname" is one of SQLite's own by the pattern LIKE 'sqlite_%', in both.
+        assert.strictEqual(all.answer.tables.length, 2 * names.length - 1 + 6);
+        assert.strictEqual(all.answer.tables.filter((table: any) => table.identity.kind === 'primaryKey').length, names.length);
+        assert.strictEqual(all.text, all.frame);
+        assert.strictEqual((await written([])).text, '{"tables":[],"views":[],"indexes":[]}');
+
+        // What the frame escapes, or json_quote refuses, is left to the rows.
+        for (const statements of [
+            ['CREATE TABLE "~t" (a)'], ['CREATE VIEW "~v" AS SELECT 1'], ['CREATE TABLE t (a)', 'CREATE INDEX "~i" ON t (a)'],
+            ['CREATE TABLE t ("~k" PRIMARY KEY) WITHOUT ROWID'], ['CREATE TABLE t (k "~INT" PRIMARY KEY) WITHOUT ROWID']
+        ]) {
+            const { text, frame } = await written(['CREATE TABLE other (a)', ...statements]);
+            assert.strictEqual(text, null, statements.join());
+            assert.ok(frame.includes('"~~'), frame);
+        }
     });
 
     it('enumerates and loads demo tables that shadow PRAGMA virtual-table names', async () => {

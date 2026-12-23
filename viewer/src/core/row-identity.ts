@@ -47,6 +47,58 @@ LEFT JOIN pragma.pragma_table_info(
 WHERE tl."schema" = 'main' AND tl."name" NOT LIKE 'sqlite_%'
 ORDER BY tl."name", ti."cid"`;
 
+/** An identifier as the native frame writes it, or NULL where that is not json_quote's text (an escaped leading '~', a value that is no text). */
+const frameText = (expression: string) =>
+  `CASE WHEN typeof(${expression}) = 'text' AND ${expression} NOT GLOB '~*' THEN json_quote(${expression}) END`;
+
+/**
+ * The schema answer (worker.js fetchSchema) as the JSON text the native frame
+ * carries for it, written by SQLite in one statement: for thousands of tables
+ * nearly all the time went into building and encoding an object for each name.
+ * The identities are the ones buildTableIdentityMap makes of
+ * TABLE_IDENTITY_METADATA_SQL, whose notes on the pragma schema, collations
+ * and table_info hold here too. NULL when any item is not one it writes as
+ * that code would, a table without an identity among them: fetchSchema then
+ * reads the answer the other way, which refuses what has to be refused.
+ */
+export const schemaAnswerJsonSql = () => `
+WITH listed AS MATERIALIZED (
+  SELECT "name", "type", "wr" FROM pragma.pragma_table_list WHERE "schema" = 'main'
+), table_items AS (
+  SELECT s.name AS name, '{"identifier":' || ${frameText('s.name')} || ',"identity":' || CASE
+    WHEN tl."type" = 'virtual' OR (tl."type" IN ('table', 'shadow') AND tl."wr" = 0) THEN '{"kind":"rowid"}'
+    WHEN tl."type" IN ('table', 'shadow') THEN (
+      WITH key_column AS MATERIALIZED (
+        SELECT ti."pk" AS pk, ti."name" AS name, ti."type" AS type, (
+          SELECT key."coll" FROM pragma.pragma_index_list(tl."name", 'main') AS pk_index
+          JOIN pragma.pragma_index_xinfo(pk_index."name", 'main') AS key
+          WHERE pk_index."origin" = 'pk' AND key."name" = ti."name" AND key."key" = 1 LIMIT 1
+        ) AS coll
+        FROM pragma.pragma_table_info(tl."name", 'main') AS ti WHERE ti."pk" > 0
+      )
+      SELECT CASE WHEN count(*) > 0 AND count(*) = count(item)
+        THEN '{"kind":"primaryKey","columns":[' || group_concat(item, ',' ORDER BY pk) || ']}' END
+      FROM (
+        SELECT pk, '{"identifier":' || ${frameText('name')} || ',"declaredType":' || ${frameText('type')} || ',"position":' || pk
+          || CASE WHEN coll IS NULL THEN '' ELSE ',"collation":' || ${frameText('coll')} END || '}' AS item
+        FROM key_column
+      )
+    )
+  END || '}' AS item
+  FROM main.sqlite_schema AS s LEFT JOIN listed AS tl ON tl."name" = s.name
+  WHERE s.type = 'table' AND s.name NOT LIKE 'sqlite_%'
+), view_items AS (
+  SELECT name, '{"identifier":' || ${frameText('name')} || '}' AS item
+  FROM main.sqlite_schema WHERE type = 'view'
+), index_items AS (
+  SELECT name, '{"identifier":' || ${frameText('name')} || ',"parentTable":' || ${frameText('tbl_name')} || '}' AS item
+  FROM main.sqlite_schema WHERE type = 'index' AND name NOT LIKE 'sqlite_%'
+)
+SELECT '{"tables":[' || t.items || '],"views":[' || v.items || '],"indexes":[' || i.items || ']}' FROM
+  (SELECT CASE WHEN count(*) = count(item) THEN ifnull(group_concat(item, ',' ORDER BY name), '') END AS items FROM table_items) AS t,
+  (SELECT CASE WHEN count(*) = count(item) THEN ifnull(group_concat(item, ',' ORDER BY name), '') END AS items FROM view_items) AS v,
+  (SELECT CASE WHEN count(*) = count(item) THEN ifnull(group_concat(item, ',' ORDER BY name), '') END AS items FROM index_items) AS i`;
+
 export type EncodedPrimaryKeyValue =
   | ['integer', string]
   | ['real', number | 'positive-infinity' | 'negative-infinity']
