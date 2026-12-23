@@ -169,10 +169,14 @@ function csvCellSql(column: string, index: number, options: ExportLineOptions): 
         `THEN concat('"', ${quoted}, '"') ELSE ${x} END `
       : '') +
     // The common case: no comma or quote, and no space or formula character first.
+    // The branches above take all of these but the empty string, which the next
+    // one writes the same.
     // A token left unquoted, here or above, that holds a ';' is quoted after the
     // line is read (quoteSemicolonTokens). A tab is not printable ASCII: its
     // value is a slow cell here, so the JavaScript encoder quotes it.
-    `WHEN ${printableAscii(x, '*[^ !#-+--~]*')} AND ${x} NOT GLOB '[-=+@ ]*' THEN ${x} ` +
+    (options.textCheck
+      ? ''
+      : `WHEN ${printableAscii(x, '*[^ !#-+--~]*')} AND ${x} NOT GLOB '[-=+@ ]*' THEN ${x} `) +
     `WHEN ${printableAscii(x)} THEN CASE ` +
     `WHEN substr(ltrim(${x}, ' '), 1, 1) IN ('=', '+', '-', '@') THEN concat('"''', ${quoted}, '"') ` +
     `WHEN instr(${x}, ',') > 0 OR instr(${x}, '"') > 0 THEN concat('"', ${quoted}, '"') ` +
