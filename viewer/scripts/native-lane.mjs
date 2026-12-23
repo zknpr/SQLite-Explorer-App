@@ -24,7 +24,8 @@
  *      same worker calls on the same fixture and must store the same storage
  *      classes (`scripts/lib/native-storage-lockstep.mjs`).
  *   5. HISTORY — the engine-side history oracle
- *      (`scripts/lib/native-history-oracle.mjs`) and the history's lifetime
+ *      (`scripts/lib/native-history-oracle.mjs`), the ordered write's units
+ *      (`scripts/lib/native-history-write-order.mjs`) and the history's lifetime
  *      through Save, ROLLBACK, reopen, temp_store and dropHistoryEntries
  *      (`scripts/lib/native-history-lifetime.mjs`).
  *   6. JSON SHADOW — engine history in a file with its own json_each and
@@ -53,6 +54,7 @@ import { runMethodSweep } from './lib/native-method-sweep.mjs';
 import { runTextFidelityCases } from './lib/native-text-fidelity.mjs';
 import { runStorageLockstepCase } from './lib/native-storage-lockstep.mjs';
 import { runHistoryOracleCase } from './lib/native-history-oracle.mjs';
+import { runHistoryWriteOrderCase } from './lib/native-history-write-order.mjs';
 import { runHistoryLifetimeCase } from './lib/native-history-lifetime.mjs';
 import { runHistoryZeroSignCase } from './lib/native-history-zero-sign.mjs';
 import { runImportSetBasedCases } from './lib/native-import-set-based.mjs';
@@ -162,6 +164,7 @@ let sweepChecks = 0;
 let textChecks = 0;
 let lockstepChecks = 0;
 let oracleChecks = 0;
+let writeOrderChecks = 0;
 let lifetimeChecks = 0;
 let zeroSignChecks = 0;
 let keyTwinChecks = 0;
@@ -237,6 +240,9 @@ try {
         console.log('\n-- engine-side history oracle (the 479c706 traces, through the sidecar) --');
         oracleChecks = await runHistoryOracleCase({ binary, scratch, note });
 
+        console.log('\n-- engine-side history: the ordered write, write by write --');
+        writeOrderChecks = await runHistoryWriteOrderCase({ binary, scratch, note });
+
         console.log('\n-- engine-side history lifetime (Save, ROLLBACK, reopen, temp_store, drop, OR ABORT) --');
         lifetimeChecks = await runHistoryLifetimeCase({ binary, scratch, note });
 
@@ -258,7 +264,7 @@ try {
             `${native.forkOnly.length} fork-only checks, ${frameChecks} transport checks, ` +
             `${sidecarChecks} sidecar checks, ${sweepChecks} method-sweep checks, ${textChecks} text checks, ` +
             `${lockstepChecks} engine lockstep checks, ${oracleChecks} history oracle checks, ` +
-            `${lifetimeChecks} history lifetime checks, ${zeroSignChecks} history zero-sign checks, ` +
+            `${writeOrderChecks} history write-order checks, ${lifetimeChecks} history lifetime checks, ${zeroSignChecks} history zero-sign checks, ` +
             `${jsonShadowChecks} history json-shadow checks, ${importChecks} import checks, ${keyTwinChecks} key-order checks`
         );
         if (failures > 0) process.exitCode = 1;

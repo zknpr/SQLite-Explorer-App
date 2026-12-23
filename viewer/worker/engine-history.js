@@ -920,8 +920,9 @@ export function createEngineHistory(env) {
       }
       if (ordered) {
         // g: the row, as the seq of its first cell (an integer the trigger keys on).
-        st.run('UPDATE ' + H + ' AS h SET g = (SELECT min(seq) FROM ' + H + ' AS r WHERE ' +
-          ks.map((k) => 'r.' + k + ' = h.' + k).join(' AND ') + ')', []);
+        st.run(rows === n ? 'UPDATE ' + H + ' SET g = seq'
+          : 'UPDATE ' + H + ' AS h SET g = r.first FROM (SELECT ' + ks.join(', ') + ', min(seq) AS first FROM ' + H + ' GROUP BY ' + ks.join(', ') + ') AS r WHERE ' +
+            ks.map((k) => 'r.' + k + ' = h.' + k).join(' AND '), []);
         if (rowGrouped) {
           st.run('UPDATE ' + H + ' AS h SET o = x.r FROM (SELECT seq, row_number() OVER (ORDER BY g, seq) AS r FROM ' + H + ') AS x WHERE x.seq = h.seq', []);
         }
@@ -969,6 +970,14 @@ export function createEngineHistory(env) {
   const CLASSED_COMPARE_ROWS = 64;
   /** The column form writes one UPDATE per column: a single-column batch, or one too wide for the CASE form. */
   const useColumnForm = (C) => C === 1 || C > 64;
+  /**
+   * What orderedPass joins the history to itself for, one copy a column: at
+   * least ten rows (under that, compiling a join of 60 copies costs more than
+   * the grouped read it replaces), at most 60 columns (SQLite joins at most 64
+   * tables) and 900 terms, one a column and one a column and key member (its
+   * expressions are at most 1,000 deep).
+   */
+  const unitJoinPays = (rows, C, width) => rows >= 10 && C <= 60 && C * (width + 1) <= 900;
 
   /**
    * The set-based write, where nothing can see the order of the writes.
@@ -1038,24 +1047,47 @@ export function createEngineHistory(env) {
     }
     const to = phase === 'undo' ? 'prior' : 'post';
     const expect = phase === 'edit' ? null : (phase === 'undo' ? 'post' : 'prior');
-    const perCell = (phase === 'edit' && (ctx.identity.kind === 'rowid')) || meta.rows === meta.n;
     const ks = kCols(idn);
-    const vx = columns.map((_, k) => 'v' + k + ', x' + k);
-    const cellPick = (k, col) => (perCell ? 'CASE WHEN c = ' + k + ' THEN ' + col + ' END' : 'max(CASE WHEN c = ' + k + ' THEN ' + col + ' END)');
-    const valueColumns = columns.map((_, k) => cellPick(k, to) + ' AS v' + k + ', ' + (expect ? cellPick(k, expect) : 'NULL') + ' AS x' + k).join(', ');
-    const keyColumns = ks.map((k) => (perCell ? k : 'min(' + k + ')') + ' AS ' + k).join(', ');
-    const units = perCell
-      ? 'SELECT o AS u, g, CAST(c AS TEXT) AS m, ' + keyColumns + ', ' + valueColumns + ' FROM ' + H
-      : 'SELECT min(o) AS u, g, group_concat(c, \',\' ORDER BY c) AS m, ' + keyColumns + ', ' + valueColumns +
-        ' FROM (SELECT *, o - row_number() OVER (PARTITION BY g ORDER BY o) AS run FROM ' + H + ') GROUP BY g, run';
-    const masks = st.rows('SELECT DISTINCT m FROM (' + units + ')', []).map((row) => String(row[0]));
+    let perCell = (phase === 'edit' && (ctx.identity.kind === 'rowid')) || meta.rows === meta.n;
+    // Whole rows, each named cell after cell in the columns' order (cells
+    // selected row by row): one unit a row, every column in it. A NULL g (an
+    // entry the edit wrote set based) is no such row.
+    const wholeRows = !perCell && meta.n === meta.rows * C && unitJoinPays(meta.rows, C, idn.width)
+      && st.rows('SELECT count(*), coalesce(sum(o IS NOT g + c), 0) FROM ' + H, [])[0].map(Number).join() === meta.n + ',0';
+    // No two cells of a row adjacent (whole columns selected): every run is one cell.
+    if (!perCell && !wholeRows) {
+      perCell = Number(st.rows('SELECT EXISTS (SELECT 1 FROM (SELECT o - lag(o) OVER (PARTITION BY g ORDER BY o) AS step FROM ' + H + ') WHERE step = 1)', [])[0][0]) === 0;
+    }
+    // The columns each unit writes, read without the cells' values: the unit
+    // query, which carries them, evaluates two aggregates a column a cell.
+    const masks = wholeRows ? [columns.map((_, k) => k).join(',')] : st.rows(perCell
+      ? 'SELECT DISTINCT CAST(c AS TEXT) FROM ' + H
+      : "SELECT DISTINCT group_concat(c, ',' ORDER BY c) FROM (SELECT g, c, o - row_number() OVER (PARTITION BY g ORDER BY o) AS run FROM " + H + ') GROUP BY g, run', []).map((row) => String(row[0]));
     for (const mask of masks) if (!/^\d+(,\d+)*$/.test(mask)) throw new Error('Invalid history write unit ' + mask);
+    // The values of a unit, NEW.v<k> and NEW.x<k> for column k; a unit of one
+    // cell carries that cell's alone, whichever its column.
+    const at = (k) => (perCell ? '' : k);
+    const vx = perCell ? ['v', 'x'] : columns.flatMap((_, k) => ['v' + k, 'x' + k]);
+    const pick = (k, col) => 'max(CASE WHEN c = ' + k + ' THEN ' + col + ' END)';
+    const values = (valueOf) => columns.map((_, k) => valueOf(k, to) + ' AS v' + k + ', ' + (expect ? valueOf(k, expect) : 'NULL') + ' AS x' + k).join(', ');
+    let units;
+    if (perCell) {
+      units = 'SELECT o AS u, g, CAST(c AS TEXT) AS m, ' + ks.join(', ') + ', ' + to + ' AS v, ' + (expect ?? 'NULL') + ' AS x FROM ' + H;
+    } else if (wholeRows) {
+      // The history joined to itself, a copy a column, each found by its (key, c) primary key.
+      units = "SELECT h0.o AS u, h0.g AS g, '" + masks[0] + "' AS m, " + ks.map((k) => 'h0.' + k + ' AS ' + k).join(', ') + ', ' +
+        values((k, col) => 'h' + k + '.' + col) + ' FROM ' + columns.map((_, k) => H + ' AS h' + k).join(' CROSS JOIN ') + ' WHERE ' +
+        columns.map((_, k) => 'h' + k + '.c = ' + k + (k === 0 ? '' : ks.map((key) => ' AND h' + k + '.' + key + ' = h0.' + key).join(''))).join(' AND ');
+    } else {
+      units = "SELECT min(o) AS u, g, group_concat(c, ',' ORDER BY c) AS m, " + ks.map((k) => 'min(' + k + ') AS ' + k).join(', ') + ', ' + values(pick) +
+        ' FROM (SELECT *, o - row_number() OVER (PARTITION BY g ORDER BY o) AS run FROM ' + H + ') GROUP BY g, run';
+    }
     const T = Q(table);
     env.assertNoTempShadow(table);
     // The row's identity now: where the edit found it, unless a key moved it.
     const current = (i) => (moves ? '(SELECT k' + i + ' FROM ' + AT + ' WHERE g = NEW.g)' : 'NEW.k' + i);
     const ddl = ['CREATE TEMP VIEW ' + UNIT_VIEW + ' AS SELECT NULL AS u, NULL AS g, NULL AS m, ' +
-      ks.map((k) => 'NULL AS ' + k).join(', ') + ', ' + columns.map((_, k) => 'NULL AS v' + k + ', NULL AS x' + k).join(', ')];
+      [...ks, ...vx].map((name) => 'NULL AS ' + name).join(', ')];
     masks.forEach((mask, index) => {
       const written = mask.split(',').map(Number);
       for (const k of written) if (!(k >= 0 && k < C)) throw new Error('Invalid history write unit ' + mask);
@@ -1065,12 +1097,12 @@ export function createEngineHistory(env) {
         // Where the row is now: found by the key members just written and the
         // ones it kept, as worker.js read a moved row back.
         const value = (i) => {
-          if (ctx.identity.kind === 'rowid') return 'NEW.v' + keyIndices[0];
+          if (ctx.identity.kind === 'rowid') return 'NEW.v' + at(keyIndices[0]);
           const k = columns.findIndex((c) => c === ctx.identity.columns[i].identifier);
-          return k >= 0 && written.includes(k) ? 'NEW.v' + k : current(i);
+          return k >= 0 && written.includes(k) ? 'NEW.v' + at(k) : current(i);
         };
         follow = ctx.identity.kind === 'rowid'
-          ? 'UPDATE ' + AT + ' SET k0 = (SELECT rowid FROM ' + T + ' WHERE ' + Q(ctx.aliasColumn) + ' = NEW.v' + keyIndices[0] + ') WHERE g = NEW.g; '
+          ? 'UPDATE ' + AT + ' SET k0 = (SELECT rowid FROM ' + T + ' WHERE ' + Q(ctx.aliasColumn) + ' = NEW.v' + at(keyIndices[0]) + ') WHERE g = NEW.g; '
           : 'UPDATE ' + AT + ' SET (' + ks.join(', ') + ') = (SELECT ' + membersOf(idn, '').join(', ') + ' FROM ' + T +
             ' WHERE ' + ctx.identity.columns.map((column, i) => idn.keySql(column, '') + ' = ' + value(i)).join(' AND ') + ') WHERE g = NEW.g; ';
       }
@@ -1078,9 +1110,9 @@ export function createEngineHistory(env) {
         'CREATE TEMP TRIGGER "__sqlx_unit_' + index + '" INSTEAD OF INSERT ON ' + UNIT_VIEW + " WHEN NEW.m = '" + mask + "' BEGIN " +
         // Unqualified, as a trigger body requires; the caller refused a TEMP
         // object of the table's name, so this resolves to main.
-        'UPDATE OR ABORT ' + T + ' SET ' + written.map((k) => Q(columns[k]) + ' = NEW.v' + k).join(', ') +
+        'UPDATE OR ABORT ' + T + ' SET ' + written.map((k) => Q(columns[k]) + ' = NEW.v' + at(k)).join(', ') +
         ' WHERE ' + idn.match('', current) +
-        (expect ? written.map((k) => ' AND ' + exactEq(Q(columns[k]), 'NEW.x' + k)).join('') : '') + '; ' +
+        (expect ? written.map((k) => ' AND ' + exactEq(Q(columns[k]), 'NEW.x' + at(k))).join('') : '') + '; ' +
         "SELECT RAISE(ABORT, '" + UNIT_CONFLICT + "') WHERE changes() <> 1; " + follow + 'END'
       );
     });

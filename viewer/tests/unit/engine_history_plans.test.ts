@@ -17,13 +17,15 @@ import { encodeCellEdits, encodeRowIds } from '../../src/core/history-codec';
  * under the key's collation): a one-row delete of a 1,000,000-row table took
  * 135 ms where it takes 1.5. Every statement the worker prepares while it
  * edits, deletes, inserts and replays is explained here, as SQLite would run
- * it, on an analyzed table, and none may scan it.
+ * it, on an analyzed table, and none may scan it, nor the copies of itself the
+ * history is joined to (h1, h2, ..., one a column: orderedPass).
  */
 const workerSource = readFileSync(path.resolve(process.cwd(), '../viewer-dist/web/worker.js'), 'utf8');
 const wasmBinary = new Uint8Array(readFileSync(path.resolve(process.cwd(), 'vendor/sql.js/sql-wasm.wasm')));
 
 async function plannedWorker() {
     const scans: Array<{ sql: string; plan: string[] }> = [];
+    const joined: string[] = [];
     let explain = false;
     const responses: any[] = [];
     const self: any = {
@@ -38,7 +40,8 @@ async function plannedWorker() {
                         const statement = prepare(sql, ...rest);
                         if (explain && /__sqlx/.test(sql) && !/^\s*(CREATE|DROP|EXPLAIN)/i.test(sql)) {
                             const plan = database.exec('EXPLAIN QUERY PLAN ' + sql)[0]?.values.map((row: unknown[]) => String(row[3])) ?? [];
-                            if (plan.some((detail: string) => /^SCAN (main\.)?(big|keyed)\b/.test(detail))) scans.push({ sql: sql.slice(0, 200), plan });
+                            if (/ AS h0 CROSS JOIN /.test(sql)) joined.push(sql);
+                            if (plan.some((detail: string) => /^SCAN ((main\.)?(big|keyed)|h[1-9]\d*)\b/.test(detail))) scans.push({ sql: sql.slice(0, 200), plan });
                         }
                         return statement;
                     };
@@ -64,18 +67,19 @@ async function plannedWorker() {
         return response.content.data;
     };
     await invoke('initializeDatabase', 'plans.db', { content: null, wasmBinary });
-    return { invoke, scans, explaining: (on: boolean) => { explain = on; } };
+    return { invoke, scans, joined, explaining: (on: boolean) => { explain = on; } };
 }
 
 describe('engine-side history seeks the table, never scans it', () => {
     it('on analyzed rowid and WITHOUT ROWID tables, for edits, deletes, inserts and their replays', async () => {
-        const { invoke, scans, explaining } = await plannedWorker();
+        const { invoke, scans, joined, explaining } = await plannedWorker();
         await invoke('runQuery', 'CREATE TABLE big (id INTEGER PRIMARY KEY, a TEXT, u TEXT UNIQUE)');
         await invoke('runQuery', "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) INSERT INTO big SELECT i, 'a' || i, 'u' || i FROM n");
-        await invoke('runQuery', 'CREATE TABLE keyed (x TEXT, y INTEGER, v TEXT, PRIMARY KEY (x, y)) WITHOUT ROWID');
-        await invoke('runQuery', "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) INSERT INTO keyed SELECT 'x' || (i % 100), i, 'v' FROM n");
+        await invoke('runQuery', 'CREATE TABLE keyed (x TEXT, y INTEGER, v TEXT, w TEXT, PRIMARY KEY (x, y)) WITHOUT ROWID');
+        await invoke('runQuery', "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) INSERT INTO keyed SELECT 'x' || (i % 100), i, 'v', 'w' FROM n");
         await invoke('runQuery', 'ANALYZE main');
-        const keys = (await invoke('fetchTableData', 'keyed', { columns: ['rowid', 'v'], limit: 4, offset: 100 })).rows.map((row: unknown[]) => row[0]);
+        const keys = (await invoke('fetchTableData', 'keyed', { columns: ['rowid', 'v'], limit: 16, offset: 100 })).rows.map((row: unknown[]) => row[0]);
+        const rows = Array.from({ length: 12 }, (_, i) => i);
         explaining(true);
         const replay = async (answer: any) => {
             await invoke('undoHistoryEntry', answer.history.id);
@@ -86,7 +90,12 @@ describe('engine-side history seeks the table, never scans it', () => {
             ['big', [{ rowId: 6, column: 'a', value: 'z' }, { rowId: 6, column: 'u', value: 'z6' }]],
             ['big', [{ rowId: 7, column: 'id', value: 900000 }]],
             ['keyed', [{ rowId: keys[0], column: 'v', value: 'w' }]],
-            ['keyed', [{ rowId: keys[1], column: 'y', value: 900000 }]]
+            ['keyed', [{ rowId: keys[1], column: 'y', value: 900000 }]],
+            // Whole rows, then whole columns, written in order.
+            ['big', rows.flatMap(i => [{ rowId: 100 + i, column: 'a', value: 'r' }, { rowId: 100 + i, column: 'u', value: 'r' + i }])],
+            ['big', [...rows.map(i => ({ rowId: 200 + i, column: 'a', value: 'c' })), ...rows.map(i => ({ rowId: 200 + i, column: 'u', value: 'c' + i }))]],
+            ['keyed', rows.flatMap(i => [{ rowId: keys[4 + i], column: 'v', value: 'r' }, { rowId: keys[4 + i], column: 'w', value: 'r' }])],
+            ['keyed', [...rows.map(i => ({ rowId: keys[4 + i], column: 'v', value: 'c' })), ...rows.map(i => ({ rowId: keys[4 + i], column: 'w', value: 'c' }))]]
         ] as const) {
             await replay(await invoke('updateCellBatch', table, encodeCellEdits(table, updates as any), null, null, null, null, null));
         }
@@ -97,5 +106,6 @@ describe('engine-side history seeks the table, never scans it', () => {
         await replay(await invoke('importRows', 'big', [{ a: 'imported' }], {}));
         explaining(false);
         assert.deepEqual(scans, []);
+        assert.ok(joined.length > 0, 'no whole-row batch joined the history to itself');
     });
 });

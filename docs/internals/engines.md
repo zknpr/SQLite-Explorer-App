@@ -360,7 +360,13 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   cell or row values (a view's entry still carries its definitions); undo and redo send `undoHistoryEntry`/`redoHistoryEntry` with the id. A replay is
   set based (`UPDATE … FROM`, OR ABORT) where nothing can see the write order, else ordered
   (a TEMP view whose INSTEAD OF triggers run one UPDATE a unit), and writes a cell only where
-  it still holds exactly what the history recorded. TEMP is transactional, so the history
+  it still holds exactly what the history recorded. A unit is a cell of a rowid edit, else a run
+  of a row's adjacent cells, and `orderedPass` reads the units by the batch's shape: one value
+  column where every unit is one cell (whole columns selected), the history joined to itself on
+  its key, a copy a column, where every unit is a whole row (`unitJoinPays`: from 10 rows, to 60
+  columns), else two aggregates a column over each run. The units and their order are the same by
+  each: `engine_history_write_order.test.ts` and the native lane's `history-write-order/*` hold
+  every write of each shape, logged by triggers, to the traces of the one query there was before. TEMP is transactional, so the history
   lives with the session: a Save (COMMIT) keeps it; a ROLLBACK takes back the entries made
   since the last Save, and the host follows a console one (`reconcileConsoleRollback`, from
   the worker's `trackConsoleTransaction`, which reads the transaction and the change counters
