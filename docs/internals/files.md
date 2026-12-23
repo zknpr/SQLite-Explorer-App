@@ -429,7 +429,8 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   never executes another statement a request sends — least of all a COMMIT the user
   would see reported as saved. The page retires the database on that refusal and offers Reload Database;
   a refused `initializeDatabase` retires nothing, since the open or reload that sent it falls
-  back to WebAssembly.
+  back to WebAssembly. Refresh From Disk, whose `ROLLBACK` or `initializeDatabase` may be the first to
+  meet that refusal, retires the database and opens the new file at once (`refreshFile`).
   Device + inode ONLY: size and mtime change on every ordinary SQLite write (another
   process's DML, a WAL checkpoint, VACUUM), none of which orphan the handle. The WASM
   lane is the opposite by design: it holds a SNAPSHOT, so `read_database_bytes` records

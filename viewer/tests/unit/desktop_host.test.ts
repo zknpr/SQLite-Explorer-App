@@ -6527,7 +6527,7 @@ const FILE_CHANGED_MESSAGE = 'The database file was replaced, moved, deleted, or
 
 /**
  * A native host whose shell can be told to refuse every envelope as
- * file-changed (`shell.replaced = true`), plus a readDatabaseBytes the test
+ * file-changed (`shell.replaced = true`, or one sidecar's by its id), plus a readDatabaseBytes the test
  * can fail, so both reload lanes can be driven.
  */
 function makeReplaceableNativeHost(nativeOpts: { available?: boolean; openError?: string } = {}) {
@@ -6540,18 +6540,18 @@ function makeReplaceableNativeHost(nativeOpts: { available?: boolean; openError?
     fetchSchema: () => ({ tables: [], views: [], indexes: [] }),
     ping: () => true
   }, nativeOpts);
-  const shell = { replaced: false, failRead: false };
+  const shell: { replaced: boolean | string; failRead: boolean } = { replaced: false, failRead: false };
   const reads: unknown[][] = [];
   const refreshes: Array<Record<string, unknown>> = [];
   const made = makeHost({}, {
     ...members,
     nativeRpc: async (dbId: string, json: string) => {
-      if (shell.replaced) throw new Error(FILE_CHANGED_REFUSAL);
+      if (shell.replaced === true || shell.replaced === dbId) throw new Error(FILE_CHANGED_REFUSAL);
       return members.nativeRpc(dbId, json);
     },
     // The page route, refused alike; otherwise the sidecar's JSON answer.
     nativeReadPage: async (dbId: string, json: string) => {
-      if (shell.replaced) throw new Error(FILE_CHANGED_REFUSAL);
+      if (shell.replaced === true || shell.replaced === dbId) throw new Error(FILE_CHANGED_REFUSAL);
       return new TextEncoder().encode(await members.nativeRpc(dbId, json));
     },
     readDatabaseBytes: async (...args: unknown[]) => {
@@ -6674,6 +6674,35 @@ test('Reload of a retired database reopens the same file in place: a fresh sidec
   assert.deepEqual(nativeLog.envelopeIds.slice(-3).every(id => id === nativeLog.openedIds[1]), true,
     'every envelope after the reload is addressed to the NEW sidecar');
 });
+
+for (const unsaved of [false, true]) {
+  test(`Refresh From Disk opens a file that replaced the open one (${unsaved ? 'unsaved changes, discarded' : 'nothing unsaved'})`, async () => {
+    const nativeOpts: { openError?: string } = {};
+    const { host, nativeLog, txn, shell } = makeReplaceableNativeHost(nativeOpts);
+    await host.start();
+    await host.openFromShellPath('/tmp/a.db');
+    const dbId = host.activeDatabaseId();
+    if (unsaved) await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+    // Nothing was read since: Refresh is the first to find out.
+    shell.replaced = nativeLog.openedIds[0];
+    await host.refreshFromDisk();
+    assert.deepEqual(host.listDatabases().map(d => [d.dbId, d.name, d.engine, d.isDirty]), [[dbId, 'a.db', 'native', false]]);
+    assert.deepEqual([nativeLog.openedIds.length, nativeLog.closedIds.length, txn.open], [2, 1, false]);
+    assert.equal((await host.invoke('initialize', []) as Record<string, unknown>).reloadRequiredReason, undefined);
+    await host.invoke('fetchSchema', []);
+
+    // A file that cannot be opened leaves the database there to reload.
+    shell.replaced = nativeLog.openedIds[1];
+    nativeOpts.openError = 'ERR_NATIVE_PATH_NOT_ALLOWED: cannot resolve /tmp/a.db';
+    shell.failRead = true;
+    await assert.rejects(host.refreshFromDisk(), { message: 'EACCES: permission denied' });
+    assert.deepEqual(host.listDatabases().map(d => d.name), ['a.db']);
+    assert.match(String((await host.invoke('initialize', []) as Record<string, unknown>).reloadRequiredReason), /EACCES/);
+    nativeOpts.openError = undefined;
+    await host.refreshFromDisk();
+    await host.invoke('fetchSchema', []);
+  });
+}
 
 test('a failed reopen keeps the database retired with the NEW reason; a later Reload can still succeed (and may land on WASM)', async () => {
   const nativeOpts: { available?: boolean; openError?: string } = {};

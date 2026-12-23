@@ -3190,13 +3190,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * holds the document the entry's path, name and tracker still describe. A
      * later Save would then COMMIT an empty native session (reporting "saved"
      * having written nothing) or export whatever the worker now holds over the
-     * real file. So a failed re-init CLOSES that database: the file on disk is
-     * untouched and the user reopens it.
+     * real file. So a failed re-init CLOSES that database, and the user opens
+     * the file again.
      */
     async function reinitializeOrClose(entry, config) {
         try {
             await initializeWorkerDatabase(entry, entry.currentName, config);
         } catch (error) {
+            // The file was replaced: refreshFile opens the new one.
+            if (error instanceof DatabaseFileChangedError) throw error;
             const name = entry.currentName;
             try {
                 await closeDatabaseById(entry.dbId);
@@ -3204,8 +3206,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 console.warn(`Closing "${name}" after a failed refresh failed:`, closeError);
             }
             const failed = new Error(
-                `Refreshing "${name}" failed and its session could not be recovered, so it was `
-                + `closed — the file on disk is unchanged (${error?.message ?? error})`
+                `Refreshing "${name}" failed and its session could not be recovered, so it was closed (${error?.message ?? error})`
             );
             failed.cause = error;
             throw failed;
@@ -3962,8 +3963,17 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // replaces the in-memory image): roll the session transaction
                 // back, then reopen the SAME bound path on this database's
                 // sidecar — the file is live, so no bytes ride the bridge.
-                await endSessionTxn(entry, 'ROLLBACK');
-                await reinitializeOrClose(entry, { path: entry.nativeBoundPath, readOnlyMode: false });
+                try {
+                    await endSessionTxn(entry, 'ROLLBACK');
+                    await reinitializeOrClose(entry, { path: entry.nativeBoundPath, readOnlyMode: false });
+                } catch (error) {
+                    // Another file is at the path now, which this sidecar never
+                    // opens: reloaded as a retired database is, which it stays
+                    // when the new file cannot be opened.
+                    if (!(error instanceof DatabaseFileChangedError)) throw error;
+                    await retireEntry(entry, error);
+                    await reopenRetiredEntry(entry);
+                }
                 updateTitle();
                 return connectionResult();
             }
