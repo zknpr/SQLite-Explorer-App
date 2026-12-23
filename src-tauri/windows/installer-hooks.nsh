@@ -58,7 +58,7 @@
 !macroend
 
 ; In an update, the app that started it asked about its own unsaved work and is
-; exiting: gives it up to ten seconds to go. A file opened from Explorer runs in a
+; exiting: gives it about twelve seconds to go. A file opened from Explorer runs in a
 ; process of its own, which nobody has asked: what is open after that is asked about.
 !macro WaitForTheUpdatedApp
   !insertmacro AppStartedThis

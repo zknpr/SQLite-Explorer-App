@@ -93,7 +93,7 @@ Who may update the app, what is trusted, and what is checked before a release.
   (`NSIS_HOOK_PREUNINSTALL`). It finds the app as Tauri does, through the Restart Manager on
   the installed executable, and Tauri's check still runs after it. In an update the app
   starts (`/P /UPDATE`) the start is not asked: the app asked about its own unsaved work and
-  is exiting. Before the files are copied the installer gives it up to ten seconds to go
+  is exiting. Before the files are copied the installer gives it about twelve seconds to go
   (`WaitForTheUpdatedApp`), then asks about what is still open: a file opened from Explorer
   runs in a process of its own, whose edits the updating one does not know. Cancel leaves
   the old version installed. A silent run (`/S`) is not asked and ends the app, as Tauri's
