@@ -2396,6 +2396,50 @@ test('Auto-Commit: an undo back to what the file holds ends the transaction its 
   assert.deepEqual([unsaved(), notices.length], [false, 1]);
 });
 
+/** A database on `engine` that takes an edit and a console write, and the changes and runs its engine was sent, in order. */
+async function changesAndRuns(engine: 'native' | 'wasm') {
+  const handlers = { updateCell: () => 1, runConsole: () => ({ results: [], mutated: true, changes: 1, durationMs: 1 }) };
+  const bridge = { nativeStopConsole: async () => 'idle' };
+  const made = engine === 'native' ? makeNativeHost(handlers, {}, bridge, { reportsSession: true })
+    : makeHost({ ...handlers, exportDatabase: () => new Uint8Array([1]) }, bridge);
+  await made.host.start();
+  made.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await made.host.openFromShellPath('/tmp/y.db');
+  const sent = () => (engine === 'native' ? (made as ReturnType<typeof makeNativeHost>).nativeLog.envelopes : made.posted)
+    .map(({ content }) => content.targetMethod).filter(method => method === 'updateCellBatch' || method === 'runConsole');
+  const tick = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  return { host: made.host, sent, tick, edit: () => made.host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]) };
+}
+
+for (const engine of ['native', 'wasm'] as const) {
+  test(`a console run (${engine}) runs after the change the page was about to ask for`, async () => {
+    const { host, sent, tick, edit } = await changesAndRuns(engine);
+    const asked = host.changeComing();   // the page reads the cell first
+    const run = host.invoke('runConsole', ['UPDATE t SET c = 1', {}]);
+    await tick();
+    assert.deepEqual(sent(), []);
+    const edited = edit();
+    asked();
+    await Promise.all([edited, run]);
+    assert.deepEqual(sent(), ['updateCellBatch', 'runConsole']);
+  });
+
+  test(`a console run (${engine}) stopped while it waits for a change never runs, and the change is made`, async () => {
+    const { host, sent, tick, edit } = await changesAndRuns(engine);
+    const asked = host.changeComing();
+    const run = host.invoke('runConsole', ['UPDATE t SET c = 1', {}]) as Promise<{ stopped: boolean; mutated: boolean }>;
+    await tick();
+    assert.equal((await host.stopConsoleRun(false)).outcome, 'stopped');
+    const { stopped, mutated } = await run;
+    assert.deepEqual([stopped, mutated], [true, false]);
+    const edited = edit();
+    asked();
+    await edited;
+    await host.saveToDisk();   // its turn is not held up by the run
+    assert.deepEqual([sent(), host.hasUnsavedChanges()], [['updateCellBatch'], false]);
+  });
+}
+
 test('Auto-Commit: a WebAssembly database whose worker died while its file was written refuses the change', async () => {
   let workers: FakeWorker[] = [];
   const notices: unknown[] = [];
@@ -7828,6 +7872,17 @@ test('a change waits for the BEGIN of one asked for before it, though another ha
   await Promise.all([second, third]);
   assert.deepEqual(answered, ['saved', 'opens the session', 'second', 'third']);
   assert.equal(cell.value, 'third');
+});
+
+test('a console run waits for a change whose BEGIN is still on its way', async () => {
+  const { host, cell, hold, tick, editTo } = await cellHost('native');
+  const begin = hold('begin');
+  const edited = editTo('edited');
+  const run = host.invoke('runConsole', ['from the console', {}]);
+  await tick();
+  begin();
+  await Promise.all([edited, run]);
+  assert.equal(cell.value, 'from the console', 'the run came last');
 });
 
 for (const engine of ENGINES) {

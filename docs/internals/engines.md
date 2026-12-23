@@ -29,6 +29,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   for wait for the changes and Saves asked for before them, a console run included, and what is asked for
   after an undo or redo waits for it (`desktop-host.js` `takeTurn`, per database). A grid edit reads its
   cell before it asks for the change, and says so first (`host.changeComing`), so they wait for it too.
+  So does a console run, which would otherwise be sent ahead of a change that still waits for that read, or for
+  its own `BEGIN`.
   What waited is refused if the database was closed, retired or reloaded meanwhile. A Save on every change
   is part of that change and waits for no other.
   The session begins with
@@ -240,8 +242,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   `transactionHoldsWork`: the page's count can lag an edit queued ahead of the run) and decides a stop: "stop if safe" interrupts anything but the last class, which answers
   `confirm`; only the user's "Stop and discard" in the in-page question (never `window.confirm`)
   sends the forced stop. A stop between two statements interrupts nothing and the run ends
-  before the next one; a Stop on a native run still waiting its turn behind an earlier call
-  takes it out of the queue (`callWorker`'s `beforeSend`), and none of it runs. Natively each console statement runs on the runtime's thread pool
+  before the next one; a Stop on a run still waiting its turn behind an earlier change or Save, or natively
+  any earlier call, takes it out of the queue (`callWorker`'s `beforeSend`), and none of it runs. Natively each console statement runs on the runtime's thread pool
   (`sqljs-shim.js` `materializeAsync`, and a read's JSON-line read `readFirstColumnAsync`; the
   fork's `allAsync` on the same connection, with an `AbortSignal`), so the sidecar reads the shell's out-of-band stop (`native_stop_console`,
   answered in `native-host.js` `answerConsoleStop` outside `frameChain`) while it runs; this costs

@@ -769,14 +769,16 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
 
     /**
      * The turn of one operation on a database: a 'change' (an edit, DDL, an
-     * import, a console run), a 'step' (an undo or a redo) or a 'save'. A step
+     * import), a 'console' run, a 'step' (an undo or a redo) or a 'save'. A step
      * takes the newest change the history holds, and a change or a Save on its
      * way is not in it yet: undo would take back the change before it, or have
      * its result called saved. A Save that did not wait for such a change would
-     * find nothing unsaved and answer "Saved". So a step and a Save wait for
-     * everything asked for before them to end, and what is asked for after a
-     * step waits for that step. Changes do not wait for each other, nor for a
-     * Save that has begun, and begin in the order they were asked for.
+     * find nothing unsaved and answer "Saved". A console run is to read and
+     * write what those changes left, and a change that has begun may still wait
+     * for its BEGIN, with nothing sent. So all three wait for everything asked for before them to end, and what
+     * is asked for after a step waits for that step. Changes do not wait for
+     * each other, nor for a Save or a run that has begun, and begin in the
+     * order they were asked for.
      *
      * `ready` is null when nothing is waited for, and otherwise rejects when
      * the database was closed, retired or reloaded meanwhile: the operation was
@@ -1463,6 +1465,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             })), args);
         }
         countGivesWay(entry, method, args);
+        beforeSend?.();
         return new Promise((resolve, reject) => {
             register(resolve, reject);
             postToWorker(entry.worker, entry.sharedWords, message, transfer);
@@ -1847,8 +1850,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             words: entry.engine !== 'wasm' || entry.sharedWords?.state !== 'shared' ? null
                 : consoleRun === null ? sharedStopWords() : allocateSharedWords(CONSOLE_STOP_WORDS),
             ended: false,
-            // Natively: whether the run's frame was sent (its turn came), and
-            // a Stop that came first (stopConsoleRun), which keeps it from being sent.
+            // Whether the run was sent (its turn came), and a Stop that came
+            // first (stopConsoleRun), which keeps it from being sent.
             sent: false,
             stoppedBeforeSent: false,
             takeOutOfQueue: null
@@ -2049,7 +2052,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return 'Stopped. Nothing before the stopped statement was rolled back; the statements after it did not run.';
     }
 
-    /** What a native console run's call resolves to when a Stop took it out of the queue before it was sent. */
+    /** What a console run's wait resolves to when a Stop took it out of the queue before it was sent. */
     const QUEUED_RUN_STOPPED = Symbol('console run stopped before it was sent');
 
     /** How often a stop asks again for a run whose frame has not reached the sidecar yet, and for how long. */
@@ -2073,18 +2076,18 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const run = consoleRun;
         if (run === null) return { outcome: 'idle' };
         const info = { engine: run.engine, databaseName: run.entry.currentName, edits: run.entry.tracker.uncommittedCount() };
+        if (run.engine === 'native' && typeof bridge.nativeStopConsole !== 'function') return { outcome: 'unavailable', ...info };
+        if (run.ended) return { outcome: 'idle', ...info };
+        // The run still waits its turn behind the database's earlier changes
+        // (takeTurn), or natively its earlier calls (runNativeTurn), and neither
+        // the shell nor the worker knows of it. Nothing of the run has executed,
+        // so it is taken out of the queue, never sent.
+        if (!run.sent) {
+            run.stoppedBeforeSent = true;
+            run.takeOutOfQueue?.();
+            return { outcome: 'stopped', ...info };
+        }
         if (run.engine === 'native') {
-            if (typeof bridge.nativeStopConsole !== 'function') return { outcome: 'unavailable', ...info };
-            if (run.ended) return { outcome: 'idle', ...info };
-            // The run's frame still waits its turn behind the database's earlier
-            // calls (runNativeTurn), and the shell knows nothing of it: it would
-            // answer 'idle' for as long as the call ahead takes. Nothing of the
-            // run has executed, so it is taken out of the queue, never sent.
-            if (!run.sent) {
-                run.stoppedBeforeSent = true;
-                run.takeOutOfQueue?.();
-                return { outcome: 'stopped', ...info };
-            }
             // Sent, and the shell may not have it pending yet: it answers
             // 'idle' until it does.
             for (let attempt = 0; ; attempt++) {
@@ -4325,23 +4328,27 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 const issuedTo = entry.nativeDbId;
                 // The run's stop channel (stopConsoleRun), from here until
                 // its answer arrives.
-                const turn = takeTurn(entry, 'change', method);
                 const run = startConsoleRun(entry);
-                // Natively a Stop while the run waits its turn takes it out
-                // of the queue (stopConsoleRun): it answers at once, and
-                // its turn sends nothing.
-                const takenOut = entry.engine === 'native'
-                    ? new Promise((resolve) => { run.takeOutOfQueue = () => resolve(QUEUED_RUN_STOPPED); })
-                    : null;
+                // A Stop while the run waits its turn takes it out of the queue
+                // (stopConsoleRun): it answers at once, and nothing is sent.
+                const takenOut = new Promise((resolve) => { run.takeOutOfQueue = () => resolve(QUEUED_RUN_STOPPED); });
+                let turn = null;
                 const stoppedBeforeSent = {
                     results: [], error: 'Stopped before statement 1', stopped: true, rolledBack: false,
                     committed: false, mutated: false, changes: 0,
                     notice: 'Stopped. The run was waiting for an earlier call on this database, and none of it ran.'
                 };
                 try {
+                    // The changes the page is about to ask for, as in inTurn.
+                    if (entry.comingChanges.size > 0) {
+                        const generation = entry.connectionGeneration;
+                        if (await Promise.race([Promise.all(entry.comingChanges), takenOut]) === QUEUED_RUN_STOPPED) return stoppedBeforeSent;
+                        assertSameConnection(entry, generation, 'console', method);
+                        run.unsaved = entry.tracker.hasUncommittedChanges();
+                    }
+                    turn = takeTurn(entry, 'console', method);
                     if (turn.ready) {
-                        const ready = takenOut === null ? turn.ready : Promise.race([turn.ready, takenOut]);
-                        if (await ready === QUEUED_RUN_STOPPED) {
+                        if (await Promise.race([turn.ready, takenOut]) === QUEUED_RUN_STOPPED) {
                             turn.ready.catch(() => {});
                             return stoppedBeforeSent;
                         }
@@ -4386,15 +4393,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                             : runArgs, {
                             ...(inFrame ? { nativeContent: (content) => { session = content.nativeSession; } } : {}),
                             onMessageId: (id) => { run.messageId = id; },
-                            ...(takenOut === null ? {} : {
-                                beforeSend: () => {
-                                    if (run.stoppedBeforeSent) throw new Error('The console run was stopped before it was sent');
-                                    run.sent = true;
-                                }
-                            })
+                            beforeSend: () => {
+                                if (run.stoppedBeforeSent) throw new Error('The console run was stopped before it was sent');
+                                run.sent = true;
+                            }
                         });
                         turn.begun();
-                        result = takenOut === null ? await call : await Promise.race([call, takenOut]);
+                        result = await Promise.race([call, takenOut]);
                         if (result === QUEUED_RUN_STOPPED) {
                             // Its turn throws, unawaited by anyone now.
                             call.catch(() => {});
@@ -4490,7 +4495,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     throw await retireIfSessionEnded(entry, error, issuedTo);
                 } finally {
                     endConsoleRun(run);
-                    turn.end();
+                    turn?.end();
                 }
             }
             if (method === 'fetchTableCount') return countRows(entry, args);
