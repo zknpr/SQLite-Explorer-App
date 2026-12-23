@@ -584,7 +584,10 @@ function toBindableParameters(values) {
  * an array index, the canonical decimal form of an integer from 0 to 2^32 - 2.
  */
 function isArrayIndexName(name) {
-    return /^(?:0|[1-9][0-9]*)$/.test(name) && Number(name) <= 4294967294;
+    // The length first: an index has at most ten digits, and QuickJS tries the
+    // pattern at every position of a name, which for an unnamed expression
+    // is the expression's whole text.
+    return name.length <= 10 && /^(?:0|[1-9][0-9]*)$/.test(name) && Number(name) <= 4294967294;
 }
 
 /**

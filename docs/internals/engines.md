@@ -367,7 +367,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   (`dropHistoryEntries`): evicted and cut ones once 64 ids or 1 MiB of their history wait,
   any other discard at once. Whatever the page sends, the engine charges an edit at least what
   its new values store and refuses an entry past 4,096 live ones or 1.25 GiB (`admitEntry`,
-  in the catalog row's own INSERT).
+  in the catalog row's own INSERT, which sums the catalog's `bytes` column).
   Nothing in TEMP is trusted: the catalog and a shape's two shared tables must be exactly what
   the module makes, with no index of anyone else's on the shared ones, and no trigger may
   sit on a `__sqlx_*` TEMP object (`ensureTemp`, one statement before every write to them,
@@ -380,9 +380,14 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   dropped at the end of every message outside `SCHEMA_STABLE_METHODS` (nothing is kept while
   one runs), on any failed message, on the native shim's `schemaGeneration` (a ROLLBACK, a
   schema_version or writable_schema write, a failed run) and, where another connection can
-  open the file, on the main schema cookie; a refusal is never kept. The history's statements
-  stay prepared per connection (`keptHistoryStatements`, 64 at most, found by `===`: the
-  native engine's QuickJS missed long texts as Map keys); SQLite recompiles one whose schema
-  changed. JSON-merge batches (`json_patch`) keep their
+  open the file, on the main schema cookie; a refusal is never kept. The SQL texts an edit and a
+  row's image are written with are kept too, the last ones only (`editTexts`, `rowTexts`): for
+  the very facts they were built from, compared as objects and only where those are frozen, so
+  they go when the facts do. The history's statements
+  stay prepared per connection (`keptHistoryStatements`, 64 at most, found by `===` from where
+  the last search ended: the native engine's QuickJS missed long texts as Map keys); SQLite
+  recompiles one whose schema changed. A long result column in a statement read on every
+  operation has a short alias: the binding makes a property name of it on every row.
+  JSON-merge batches (`json_patch`) keep their
   per-cell states in TEMP as well (`keepJsCells`) and replay row by row. The import
   fingerprint skips every one of these TEMP tables (`HISTORY_TEMP_OBJECTS_SQL`).

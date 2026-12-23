@@ -54,9 +54,10 @@ const AT = 'temp."__sqlx_at"';
 const UNIT_VIEW = '"__sqlx_unit"';
 /** Prefix of every TEMP object this module makes (readImportSchemaVersion skips them). */
 export const HISTORY_TEMP_PREFIX = '__sqlx_';
-const CATALOG_DDL = 'CREATE TEMP TABLE IF NOT EXISTS "__sqlx_history"(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, tbl TEXT NOT NULL, meta TEXT NOT NULL)';
+const CATALOG_COLUMNS = '"__sqlx_history"(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, tbl TEXT NOT NULL, bytes NOT NULL, meta TEXT NOT NULL)';
+const CATALOG_DDL = 'CREATE TEMP TABLE IF NOT EXISTS ' + CATALOG_COLUMNS;
 /** CATALOG_DDL as temp.sqlite_schema keeps it (SQLite stores "CREATE TABLE" and the rest as written). */
-const CATALOG_SQL = 'CREATE TABLE "__sqlx_history"(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, tbl TEXT NOT NULL, meta TEXT NOT NULL)';
+const CATALOG_SQL = 'CREATE TABLE ' + CATALOG_COLUMNS;
 /** The catalog's text, and how many triggers sit on a TEMP object named __sqlx_* (GLOB: _ is literal). */
 const TEMP_OBJECTS_CHECK_SQL = "SELECT (SELECT sql FROM temp.sqlite_schema WHERE type = 'table' AND name = '__sqlx_history'), " +
   "(SELECT count(*) FROM temp.sqlite_schema WHERE type = 'trigger' AND tbl_name GLOB '__sqlx_*')";
@@ -97,11 +98,11 @@ const MAX_TABLE_COLUMNS = 2000;
  * text (null when it is not a table), and the indexes on them that SQLite did
  * not make itself (sql IS NOT NULL).
  */
-const SHAPE_CHECK_SQL = "SELECT (SELECT sql FROM temp.sqlite_schema WHERE type = 'table' AND name = '__sqlx_history'), " +
-  "(SELECT count(*) FROM temp.sqlite_schema WHERE type = 'trigger' AND tbl_name GLOB '__sqlx_*'), " +
-  "(SELECT sql FROM temp.sqlite_schema WHERE type = 'table' AND name = ?1), " +
-  "(SELECT sql FROM temp.sqlite_schema WHERE type = 'table' AND name = ?2), " +
-  "(SELECT count(*) FROM temp.sqlite_schema WHERE type = 'index' AND sql IS NOT NULL AND tbl_name IN (?1, ?2))";
+const SHAPE_CHECK_SQL = "SELECT (SELECT sql FROM temp.sqlite_schema WHERE type = 'table' AND name = '__sqlx_history') AS c, " +
+  "(SELECT count(*) FROM temp.sqlite_schema WHERE type = 'trigger' AND tbl_name GLOB '__sqlx_*') AS t, " +
+  "(SELECT sql FROM temp.sqlite_schema WHERE type = 'table' AND name = ?1) AS w, " +
+  "(SELECT sql FROM temp.sqlite_schema WHERE type = 'table' AND name = ?2) AS s, " +
+  "(SELECT count(*) FROM temp.sqlite_schema WHERE type = 'index' AND sql IS NOT NULL AND tbl_name IN (?1, ?2)) AS i";
 /** A shared store's name, as sharedShape makes it: c<width>[m] for cells, r<width>_<columns> for rows. */
 const STORE_NAME = /^__sqlx_s_(?:c([1-9]\d{0,3})(m?)|r([1-9]\d{0,3})_(\d{1,4}))$/;
 const STORE_TABLES_SQL = "SELECT name, sql FROM temp.sqlite_schema WHERE type = 'table' AND name GLOB '__sqlx_s_*'";
@@ -136,6 +137,14 @@ function entryBody(kind, width, extra) {
 }
 
 /**
+ * The shapes made so far: texts of the integers alone, the same for every
+ * connection. A 51-column row's were most of what an added row spent between
+ * its statements in the native engine's interpreter.
+ */
+const sharedShapes = [];
+const MAX_SHARED_SHAPES = 32;
+
+/**
  * The shared TEMP tables of one entry shape: kind 'cells' (extra: whether
  * the edit moves a key) or 'rows' (extra: the image column count), of an
  * identity `width` members wide. The work table holds one operation's
@@ -148,21 +157,35 @@ function sharedShape(kind, width, extra) {
   if (!Number.isSafeInteger(width) || width < 1 || width > 2000) throw new Error('Invalid history entry width ' + width);
   if (kind === 'rows' && (!Number.isSafeInteger(extra) || extra < 0 || extra > 2000)) throw new Error('Invalid history entry column count ' + extra);
   const suffix = kind === 'cells' ? 'c' + width + (extra ? 'm' : '') : 'r' + width + '_' + extra;
+  const made = sharedShapes.find((shape) => shape.suffix === suffix);
+  if (made !== undefined) return made;
   const body = entryBody(kind, width, kind === 'cells' ? Boolean(extra) : extra);
   const workName = '__sqlx_w_' + suffix;
   const storeName = '__sqlx_s_' + suffix;
-  return {
+  const work = 'temp."' + workName + '"';
+  const store = 'temp."' + storeName + '"';
+  const columns = body.columns.join(', ');
+  const shape = Object.freeze({
+    suffix,
     workName,
     storeName,
-    work: 'temp."' + workName + '"',
-    store: 'temp."' + storeName + '"',
+    work,
+    store,
+    columns,
     workDdl: 'CREATE TEMP TABLE IF NOT EXISTS "' + workName + '"(' + body.own,
     storeDdl: 'CREATE TEMP TABLE IF NOT EXISTS "' + storeName + '"(' + body.stored,
     // As temp.sqlite_schema keeps them.
     workSql: 'CREATE TABLE "' + workName + '"(' + body.own,
     storeSql: 'CREATE TABLE "' + storeName + '"(' + body.stored,
-    columns: body.columns.join(', ')
-  };
+    // One entry's rows (?1) out of the store, into it from the work table, and back.
+    clearWork: 'DELETE FROM ' + work,
+    clearStored: 'DELETE FROM ' + store + ' WHERE id = ?1',
+    storeWork: 'INSERT INTO ' + store + '(id, ' + columns + ') SELECT ?1, ' + columns + ' FROM ' + work,
+    loadStored: 'INSERT INTO ' + work + '(' + columns + ') SELECT ' + columns + ' FROM ' + store + ' WHERE id = ?1'
+  });
+  if (sharedShapes.length >= MAX_SHARED_SHAPES) sharedShapes.length = 0;
+  sharedShapes.push(shape);
+  return shape;
 }
 
 /** The shape a store's name names, or null for a name sharedShape does not make. */
@@ -182,10 +205,13 @@ function shapeOfStore(name) {
  */
 export const MAX_HISTORY_ENTRIES = 4096;
 export const MAX_HISTORY_BYTES = 1280 * 1024 * 1024;
-/** An entry's catalog row, written only within MAX_HISTORY_* (admitEntry): ?1 id, ?2 kind, ?3 table, ?4 meta, ?5 its bytes. */
-const ADMIT_ENTRY_SQL = 'INSERT INTO ' + HISTORY_CATALOG + '(id, kind, tbl, meta) SELECT ?1, ?2, ?3, ?4 WHERE ' +
-  '(SELECT count(*) FROM ' + HISTORY_CATALOG + ') < ' + MAX_HISTORY_ENTRIES + ' AND ' +
-  "(SELECT coalesce(sum(json_extract(meta, '$.bytes')), 0) FROM " + HISTORY_CATALOG + ') + ?5 <= ' + MAX_HISTORY_BYTES;
+/**
+ * An entry's catalog row, written only within MAX_HISTORY_* (admitEntry): ?1 id, ?2 kind, ?3 table, ?4 meta, ?5 its bytes.
+ * Its bytes are a column of their own: every small edit sums them, and read out of each entry's meta they
+ * were a tenth of a one-cell edit with 160 entries kept.
+ */
+const ADMIT_ENTRY_SQL = 'INSERT INTO ' + HISTORY_CATALOG + '(id, kind, tbl, bytes, meta) SELECT ?1, ?2, ?3, ?5, ?4 WHERE ' +
+  '(SELECT count(*) < ' + MAX_HISTORY_ENTRIES + ' AND coalesce(sum(bytes), 0) + ?5 <= ' + MAX_HISTORY_BYTES + ' FROM ' + HISTORY_CATALOG + ')';
 
 /** An entry id as this module minted it: a positive safe integer. */
 export function assertHistoryId(id) {
@@ -414,7 +440,7 @@ export function createEngineHistory(env) {
     const name = env.savepoint(prefix);
     const st = env.statements();
     try {
-      st.run('SAVEPOINT ' + name, []);
+      env.run('SAVEPOINT ' + name);
     } catch (error) {
       st.free();
       throw error;
@@ -458,13 +484,13 @@ export function createEngineHistory(env) {
    * under that id are taken out first: they are not the entry's.
    */
   function storeShared(st, shape, id, count, failure) {
-    st.run('DELETE FROM ' + shape.store + ' WHERE id = ?1', [id]);
-    st.run('INSERT INTO ' + shape.store + '(id, ' + shape.columns + ') SELECT ?1, ' + shape.columns + ' FROM ' + shape.work, [id]);
+    st.run(shape.clearStored, [id]);
+    st.run(shape.storeWork, [id]);
     if (env.changes() !== count) throw failure();
     // The work table holds nothing past its operation: what stayed there would
     // be held past the entry's drop and charged to nothing (admitEntry counts
     // the catalog's entries).
-    st.run('DELETE FROM ' + shape.work, []);
+    st.run(shape.clearWork, []);
   }
 
   /**
@@ -474,9 +500,9 @@ export function createEngineHistory(env) {
    */
   function loadShared(st, shape, id, count) {
     ensureTemp(st, shape);
-    st.run('DELETE FROM ' + shape.work, []);
+    st.run(shape.clearWork, []);
     try {
-      st.run('INSERT INTO ' + shape.work + '(' + shape.columns + ') SELECT ' + shape.columns + ' FROM ' + shape.store + ' WHERE id = ?1', [id]);
+      st.run(shape.loadStored, [id]);
     } catch (error) {
       // Two rows of one identity under the id: not what this module stored.
       if (/UNIQUE constraint failed: __sqlx_w/.test(String(error?.message))) return false;
@@ -556,7 +582,7 @@ export function createEngineHistory(env) {
         settleDrops();
         continue;
       }
-      const [count, held] = st.rows('SELECT count(*), coalesce(sum(json_extract(meta, \'$.bytes\')), 0) FROM ' + HISTORY_CATALOG, [])[0].map(Number);
+      const [count, held] = st.rows('SELECT count(*), coalesce(sum(bytes), 0) FROM ' + HISTORY_CATALOG, [])[0].map(Number);
       throw new Error(
         'The engine already keeps ' + count + ' undo history entries (' + held + ' bytes); this change needs ' + bytes +
         ' more, past its ' + MAX_HISTORY_ENTRIES + '-entry, ' + MAX_HISTORY_BYTES + '-byte limit. Nothing was changed. ' +
@@ -639,6 +665,78 @@ export function createEngineHistory(env) {
   const E_SUBQUERY = '(SELECT key AS seq, value AS el, value ->> 1 AS col FROM pragma.jsonb_each(?1))';
 
   /**
+   * The parts of an edit's SQL that depend on its table, identity, rowid
+   * alias and columns alone. The last ones are kept as rowTexts keeps a row
+   * entry's: for the very identity object they were built from, where it is
+   * frozen, and for the same columns by name, so that a run of edits of one
+   * column builds them once.
+   */
+  let keptEditTexts = null;
+  function editTexts(table, identity, aliasColumn, columns) {
+    const kept = keptEditTexts;
+    if (kept !== null && kept.table === table && kept.identity === identity && kept.aliasColumn === aliasColumn
+      && sameNames(kept.columns, columns)) return kept;
+    const T = escapeMainIdentifier(table);
+    const idn = identitySql(identity);
+    const keyIndices = identity.kind === 'rowid'
+      ? (aliasColumn === undefined ? [] : columns.flatMap((c, i) => (sameIdentifier(c, aliasColumn) ? [i] : [])))
+      : columns.flatMap((c, i) => (identity.columns.some((k) => k.identifier === c) ? [i] : []));
+    // CROSS JOIN keeps the request the outer loop: the planner has no
+    // statistics for it and could otherwise scan the table and probe it.
+    const join = ' FROM ' + E_SUBQUERY + ' AS e CROSS JOIN ' + T + ' AS t ON ' + requestMatch(identity, idn, 't', 'e.el') +
+      ' WHERE ' + validCol(columns.length);
+    // Metadata only: the sizes of the priors, the cells that name a row, and
+    // the first prior over the edit limit (?2).
+    const size = (oversize) => 'SELECT count(*) AS n, coalesce(sum(' + columnCase('e.col', columns, (c) => valueBytesSql('t.' + Q(c))) + '), 0) AS b, ' + oversize + ' AS o' + join;
+    const texts = {
+      table,
+      identity,
+      aliasColumn,
+      columns: [...columns],
+      T,
+      idn,
+      keyIndices,
+      join,
+      size: size('NULL'),
+      sizeWithin: size('min(CASE WHEN ' + columnCase('e.col', columns, (c) =>
+        "(typeof(t." + Q(c) + ") IN ('text', 'blob') AND octet_length(t." + Q(c) + ') > ?2)') + ' THEN e.seq END)'),
+      captureInto: '(' + kCols(idn).join(', ') + ', c, seq, o, prior, post) SELECT ' + membersOf(idn, 't').join(', ') +
+        ', e.col, e.seq, e.seq, ' + columnCase('e.col', columns, (c) => 't.' + Q(c)) + ', ' + decodeTagged('e.el', 2) + join,
+      /** editCells's read of the staged cells, for the history table and declared types it was built for. */
+      staged: null
+    };
+    if (Object.isFrozen(identity)) keptEditTexts = texts;
+    return texts;
+  }
+  const sameNames = (a, b) => a.length === b.length && a.every((name, i) => name === b[i]);
+
+  /**
+   * How an edit reads the cells it staged in H: their rows, the bytes they
+   * take, and those their column's declared type may convert (editCells says
+   * what each is for).
+   */
+  function stagedRead(texts, H, types, moves) {
+    if (texts.staged !== null && texts.staged.H === H && sameNames(texts.staged.types, types)) return texts.staged;
+    const ks = kCols(texts.idn);
+    const keeps = types.map((type) => (type === undefined ? null : affinityKeeps(type)));
+    const converting = keeps.flatMap((k, i) => (k === null ? [] : ['WHEN ' + i + ' THEN typeof(post) NOT IN (' + k.map((s) => "'" + s + "'").join(', ') + ')' +
+      (k.includes('real') ? " OR (typeof(post) = 'real' AND post = 0)" : '')]));
+    const readsBack = moves || types.includes(undefined);
+    const convertedSql = readsBack || converting.length === 0 ? '0'
+      : '(SELECT count(*) FROM ' + H + ' WHERE CASE c ' + converting.join(' ') + ' ELSE 0 END)';
+    texts.staged = {
+      H,
+      types,
+      keeps,
+      readsBack,
+      sql: 'SELECT (SELECT count(*) FROM (SELECT 1 FROM ' + H + ' GROUP BY ' + ks.join(', ') + ')) AS r, ' +
+        '(SELECT coalesce(sum(' + storedBytesSql('post') + ' + max(0, ' + ks.map((k) => storedBytesSql(k)).join(' + ') + ' - 24)), 0) FROM ' + H + ') AS b, ' +
+        convertedSql + ' AS c'
+    };
+    return texts.staged;
+  }
+
+  /**
    * The positions in request ({ids}: JSON [[tag, a, b, tag, a, b, ...], ...],
    * three places a member, each as history-codec.ts pushKeyMemberValue tags
    * it, as encodeRowIds tags an edit's) of the identities whose key the
@@ -708,11 +806,8 @@ export function createEngineHistory(env) {
     const columns = request.columns;
     const C = columns.length;
     const n = request.n;
-    const T = escapeMainIdentifier(table);
-    const idn = identitySql(identity);
-    const keyIndices = identity.kind === 'rowid'
-      ? (ctx.aliasColumn === undefined ? [] : columns.flatMap((c, i) => (sameIdentifier(c, ctx.aliasColumn) ? [i] : [])))
-      : columns.flatMap((c, i) => (identity.columns.some((k) => k.identifier === c) ? [i] : []));
+    const texts = editTexts(table, identity, ctx.aliasColumn, columns);
+    const { T, idn, keyIndices, join } = texts;
     const moves = keyIndices.length > 0;
     // A small edit keeps its history in its shape's shared tables
     // (SMALL_ENTRY_LIMIT, SMALL_ENTRY_BYTES), checked here with the catalog.
@@ -720,20 +815,14 @@ export function createEngineHistory(env) {
     return withSavepoint('sp_history_edit', 'editCells', (st) => {
       ensureTemp(st, candidate);
       const setBasedAllowed = env.checkUpdateProgram(table, columns, idn.hasIntrinsicRowId);
-      // CROSS JOIN keeps the request the outer loop: the planner has no
-      // statistics for it and could otherwise scan the table and probe it.
-      const join = ' FROM ' + E_SUBQUERY + ' AS e CROSS JOIN ' + T + ' AS t ON ' + requestMatch(identity, idn, 't', 'e.el') +
-        ' WHERE ' + validCol(C);
       let projected = null;
       let priorBytes = null;
       if (ctx.editLimitBytes !== undefined || ctx.admit || candidate) {
         // Metadata only, before any prior is copied: the sizes of the priors,
         // the cells that name a row, and the first prior over the edit limit.
-        const oversize = ctx.editLimitBytes === undefined ? 'NULL' : 'min(CASE WHEN ' + columnCase('e.col', columns, (c) =>
-          "(typeof(t." + Q(c) + ") IN ('text', 'blob') AND octet_length(t." + Q(c) + ') > ?2)') + ' THEN e.seq END)';
-        const [count, bytes, firstOversized] = st.rows(
-          'SELECT count(*), coalesce(sum(' + columnCase('e.col', columns, (c) => valueBytesSql('t.' + Q(c))) + '), 0), ' + oversize + join,
-          ctx.editLimitBytes === undefined ? [request.edits] : [request.edits, ctx.editLimitBytes], { useBigInt: true }
+        const [count, bytes, firstOversized] = (ctx.editLimitBytes === undefined
+          ? st.rows(texts.size, [request.edits], { useBigInt: true })
+          : st.rows(texts.sizeWithin, [request.edits, ctx.editLimitBytes], { useBigInt: true })
         )[0].map((v) => (v === null ? null : Number(v)));
         priorBytes = bytes;
         if (firstOversized !== null) {
@@ -775,11 +864,7 @@ export function createEngineHistory(env) {
       if (shape) st.run('DELETE FROM ' + H, []);
       else st.run('CREATE TEMP TABLE "__sqlx_h' + id + '"(' + entryBody('cells', idn.width, moves).own, []);
       try {
-        st.run(
-          'INSERT INTO ' + H + '(' + ks.join(', ') + ', c, seq, o, prior, post) SELECT ' + membersOf(idn, 't').join(', ') +
-          ', e.col, e.seq, e.seq, ' + columnCase('e.col', columns, (c) => 't.' + Q(c)) + ', ' + decodeTagged('e.el', 2) + join,
-          [request.edits]
-        );
+        st.run('INSERT INTO ' + H + texts.captureInto, [request.edits]);
       } catch (error) {
         if (/UNIQUE constraint failed: __sqlx_[hw]/.test(String(error?.message))) {
           throw new Error('Batch update for ' + table + ' contains a duplicate row identity/column target');
@@ -810,16 +895,7 @@ export function createEngineHistory(env) {
       // comes back as 0.0: a REAL zero is read back too, or the guard would
       // wait for a sign the cell never has. Counted here, with the rows and
       // bytes: post is the value sent, which the write does not change.
-      const types = columns.map((c) => ctx.declaredTypeOf(c));
-      const keeps = types.map((type) => (type === undefined ? null : affinityKeeps(type)));
-      const converting = keeps.flatMap((k, i) => (k === null ? [] : ['WHEN ' + i + ' THEN typeof(post) NOT IN (' + k.map((s) => "'" + s + "'").join(', ') + ')' +
-        (k.includes('real') ? " OR (typeof(post) = 'real' AND post = 0)" : '')]));
-      const readsBack = moves || types.includes(undefined);
-      const convertedSql = readsBack || converting.length === 0 ? '0'
-        : '(SELECT count(*) FROM ' + H + ' WHERE CASE c ' + converting.join(' ') + ' ELSE 0 END)';
-      const stagedSql = 'SELECT (SELECT count(*) FROM (SELECT 1 FROM ' + H + ' GROUP BY ' + ks.join(', ') + ')), ' +
-        '(SELECT coalesce(sum(' + storedBytesSql('post') + ' + max(0, ' + ks.map((k) => storedBytesSql(k)).join(' + ') + ' - 24)), 0) FROM ' + H + '), ' +
-        convertedSql;
+      const { sql: stagedSql, keeps, readsBack } = stagedRead(texts, H, columns.map((c) => ctx.declaredTypeOf(c)), moves);
       let [rows, newValueBytes, converted] = st.rows(stagedSql, [])[0].map(Number);
       // SQLite 3.55 keeps a negative zero written to a column of INTEGER, NUMERIC
       // or REAL affinity as REAL -0.0 (and refuses it in a STRICT table's INTEGER
@@ -1288,17 +1364,57 @@ export function createEngineHistory(env) {
       createRowTable(st, id, idn, columns);
       return entryTable(id);
     }
-    st.run('DELETE FROM ' + shape.work, []);
+    st.run(shape.clearWork, []);
     return shape.work;
   }
 
-  /** Copy t's rows named by the request's identities (JSON ?1, [[identity], ...]) into H, in the request's order. */
-  function captureRows(st, H, identity, idn, columns, T, idsJson, ctx) {
+  /**
+   * The parts of a row entry's SQL that depend on its table, identity and
+   * image columns alone: the read of its rows' count and value bytes, their
+   * capture into a table, and the column list as its meta holds it. The last
+   * ones are kept for the very objects they were built from, and only where
+   * both are frozen, as the worker's kept schema facts are (factTableIdentity,
+   * factInsertableColumnNames), which are made anew once the schema may have
+   * changed: the same two objects always give the same texts. Built for each
+   * row of a 51-column table, they were most of what an added row spent
+   * between its statements in the native engine's interpreter.
+   */
+  let keptRowTexts = null;
+  function rowTexts(table, identity, columns) {
+    const kept = keptRowTexts;
+    if (kept !== null && kept.table === table && kept.identity === identity && kept.columns === columns) return kept;
+    const T = escapeMainIdentifier(table);
+    const idn = identitySql(identity);
+    const named = ' FROM (SELECT key AS seq, value AS el FROM pragma.jsonb_each(?1)) AS e CROSS JOIN ' + T + ' AS t ON ' + requestMatch(identity, idn, 't', 'e.el');
+    const images = columns.length > 0 ? ', ' + imageColumns(columns).join(', ') : '';
+    const texts = {
+      table,
+      identity,
+      columns,
+      T,
+      idn,
+      /** The rows the request's identities (JSON ?1, [[identity], ...]) name: e the request, t the row. */
+      named,
+      size: 'SELECT count(*) AS n, coalesce(sum(' + rowValueBytesSql(columns, 't') + '), 0) AS b' + named,
+      captureInto: '(seq, ' + kCols(idn).join(', ') + images + ') SELECT e.seq, ' + membersOf(idn, 't').join(', ') +
+        (columns.length > 0 ? ', ' + columns.map((c) => 't.' + Q(c)).join(', ') : '') + named,
+      columnsJson: JSON.stringify(columns)
+    };
+    if (Object.isFrozen(identity) && Object.isFrozen(columns)) keptRowTexts = texts;
+    return texts;
+  }
+
+  /**
+   * A row entry's catalog meta, its column list from texts. Joined, not
+   * concatenated: the native engine's binder refuses a long concatenation
+   * (worker.js rowIdentitiesRequest).
+   */
+  const rowMetaText = (texts, meta) => [JSON.stringify(meta).slice(0, -1), ',"columns":', texts.columnsJson, '}'].join('');
+
+  /** Copy t's rows named by the request's identities into H, in the request's order. */
+  function captureRows(st, H, texts, idsJson, ctx) {
     try {
-      st.run('INSERT INTO ' + H + '(seq, ' + kCols(idn).join(', ') + (columns.length > 0 ? ', ' + imageColumns(columns).join(', ') : '') + ') ' +
-        'SELECT e.seq, ' + membersOf(idn, 't').join(', ') + (columns.length > 0 ? ', ' + columns.map((c) => 't.' + Q(c)).join(', ') : '') +
-        ' FROM (SELECT key AS seq, value AS el FROM pragma.jsonb_each(?1)) AS e CROSS JOIN ' + T + ' AS t ON ' + requestMatch(identity, idn, 't', 'e.el'),
-        [idsJson]);
+      st.run('INSERT INTO ' + H + texts.captureInto, [idsJson]);
     } catch (error) {
       // The same row named twice: as many rows as identities cannot be found.
       if (/UNIQUE constraint failed: __sqlx_[hw]/.test(String(error?.message))) throw ctx.missingRows();
@@ -1339,8 +1455,8 @@ export function createEngineHistory(env) {
   function deleteRows(request, ctx) {
     const { table, identity, columns } = ctx;
     const n = request.n;
-    const T = escapeMainIdentifier(table);
-    const idn = identitySql(identity);
+    const texts = rowTexts(table, identity, columns);
+    const { T, idn } = texts;
     const candidate = smallShape('rows', idn.width, columns.length, n);
     return withSavepoint('sp_history_delete', 'deleteRows', (st) => {
       ensureTemp(st, candidate);
@@ -1349,11 +1465,7 @@ export function createEngineHistory(env) {
       let imageBytes = null;
       if (ctx.admit || candidate) {
         // Metadata only, before any value is copied.
-        const [count, valueBytes] = st.rows(
-          'SELECT count(*), coalesce(sum(' + rowValueBytesSql(columns, 't') + '), 0) ' +
-          'FROM (SELECT key AS seq, value AS el FROM pragma.jsonb_each(?1)) AS e CROSS JOIN ' + T + ' AS t ON ' + requestMatch(identity, idn, 't', 'e.el'),
-          [request.ids], { useBigInt: true }
-        )[0].map(Number);
+        const [count, valueBytes] = st.rows(texts.size, [request.ids], { useBigInt: true })[0].map(Number);
         imageBytes = valueBytes;
         if (ctx.admit) {
           if (count !== n) throw ctx.missingRows();
@@ -1363,7 +1475,7 @@ export function createEngineHistory(env) {
       const shape = candidate && imageBytes <= SMALL_ENTRY_BYTES ? candidate : null;
       const id = mintId();
       const H = rowHistoryTable(st, shape, id, idn, columns);
-      if (captureRows(st, H, identity, idn, columns, T, request.ids, ctx) !== n) throw ctx.missingRows();
+      if (captureRows(st, H, texts, request.ids, ctx) !== n) throw ctx.missingRows();
       if (identity.kind === 'primaryKey' && capturedOtherKeys(st, H, identity, request.ids) !== 0) throw ctx.missingRows();
       if (identity.kind === 'rowid') {
         env.beforeMainWrite();
@@ -1374,9 +1486,9 @@ export function createEngineHistory(env) {
       }
       bytes ??= ctx.entryBytes(Number(st.rows('SELECT coalesce(sum(' +
         (imageColumns(columns).map((c) => valueBytesSql('x.' + c)).join(' + ') || '0') + '), 0) FROM ' + H + ' AS x', [])[0][0]), n);
-      const meta = { kind: 'rows', op: 'delete', columns, n, identity: identity.kind, width: idn.width, bytes, shared: shape !== null };
+      const meta = { kind: 'rows', op: 'delete', n, identity: identity.kind, width: idn.width, bytes, shared: shape !== null };
       if (shape) storeShared(st, shape, id, n, ctx.missingRows);
-      admitEntry(st, id, 'rows', table, JSON.stringify(meta), bytes);
+      admitEntry(st, id, 'rows', table, rowMetaText(texts, meta), bytes);
       named.set(id, { kind: 'rows', table, columns });
       return { id, bytes, rows: n };
     });
@@ -1394,31 +1506,29 @@ export function createEngineHistory(env) {
   function keepRows(request, ctx) {
     const { table, identity, columns } = ctx;
     const n = request.n;
-    const T = escapeMainIdentifier(table);
-    const idn = identitySql(identity);
+    const texts = rowTexts(table, identity, columns);
+    const { idn } = texts;
     const candidate = smallShape('rows', idn.width, columns.length, n);
     const st = env.statements();
     try {
       ensureTemp(st, candidate);
-      const join = ' FROM (SELECT key AS seq, value AS el FROM pragma.jsonb_each(?1)) AS e CROSS JOIN ' + T + ' AS t ON ' + requestMatch(identity, idn, 't', 'e.el');
-      const [count, valueBytes] = st.rows('SELECT count(*), coalesce(sum(' + rowValueBytesSql(columns, 't') + '), 0)' + join,
-        [request.ids], { useBigInt: true })[0].map(Number);
+      const [count, valueBytes] = st.rows(texts.size, [request.ids], { useBigInt: true })[0].map(Number);
       if (count !== n) throw ctx.missingRows();
       // An import's distinct storage-class patterns, as its old answer kept
       // them (each once: 8, and 2 a character of each class name).
       const patternBytes = ctx.countPatterns && columns.length > 0
         ? Number(st.rows('SELECT coalesce(sum(8 + 2 * (' + columns.map((_, i) => 'length(p' + i + ')').join(' + ') + ')), 0) FROM (SELECT DISTINCT ' +
-          columns.map((c, i) => 'typeof(t.' + Q(c) + ') AS p' + i).join(', ') + join + ')', [request.ids])[0][0])
+          columns.map((c, i) => 'typeof(t.' + Q(c) + ') AS p' + i).join(', ') + texts.named + ')', [request.ids])[0][0])
         : 0;
       const bytes = ctx.admit ? ctx.admit(valueBytes, count, patternBytes) : ctx.entryBytes(valueBytes, count, patternBytes);
       const shape = candidate && valueBytes <= SMALL_ENTRY_BYTES ? candidate : null;
       const id = mintId();
       const H = rowHistoryTable(st, shape, id, idn, columns);
-      if (captureRows(st, H, identity, idn, columns, T, request.ids, ctx) !== n) throw ctx.missingRows();
+      if (captureRows(st, H, texts, request.ids, ctx) !== n) throw ctx.missingRows();
       if (identity.kind === 'primaryKey' && capturedOtherKeys(st, H, identity, request.ids) !== 0) throw ctx.missingRows();
-      const meta = { kind: 'rows', op: 'insert', columns, n, identity: identity.kind, width: idn.width, bytes, shared: shape !== null };
+      const meta = { kind: 'rows', op: 'insert', n, identity: identity.kind, width: idn.width, bytes, shared: shape !== null };
       if (shape) storeShared(st, shape, id, n, ctx.missingRows);
-      admitEntry(st, id, 'rows', table, JSON.stringify(meta), bytes);
+      admitEntry(st, id, 'rows', table, rowMetaText(texts, meta), bytes);
       named.set(id, { kind: 'rows', table, columns });
       return { id, bytes, rows: n };
     } finally {

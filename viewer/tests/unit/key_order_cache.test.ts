@@ -49,7 +49,7 @@ let pageChecks = 0;
 const backgroundSql: string[] = [];
 /** An exec whose SQL starts with this runs a ROLLBACK first, once: SQLite rolling a transaction back inside a message. */
 let rollBackBefore: string | null = null;
-/** An exec or prepare whose SQL starts with `before` runs `sql` first, once (the writes prepare their savepoints). */
+/** An exec, run or prepare whose SQL starts with `before` runs `sql` first, once (the writes run their savepoints and prepare the rest). */
 let injected: { before: string; sql: string } | null = null;
 
 async function countingInitSqlJs(config: unknown) {
@@ -58,11 +58,12 @@ async function countingInitSqlJs(config: unknown) {
     if (!proto.__keyOrderCounted) {
         const exec = proto.exec;
         const prepare = proto.prepare;
+        const run = proto.run;
         const inject = (database: unknown, sql: unknown) => {
             if (injected !== null && typeof sql === 'string' && sql.startsWith(injected.before)) {
-                const run = injected.sql;
+                const { sql: first } = injected;
                 injected = null;
-                exec.call(database, run);
+                exec.call(database, first);
             }
         };
         proto.exec = function (this: unknown, sql: unknown, ...rest: unknown[]) {
@@ -80,6 +81,10 @@ async function countingInitSqlJs(config: unknown) {
             }
             inject(this, sql);
             return exec.call(this, sql, ...rest);
+        };
+        proto.run = function (this: unknown, sql: unknown, ...rest: unknown[]) {
+            inject(this, sql);
+            return run.call(this, sql, ...rest);
         };
         proto.prepare = function (this: unknown, sql: unknown, ...rest: unknown[]) {
             inject(this, sql);

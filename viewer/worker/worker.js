@@ -628,7 +628,7 @@ const MAX_KEPT_HISTORY_STATEMENTS = 64;
  * for one operation: used once, never kept.
  */
 const ONE_USE_HISTORY_SQL = /__sqlx_h\d|__sqlx_unit|__sqlx_at\b|^\s*(?:SAVEPOINT|RELEASE|ROLLBACK)\b/i;
-/** @type {null | {db: object, statements: Array<{sql: string, statement: object}>}} */
+/** @type {null | {db: object, statements: Array<{sql: string, statement: object, used: number}>, next: number, uses: number}} */
 let keptHistoryStatementsState = null;
 
 /**
@@ -648,7 +648,7 @@ let keptHistoryStatementsState = null;
  * kept. A kept statement that fails is freed, not reset and reused. The
  * statements belong to their connection: another `db` starts an empty set,
  * and closing a connection frees the ones it prepared. Bounded: past
- * MAX_KEPT_HISTORY_STATEMENTS the oldest is freed.
+ * MAX_KEPT_HISTORY_STATEMENTS the one used longest ago is freed.
  */
 function keptHistoryStatements() {
   // An array searched with ===, not a Map keyed by the text. In the native
@@ -658,10 +658,15 @@ function keptHistoryStatements() {
   // delete of a 51-column table recompiled its budget read and its capture,
   // and the statement each replaced was never freed. Why the lookup missed is
   // not known (three standalone tjs scripts did not reproduce it).
-  if (keptHistoryStatementsState?.db !== db) keptHistoryStatementsState = { db, statements: [] };
-  const { statements } = keptHistoryStatementsState;
+  if (keptHistoryStatementsState?.db !== db) keptHistoryStatementsState = { db, statements: [], next: 0, uses: 0 };
+  const state = keptHistoryStatementsState;
+  const { statements } = state;
   const indexOf = (sql) => {
-    for (let index = statements.length - 1; index >= 0; index--) {
+    // From where the last search ended: an operation runs its statements in
+    // one order, so a repeated one finds each at its first look.
+    const { length } = statements;
+    for (let step = 0, index = state.next; step < length; step++, index++) {
+      if (index >= length) index = 0;
       if (statements[index].sql === sql) return index;
     }
     return -1;
@@ -670,22 +675,23 @@ function keptHistoryStatements() {
     take(sql) {
       const index = indexOf(sql);
       if (index < 0) return undefined;
-      // Most recently used last, so the bound frees the oldest.
-      const [entry] = statements.splice(index, 1);
-      statements.push(entry);
-      return entry.statement;
+      state.next = index + 1;
+      statements[index].used = ++state.uses;
+      return statements[index].statement;
     },
     keep(sql, statement) {
       if (ONE_USE_HISTORY_SQL.test(sql)) return false;
       if (statements.length >= MAX_KEPT_HISTORY_STATEMENTS) {
-        const [oldest] = statements.splice(0, 1);
+        const [oldest] = statements.splice(
+          statements.reduce((least, entry, index) => (entry.used < statements[least].used ? index : least), 0), 1);
         try {
           oldest.statement.free();
         } catch (error) {
           console.warn('[Worker] Failed to free a kept statement:', getErrorMessage(error));
         }
       }
-      statements.push({ sql, statement });
+      statements.push({ sql, statement, used: ++state.uses });
+      state.next = statements.length;
       return true;
     },
     drop(sql, statement) {
@@ -6621,8 +6627,8 @@ async function insertRowInternal(
     statements.run(insertSql, normalizeBindParams(values));
     // The new row's rowid, and that exactly one row has it, in one read.
     const [metadata] = statements.rows(
-      'SELECT changes(), CAST(last_insert_rowid() AS TEXT), ' +
-      `(SELECT count(*) FROM (SELECT 1 FROM ${escapeMainIdentifier(table)} WHERE rowid = last_insert_rowid() LIMIT 2))`,
+      'SELECT changes() AS c, CAST(last_insert_rowid() AS TEXT) AS r, ' +
+      `(SELECT count(*) FROM (SELECT 1 FROM ${escapeMainIdentifier(table)} WHERE rowid = last_insert_rowid() LIMIT 2)) AS n`,
       []
     );
     if (!metadata || Number(metadata[0]) !== 1) {

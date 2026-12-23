@@ -12079,6 +12079,8 @@ describe('engine history under the review of its first full build', () => {
         // The prior is NULL; the new value is a MiB of TEXT the engine keeps.
         assert.ok(edit.history.bytes >= MiB, String(edit.history.bytes));
         assert.equal(await workerScalar(worker, "SELECT json_extract(meta, '$.bytes') FROM temp.__sqlx_history WHERE id = " + edit.history.id), edit.history.bytes);
+        // What the engine's own limit sums (admitEntry).
+        assert.equal(await workerScalar(worker, 'SELECT bytes FROM temp.__sqlx_history WHERE id = ' + edit.history.id), edit.history.bytes);
     });
 
     it('refuses an entry whose catalog row was changed, running nothing it names', async () => {
@@ -12107,6 +12109,96 @@ describe('engine history under the review of its first full build', () => {
         await worker.invoke('runConsole', 'CREATE TEMP TRIGGER watch AFTER INSERT ON temp.__sqlx_history BEGIN UPDATE main.t SET r = 99; END', {});
         await assert.rejects(editCells(worker, 't', [{ rowId: 1, column: 'r', value: 2.5 }]), /TEMP objects were changed outside SQLite Explorer/);
         assert.equal(await workerScalar(worker, 'SELECT r FROM t'), 9);
+    });
+});
+
+/**
+ * What one operation builds and the next may use again: the SQL texts of an
+ * edit and of a row's image (engine-history.js editTexts, rowTexts) and the
+ * prepared statements (worker.js keptHistoryStatements).
+ */
+describe('engine history keeps its texts to the table and schema they were made for', () => {
+    const dump = async (worker: WorkerHarness, table: string) =>
+        JSON.stringify((await worker.invoke('runQuery', `SELECT * FROM ${table} ORDER BY id`))[0]?.rows ?? []);
+
+    it('keeps every column of a row added or deleted after its table changed', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE b (id INTEGER PRIMARY KEY, v TEXT)');
+        await insertWithHistory(worker, 'a', { id: 1, v: 'a1' });
+        await insertWithHistory(worker, 'b', { id: 1, v: 'b1' });
+        await insertWithHistory(worker, 'a', { id: 2, v: 'a2' });
+        for (const change of [
+            'ALTER TABLE a ADD COLUMN extra TEXT',
+            'ALTER TABLE a RENAME COLUMN v TO extra2',
+            'DROP TABLE a; CREATE TABLE a (extra TEXT, id INTEGER PRIMARY KEY, more TEXT); INSERT INTO a VALUES (\'x\', 1, \'y\'), (\'x\', 2, \'y\')'
+        ]) {
+            await worker.invoke('runConsole', change, {});
+            const before = await dump(worker, 'a');
+            const added = await insertWithHistory(worker, 'a', { id: 3, extra: 'kept' });
+            const after = await dump(worker, 'a');
+            const removed = await deleteRowsWithHistory(worker, 'a', [3, 1]);
+            await undoEdit(worker, removed);
+            assert.equal(await dump(worker, 'a'), after, change);
+            await undoEdit(worker, added);
+            assert.equal(await dump(worker, 'a'), before, change);
+            await redoEdit(worker, added);
+            assert.equal(await dump(worker, 'a'), after, change);
+            await undoEdit(worker, added);
+        }
+    });
+
+    it('writes and undoes each cell where it was asked for, across tables, columns, limits and a changed key', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT, w INTEGER); INSERT INTO a VALUES (1, 'a', 1), (2, 'b', 2); " +
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, v TEXT, w INTEGER); INSERT INTO b VALUES (1, 'a', 1), (2, 'b', 2)");
+        const start = [await dump(worker, 'a'), await dump(worker, 'b')];
+        const edits: CellEditAnswer[] = [];
+        for (const [table, updates, options] of [
+            ['a', [{ rowId: 1, column: 'v', value: 'x' }], {}],
+            ['b', [{ rowId: 1, column: 'v', value: 'y' }], {}],
+            ['b', [{ rowId: 1, column: 'w', value: '7' }], {}],
+            ['b', [{ rowId: 2, column: 'w', value: '8' }], { maxEditValueBytes: 64 }],
+            ['b', [{ rowId: 2, column: 'v', value: 'z' }, { rowId: 2, column: 'w', value: 9 }], {}],
+            ['b', [{ rowId: 2, column: 'w', value: 10 }, { rowId: 2, column: 'v', value: 'zz' }], {}],
+            ['b', [{ rowId: 2, column: 'w', value: 11 }], {}]
+        ] as Array<[string, CellUpdate[], CellEditOptions]>) edits.push(await editCells(worker, table, updates, options));
+        assert.equal(await dump(worker, 'a'), '[[1,"x",1],[2,"b",2]]');
+        assert.equal(await dump(worker, 'b'), '[[1,"y",7],[2,"zz",11]]');
+        // The same names with another key and other types: w is text now, and v
+        // the key. The last edit before and the first after are of the same column.
+        await worker.invoke('runConsole', "CREATE TABLE c (id INTEGER, v TEXT PRIMARY KEY, w TEXT) WITHOUT ROWID; INSERT INTO c SELECT * FROM b", {});
+        for (const edit of edits.reverse()) await undoEdit(worker, edit);
+        assert.deepStrictEqual([await dump(worker, 'a'), await dump(worker, 'b')], start);
+        await worker.invoke('runConsole', 'DROP TABLE b; ALTER TABLE c RENAME TO b', {});
+        const rowId = encodePrimaryKeyRecordId([{ identifier: 'v', declaredType: 'TEXT', position: 1 }], ['y']);
+        const before = await dump(worker, 'b');
+        const edit = await editCells(worker, 'b', [{ rowId, column: 'w', value: 5 }]);
+        assert.equal(await workerScalar(worker, "SELECT count(*) FROM b WHERE typeof(w) = 'text' AND w = '5'"), 1);
+        await undoEdit(worker, edit);
+        assert.equal(await dump(worker, 'b'), before);
+    });
+
+    it('names the cell that changed when it refuses to undo a small edit of several columns', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT, w TEXT); INSERT INTO a VALUES (1, 'a', 'b')");
+        const edit = await editCells(worker, 'a', [{ rowId: 1, column: 'v', value: 'x' }, { rowId: 1, column: 'w', value: 'y' }]);
+        await worker.invoke('runConsole', "UPDATE a SET w = 'other'", {});
+        await assert.rejects(undoEdit(worker, edit), { message: 'a.w: Cell changed outside SQLite Explorer history; undo/redo was not applied.' });
+        assert.equal(await dump(worker, 'a'), '[[1,"x","other"]]');
+    });
+
+    it('undoes edits whose statements are more than a connection keeps', async () => {
+        const columns = Array.from({ length: 90 }, (_, index) => 'c' + index);
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', `CREATE TABLE a (id INTEGER PRIMARY KEY, ${columns.join(', ')}); INSERT INTO a (id) VALUES (1)`);
+        const start = await dump(worker, 'a');
+        const edits: CellEditAnswer[] = [];
+        for (const round of [1, 2]) {
+            for (const column of columns) edits.push(await editCells(worker, 'a', [{ rowId: 1, column, value: column + round }]));
+        }
+        assert.equal(await dump(worker, 'a'), JSON.stringify([[1, ...columns.map(column => column + 2)]]));
+        for (const edit of edits.reverse()) await undoEdit(worker, edit);
+        assert.equal(await dump(worker, 'a'), start);
     });
 });
 
