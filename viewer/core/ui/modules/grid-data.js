@@ -555,9 +555,9 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
         };
 
         // Resolve the count: cached when the identity is known, otherwise
-        // fetched after first-page rows or alongside deeper-page reads. A cached
-        // count can drive pagination metadata, but cannot shorten a new data
-        // query because another native connection may have changed the file.
+        // fetched after the page's rows. A cached count can drive pagination
+        // metadata, but cannot shorten a new data query because another native
+        // connection may have changed the file.
         let countResult = getCachedCount(countIdentity);
         let countWasFetchedForLoad = false;
 
@@ -618,30 +618,39 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             const storeCount = prepareCountStore(countIdentity);
             const speculativeOptions = buildDataQueryOptions(currentPageIndex, undefined, undefined);
             let countOutcome;
-            let dataOutcome;
-            if (currentPageIndex === 0) {
-                // A native connection serializes these requests. Put the useful
-                // rows ahead of counting, then let the webview paint them first.
-                const firstPage = await backendApi.fetchTableData(requestedTable, speculativeOptions);
-                if (isSuperseded()) return;
-                dataOutcome = { status: 'fulfilled', value: firstPage };
-                const firstPageRowCount = (firstPage.rows || []).length;
-                if (firstPageRowCount < speculativeOptions.limit) {
-                    // Page 0 starts at the identity's first row, and engines
-                    // clip cells rather than drop rows at the page budget, so
-                    // a short first page holds every matching row. Its length
-                    // is the exact count a COUNT(*) scan would return. Page
-                    // sizes stop at the host's 100,000-row limit, so the
-                    // engine applied this request's limit.
-                    countOutcome = { status: 'fulfilled', value: { count: firstPageRowCount, isExact: true } };
-                } else {
-                    state.totalRecordCount = 0;
-                    state.totalRecordCountIsExact = false;
-                    state.totalPageCount = 1;
-                    state.currentPageIndex = 0;
+            // A native connection serializes these requests. Put the useful
+            // rows ahead of counting, then let the webview paint them first.
+            // A later page that fails is judged with the count in hand, which
+            // may show that it is past the end.
+            const [dataOutcome] = await Promise.allSettled([
+                backendApi.fetchTableData(requestedTable, speculativeOptions)
+            ]);
+            if (isSuperseded()) return;
+            if (dataOutcome.status === 'rejected' && currentPageIndex === 0) throw dataOutcome.reason;
+            const page = dataOutcome.value;
+            const pageRowCount = (page?.rows || []).length;
+            if (page && pageRowCount < speculativeOptions.limit
+                && (currentPageIndex === 0 || (pageRowCount > 0 && !speculativeOptions.keyset))) {
+                // Page 0 starts at the identity's first row, and engines
+                // clip cells rather than drop rows at the page budget, so
+                // a short first page holds every matching row. Its length
+                // is the exact count a COUNT(*) scan would return. Page
+                // sizes stop at the host's 100,000-row limit, so the
+                // engine applied this request's limit. A short later page
+                // read by OFFSET follows exactly that many rows; an empty one
+                // may lie past the end, and a seek's anchor may have moved.
+                countOutcome = { count: speculativeOptions.offset + pageRowCount, isExact: true };
+            } else {
+                if (page && pageRowCount >= speculativeOptions.limit) {
+                    // Row numbers count from the page's index only under an
+                    // exact total. The pager shows neither while it is pending.
+                    state.totalRecordCount = speculativeOptions.offset;
+                    state.totalRecordCountIsExact = currentPageIndex > 0;
+                    state.totalPageCount = currentPageIndex + 1;
+                    state.currentPageIndex = currentPageIndex;
                     state.countStatus = 'pending';
-                    commitRows(firstPage, 0, container, requestedPageSize);
-                    earlyDataResult = firstPage;
+                    commitRows(page, currentPageIndex, container, requestedPageSize);
+                    earlyDataResult = page;
                     state.isLoadingData = false;
                     // Keep the existing reload guard until metadata settles so
                     // queued filters and edits retain their ordering contract.
@@ -654,18 +663,11 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
                         });
                     }
                     if (isSuperseded()) return;
-                    countOutcome = { status: 'fulfilled', value: await backendApi.fetchTableCount(requestedTable, countOptions) };
                 }
-            } else {
-                // Observe both outcomes even if one fails while the other is pending.
-                [countOutcome, dataOutcome] = await Promise.allSettled([
-                    backendApi.fetchTableCount(requestedTable, countOptions),
-                    backendApi.fetchTableData(requestedTable, speculativeOptions)
-                ]);
+                countOutcome = await backendApi.fetchTableCount(requestedTable, countOptions);
             }
-            if (isSuperseded()) return; // superseded during the parallel fetch
-            if (countOutcome.status === 'rejected') throw countOutcome.reason;
-            countResult = normalizeCountResult(countOutcome.value);
+            if (isSuperseded()) return; // superseded during the count
+            countResult = normalizeCountResult(countOutcome);
             countWasFetchedForLoad = true;
             totalRecordCount = countResult.count;
             totalRecordCountIsExact = countResult.isExact;
@@ -679,8 +681,9 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             totalPageCount = Math.max(1, Math.ceil(totalRecordCount / requestedPageSize));
             if (currentPageIndex >= totalPageCount) {
                 // The speculative query targeted a page past the new end; its
-                // (empty) result never surfaces. Refetch at the clamped index
-                // with the count-aware keyset, as the sequential flow did.
+                // (empty) result never surfaces, and a page a seek filled is
+                // replaced. Refetch at the clamped index with the count-aware
+                // keyset, as the sequential flow did.
                 currentPageIndex = Math.max(0, totalPageCount - 1);
                 queryOptions = buildDataQueryOptions(currentPageIndex, countResult, totalPageCount);
                 dataResult = await backendApi.fetchTableData(requestedTable, queryOptions);
@@ -692,7 +695,7 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             }
             if (!totalRecordCountIsExact && keysetModeCanProveInexactCount(queryOptions.keyset)) {
                 // Reuse the pre-fetch epoch guard: a mutation that raced either
-                // parallel leg must also prevent this row-proved exact store.
+                // request must also prevent this row-proved exact store.
                 exactBoundStore = storeCount;
             }
         }
@@ -877,7 +880,11 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
         state.totalRecordCountIsExact = totalRecordCountIsExact;
         state.totalPageCount = totalPageCount;
         state.currentPageIndex = currentPageIndex;
-        if (dataResult !== earlyDataResult) commitRows(dataResult, currentPageIndex, container, requestedPageSize);
+        // A later page painted before its count numbered its rows from its index,
+        // which a count that is only a bound does not support.
+        if (dataResult !== earlyDataResult || (currentPageIndex > 0 && !totalRecordCountIsExact)) {
+            commitRows(dataResult, currentPageIndex, container, requestedPageSize);
+        }
 
         updatePagination();
         updateStatus(recordCountStatus());

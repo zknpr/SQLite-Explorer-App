@@ -375,6 +375,13 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   answered from the rowids it found. It covers first, last and seek pages of an ordinary rowid table;
   not a page at an OFFSET, nor a seek of two ranges. Natively its reads and the page's share one read
   transaction where none is open (`filteredSortOverIndex`), which `fetchTableData` ends.
+- **A page before its count.** `COUNT(*)` can read the whole table, and an engine answers one call at a
+  time, so `loadTableData` (`grid-data.js`) asks for the rows first when no count is cached, and draws a
+  full page before it asks for the count. The pager says `?` and the reload guard holds edits and filters
+  until the count settles. A short first page, or a short later one read by OFFSET that holds a row,
+  proves the count and none is asked for. An empty later page is never drawn: it may lie past the end,
+  which the count tells. A page a seek filled is drawn and checked against the count, and read again by
+  OFFSET where they disagree.
 
 ## Undo history
 
