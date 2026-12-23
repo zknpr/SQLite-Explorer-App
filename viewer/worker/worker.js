@@ -4590,7 +4590,8 @@ function resolveExportLine(line, encode, csv) {
     : { text: resolveSlowExportCells(line, encode), asciiTokens: false };
 }
 
-const utf8ExportDecoder = new TextDecoder('utf-8', { fatal: true });
+// ignoreBOM: txiki's decoder keeps U+FEFF only with it, wherever it stands.
+const utf8ExportDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /**
  * Write CSV records: the header, then each row's line.

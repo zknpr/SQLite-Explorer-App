@@ -175,8 +175,8 @@ export const CONSOLE_LINES_NOT_UTF8 = Symbol('console lines: not a UTF-8 databas
 
 const MARK = /\u0001([birt])([^\u0001\u0002]*)\u0002/g;
 const UTF8_ENCODER = new TextEncoder();
-/** Fatal: a line SQLite wrote in a UTF-8 database is UTF-8, and a line that is not is refused. */
-const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+/** Fatal: a line SQLite wrote in a UTF-8 database is UTF-8, and a line that is not is refused. ignoreBOM: txiki's decoder keeps U+FEFF only with it. */
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const DECIMAL = /^-?[0-9]+$/;
 const HEX = /^(?:[0-9A-F]{2})*$/;
 
