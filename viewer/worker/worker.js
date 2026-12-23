@@ -195,6 +195,7 @@ import {
   computeKeysetQueryTag,
   keyColumnOrderSql,
   keysetFallbackOrder,
+  keysetWalk,
   mintKeysetAnchors,
   ordersBySyntheticRowId,
   primaryKeyCollations,
@@ -202,6 +203,7 @@ import {
   ROW_ID_LOOKUP_ROW,
   rowIdLookupApplies
 } from '../src/core/keyset-pagination.ts';
+import { buildFilteredSortSelect, readFilteredSort } from '../src/core/filtered-sort.ts';
 import { buildFilterConditions } from '../src/core/query-builder.ts';
 import { isReadStatement } from '../src/core/read-statement.ts';
 import { normalizeTablePageOptions } from '../src/core/table-pagination.ts';
@@ -5178,6 +5180,37 @@ function keysetPlanOverIndex(table, plan, offset) {
   return { ...plan, sortIndex: { hasNulls } };
 }
 
+/** The last exact row count read of each table, by connection: an estimate for readFilteredSort, never an answer. */
+const lastRowCounts = new WeakMap();
+
+/**
+ * The read of a filtered page an index orders, when it is not SQLite's own walk
+ * of that index (filtered-sort.ts), and what it reads; else undefined. key and
+ * plan are the page's; a page at an OFFSET keeps SQLite's walk. snapshot.open
+ * is set when this began the read transaction its reads and the page's share,
+ * so that another program's commit cannot fall between them: the caller ends it.
+ */
+function filteredSortOverIndex(table, key, plan, offset, limit, whereClauses, filterParams, snapshot) {
+  if (!key?.nullableSortKey || (!plan && offset !== 0)) return undefined;
+  const walk = plan ? keysetWalk(plan) : { direction: key.direction, limit };
+  if (!walk || factSortOrderSource(table, key.keyColumns[0]) !== 'index') return undefined;
+  const page = {
+    escapedTable: escapeMainIdentifier(table), keyColumns: key.keyColumns, filterSql: whereClauses.join(' AND '), filterParams, ...walk
+  };
+  // The WebAssembly engine's database has no other connection.
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE && connectionInTransaction() === false) {
+    db.exec('BEGIN');
+    snapshot.open = true;
+  }
+  const read = readRefusingWrites(() => executeWithProgressHandler(() => readFilteredSort({
+    ...page,
+    knownRows: lastRowCounts.get(db)?.get(table),
+    read: (sql, params) => db.exec(sql, params)[0].values[0],
+    now: () => performance.now()
+  })));
+  return read && { page, read };
+}
+
 /**
  * Fetch table data with pagination and filtering.
  *
@@ -5188,6 +5221,17 @@ function keysetPlanOverIndex(table, plan, offset) {
 async function fetchTableData(table, options = {}) {
   if (!db) throw new Error('No database initialized');
 
+  const snapshot = { open: false };
+  try {
+    return await readTablePage(table, options, snapshot);
+  } finally {
+    // It wrote nothing: this ends the read, as a statement's own end does.
+    if (snapshot.open && connectionInTransaction()) db.exec('COMMIT');
+  }
+}
+
+/** fetchTableData's read, in the transaction filteredSortOverIndex may begin (snapshot). */
+async function readTablePage(table, options, snapshot) {
   options = normalizeTablePageOptions(options, 1000);
 
   const {
@@ -5276,9 +5320,15 @@ async function fetchTableData(table, options = {}) {
   const keysetPlan = seekPlan && rowIdLookup
     ? keysetPlanOverIndex(table, seekPlan, whereClauses.length === 0 ? offset : Infinity)
     : seekPlan;
+  const filteredSort = rowIdLookup && whereClauses.length > 0
+    ? filteredSortOverIndex(table, keysetKey, keysetPlan, offset, limit, whereClauses, filterParams, snapshot)
+    : undefined;
   let params;
 
   const buildPageQuery = (selectListSql, rowIdLookupSelectListSql) => {
+    if (filteredSort && rowIdLookupSelectListSql !== undefined) {
+      return buildFilteredSortSelect(filteredSort.page, filteredSort.read, rowIdLookupSelectListSql, keysetKey.direction);
+    }
     if (keysetPlan) {
       // Validated seek: the shared assembly owns WHERE, ORDER BY, and LIMIT so
       // this worker cannot drift from the extension engines. Any invalid or
@@ -6115,7 +6165,12 @@ async function fetchTableCount(table, options = {}) {
     return { count: 0, isExact: true };
   }
 
-  return { count: results[0].values[0][0], isExact: true };
+  const count = results[0].values[0][0];
+  if (whereClauses.length === 0) {
+    if (!lastRowCounts.has(db)) lastRowCounts.set(db, new Map());
+    lastRowCounts.get(db).set(table, Number(count));
+  }
+  return { count, isExact: true };
 }
 
 /** The key native-host.js finds an answer under that is already the JSON of its frame's data. */

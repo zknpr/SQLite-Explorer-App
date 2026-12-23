@@ -1,7 +1,9 @@
 /**
  * The grid's table reads (tests/unit/helpers/table-read-cases.mjs), through the
  * built sidecar bundle in the real binary, each case on its own file. The unit
- * suite runs the same cases on WebAssembly (table_reads.test.ts).
+ * suite runs the same cases on WebAssembly (table_reads.test.ts). Then what a
+ * page does to the connection's transaction, which only this engine shares with
+ * other programs.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,11 +14,63 @@ import { readPackedPage } from '../../core/native/native-page.js';
 import { parsePackedPagePayload } from '../../core/native/packed-page-frame.js';
 import { withGridPageRows } from '../../src/core/grid-page-columns.ts';
 
+/**
+ * A filtered page under an indexed sort, far enough from its matches for
+ * readFilteredSort to read the table first: its reads share a transaction,
+ * which is the page's own or the session's (worker.js filteredSortOverIndex).
+ * A second connection says which one is open: it can write to the file only
+ * when none is.
+ */
+const TRANSACTION_CASES = [
+    {
+        name: 'a filtered sorted page leaves no transaction open',
+        async run(engine, other) {
+            for (const pageTransport of engine.transports) {
+                await engine.page('long', { ...FILTERED_SORT_PAGE, pageTransport });
+                other.exec("UPDATE long SET x = 'other' WHERE id = -90000");
+            }
+        }
+    },
+    {
+        name: 'a filtered sorted page past its deadline leaves no transaction open',
+        queryTimeout: 1,
+        async run(engine, other) {
+            let failure = null;
+            await engine.page('long', FILTERED_SORT_PAGE).catch((error) => { failure = error; });
+            if (failure === null) throw new Error('the page met a deadline of 1 ms');
+            other.exec("UPDATE long SET x = 'other' WHERE id = -90000");
+        }
+    },
+    {
+        name: 'a filtered sorted page keeps the session\'s transaction and its unsaved edit',
+        async run(engine, other) {
+            const value = () => other.prepare('SELECT x FROM long WHERE id = -90000').get().x;
+            const before = value();
+            await engine.invoke('runQuery', 'BEGIN');
+            await engine.invoke('updateCell', 'long', -90000, 'x', 'unsaved');
+            for (const pageTransport of engine.transports) {
+                await engine.page('long', { ...FILTERED_SORT_PAGE, pageTransport });
+                let refused = false;
+                try { other.exec("UPDATE long SET x = 'other' WHERE id = -90000"); } catch { refused = true; }
+                if (!refused || value() !== before) throw new Error(`the page ended the session's transaction: ${value()}`);
+            }
+            await engine.invoke('runQuery', 'COMMIT');
+            if (value() !== 'unsaved') throw new Error(`the edit was not saved: ${value()}`);
+        }
+    }
+];
+const FILTERED_SORT_PAGE = {
+    columns: ['rowid', 'id', 's', 'x'], globalFilterColumns: ['id', 's', 'x'], orderBy: 's', orderDir: 'ASC',
+    limit: 20, pageSize: 20, offset: 0, filters: [{ column: 'x', value: 'none' }]
+};
+
 export async function runTableReadCases({ binary, scratch, note }) {
     let checks = 0;
     const directory = path.join(scratch, 'table-reads');
     fs.mkdirSync(directory, { recursive: true });
-    for (const [index, kase] of TABLE_READ_CASES.entries()) {
+    const long = TABLE_READ_CASES.find((kase) => kase.schema?.includes('CREATE TABLE long')).schema;
+    const cases = [...TABLE_READ_CASES, ...TRANSACTION_CASES.map((kase) => ({ schema: long, ...kase }))];
+    for (const [index, kase] of cases.entries()) {
         const dbPath = path.join(directory, `case-${index}.sqlite`);
         fs.rmSync(dbPath, { force: true });
         const seed = new DatabaseSync(dbPath);
@@ -34,12 +88,14 @@ export async function runTableReadCases({ binary, scratch, note }) {
             return reply.content.data;
         };
         let failure = '';
+        const other = new DatabaseSync(dbPath);
         try {
-            await invoke('initializeDatabase', path.basename(dbPath), { path: dbPath, readOnlyMode: false, queryTimeout: 60000 });
-            await kase.run({ invoke, transports: [undefined, 'packed'], page: (table, options) => invoke('fetchTableData', table, options) });
+            await invoke('initializeDatabase', path.basename(dbPath), { path: dbPath, readOnlyMode: false, queryTimeout: kase.queryTimeout ?? 60000 });
+            await kase.run({ invoke, transports: [undefined, 'packed'], page: (table, options) => invoke('fetchTableData', table, options) }, other);
         } catch (error) {
             failure = String(error?.message ?? error).slice(0, 600);
         } finally {
+            other.close();
             session.endStdin();
             await session.untilExit();
         }

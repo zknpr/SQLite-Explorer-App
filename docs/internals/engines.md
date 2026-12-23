@@ -364,6 +364,17 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   does on a WITHOUT ROWID table. A page read backwards, or from two ranges, sorts its keys before the
   join; up to OFFSET `INDEX_OFFSET_MAX` skipping index entries costs less, so an unfiltered page there
   is read by OFFSET.
+- **Filtered pages under an indexed sort.** SQLite walks the index and looks up each row in the table
+  to test the filter: soon done where the filter matches much, up to 20 times the cost of a scan where
+  it matches little. Neither is known beforehand, so `filtered-sort.ts` `readFilteredSort` walks the
+  index in steps (keys and the filter's answer only) and times them against a sample of the scan. The
+  first 1,000 rows leave a page they show to be near to SQLite's own read. Otherwise the walk goes on
+  until it has cost two scans, and is given up for a read `NOT INDEXED` only when it is then expected
+  to need more than another one. A page so costs at most 1.5 times what the walk costs, and the probe
+  (20,000 index rows, 6,000 table rows), wherever its matches lie. A filled or finished walk is
+  answered from the rowids it found. It covers first, last and seek pages of an ordinary rowid table;
+  not a page at an OFFSET, nor a seek of two ranges. Natively its reads and the page's share one read
+  transaction where none is open (`filteredSortOverIndex`), which `fetchTableData` ends.
 
 ## Undo history
 

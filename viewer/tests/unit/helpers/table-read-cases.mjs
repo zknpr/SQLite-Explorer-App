@@ -81,6 +81,43 @@ export const TABLE_READ_CASES = [
     }
   })),
   {
+    name: 'filtered pages under an indexed sort hold the rows a sort without the index finds',
+    // Long enough for filtered-sort.ts to choose its read: far matches only, some, and none.
+    schema: 'CREATE TABLE long (id INTEGER PRIMARY KEY, s TEXT, x TEXT);' +
+      'WITH RECURSIVE c(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM c WHERE i < 59999) INSERT INTO long ' +
+      "SELECT i * 3 - 90000, CASE WHEN i % 11 = 0 THEN NULL ELSE printf('%05d', i * 7919 % 60000 / 4) END, " +
+      "CASE WHEN i % 997 = 5 THEN 'rare' WHEN i * 7919 % 60000 BETWEEN 45000 AND 45080 THEN 'far' ELSE 'x' || (i % 10) END FROM c;" +
+      'CREATE TABLE bare AS SELECT id AS n, s, x FROM long; CREATE INDEX long_s ON long(s);',
+    async run(engine) {
+      const page = async (table, options) => engine.page(table, request([table === 'long' ? 'id' : 'n', 's', 'x'], { limit: 20, pageSize: 20, offset: 0, orderBy: 's', ...options }));
+      const rows = (answer) => answer.rows.map((cells) => show(cells.slice(1)));
+      for (const pageTransport of engine.transports) {
+        for (const orderDir of ['ASC', 'DESC']) {
+          for (const [value, matches] of [['rare', 61], ['far', 81], ['none', 0], ['x3', 100]]) {
+            const sort = { orderDir, pageTransport, filters: [{ column: 'x', value }] };
+            // bare is in the order of long's rowids and has no index, so its pages are plain sorts.
+            const expected = [];
+            for (let index = 0; index < 5; index++) expected.push(rows(await page('bare', { ...sort, offset: index * 20 })));
+            expect(expected.flat().length === matches, `${value}: ${expected.flat().length} matches`);
+            const same = (answer, index, how) => {
+              expect(show(rows(answer)) === show(expected[index]) && answer.rows.length === expected[index].length,
+                `${value} ${orderDir}: ${how} page ${index} is ${show(rows(answer))}, by a sort ${show(expected[index])}`);
+              return answer.keysetAnchors;
+            };
+            if (value === 'far') await engine.invoke('fetchTableCount', 'long', { columns: ['id', 's', 'x'], filters: [] });
+            const anchors = [same(await page('long', sort), 0, 'first')];
+            for (let index = 1; index * 20 < matches; index++) {
+              anchors.push(same(await page('long', { ...sort, offset: 1e6, keyset: { mode: 'after', anchor: anchors.at(-1).last } }), index, 'after'));
+            }
+            for (let index = anchors.length - 1; index > 0; index--) {
+              same(await page('long', { ...sort, offset: 1e6, keyset: { mode: 'before', anchor: anchors[index].first } }), index - 1, 'before');
+            }
+          }
+        }
+      }
+    }
+  },
+  {
     name: 'a sorted page keeps a rowid past 2^53 exact',
     async run(engine) {
       const rowIds = async (options) => (await engine.page('far', request(['id', 's'], { limit: 10, offset: 0, ...options }))).rows.map((cells) => String(cells[0]));

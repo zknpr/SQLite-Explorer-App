@@ -520,6 +520,25 @@ function buildKeysetRanges(plan: ResolvedKeysetPlan): KeysetRange[] {
     : [{ sql: `(${rowValueCompare} OR ${sortColumn} IS NULL)`, params: values }];
 }
 
+/** The order a plan's page is read in: against the display order for a page read backwards. */
+function keysetExecutionDirection(plan: ResolvedKeysetPlan): 'ASC' | 'DESC' {
+  const reversed = plan.mode === 'before' || plan.mode === 'last';
+  return reversed === (plan.direction === 'ASC') ? 'DESC' : 'ASC';
+}
+
+/**
+ * What a plan's page reads of the index that orders it, for filtered-sort.ts:
+ * the direction, the range it starts in (none for a first or last page), and
+ * how many rows. Undefined for a page of two ranges.
+ */
+export function keysetWalk(
+  plan: ResolvedKeysetPlan
+): { direction: 'ASC' | 'DESC'; range?: { sql: string; params: CellValue[] }; limit: number } | undefined {
+  const [range, rest] = plan.mode === 'first' || plan.mode === 'last' ? [] : buildKeysetRanges(plan);
+  if (rest) return undefined;
+  return { direction: keysetExecutionDirection(plan), ...(range ? { range } : {}), limit: plan.limit };
+}
+
 /** The alias buildRowIdLookupSelect gives the page's rows; its select list qualifies columns with it. */
 export const ROW_ID_LOOKUP_ROW = '"page_row"';
 
@@ -546,6 +565,8 @@ export function buildRowIdLookupSelect(input: {
   /** Columns qualified with ROW_ID_LOOKUP_ROW. */
   selectListSql: string;
   escapedTable: string;
+  /** Keep the inner query off every index (filtered-sort.ts). */
+  notIndexed?: boolean;
   whereSql: string;
   keyColumns: readonly string[];
   innerDirection: 'ASC' | 'DESC';
@@ -565,7 +586,7 @@ export function buildRowIdLookupSelect(input: {
   const innerOrder = input.keyColumns.map(column => `${key(column)} ${input.innerDirection}`).join(', ');
   const outerOrder = input.keyColumns.map((_, index) => `"page_keys"."k${index}" ${input.outerDirection}`).join(', ');
   const keyRange = (whereSql: string, pageSql: string) =>
-    `SELECT ${keys} FROM ${input.escapedTable}${whereSql} ORDER BY ${innerOrder}${pageSql}`;
+    `SELECT ${keys} FROM ${input.escapedTable}${input.notIndexed ? ' NOT INDEXED' : ''}${whereSql} ORDER BY ${innerOrder}${pageSql}`;
   const names = input.keyColumns.map((_, index) => `"k${index}"`);
   let pageKeys = keyRange(input.whereSql, input.pageSql);
   if (input.rest) {
@@ -603,10 +624,8 @@ export function assembleKeysetSelect(input: {
   rowIdLookupSelectListSql?: string;
 }): { sql: string; params: CellValue[] } {
   const { plan } = input;
-  const reversedExecution = plan.mode === 'before' || plan.mode === 'last';
-  const executionDirection = reversedExecution
-    ? (plan.direction === 'ASC' ? 'DESC' : 'ASC')
-    : plan.direction;
+  const executionDirection = keysetExecutionDirection(plan);
+  const reversedExecution = executionDirection !== plan.direction;
 
   const rowIdLookup = input.rowIdLookupSelectListSql !== undefined && rowIdLookupApplies(plan.keyColumns);
   const [range, rest] = plan.mode === 'first' || plan.mode === 'last'
