@@ -512,7 +512,13 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   at an existing read-only file (`adoption_refusal`), both as `ERR_FILE_READ_ONLY`. A plain
   export over such a file is not checked: the user picked it in the system's dialog and the
   database does not stay there. A folder that cannot be written is found only by the save,
-  which then writes nothing.
+  which then writes nothing. A database picked by a link to the file itself opens read-only
+  too: the native engine binds no such path (`resolve_bound_path`), and a save puts a new file
+  at the name rather than write through the link, so it would leave the database as it was and
+  a second one in place of the link. `database_writable` answers the file the link leads to
+  (`linked_file`), which the page shows as the one to open; it opens nothing, since the
+  allowlist holds the path that was picked. A link in a folder further up is resolved as
+  before. `a_database_reached_by_a_link_to_it_is_not_saved_over_the_link` holds this.
   `a_read_only_file_is_known_before_an_edit_and_never_replaced_in_place` and
   `wasm_reopen.test.ts` hold this.
 

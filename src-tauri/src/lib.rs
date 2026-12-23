@@ -3059,12 +3059,26 @@ fn cannot_be_written(location: &Path) -> bool {
     open_unlinked(location, true).is_err_and(|e| matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem))
 }
 
+/// The file `path` names when its last part is a link to it, as a person reads it. A save
+/// puts a new file at the name (`write_atomically` never writes through a link), so one
+/// made there would replace the link and leave the database as it was.
+fn linked_file(path: &Path) -> Option<String> {
+    is_link(path).is_ok_and(|link| link).then(|| fs::canonicalize(path).ok())?.map(|file| path_for_people(&file))
+}
+
 /// Why an in-place WebAssembly save must not replace the file at `path`: this process may
-/// not write it. The page opens such a file read-only (`database_writable`), so this
-/// answers for one that became read-only while it was open.
+/// not write it, or it is a link. The page opens such a file read-only
+/// (`database_writable`), so this answers for one that became so while it was open.
 fn read_only_refusal(path: &Path) -> Option<String> {
     let location = fs::canonicalize(path).ok()?;
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    if let Some(file) = linked_file(path) {
+        return Some(format!(
+            "ERR_FILE_READ_ONLY: \"{name}\" is a link to {file}, so it was not saved: a save would replace the link \
+             and leave that file as it is. Your unsaved changes remain available: use File > Export Database to \
+             save them to a different file."
+        ));
+    }
     cannot_be_written(&location).then(|| {
         format!(
             "ERR_FILE_READ_ONLY: \"{name}\" is read-only now, so it was not saved. Your unsaved changes remain \
@@ -3074,21 +3088,35 @@ fn read_only_refusal(path: &Path) -> Option<String> {
     })
 }
 
+/// What `database_writable` answers: whether a save may write the file at the path, or,
+/// where the path is a link, the file to open instead.
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(untagged)]
+enum Writable {
+    File(bool),
+    LinkTo(String),
+}
+
 /// `database_writable`'s body: the allowlist, then the file where the read opens it
 /// (`picked_location`).
-fn database_is_writable(allowlist: &SessionAllowlist, requested: &str) -> Result<bool, String> {
+fn database_is_writable(allowlist: &SessionAllowlist, requested: &str) -> Result<Writable, String> {
     let path = PathBuf::from(requested);
     assert_allowlisted(allowlist, &path)?;
+    if let Some(file) = linked_file(&path) {
+        return Ok(Writable::LinkTo(file));
+    }
     let location = picked_location(allowlist, &path)?.unwrap_or(path);
-    Ok(!cannot_be_written(&location))
+    Ok(Writable::File(!cannot_be_written(&location)))
 }
 
 /// Whether this process may write the database file at `path`. The page asks beside every
 /// read of a file for the WebAssembly engine, and opens one it may not write read-only, as
-/// the native engine does by itself. One bit about a file the session already opened: a
-/// save there would tell the page the same.
+/// the native engine does by itself; likewise one reached by a link, which the native engine
+/// does not open. One bit about a file the session already opened, which a save there would
+/// tell the page as well, and for a link the name of the file it leads to: words for the
+/// user, which open nothing (the allowlist holds the path that was picked).
 #[tauri::command]
-async fn database_writable(app: AppHandle, path: String) -> Result<bool, String> {
+async fn database_writable(app: AppHandle, path: String) -> Result<Writable, String> {
     crate::blocking(move || database_is_writable(&app.state::<SessionAllowlist>(), &path)).await
 }
 
@@ -10882,9 +10910,9 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
 
         assert!(unpicked.unwrap_err().starts_with("path not allowlisted: "));
-        assert_eq!(answers, (Ok(false), Ok(true), Ok(true)));
+        assert_eq!(answers, (Ok(Writable::File(false)), Ok(Writable::File(true)), Ok(Writable::File(true))));
         #[cfg(windows)]
-        assert_eq!(busy, Ok(true));
+        assert_eq!(busy, Ok(Writable::File(true)));
         let refused = save.0.expect("an in-place save is refused");
         assert!(refused.starts_with("ERR_FILE_READ_ONLY: \"locked.db\" is read-only"), "{refused}");
         assert!(refused.contains("Your unsaved changes remain available") && refused.contains("Export Database"), "{refused}");
@@ -10892,9 +10920,9 @@ mod tests {
         assert!(adopt.0.is_some_and(|e| e.starts_with("ERR_FILE_READ_ONLY: \"locked.db\" is read-only")));
         assert_eq!((adopt.1, adopt.2), (None, None));
         #[cfg(unix)]
-        assert_eq!(through_a_link, (Ok(false), true, None));
+        assert_eq!((through_a_link.0.is_ok_and(|a| a != Writable::File(true)), through_a_link.1, through_a_link.2), (true, true, None));
         assert_eq!((locked_after, open_after), (locked_before, open_before), "asking changed a file");
-        assert_eq!(writable_again, Ok(true));
+        assert_eq!(writable_again, Ok(Writable::File(true)));
 
         // Wired in, on the source: the save asks after the checks that name a change to
         // the file, and before the write.
@@ -10904,6 +10932,40 @@ mod tests {
         let log = save.find("snapshot_refusal(").expect("the log check");
         let asked = save.find("read_only_refusal(").expect("the read-only check");
         assert!(log < asked && asked < save.find("write_over_database(").expect("the write"));
+    }
+
+    /// A database picked by a link to it opens read-only, with the file it leads to named,
+    /// and an in-place save there is refused: it would put a new file in place of the link,
+    /// and the database would stay as it was. A link further up the path changes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_reached_by_a_link_to_it_is_not_saved_over_the_link() {
+        let dir = fs::canonicalize(scratch_dir("save-by-link")).unwrap();
+        let (real, link) = (dir.join("real.db"), dir.join("shortcut.db"));
+        fs::write(&real, b"SQLite format 3\0").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let folder = dir.with_extension("folder-link");
+        std::os::unix::fs::symlink(&dir, &folder).unwrap();
+        let through_folder = folder.join("real.db");
+
+        let allowlist = SessionAllowlist::default();
+        for path in [&real, &link, &through_folder] {
+            allowlist.add_picked(path.clone());
+        }
+        let ask = |path: &Path| database_is_writable(&allowlist, path.to_str().unwrap());
+        assert!(native::resolve_bound_path(&allowlist, &link).unwrap_err().contains("is a symlink"));
+        assert_eq!(ask(&link), Ok(Writable::LinkTo(real.display().to_string())));
+        assert_eq!(serde_json::to_value(ask(&link).unwrap()).unwrap(), serde_json::json!(real));
+        let refused = read_only_refusal(&link).expect("a save over the link");
+        assert!(refused.starts_with(&format!("ERR_FILE_READ_ONLY: \"shortcut.db\" is a link to {}", real.display())), "{refused}");
+        assert!(refused.contains("Your unsaved changes remain available") && refused.contains("Export Database"), "{refused}");
+        for path in [&real, &through_folder] {
+            assert_eq!(ask(path), Ok(Writable::File(true)));
+            assert_eq!(serde_json::to_value(ask(path).unwrap()).unwrap(), serde_json::json!(true));
+            assert_eq!(read_only_refusal(path), None);
+        }
+        fs::remove_file(&folder).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `database_unchanged` (its body, `database_still_read`) refuses every file the

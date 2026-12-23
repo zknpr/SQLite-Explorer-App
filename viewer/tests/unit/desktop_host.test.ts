@@ -5421,6 +5421,29 @@ test('a sidecar that exits during a reload\'s initializeDatabase still falls bac
   assert.deepEqual(log.openedIds, ['db_0', 'db_1']);
 });
 
+test('a database opened by a link to it is read-only, and the file to open instead is named', async () => {
+  const { members } = makeNativeBridgeMembers({});
+  const { host, saved } = makeHost({
+    initializeDatabase: (args) => ({ isReadOnly: (args[1] as Record<string, unknown>)?.readOnlyMode === true, storage: 'memory' }),
+    fetchSchema: () => ({ tables: [], views: [], indexes: [] })
+  }, {
+    ...members,
+    nativeOpen: async () => { throw new Error('ERR_NATIVE_PATH_NOT_ALLOWED: the final path component is a symlink'); },
+    databaseWritable: async () => '/data/real.db'
+  });
+  const shown: Array<Record<string, unknown> | undefined> = [];
+  host.setWebviewMethods({
+    refreshContent: async (...args: unknown[]) => { shown.push(args[1] as Record<string, unknown> | undefined); return { success: true }; }
+  });
+  await host.start();
+  await host.openFromShellPath('/tmp/shortcut.db');
+  const reason = 'This is a link to /data/real.db, so it is open read-only. Open that file itself to edit the database.';
+  assert.equal(shown.at(-1)?.isReadOnly, true);
+  assert.equal(shown.at(-1)?.readOnlyReason, reason);
+  assert.deepEqual(await host.saveToDisk(), { success: false, reason: 'read-only', savedAs: 'shortcut.db', message: reason });
+  assert.equal(saved.path, undefined);
+});
+
 test('a file the shell reports as replaced at a reload\'s initializeDatabase still falls back to WebAssembly', async () => {
   const shell = { initRefused: false };
   const { members, log } = makeNativeBridgeMembers({

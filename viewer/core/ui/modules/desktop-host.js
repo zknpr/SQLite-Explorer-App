@@ -309,6 +309,7 @@ const saveError = (error) => (['ERR_FILE_CHANGED', 'ERR_FILE_READ_ONLY', 'ERR_DA
     : error);
 /** Why a WebAssembly database is open read-only when the shell says so (writeAccess); the native engine words its own (worker.js classifyWriteRefusal). */
 const FILE_READ_ONLY_REASON = 'This database file cannot be written by this process, so it is open read-only.';
+const fileLinkReason = (file) => `This is a link to ${file}, so it is open read-only. Open that file itself to edit the database.`;
 /** The configured maxFileSize refusal, with the shell's sentence and a stable code for callers. */
 const sizeRefusal = (error) => Object.assign(
     new Error(shellErrorText(error), { cause: error }),
@@ -939,18 +940,22 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * process cannot write it (bridge.databaseWritable): a read-only session, as
      * the native engine opens such a file by itself. That engine finds out by
      * writing; this one holds a copy, so the shell is asked, beside every read
-     * and every reopen of a kept image, never after it. No answer adds nothing:
-     * the shell checks again at a Save.
+     * and every reopen of a kept image, never after it. A link to the file is
+     * open read-only as well, since a save would replace the link and not the
+     * file it leads to, which the shell then names. No answer adds nothing: the
+     * shell checks again at a Save.
      */
     async function writeAccess(path) {
         if (typeof bridge.databaseWritable !== 'function') return {};
+        let writable;
         try {
-            if (await bridge.databaseWritable(path) !== false) return {};
+            writable = await bridge.databaseWritable(path);
         } catch (error) {
             console.warn(`Whether ${path} can be written is not known:`, error);
             return {};
         }
-        return { readOnlyMode: true, readOnlyReason: FILE_READ_ONLY_REASON };
+        if (typeof writable === 'string') return { readOnlyMode: true, readOnlyReason: fileLinkReason(writable) };
+        return writable === false ? { readOnlyMode: true, readOnlyReason: FILE_READ_ONLY_REASON } : {};
     }
 
     /** Every WebAssembly read of a database file: what was kept for the path is not the file any more once it is read again. */
