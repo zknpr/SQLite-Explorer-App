@@ -316,6 +316,9 @@ export interface DesktopHost {
      * are multi-database hooks and both are optional:
      * - `databasesChanged(list: OpenDatabase[])` — the registry, the active
      *   pointer, or a dirty flag changed; the tab strip renders from it.
+     * - `leavingDatabase()` — fired inside `setActiveDb` and an open, BEFORE the
+     *   swap, for what cannot survive it: a call it makes synchronously goes to
+     *   the outgoing database.
      * - `databaseSwitched(dbId: string)` — fired inside `setActiveDb` AFTER the
      *   UI state swap and BEFORE the reload, so the page can re-sync the DOM
      *   that mirrors per-database state and is not re-rendered by the reload

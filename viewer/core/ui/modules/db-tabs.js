@@ -42,15 +42,23 @@ let confirmClose = confirmDestructiveAction;
 let surface = (label) => (err) => console.error(label, err);
 
 /**
+ * Asked before a switch: null to go on, or whether to, once the open cell
+ * editor has stored its value (edit.js leaveDatabaseEdit).
+ */
+let leaveDatabase = () => null;
+
+/**
  * @param {object} options
  * @param {import('./desktop-host.js').DesktopHost} options.host
  * @param {(label: string) => (err: Error) => void} [options.surface]
  * @param {typeof confirmDestructiveAction} [options.confirmClose]
+ * @param {() => Promise<boolean> | null} [options.leaveDatabase]
  */
 export function initDatabaseTabs(options) {
     host = options.host;
     confirmClose = options.confirmClose ?? confirmDestructiveAction;
     if (options.surface) surface = options.surface;
+    leaveDatabase = options.leaveDatabase ?? (() => null);
     renderDatabaseTabs();
 }
 
@@ -191,13 +199,15 @@ function shortcutIndex(event) {
  * grid), so its failure belongs in the status line, not in an unhandled
  * rejection behind chrome that now points at the wrong database.
  */
-function switchTo(dbId) {
+async function switchTo(dbId) {
     // Only reachable before initDatabaseTabs if the host pushed a
     // `databasesChanged` during start() and the user clicked a tab in that
     // window — which the two-database threshold already makes impossible, since
     // start() boots exactly one. Guarded anyway: a TypeError here would be a
     // dead tab strip for the rest of the session.
-    if (!host) return Promise.resolve(false);
+    if (!host) return false;
+    const leaving = leaveDatabase();
+    if (leaving && !await leaving) return false;
     return host.setActiveDb(dbId).catch(surface('Database switch failed'));
 }
 

@@ -32,6 +32,7 @@ import { getErrorMessage } from './utils.js';
 import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-change-guard.js';
 import { keepEnterSingleLine, pasteWithoutTrailingLineBreak } from './text-editor.js';
 import { operationDatabase } from './operation-database.js';
+import { leaveCellEdit } from './edit.js';
 
 let isApplyingBatchUpdate = false;
 let activeSchemaLoadToken = 0;
@@ -841,6 +842,9 @@ export function toggleSection(section) {
 }
 
 export async function selectTableItem(name, type) {
+    const dbId = state.dbId;
+    const leaving = leaveCellEdit();
+    if (leaving && (!await leaving || state.dbId !== dbId)) return;
     // Drop every cached count, not just the target's: views project other
     // tables and triggers/cascades can fan a mutation out, so counts cached
     // for objects other than the one being edited are only sound while the
@@ -848,7 +852,6 @@ export async function selectTableItem(name, type) {
     // switch's first load fetches its count in parallel with data, so this
     // costs no extra latency class.
     invalidateAllCounts();
-    const dbId = state.dbId;
     state.selectedTable = name;
     state.selectedTableType = type;
     syncSelectedTableIdentity();
@@ -932,6 +935,10 @@ export async function reloadFromDisk() {
     const requestedDbId = state.dbId;
 
     try {
+        // A text still in a cell editor is an edit like any other: stored, it
+        // counts among the changes the host asks about.
+        const leaving = leaveCellEdit();
+        if (leaving && (!await leaving || requestedDbId !== state.dbId)) return;
         updateStatus('Reloading...');
         // The reload exists to pick up changes this webview didn't make, so
         // no cached count survives it.

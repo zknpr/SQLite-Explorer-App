@@ -160,8 +160,8 @@ export function showModalError(modalId, message) {
 }
 
 /** Invalidate every draft or confirmation bound to the old database content. */
-export function closeDatabaseTargetModals({ connectionReplaced = false } = {}) {
-    for (const modalId of DATABASE_TARGET_MODAL_IDS) closeModal(modalId);
+export function closeDatabaseTargetModals({ connectionReplaced = false, keep = null } = {}) {
+    for (const modalId of DATABASE_TARGET_MODAL_IDS) if (modalId !== keep) closeModal(modalId);
     if (connectionReplaced) closeModal('settingsModal');
 }
 

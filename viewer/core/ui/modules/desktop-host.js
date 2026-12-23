@@ -2997,7 +2997,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             await refreshUi(entry);
             return;
         }
-        if (snapshotOutgoing && outgoing) outgoing.uiState = snapshotPerDbState();
+        if (snapshotOutgoing && outgoing) {
+            // Sent now, while `outgoing` is active: no cell editor survives the swap.
+            notifyWebview('leavingDatabase', []).catch(error => console.warn('leavingDatabase notification failed:', error));
+            outgoing.uiState = snapshotPerDbState();
+        }
         activeId = entry.dbId;
         restorePerDbState(entry.uiState);
         updateTitle();

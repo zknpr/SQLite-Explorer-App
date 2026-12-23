@@ -369,6 +369,29 @@ test('clicking a tab switches to that database', async () => {
     assert.deepEqual(host.calls, [['setActiveDb', 'b']]);
 });
 
+test('a switch waits for the open cell editor, and does not happen when its value is refused', async () => {
+    const elements = installDocument();
+    const host = makeHost([db('a', { isActive: true }), db('b')]);
+    const { initDatabaseTabs, renderDatabaseTabs } = await import(dbTabsModulePath);
+    let leaving: Promise<boolean> | null = null;
+    initDatabaseTabs({ host, leaveDatabase: () => leaving });
+    renderDatabaseTabs(host.listDatabases());
+    const click = async () => { findAllByClass(elements.dbTabStrip, 'db-tab-select')[1].click(); await flush(); };
+
+    let answer!: (stored: boolean) => void;
+    leaving = new Promise(resolve => { answer = resolve; });
+    await click();
+    assert.deepEqual(host.calls, [], 'not answered yet');
+    answer(false);
+    await flush();
+    assert.deepEqual(host.calls, []);
+    leaving = Promise.resolve(true);
+    await click();
+    leaving = null;
+    await click();
+    assert.deepEqual(host.calls, [['setActiveDb', 'b'], ['setActiveDb', 'b']]);
+});
+
 test('clicking a sidebar entry switches to that database', async () => {
     const elements = installDocument();
     const host = makeHost([db('a', { isActive: true }), db('b')]);

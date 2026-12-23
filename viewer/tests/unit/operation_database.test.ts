@@ -157,7 +157,7 @@ describe('an answer that comes after another database was put in front', () => {
 
     for (const [how, finish, expected] of [
         ['stored', (update: any) => update.resolve(7), 'people.name updated in a.db - save it there'],
-        ['refused', (update: any) => update.reject(new Error('CHECK constraint failed')), 'Save failed for a.db, people.name: CHECK constraint failed']
+        ['refused', (update: any) => update.reject(new Error('CHECK constraint failed')), 'Save failed for a.db, people.name: CHECK constraint failed. Typed text: "typed"']
     ] as const) {
         it('leaves the other grid as it is when a cell edit was ' + how + ', and names the database', async () => {
             const { saveCellEdit } = await import(modules + 'edit.js');

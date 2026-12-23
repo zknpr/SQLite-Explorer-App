@@ -91,6 +91,8 @@ function makePage(options: { hasTriggers?: boolean } = {}) {
       updateEngineBadge: record('updateEngineBadge'),
       reportReadOnlyReason: record('reportReadOnlyReason'),
       closeDatabaseTargetModals: record('closeDatabaseTargetModals'),
+      releaseCellPreview: record('releaseCellPreview'),
+      releaseCellEdit: record('releaseCellEdit'),
       clearSelection: () => {},
       updateToolbarButtons: () => {},
       showErrorState: record('showErrorState'),
@@ -231,6 +233,29 @@ test('an older refresh that finishes after a newer one has started does not mark
   assert.deepEqual(await older, { success: true });
   assert.equal(page.state.refreshedContentGeneration, 0);
   assert.equal(page.state.isRefreshingContent, true, 'the newer refresh still owns the flag');
+});
+
+test('a refresh keeps the text typed in a cell editor, unless what it was typed in is gone', async () => {
+  const released = (page: Page) => page.calls.filter(([name]) => /^releaseCell|closeDatabaseTargetModals/.test(name as string));
+  const page = makePage();
+  page.state.cellPreviewInfo = { dirty: true };
+  await page.refreshContentOnce('qa.db', undefined, { modificationType: 'cell_update' });
+  assert.deepEqual(released(page), [
+    ['closeDatabaseTargetModals', { connectionReplaced: false, keep: 'cellPreviewModal' }], ['releaseCellEdit', null]
+  ]);
+
+  page.calls.length = 0;
+  await page.refreshContentOnce('qa.db', { ...CONNECTION, connectionGeneration: 2 });
+  assert.deepEqual(released(page), [
+    ['releaseCellPreview', 'the database was read again'],
+    ['closeDatabaseTargetModals', { connectionReplaced: true, keep: null }],
+    ['releaseCellEdit', 'the database was read again']
+  ]);
+
+  page.calls.length = 0;
+  page.setSchemaAnswer({ tables: [{ name: 'other' }], views: [], indexes: [] });
+  await page.refreshContentOnce('qa.db');
+  assert.deepEqual(released(page).at(-1), ['releaseCellEdit', 'its table is gone']);
 });
 
 test('the desktop refresh keeps its connection-only behaviour: badge, read-only reason, reload-required state', async () => {

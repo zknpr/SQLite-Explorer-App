@@ -4054,6 +4054,32 @@ test('two open databases keep independent undo history, dirty state and session 
   assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
 });
 
+test('the page is told before another database takes the place of the one in front, and what it writes then goes to that one', async () => {
+  const { host, nativeLog, txnFor } = makeMultiNativeHost({ updateCell: () => 1, fetchSchema: () => ({ tables: [], views: [], indexes: [] }) });
+  await host.start();
+  let write: Promise<unknown> | null = null;
+  let told = 0;
+  host.setWebviewMethods({
+    refreshContent: async () => ({ success: true }),
+    // What the page does with a text still in a cell editor.
+    leavingDatabase: async () => { if (told++ > 0) write = host.invoke('updateCell', ['t', 1, 'c', 'typed', 'o', 1048576]); }
+  });
+  await host.openFromShellPath('/tmp/a.db');
+  const dbA = host.activeDatabaseId()!;
+  assert.equal(told, 1, 'the boot placeholder');
+  // An open that does not come from the page: Finder, a drop, the menu.
+  await host.openFromShellPath('/tmp/b.db');
+  assert.equal(told, 2);
+  await write;
+  const [idA, idB] = nativeLog.openedIds;
+  assert.deepEqual([txnFor(idA).txn.applied, txnFor(idB).txn.applied], [['BEGIN'], []]);
+  assert.deepEqual(host.listDatabases().map(d => [d.name, d.isDirty]), [['a.db', true], ['b.db', false]]);
+  // A click on the tab in front is no switch.
+  await host.setActiveDb(host.activeDatabaseId()!);
+  assert.equal(told, 2);
+  assert.notEqual(host.activeDatabaseId(), dbA);
+});
+
 test('every native envelope carries its own database\'s sidecar id — never another\'s', async () => {
   const { host, nativeLog } = makeMultiNativeHost({ fetchSchema: (_a, dbId) => ({ tables: [{ name: dbId }], views: [], indexes: [] }) });
   await host.start();

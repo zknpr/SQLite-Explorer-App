@@ -34,11 +34,16 @@ import { saveHint } from './platform.js';
 import { operationDatabase } from './operation-database.js';
 
 let blobInspector;
-let isSavingCellPreview = false;
-// The save each editor has on its way, for finishCellEdit to wait for.
-// state.isSavingCell cannot stand in for it: a database switch resets it.
-let inlineSave = null;
-let previewSave = null;
+// The save each editor has on its way, by database, for finishCellEdit to wait
+// for. state.isSavingCell cannot stand in for it: a database switch resets it.
+const inlineSaves = new Map();
+const previewSaves = new Map();
+// How long another database waits for the answer to a value typed in this one.
+const LEAVE_DATABASE_WAIT_MS = 1000;
+// How much of a typed text the status line repeats when no editor shows it any more.
+const TOLD_TEXT_CODE_UNITS = 200;
+let blurCommit = null;
+let isPointerDown = false;
 // Engine transport limits do not bound browser editable-text layout work.
 const MAX_EMBEDDED_TEXT_CODE_UNITS = 64 * 1024;
 
@@ -59,6 +64,10 @@ export function initEdit() {
     const previewTextarea = document.getElementById('cellPreviewTextarea');
     previewTextarea?.addEventListener('keydown', onCellPreviewKeydown);
     previewTextarea?.addEventListener('blur', () => resetTextareaTabFocusEscape(previewTextarea));
+
+    for (const [type, isDown] of [['pointerdown', true], ['pointerup', false], ['pointercancel', false]]) {
+        document.addEventListener?.(type, () => { isPointerDown = isDown; }, true);
+    }
 }
 
 // ================================================================
@@ -83,6 +92,8 @@ export function startCellEdit(rowIdx, colIdx, rowId) {
         if (state.editingCellInfo.rowIdx === rowIdx && state.editingCellInfo.colIdx === colIdx) {
             return;
         }
+        const leaving = leaveCellEdit();
+        if (leaving) return openAfterLeaving(leaving, rowIdx, rowId, () => startCellEdit(rowIdx, colIdx, rowId));
         cancelCellEdit();
     }
 
@@ -198,28 +209,38 @@ export async function onCellInputKeydown(event) {
 }
 
 export function onCellInputBlur() {
-    // Small delay to allow clicking on other elements (like save button if we had one)
+    // After the click that took the focus: it may leave the cell itself
+    // (leaveCellEdit), and storing the value draws the database's tabs anew,
+    // which would take a tab from under the press. One held for two seconds is
+    // not waited for.
     const editSession = state.editingCellInfo;
-    setTimeout(() => {
+    let waits = 20;
+    const commit = () => {
         // Commit only the session this blur belongs to. If it was cancelled or
         // replaced meanwhile (Escape, a new edit started), there is nothing of
         // ours left to save — calling saveCellEdit unconditionally would commit
         // the successor session out from under its own editor.
-        if (editSession && state.editingCellInfo === editSession) {
-            saveCellEdit();
-        }
-    }, 100);
+        if (!editSession || state.editingCellInfo !== editSession) return;
+        if (isPointerDown && waits-- > 0) blurCommit = setTimeout(commit, 100);
+        else saveCellEdit();
+    };
+    blurCommit = setTimeout(commit, 100);
 }
 
 export async function saveCellEdit() {
     if (state.isSavingCell) return false;
     if (!state.editingCellInfo || !state.activeCellInput) return false;
-    const save = saveCellEditOnce();
-    inlineSave = save;
+    return trackSave(inlineSaves, saveCellEditOnce());
+}
+
+/** Keeps `save` in `saves` for the database in front until it is answered. */
+async function trackSave(saves, save) {
+    const { dbId } = state;
+    saves.set(dbId, save);
     try {
         return await save;
     } finally {
-        if (inlineSave === save) inlineSave = null;
+        if (saves.get(dbId) === save) saves.delete(dbId);
     }
 }
 
@@ -227,13 +248,106 @@ export async function saveCellEdit() {
  * Writes what the user typed in an open cell editor, inline or large, before
  * a Save of the file: "Saved" must not leave out a value on the screen. False
  * when the value was refused; the editor then says why, and the file must not
- * be saved. A large editor nothing was typed in stays open.
+ * be saved. A large editor nothing was typed in stays open. Every write is
+ * sent before the first await, so it is the one of the database in front now.
  */
 export async function finishCellEdit() {
-    if (inlineSave && !await inlineSave) return false;
-    if (state.editingCellInfo && !await saveCellEdit()) return false;
-    const preview = previewSave ?? (state.cellPreviewInfo?.dirty ? saveCellPreview() : null);
-    return preview === null || await preview;
+    const { dbId } = state;
+    const inline = inlineSaves.get(dbId) ?? (state.editingCellInfo ? saveCellEdit() : true);
+    const preview = previewSaves.get(dbId) ?? (state.cellPreviewInfo?.dirty ? saveCellPreview() : true);
+    const [inlineStored, previewStored] = await Promise.all([inline, preview]);
+    return inlineStored && previewStored;
+}
+
+const originalTextOf = ({ originalText, originalValue }) =>
+    originalText ?? (originalValue === null ? '' : String(originalValue));
+
+/** Whether the open inline editor holds a text that is not the cell's. */
+function hasInlineDraft() {
+    return !!state.editingCellInfo && !!state.activeCellInput
+        && state.activeCellInput.value !== originalTextOf(state.editingCellInfo);
+}
+
+/**
+ * Before the page goes from an open cell editor to another cell, table or
+ * database. Null when nothing was typed and nothing is on its way: the editor
+ * can go. Otherwise whether the page may go on, once the value is stored; a
+ * refused one keeps the user in its editor, with the reason.
+ */
+export function leaveCellEdit() {
+    const { dbId, editingCellInfo: session } = state;
+    if (!hasInlineDraft() && !state.cellPreviewInfo?.dirty && !inlineSaves.has(dbId) && !previewSaves.has(dbId)) return null;
+    clearTimeout(blurCommit);
+    const finished = finishCellEdit();
+    return (async () => {
+        if (await finished) return true;
+        if (session?.refusal && state.editingCellInfo === session) {
+            state.activeCellInput?.focus();
+            updateStatus(`Save failed: ${session.refusal}. Correct the value, or press Escape to keep the stored one.`);
+        }
+        return false;
+    })();
+}
+
+/**
+ * leaveCellEdit for another database, which does not wait for this one's calls:
+ * a busy one holds the user for a moment only. The value stays on its way to
+ * its own database, and a refusal that comes later is told with the text.
+ */
+export function leaveDatabaseEdit() {
+    const leaving = leaveCellEdit();
+    if (!leaving) return null;
+    return Promise.race([leaving, new Promise(resolve => { setTimeout(resolve, LEAVE_DATABASE_WAIT_MS, true); })]);
+}
+
+/** Opens another cell once `leaving` lets the page go, if that cell's row is still where it was. */
+async function openAfterLeaving(leaving, rowIdx, rowId, open) {
+    const { dbId, selectedTable } = state;
+    if (!await leaving || state.dbId !== dbId || state.selectedTable !== selectedTable) return;
+    const row = state.gridData[rowIdx];
+    if (!row || String(getRowId(row, rowIdx)) !== String(rowId)) {
+        updateStatus('The rows changed. Select the cell again.');
+        return;
+    }
+    return open();
+}
+
+/**
+ * The page is loaded again under an open inline editor. One with a text typed
+ * in it stays: the load leaves the grid as drawn until it closes
+ * (grid-data.js). `gone` says why it cannot stay; its text is then told.
+ */
+export function releaseCellEdit(gone = null) {
+    const session = state.editingCellInfo;
+    const draft = hasInlineDraft() ? state.activeCellInput.value : null;
+    if (draft !== null && gone === null) return;
+    state.editingCellInfo = null;
+    state.activeCellInput = null;
+    // One on its way tells its own end.
+    if (draft !== null && !state.isSavingCell) tellNotChanged(session, gone, draft);
+}
+
+/** As releaseCellEdit with a reason, for a cell preview the caller closes. */
+export function releaseCellPreview(gone) {
+    const session = state.cellPreviewInfo;
+    if (!session?.dirty || previewSaves.has(state.dbId)) return;
+    tellNotChanged(session, gone, document.getElementById('cellPreviewTextarea')?.value ?? '');
+}
+
+function tellNotChanged({ table, columnName }, why, text) {
+    void updateStatusAfterLoad(`${table}.${columnName} was not changed: ${why}. ${typedText(text)}`);
+}
+
+const typedText = (text) =>
+    `Typed text: "${text.length > TOLD_TEXT_CODE_UNITS ? `${text.slice(0, TOLD_TEXT_CODE_UNITS)}…` : text}"`;
+
+/** A load under way ends with a status of its own, which would take this one's place. */
+async function updateStatusAfterLoad(message) {
+    await null; // a refresh that calls this is not in contentRefreshPromise yet
+    while (state.contentRefreshPromise) {
+        try { await state.contentRefreshPromise; } catch { /* the refresh reports itself */ }
+    }
+    updateStatus(message);
 }
 
 async function saveCellEditOnce() {
@@ -245,13 +359,12 @@ async function saveCellEditOnce() {
     // an unrelated table.
     const {
         rowId, columnName, column, identityKind,
-        originalValue, originalText, table: targetTable
+        originalValue, table: targetTable
     } = editSession;
     const input = state.activeCellInput;
     const newValue = input.value;
 
-    const origStr = originalText ?? (originalValue === null ? '' : String(originalValue));
-    if (newValue === origStr) {
+    if (newValue === originalTextOf(editSession)) {
         cancelCellEdit();
         state.selectedCells = [];
         state.lastSelectedCell = null;
@@ -292,7 +405,7 @@ async function saveCellEditOnce() {
         // The value is in the database it was typed in. Another one is on screen
         // now, and its rows are not this edit's, whatever table they are of.
         if (!database.isCurrent()) {
-            updateStatus(`${targetTable}.${columnName} updated in ${database.name} - save it there`);
+            await updateStatusAfterLoad(`${targetTable}.${columnName} updated in ${database.name} - save it there`);
             return true;
         }
 
@@ -353,14 +466,16 @@ async function saveCellEditOnce() {
             && state.activeCellInput.isConnected !== false;
         if (editorAlive) {
             // On error, the cell remains in edit mode to allow user corrections
+            editSession.refusal = errorMessage;
             updateStatus(`Save failed: ${errorMessage}`);
         } else {
             if (state.editingCellInfo === editSession) cleanupCellEdit();
-            updateStatus(`Save failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}.${columnName}: ${errorMessage}`);
+            await updateStatusAfterLoad(`Save failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}.${columnName}: ${errorMessage}. ${typedText(newValue)}`);
         }
         return false;
     } finally {
-        state.isSavingCell = false;
+        // A switch reset it: it is the other database's now.
+        if (database.isCurrent()) state.isSavingCell = false;
     }
 }
 
@@ -611,6 +726,8 @@ export function openCellPreview(rowIdx, colIdx, rowId) {
     }
 
     if (state.editingCellInfo) {
+        const leaving = leaveCellEdit();
+        if (leaving) return openAfterLeaving(leaving, rowIdx, rowId, () => openCellPreview(rowIdx, colIdx, rowId));
         cancelCellEdit();
     }
 
@@ -826,15 +943,8 @@ export function closeCellPreview() {
 }
 
 export async function saveCellPreview() {
-    if (isSavingCellPreview) return;
-    isSavingCellPreview = true;
-    try {
-        previewSave = saveCellPreviewOnce();
-        return await previewSave;
-    } finally {
-        previewSave = null;
-        isSavingCellPreview = false;
-    }
+    if (previewSaves.has(state.dbId)) return;
+    return trackSave(previewSaves, saveCellPreviewOnce());
 }
 
 /** False when the value was refused, with the reason in the preview. */
@@ -912,7 +1022,7 @@ async function saveCellPreviewOnce() {
         // The value is in the database it was typed in. Another one is on screen
         // now, and its rows are not this edit's, whatever table they are of.
         if (!database.isCurrent()) {
-            updateStatus(`${targetTable}.${columnName} updated in ${database.name} - save it there`);
+            await updateStatusAfterLoad(`${targetTable}.${columnName} updated in ${database.name} - save it there`);
             return true;
         }
 
@@ -944,11 +1054,12 @@ async function saveCellPreviewOnce() {
         return true;
     } catch (err) {
         console.error('Save failed:', err);
-        updateStatus(database.isCurrent()
-            ? `Save failed: ${getErrorMessage(err)}`
-            : `Save failed for ${database.name}, ${targetTable}.${columnName}: ${getErrorMessage(err)}`);
+        const errorMessage = getErrorMessage(err);
         if (state.cellPreviewInfo === previewSession) {
-            showModalError('cellPreviewModal', `Save failed: ${getErrorMessage(err)}`);
+            updateStatus(`Save failed: ${errorMessage}`);
+            showModalError('cellPreviewModal', `Save failed: ${errorMessage}`);
+        } else {
+            await updateStatusAfterLoad(`Save failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}.${columnName}: ${errorMessage}${valueMode === 'null' ? '' : `. ${typedText(newValue)}`}`);
         }
         return false;
     }

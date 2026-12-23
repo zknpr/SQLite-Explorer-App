@@ -359,6 +359,27 @@ try {
         await page.locator('.cell-input').press('Escape');
         assert.equal(await cell(2, 1).innerText(), 'on its way');
     });
+    await step('a click on another table stores the value typed in a cell, and stays at one that is refused', async () => {
+        const type = async (text) => {
+            await cell(2, 1).dblclick();
+            await page.locator('.cell-input').fill(text);
+        };
+        const people = page.locator('.list-item[data-name="people"]');
+        await table('codes');
+        await type('by key');
+        await people.click();
+        await page.waitForFunction(() => /UNIQUE.*press Escape to keep the stored one\.$/.test(document.querySelector('#statusText')?.textContent ?? ''));
+        assert.deepEqual(await page.evaluate(() => [document.activeElement?.className, document.activeElement?.value]), ['cell-input', 'by key']);
+        assert.ok(errors.length > 0 && errors.every(error => /UNIQUE/.test(error)), errors.join('\n'));
+        errors.length = 0;
+        await page.locator('.cell-input').fill('by a click');
+        await people.click();
+        await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Alice'));
+        await table('codes');
+        assert.equal(await cell(2, 1).innerText(), 'by a click');
+        await page.keyboard.press('ControlOrMeta+z');
+        await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('on its way'));
+    });
     await step('the console\'s completion list is readable in every theme', async () => {
         await menu('sql-console');
         try {

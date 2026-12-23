@@ -88,6 +88,16 @@ I/O via the bridge.
   each, and a cell read session stays with the database that opened it. The host refuses an id that
   is not open; it never takes the active database in its place. A question is asked only while its
   own database is in front: later, the operation is cancelled and the status line says so.
+- **Leaving a cell stores what was typed in it** (`edit.js` `leaveCellEdit`). A click on another cell,
+  table or database, Refresh and Reload finish the open editor, inline or large, before they go on
+  (`finishCellEdit`, as Save does); a refused value keeps the user there with the reason in the
+  status line, and Escape drops the text. Another database does not wait longer than a second
+  (`leaveDatabaseEdit`: a busy one takes no call), and a switch no click asked for (a file opened
+  from Finder) not at all: the host says `leavingDatabase` just before the swap, so the write still
+  goes to the database left. A refusal that comes later is told with the database, the cell and the
+  text. The commit a blur starts waits for the pointer to come up, since a stored value draws the
+  database tabs anew under the press. A refresh leaves a typed text in its editor
+  (`releaseCellEdit`); when its table or the connection is gone, the status line tells the text.
   An answer changes the page only if its database is still in front: compare `state.dbId`, never the
   table's name alone, for another database can have a table of that name with the same row ids. An
   answer that comes after a switch says in the status line which database it is about.

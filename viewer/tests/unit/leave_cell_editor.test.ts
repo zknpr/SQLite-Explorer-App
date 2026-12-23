@@ -1,0 +1,219 @@
+import './vscode_mock_setup';
+
+/**
+ * Leaving a cell by a click elsewhere: on another cell, another table, another
+ * database. The text typed in the open editor is stored first, as a click in
+ * the grid does; a refused one keeps the user where they are, with the reason.
+ * Escape stays the way to drop it. What is loaded again under an open editor
+ * leaves the text alone, or tells it.
+ */
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { createDeferred } from './helpers/deferred';
+
+const modules = '../../core/ui/modules/';
+const settle = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
+
+describe('leaving a cell editor', () => {
+    let state: any;
+    let backendApi: any;
+    let editor: any;
+    const elements = new Map<string, any>();
+    const pointer: Record<string, () => void> = {};
+    /** [table, rowId, column, value] of each write the page asked for. */
+    let writes: unknown[][] = [];
+    let answer: () => unknown = () => 1;
+    const restore: Array<() => void> = [];
+
+    const element = () => {
+        const classes = new Set<string>(['hidden']);
+        return {
+            style: {}, dataset: {}, title: '', value: '', textContent: '', innerHTML: '', className: '', disabled: false, readOnly: false,
+            isConnected: true, focused: 0,
+            classList: {
+                add: (name: string) => classes.add(name), remove: (name: string) => classes.delete(name),
+                contains: (name: string) => classes.has(name),
+                toggle: (name: string, on = !classes.has(name)) => { if (on) classes.add(name); else classes.delete(name); }
+            },
+            focus() { this.focused++; }, setAttribute() {}, removeAttribute() {}, getAttribute: () => null,
+            addEventListener() {}, removeEventListener() {}, appendChild() {}, append() {}, replaceChildren() {}, scrollIntoView() {},
+            setSelectionRange() {}, select() {}, querySelector: () => null, querySelectorAll: () => [], closest: () => null, matches: () => false
+        } as any;
+    };
+    const status = () => elements.get('statusText')?.textContent;
+
+    /** Opens the inline editor of `people.name` in the first row and types `text`. */
+    function typeInline(text: string) {
+        state.editingCellInfo = {
+            rowIdx: 0, colIdx: 0, rowId: 1, columnName: 'name', originalValue: 'one', originalText: 'one', table: 'people', tableType: 'table'
+        };
+        state.activeCellInput = Object.assign(element(), { value: text });
+        return state.activeCellInput;
+    }
+
+    function stub(name: string, replacement: unknown) {
+        const original = backendApi[name];
+        restore.push(() => { backendApi[name] = original; });
+        backendApi[name] = replacement;
+    }
+
+    beforeEach(async () => {
+        elements.clear();
+        (globalThis as any).document = {
+            addEventListener: (type: string, listener: () => void) => { pointer[type] = listener; },
+            getElementById: (id: string) => {
+                if (id === 'gridContainer' || id === 'vscode-env') return null;
+                if (!elements.has(id)) elements.set(id, element());
+                return elements.get(id);
+            },
+            querySelector: () => null, querySelectorAll: () => [], createElement: element, createTextNode: () => element()
+        };
+        ({ state } = await import(modules + 'state.js'));
+        ({ backendApi } = await import(modules + 'api.js'));
+        editor = await import(modules + 'edit.js');
+        Object.assign(state, {
+            dbId: 'db-a', isDbConnected: true, isReadOnly: false, connectionGeneration: 1, contentGeneration: 1, contentRefreshPromise: null,
+            selectedTable: 'people', renderedTable: 'people', selectedTableType: 'table', selectedTableIdentity: null,
+            tableColumns: [{ name: 'name', type: 'TEXT', notnull: 0 }], columnFilters: {}, filterQuery: '',
+            gridData: [[1, 'one'], [2, 'two']], gridExactIntegerTexts: {}, gridOversizedCells: {}, gridReadOnlyRowReasons: {},
+            selectedCells: [], selectedRowIds: new Set(), pinnedRowIds: new Set(),
+            lastSelectedCell: null, isSavingCell: false, editingCellInfo: null, activeCellInput: null, cellPreviewInfo: null
+        });
+        writes = [];
+        answer = () => 1;
+        stub('updateCell', async (...args: unknown[]) => { writes.push(args.slice(0, 4)); return answer(); });
+        stub('databaseName', (dbId: string) => ({ 'db-a': 'a.db', 'db-b': 'b.db' })[dbId]);
+        const { error } = console;
+        restore.push(() => { console.error = error; });
+        console.error = () => {};
+    });
+
+    afterEach(() => {
+        for (const undo of restore.splice(0)) undo();
+        Object.assign(state, {
+            dbId: null, isDbConnected: false, selectedTable: null, renderedTable: null, tableColumns: [], gridData: [],
+            editingCellInfo: null, activeCellInput: null, isSavingCell: false, cellPreviewInfo: null, contentRefreshPromise: null,
+            connectionGeneration: 0, contentGeneration: 0
+        });
+        delete (globalThis as any).document;
+    });
+
+    it('stores the text before another table is opened, and stays when it is refused', async () => {
+        const { selectTableItem } = await import(modules + 'sidebar.js');
+        const refusal = new Error('CHECK constraint failed: name');
+        answer = () => { throw refusal; };
+        const input = typeInline('typed');
+        await selectTableItem('notes', 'table');
+        assert.deepEqual(writes, [['people', 1, 'name', 'typed']]);
+        assert.equal(state.selectedTable, 'people');
+        assert.equal(state.activeCellInput, input);
+        assert.equal(input.value, 'typed');
+        assert.equal(input.focused, 1);
+        assert.equal(status(), 'Save failed: CHECK constraint failed: name. Correct the value, or press Escape to keep the stored one.');
+
+        answer = () => 1;
+        input.value = 'corrected';
+        const opened: unknown[] = [];
+        stub('getTableInfo', async (table: string) => { opened.push([table, writes.length]); throw new Error('far enough'); });
+        await selectTableItem('notes', 'table').catch(() => {});
+        assert.deepEqual(writes.at(-1), ['people', 1, 'name', 'corrected']);
+        assert.equal(state.selectedTable, 'notes');
+        assert.deepEqual(opened[0], ['notes', 2], 'read after the value was stored');
+    });
+
+    it('stores the text before another cell opens, in the grid or in the large editor', async () => {
+        for (const open of ['startCellEdit', 'openCellPreview']) {
+            writes = [];
+            typeInline('typed');
+            await editor[open](1, 0, 2);
+            assert.deepEqual(writes, [['people', 1, 'name', 'typed']], open);
+            assert.notEqual(state.editingCellInfo?.rowId, 1, 'the first editor is closed');
+            assert.deepEqual(state.gridData[0], [1, 'typed']);
+        }
+        assert.equal(state.cellPreviewInfo?.rowId, 2);
+        state.cellPreviewInfo = null;
+
+        answer = () => { throw new Error('refused'); };
+        typeInline('again');
+        await editor.openCellPreview(1, 0, 2);
+        assert.equal(state.editingCellInfo?.rowId, 1);
+        assert.equal(state.cellPreviewInfo, null);
+    });
+
+    it('leaves at once when nothing was typed, and stores nothing', () => {
+        assert.equal(editor.leaveCellEdit(), null);
+        typeInline('one');
+        assert.equal(editor.leaveCellEdit(), null);
+        assert.equal(editor.leaveDatabaseEdit(), null);
+        assert.deepEqual(writes, []);
+    });
+
+    it('drops the text on Escape', async () => {
+        typeInline('typed');
+        await editor.onCellInputKeydown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+        assert.equal(editor.leaveCellEdit(), null);
+        assert.deepEqual(writes, []);
+    });
+
+    it('goes to another database after a second when this one is busy, and tells a late refusal with the text', async () => {
+        const update = createDeferred<unknown>();
+        answer = () => update.promise;
+        typeInline('typed');
+        const started = Date.now();
+        assert.equal(await editor.leaveDatabaseEdit(), true);
+        assert.ok(Date.now() - started >= 900, 'it waited for the answer first');
+        // The switch, and an edit of the other database under way.
+        const other = { rowIdx: 0, colIdx: 0, rowId: 1, columnName: 'name', originalValue: 'b', originalText: 'b', table: 'people' };
+        const otherInput = Object.assign(element(), { value: 'b, typed' });
+        Object.assign(state, { dbId: 'db-b', editingCellInfo: other, activeCellInput: otherInput, isSavingCell: true });
+        update.reject(new Error('CHECK constraint failed'));
+        await settle(5);
+        assert.equal(status(), 'Save failed for a.db, people.name: CHECK constraint failed. Typed text: "typed"');
+        assert.deepEqual([state.editingCellInfo, state.activeCellInput, state.isSavingCell], [other, otherInput, true]);
+        assert.deepEqual(writes, [['people', 1, 'name', 'typed']]);
+    });
+
+    it('stays when the value of the large editor is refused, with the reason in it', async () => {
+        editor.openCellPreview(0, 0, 1);
+        elements.get('cellPreviewTextarea').value = 'large';
+        state.cellPreviewInfo.dirty = true;
+        answer = () => { throw new Error('refused'); };
+        assert.equal(await editor.leaveDatabaseEdit(), false);
+        assert.deepEqual(writes, [['people', 1, 'name', 'large']]);
+        assert.equal(state.cellPreviewInfo?.rowId, 1);
+        assert.equal(status(), 'Save failed: refused');
+        answer = () => 1;
+        assert.equal(await editor.leaveDatabaseEdit(), true);
+        assert.equal(state.cellPreviewInfo, null);
+    });
+
+    it('keeps a typed text through a refresh, and tells it when its cell is gone', async () => {
+        const input = typeInline('typed');
+        editor.releaseCellEdit();
+        assert.equal(state.activeCellInput, input);
+        input.value = 'one';
+        editor.releaseCellEdit();
+        assert.equal(state.editingCellInfo, null, 'nothing typed: the refresh takes it');
+
+        typeInline('typed');
+        const refresh = createDeferred<unknown>();
+        state.contentRefreshPromise = refresh.promise;
+        editor.releaseCellEdit('its table is gone');
+        assert.deepEqual([state.editingCellInfo, state.activeCellInput], [null, null]);
+        state.contentRefreshPromise = null;
+        await settle();
+        assert.equal(status(), 'people.name was not changed: its table is gone. Typed text: "typed"');
+    });
+
+    it('stores the text of a blur once the press that caused it is over', async () => {
+        editor.initEdit();
+        typeInline('typed');
+        pointer.pointerdown();
+        editor.onCellInputBlur();
+        await settle(250);
+        assert.deepEqual(writes, [], 'the button is down: what is under it must not move');
+        pointer.pointerup();
+        await settle(150);
+        assert.deepEqual(writes, [['people', 1, 'name', 'typed']]);
+    });
+});

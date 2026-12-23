@@ -55,7 +55,11 @@ import {
 } from './modules/grid.js';
 import {
     finishCellEdit,
-    initEdit
+    initEdit,
+    leaveCellEdit,
+    leaveDatabaseEdit,
+    releaseCellEdit,
+    releaseCellPreview
 } from './modules/edit.js';
 import {
     initSettings
@@ -430,7 +434,14 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
     // is true for a refresh/reload and false for an ordinary edit echo.
     const connectionReplaced = !!connectionResult
         && state.connectionGeneration !== priorConnectionGeneration;
-    closeDatabaseTargetModals({ connectionReplaced });
+    // A text typed in a cell editor is not this refresh's to drop: its editor
+    // stays, unless what it was opened on is gone.
+    const gone = connectionReplaced ? 'the database was read again'
+        : state.reloadRequiredReason || !state.isDbConnected ? 'its database has to be opened again' : null;
+    if (gone) releaseCellPreview(gone);
+    closeDatabaseTargetModals({
+        connectionReplaced, keep: !gone && state.cellPreviewInfo?.dirty ? 'cellPreviewModal' : null
+    });
     clearSelection();
     // Pins name records. An undo/redo names the records it removed or moved
     // (desktop-history-change.js), so pins stay on theirs; any other refresh
@@ -451,8 +462,7 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
         for (const id of [...pins.values(), ...moved]) state.pinnedRowIds.add(id);
         persistState();
     }
-    state.editingCellInfo = null;
-    state.activeCellInput = null;
+    releaseCellEdit(gone);
     updateToolbarButtons();
     // False when the selected table's reload did not complete (superseded or
     // failed): this refresh then must not mark its generation refreshed.
@@ -491,6 +501,7 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
             const tableExists = state.schemaCache.tables.some(t => t.name === state.selectedTable) ||
                                 state.schemaCache.views.some(v => v.name === state.selectedTable);
             if (!tableExists && state.selectedTable) {
+                releaseCellEdit('its table is gone');
                 clearSelection();
                 state.selectedTable = null;
                 state.selectedTableType = null;
@@ -571,6 +582,9 @@ const webviewMethods = {
         renderDatabaseTabs(list);
         return { success: true };
     },
+
+    /** Another database is about to take this one's place: store what is typed in an open cell editor. */
+    leavingDatabase() { leaveCellEdit(); },
 
     /**
      * A database switch replaced every per-database field of `state` (the host
@@ -861,6 +875,8 @@ if (!bridge) {
             else if (id === 'save-db') await saveActiveDatabase();
             else if (id === 'export-db') await exportDatabaseCopy().catch(surface('Database export failed'));
             else if (id === 'refresh-db') {
+                const leaving = leaveCellEdit();
+                if (leaving && !await leaving) return;
                 const result = await host.refreshFromDisk().catch(surface('Refresh failed'));
                 if (result?.cancelled) updateStatus('Refresh cancelled');
             }
@@ -992,7 +1008,7 @@ if (!bridge) {
         // only holds the boot database once start() has booted it. Both
         // presentations stay hidden at that one database anyway — this is what
         // arms them for the first databasesChanged.
-        initDatabaseTabs({ host, surface });
+        initDatabaseTabs({ host, surface, leaveDatabase: leaveDatabaseEdit });
 
         // No database after start(): the shell holds files for this launch.
         // Their events come before viewer_ready's answer, so each is in the
