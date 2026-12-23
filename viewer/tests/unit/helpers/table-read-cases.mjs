@@ -319,6 +319,21 @@ const COLLATION_CASES = [
   }
 ];
 
+const NAMED_LIKE_SQLITE = ['SQLiteNotes', 'sqlite', 'sqlite-x', 'sqlite3_users', 'sqlite3wr', 'sqliteman'];
+const NAMED_LIKE_SQLITE_CASE = {
+  name: 'a table and an index whose name starts as SQLite\'s own names do are listed, and SQLite\'s own are not',
+  schema: NAMED_LIKE_SQLITE.map((name) => `CREATE TABLE "${name}" (id INTEGER PRIMARY KEY${name.endsWith('wr') ? '' : ' AUTOINCREMENT'}, v UNIQUE)${name.endsWith('wr') ? ' WITHOUT ROWID' : ''};`).join('') +
+    'CREATE INDEX sqliteidx ON sqliteman(v); INSERT INTO sqliteman (v) VALUES (1); ANALYZE;',
+  async run(engine) {
+    const { tables, indexes } = await engine.invoke('fetchSchema');
+    const listed = (items) => items.map((item) => item.identifier).sort();
+    expect(show(listed(tables)) === show(NAMED_LIKE_SQLITE), `the tables listed are ${show(listed(tables))}`);
+    expect(show(listed(indexes)) === show(['sqliteidx']), `the indexes listed are ${show(listed(indexes))}`);
+    const kinds = tables.filter((table) => table.identity.kind === 'primaryKey').map((table) => table.identifier);
+    expect(show(kinds) === show(['sqlite3wr']), `the tables without rowids are ${show(kinds)}`);
+  }
+};
+
 /**
  * Text whose line ends or NULs a reader of a SQL script would change, with few
  * and with many of them: the sqlite3 command line drops the CR of a CR LF.
@@ -450,6 +465,7 @@ export const TABLE_READ_CASES = [
   ...COUNT_CASES,
   ...COLUMN_NAME_CASES,
   ...WIDE_ROW_CASES,
+  NAMED_LIKE_SQLITE_CASE,
   ...COLLATION_CASES,
   ...LINE_END_CASES,
   consoleIntegerCase('UTF-8'),

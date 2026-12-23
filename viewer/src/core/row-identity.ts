@@ -14,6 +14,13 @@ const READ_ONLY_PRIMARY_KEY_RECORD_ID_PREFIX = 'readonly-pk:';
 const READ_ONLY_PRIMARY_KEY_RECORD_ID_VERSION = 1;
 
 /**
+ * After a name: not one of SQLite's own, whose prefix it reserves in any case.
+ * The "_" is escaped, or LIKE takes it for any character and leaves out a
+ * user's "sqlite3_users" too.
+ */
+export const NOT_RESERVED_SQL = "NOT LIKE 'sqlite\\_%' ESCAPE '\\'";
+
+/**
  * Set-based identity metadata used by every schema-loading backend. SQLite's
  * special `pragma` schema is required here: unqualified or `main` names can
  * resolve to ordinary user tables that shadow the PRAGMA virtual tables.
@@ -44,7 +51,7 @@ LEFT JOIN pragma.pragma_table_info(
   CASE WHEN tl."type" IN ('table', 'shadow') AND tl."wr" = 1 THEN tl."name" END, tl."schema"
 ) AS ti
   ON tl."type" IN ('table', 'shadow') AND tl."wr" = 1
-WHERE tl."schema" = 'main' AND tl."name" NOT LIKE 'sqlite_%'
+WHERE tl."schema" = 'main' AND tl."name" ${NOT_RESERVED_SQL}
 ORDER BY tl."name", ti."cid"`;
 
 /** An identifier as the native frame writes it, or NULL where that is not json_quote's text (an escaped leading '~', a value that is no text). */
@@ -86,13 +93,13 @@ WITH listed AS MATERIALIZED (
     )
   END || '}' AS item
   FROM main.sqlite_schema AS s LEFT JOIN listed AS tl ON tl."name" = s.name
-  WHERE s.type = 'table' AND s.name NOT LIKE 'sqlite_%'
+  WHERE s.type = 'table' AND s.name ${NOT_RESERVED_SQL}
 ), view_items AS (
   SELECT name, '{"identifier":' || ${frameText('name')} || '}' AS item
   FROM main.sqlite_schema WHERE type = 'view'
 ), index_items AS (
   SELECT name, '{"identifier":' || ${frameText('name')} || ',"parentTable":' || ${frameText('tbl_name')} || '}' AS item
-  FROM main.sqlite_schema WHERE type = 'index' AND name NOT LIKE 'sqlite_%'
+  FROM main.sqlite_schema WHERE type = 'index' AND name ${NOT_RESERVED_SQL}
 )
 SELECT '{"tables":[' || t.items || '],"views":[' || v.items || '],"indexes":[' || i.items || ']}' FROM
   (SELECT CASE WHEN count(*) = count(item) THEN ifnull(group_concat(item, ',' ORDER BY name), '') END AS items FROM table_items) AS t,

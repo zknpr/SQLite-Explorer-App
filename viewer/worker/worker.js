@@ -152,6 +152,7 @@ import {
   parseMainTableRootPage,
   primaryKeyColumnsFromTableInfo,
   replacePrimaryKeyRecordIdValues,
+  NOT_RESERVED_SQL,
   TABLE_IDENTITY_METADATA_SQL,
   schemaAnswerJsonSql,
   unresolvableTriggeredRowIdUpdateError
@@ -6362,7 +6363,7 @@ async function fetchSchema() {
   // Note: Property names must match VS Code extension format (identifier, parentTable, etc.)
   const tablesResult = db.exec(`
     SELECT name FROM sqlite_master
-    WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+    WHERE type = 'table' AND name ${NOT_RESERVED_SQL}
     ORDER BY name
   `);
   const identityResult = db.exec(TABLE_IDENTITY_METADATA_SQL);
@@ -6385,7 +6386,7 @@ async function fetchSchema() {
   // Get indexes
   const indexesResult = db.exec(`
     SELECT name, tbl_name FROM sqlite_master
-    WHERE type = 'index' AND name NOT LIKE 'sqlite_%'
+    WHERE type = 'index' AND name ${NOT_RESERVED_SQL}
     ORDER BY name
   `);
   const indexes = (indexesResult[0]?.values || []).map(row => ({

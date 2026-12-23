@@ -5385,8 +5385,7 @@ describe('WASM worker views', () => {
             `CREATE TABLE ${quoted('w ' + name)} (a, ${quoted(name || 'x')} TEXT COLLATE NOCASE, c "ty""pe", d "IN""T", e BLOB COLLATE RTRIM, ` +
                 `g AS (a || 1), PRIMARY KEY (d, ${quoted(name || 'x')} DESC, e)) WITHOUT ROWID`
         ]).concat('CREATE VIRTUAL TABLE docs USING fts4(body)'));
-        // "sqliteXname" is one of SQLite's own by the pattern LIKE 'sqlite_%', in both.
-        assert.strictEqual(all.answer.tables.length, 2 * names.length - 1 + 6);
+        assert.strictEqual(all.answer.tables.length, 2 * names.length + 6);
         assert.strictEqual(all.answer.tables.filter((table: any) => table.identity.kind === 'primaryKey').length, names.length);
         assert.strictEqual(all.text, all.frame);
         assert.strictEqual((await written([])).text, '{"tables":[],"views":[],"indexes":[]}');
