@@ -66,13 +66,15 @@ export function initSidebar() {
     sidebarPanel.addEventListener('input', (event) => {
         const input = event.target?.closest?.('.batch-input');
         if (!input) return;
+        // A field emptied by hand stores '' like the Empty button, and says so.
+        const storesEmpty = input.dataset.mode !== 'patch' && input.value === '';
         if (input.dataset.mode !== 'patch') {
             input.dataset.mode = 'value';
             input.dataset.isnull = 'false';
             input.dataset.ispatch = 'false';
-            input.placeholder = input.dataset.valuePlaceholder || '(mixed values)';
+            input.placeholder = storesEmpty ? 'SET TO EMPTY STRING' : input.dataset.valuePlaceholder || '(mixed values)';
         }
-        input.style.fontStyle = 'normal';
+        input.style.fontStyle = storesEmpty ? 'italic' : 'normal';
     });
     sidebarPanel.addEventListener('keydown', (event) => {
         if (event.target?.closest?.('.batch-input')) keepEnterSingleLine(event);

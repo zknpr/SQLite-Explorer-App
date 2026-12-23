@@ -186,8 +186,10 @@ export function openAddRowModal() {
         input.onpaste = pasteWithoutTrailingLineBreak;
         input.oninput = () => {
             input.dataset.mode = 'value';
-            input.placeholder = input.dataset.valuePlaceholder || '';
-            input.style.fontStyle = 'normal';
+            // A field emptied by hand stores '' like the Empty string button, and says so.
+            const storesEmpty = input.value === '';
+            input.placeholder = storesEmpty ? 'EMPTY STRING' : input.dataset.valuePlaceholder || '';
+            input.style.fontStyle = storesEmpty ? 'italic' : 'normal';
         };
 
         if (col.isGenerated) {
