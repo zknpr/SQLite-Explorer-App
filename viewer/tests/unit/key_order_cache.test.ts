@@ -38,14 +38,13 @@ const aggregateSteps: number[] = [];
 /** Called at each of those checks, before the worker's own handler, with the step's number (from 1) and the check's. */
 let onAggregateProgress: ((step: number, check: number) => void) | null = null;
 let aggregateStepping = false;
-/** The reads of an index's keys between requests (worker.js indexKeysHeldScanSql's heartbeat frame), started. */
-const INDEX_READ = 'ROWS BETWEEN CURRENT ROW AND CURRENT ROW';
-let indexReads = 0;
+/** Messages a worker is serving now: a statement prepared while there is none is a read between requests. */
+let serving = 0;
 /** Called at each step of a read between requests' statement (the key order's). */
 let onBackgroundStep: (() => void) | null = null;
 /** A page's check of its keys (worker.js statementReadsAnIndex, which asks for the plan first). */
 let pageChecks = 0;
-/** The text of each read between requests the worker prepared (the key order's and the indexes'), in order. */
+/** The text of each statement a worker prepared for a read between requests, in order. */
 const backgroundSql: string[] = [];
 /** An exec whose SQL starts with this runs a ROLLBACK first, once: SQLite rolling a transaction back inside a message. */
 let rollBackBefore: string | null = null;
@@ -72,8 +71,7 @@ async function countingInitSqlJs(config: unknown) {
                     scans++;
                     ownReadSql.push(sql);
                 }
-                // Not the plan the read between requests asks of its own index read.
-                if (sql.startsWith('EXPLAIN QUERY PLAN ') && !sql.includes(INDEX_READ)) pageChecks++;
+                if (sql.startsWith('EXPLAIN QUERY PLAN ')) pageChecks++;
                 if (rollBackBefore !== null && sql.startsWith(rollBackBefore)) {
                     rollBackBefore = null;
                     exec.call(this, 'ROLLBACK');
@@ -93,8 +91,7 @@ async function countingInitSqlJs(config: unknown) {
             // slices or, in a worker holding the page's word, the aggregate stepped
             // once. An edit runs its own read through exec.
             const aggregate = typeof sql === 'string' && sql.includes(OWN_READ);
-            if (typeof sql === 'string' && sql.includes(INDEX_READ)) indexReads++;
-            if (typeof sql === 'string' && (sql.includes(INDEX_READ) || sql.includes(SCAN) || aggregate)) backgroundSql.push(sql);
+            if (typeof sql === 'string' && (serving === 0 || sql.includes(SCAN) || aggregate)) backgroundSql.push(sql);
             if (typeof sql === 'string' && (sql.includes(SCAN) || aggregate)) {
                 background.started++;
                 background.active++;
@@ -181,7 +178,12 @@ async function workerInvoker(
     let counting = false;
     const deliver = async (counted: boolean, data: unknown) => {
         if (counted && counting && word !== null) countPendingMessage(word, data);
-        await self.onmessage({ data });
+        serving++;
+        try {
+            await self.onmessage({ data });
+        } finally {
+            serving--;
+        }
     };
     const envelopeOf = (method: string, payload: unknown[]) =>
         ({ channel: 'rpc', content: { kind: 'invoke', messageId: 'key_order_' + ++id, targetMethod: method, payload } });
@@ -379,37 +381,58 @@ describe('the key-order verdict across a session (WebAssembly)', () => {
         assert.strictEqual(scans, 1, 'an edit with no idle time since the key order was dropped did not read it');
     });
 
-    it('a page read through an index needs no check once the engine read the table and its indexes between requests', async () => {
+    /** Until no read between requests is under way and none was prepared for 300 ms (the worker waits 100 ms idle first). */
+    const untilQuiet = async () => {
+        for (let quiet = 0, seen = backgroundSql.length; quiet < 15;) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+            quiet = background.active === 0 && backgroundSql.length === seen ? quiet + 1 : 0;
+            seen = backgroundSql.length;
+        }
+    };
+
+    it('between requests the engine reads a shown table\'s key order and none of its indexes; each page read through an index checks its own keys', async () => {
         const invoke = await workerInvoker(await seeded(
-            "CREATE TABLE t (a TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; CREATE INDEX t_v ON t (v); " +
-            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 5000) INSERT INTO t SELECT printf('k%05d', i), 'v' || i FROM c;"
+            "CREATE TABLE indexed (a TEXT PRIMARY KEY, v TEXT, w TEXT) WITHOUT ROWID; CREATE INDEX indexed_v ON indexed (v); CREATE INDEX indexed_w ON indexed (w); " +
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 5000) INSERT INTO indexed SELECT printf('k%05d', i), 'v' || i, 'w' || i FROM c;"
         ));
-        const sorted = () => invoke('fetchTableData', 't', { columns: ['rowid', 'a', 'v'], limit: 5000, offset: 0, orderBy: 'v', orderDir: 'ASC' });
-        const idle = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-        const settled = async () => {
-            for (let quiet = 0, seen = background.started + indexReads; quiet < 15;) {
-                await idle(20);
-                const now = background.started + indexReads;
-                quiet = background.active === 0 && now === seen ? quiet + 1 : 0;
-                seen = now;
-            }
-        };
+        const sorted = () => invoke('fetchTableData', 'indexed', { columns: ['rowid', 'a', 'v'], limit: 5000, offset: 0, orderBy: 'v', orderDir: 'ASC' });
         pageChecks = 0;
-        indexReads = 0;
-        let page: any = await sorted();
-        assert.strictEqual(pageChecks, 1, 'a page read before the engine read the table was not checked');
-        assert.strictEqual(page.readOnlyRowReasons, undefined, 'a sound page came back with read-only rows');
-        await settled();
-        assert.strictEqual(indexReads, 1, indexReads + ' reads of t_v between requests, not 1');
-        page = await sorted();
-        assert.strictEqual(pageChecks, 1, 'a page of a table whose key order and indexes were read sound was checked again');
-        assert.strictEqual(page.rows.length, 5000);
-        assert.strictEqual(page.readOnlyRowReasons, undefined, 'a sound page came back with read-only rows');
-        await edit(invoke, 't', page.rows[0][1], 'edited');
-        // The control: a schema statement drops what was read, and the next page is checked.
-        await invoke('runConsole', 'CREATE INDEX t_v2 ON t (v DESC)', {});
-        await sorted();
-        assert.strictEqual(pageChecks, 2, 'a page after a schema change was not checked');
+        backgroundSql.length = 0;
+        for (const checks of [1, 2, 3]) {
+            const page: any = await sorted();
+            assert.strictEqual(pageChecks, checks, 'a page read through an index was not checked');
+            assert.strictEqual(page.rows.length, 5000);
+            assert.strictEqual(page.readOnlyRowReasons, undefined, 'a sound page came back with read-only rows');
+            await untilQuiet();
+        }
+        const ours = backgroundSql.filter(sql => sql.includes('"indexed"'));
+        assert.strictEqual(ours.length, 1, ours.length + ' reads between requests, not the key order\'s one:\n' + ours.join('\n'));
+        assert.ok(ours[0].includes(SCAN), 'the read between requests was not the key order\'s: ' + ours[0]);
+        scans = 0;
+        await edit(invoke, 'indexed', 'k00005', 'edited');
+        assert.strictEqual(scans, 0, 'the edit read the key order itself');
+    });
+
+    it('a row an index lists under a key the table does not hold is read-only on every page read through it, before and after the engine was idle', async () => {
+        // listed_v's root page is a donor's index: it lists the donor's rows.
+        const invoke = await workerInvoker(await seeded(
+            "CREATE TABLE donor (a TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; INSERT INTO donor VALUES ('held', 'v1'), ('absent', 'v2'); CREATE INDEX donor_v ON donor (v); " +
+            "CREATE TABLE listed (a TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; INSERT INTO listed VALUES ('held', 'v1'); CREATE INDEX listed_v ON listed (v); " +
+            "PRAGMA writable_schema = ON; UPDATE sqlite_schema SET rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'donor_v') WHERE name = 'listed_v'; " +
+            "DELETE FROM sqlite_schema WHERE tbl_name = 'donor'; PRAGMA writable_schema = OFF;"
+        ));
+        const sorted = () => invoke('fetchTableData', 'listed', { columns: ['rowid', 'a', 'v'], limit: 100, offset: 0, orderBy: 'v', orderDir: 'ASC' });
+        for (const when of ['at once', 'once idle', 'idle again']) {
+            const page: any = await sorted();
+            assert.strictEqual(page.rows.map((row: unknown[]) => row[1]).join(), 'held,absent', when);
+            assert.deepStrictEqual(Object.keys(page.readOnlyRowReasons ?? {}), ['1'], when + ': the rows read-only are not the absent one alone');
+            assert.match(page.readOnlyRowReasons[1], /does not hold its primary key as shown/, when);
+            await assert.rejects(
+                invoke('getCellMetadata', { table: 'listed', rowId: page.rows[1][0], column: 'v' }),
+                /does not hold its primary key as shown/, when
+            );
+            await untilQuiet();
+        }
     });
 
     it('a read between requests yields its first rows before it has read the table: nothing it runs sorts the table first', async () => {
@@ -417,23 +440,13 @@ describe('the key-order verdict across a session (WebAssembly)', () => {
         const schema = "CREATE TABLE streamed (a TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; CREATE INDEX streamed_v ON streamed (v); " +
             "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 2000) INSERT INTO streamed SELECT printf('k%05d', i), 'v' || i FROM c;";
         const invoke = await workerInvoker(await seeded(schema));
-        const idle = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-        const settled = async () => {
-            for (let quiet = 0, seen = backgroundSql.length; quiet < 15;) {
-                await idle(20);
-                quiet = background.active === 0 && backgroundSql.length === seen ? quiet + 1 : 0;
-                seen = backgroundSql.length;
-            }
-        };
         backgroundSql.length = 0;
         await invoke('fetchTableData', 'streamed', { columns: ['rowid', 'a', 'v'], limit: 100, offset: 0 });
-        await settled();
+        await untilQuiet();
         const ours = backgroundSql.filter(sql => sql.includes('"streamed"'));
         const keyOrderRead = ours.find(sql => sql.includes(SCAN));
-        const indexRead = ours.find(sql => sql.includes(INDEX_READ));
         assert.ok(keyOrderRead !== undefined, 'the worker read no key order between requests');
-        assert.ok(indexRead !== undefined, 'the worker read no index between requests');
-        // The worker steps each read 4 ms at a time between messages, so a
+        // The worker steps the read 4 ms at a time between messages, so a
         // read that sorts the table first holds the worker for the whole sort
         // in its first step. Asked of the same schema in a database of its own.
         const SQL: any = await initSqlJs({ wasmBinary: wasmBinary.slice().buffer });
@@ -442,8 +455,8 @@ describe('the key-order verdict across a session (WebAssembly)', () => {
             db.exec(schema);
             const sorts = (sql: string) => (db.exec('EXPLAIN QUERY PLAN ' + sql)[0]?.values ?? [])
                 .map((row: unknown[]) => String(row[3])).filter((detail: string) => /TEMP B-TREE/.test(detail));
-            // The control: the index read never sorted.
-            assert.deepStrictEqual(sorts(indexRead), [], 'the index read sorts first');
+            // The control: an order no index yields is a sort.
+            assert.strictEqual(sorts('SELECT * FROM streamed ORDER BY v || a').length, 1, 'a sort was not recognised');
             assert.deepStrictEqual(sorts(keyOrderRead), [], 'the key-order read sorts the table first');
         } finally {
             db.close();

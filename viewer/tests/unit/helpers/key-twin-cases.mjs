@@ -442,9 +442,9 @@ const label = (v) => (typeof v === 'bigint' ? String(v) : v instanceof Uint8Arra
  * others all take one batch edit of editColumn by theirs.
  */
 const pageCase = (name, schema, table, columns, orderBy, shown, unheld, editColumn) => [false, true].forEach((background) => KEY_TWIN_CASES.push({
-  // background: the table's key order and indexes read between requests first
+  // background: the table's key order read between requests first
   // (worker.js startKeyOrderBackground), in a session that holds work (SIDE);
-  // what that read finds sound spares the page its check, and nothing else.
+  // the page checks its keys all the same.
   name: background ? name + ', after the engine read the table between requests' : name,
   schema: background ? schema + SIDE : schema,
   table, refuses: false,

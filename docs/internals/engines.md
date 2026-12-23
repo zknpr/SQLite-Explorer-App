@@ -133,11 +133,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   `data_version` it was read under, in the read's own statement (`provisional`); the first write
   it serves compares it, once it holds the write lock, with the connection's `data_version`
   (`sqljs-shim.js` `dataVersion`) and reads the key order again under the lock when another
-  program committed since (or, in WAL mode, checkpointed: measured on SQLite 3.54.1). Once a table's key order is kept, the same reads check each of its
-  indexes (but a partial one, and none while `writable_schema` is on) lists only keys the key
-  b-tree holds exactly (`indexKeysHeldScanSql`); a page of a table whose indexes all do needs no
-  check of its rows' keys when it is read through one (`pageKeysHeld`, which `fetchTableData`
-  asks before `statementReadsAnIndex` and `unheldKeyRowsOf`). What these reads find is kept only
+  program committed since (or, in WAL mode, checkpointed: measured on SQLite 3.54.1). These reads
+  read no other index of the table: a page read through one (`statementReadsAnIndex`) checks that the
+  key b-tree holds its own rows' keys exactly, every time (`fetchTableData`, `unheldKeyRowsOf`), and a
+  row whose key it does not hold is read-only. What these reads find is kept only
   under the facts they started under, and is dropped with the key order
   (`settleKeyOrderBackground`). The key order a write read is kept per connection, across the host's
   BEGIN and Save's COMMIT (`keepsKeyOrder`), a read query, a cell read session, another program's

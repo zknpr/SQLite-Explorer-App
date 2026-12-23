@@ -5502,9 +5502,7 @@ async function fetchTableData(table, options = {}) {
   // whose statement reads an index can list a key the table does not hold: one
   // that reads the table's own key b-tree reads the keys it holds.
   const keyHeld = [];
-  // A table whose key order and every index were found sound needs neither
-  // (pageKeysHeld).
-  const keysReadThroughIndex = primaryKeyContext !== undefined && !pageKeysHeld(table) && statementReadsAnIndex(pageReadSql, params);
+  const keysReadThroughIndex = primaryKeyContext !== undefined && statementReadsAnIndex(pageReadSql, params);
   // Natively, the REAL texts that tell a key's INTEGER from its REAL
   // (unheldKeyRowsOf), where the transport read them.
   const realTextsRead = import.meta.env.DESKTOP_NATIVE_ENGINE && transportQuery.valueColumnCount !== undefined
@@ -9175,7 +9173,12 @@ let keyOrderConsoleDrops = 0;
 let keyOrderEpoch = 0;
 /** Messages in flight that are not KEY_ORDER_STABLE_METHODS: while any is, nothing is kept. */
 let keyOrderUnsafe = 0;
-/** @type {null | {db: object, epoch: number, generation: number, versions: string, tables: Set<string>, provisional: Map<string, string>, indexesHeld: Map<string, Set<string>>, pageKeysHeld: Set<string>}} */
+/**
+ * tables: those whose key order is kept. provisional: natively, the ones among
+ * them read with no transaction open, with the data_version each was read
+ * under, which its first write checks (keyOrderBeforeWrite).
+ * @type {null | {db: object, epoch: number, generation: number, versions: string, tables: Set<string>, provisional: Map<string, string>}}
+ */
 let keyOrderFacts = null;
 
 /**
@@ -9247,7 +9250,6 @@ function keepKeyOrderFrom(entry, open = true) {
     generation: Number(db.schemaGeneration ?? 0),
     versions: entry.facts.versions,
     tables,
-    ...keyHeldFacts(),
     // A key order read with no transaction open is still checked at its first write (keyOrderBeforeWrite).
     provisional: new Map([...entry.facts.provisional].filter(([table]) => tables.has(table)))
   };
@@ -9334,7 +9336,7 @@ function keyOrderTables() {
   const current = keyOrderFacts;
   if (current && current.db === db && current.epoch === keyOrderEpoch && current.generation === generation
     && current.versions === versions) return current.tables;
-  keyOrderFacts = { db, epoch: keyOrderEpoch, generation, versions, tables: new Set(), ...keyHeldFacts() };
+  keyOrderFacts = { db, epoch: keyOrderEpoch, generation, versions, tables: new Set(), provisional: new Map() };
   return keyOrderFacts.tables;
 }
 
@@ -9460,75 +9462,6 @@ function primaryKeyOrder(table) {
   return { inOrder: row !== undefined && Number(row[0]) === 0, dataVersion: row === undefined ? null : String(row[1]) };
 }
 
-/**
- * What the key-order facts (keyOrderFacts) keep besides the key order: the
- * indexes of a table found to list only keys its key b-tree holds exactly
- * (indexesHeld: table -> Set of index names), and the tables all of whose
- * indexes were (pageKeysHeld). A page of such a table read through an index
- * lists only keys the table holds, so its rows need no check
- * (fetchTableData, unheldKeyRowsOf). Kept and dropped with the key order.
- * And, natively, the tables whose key order was read with no transaction
- * open, with the data_version it was read under (provisional: table ->
- * data_version), which their first write checks (keyOrderBeforeWrite).
- */
-function keyHeldFacts() {
-  return { indexesHeld: new Map(), pageKeysHeld: new Set(), provisional: new Map() };
-}
-
-/**
- * The indexes of main.table but its key's own, as [name, partial] rows. A
- * partial index lists only the rows its WHERE admits and is not read whole
- * (indexKeysHeldScanSql): such a table keeps its pages' check.
- */
-function nonKeyIndexes(table) {
-  return db.exec("SELECT name, partial FROM pragma.pragma_index_list(?, 'main') WHERE origin <> 'pk'", [table])[0]?.values ?? [];
-}
-
-/**
- * The read of whether main.table's index lists only keys its key b-tree
- * holds exactly: every entry's key members, as the index stores them (every
- * index of a WITHOUT ROWID table holds them; the read covers it), found in
- * the key b-tree by the key's comparison with the same storage class and
- * value (TEXT by its bytes). A statement whose one row says whether some
- * entry is not held, or null when the key cannot be read; heartbeat: rows
- * (n, bad) as primaryKeyOrderScanSql's. Run only once the table's key order
- * is kept: each entry is found by a search of the key b-tree. A crafted file
- * whose index lists another spelling of a key, a key the table does not hold,
- * or a number of the other storage class is found here, as the page check
- * finds the rows it shows.
- */
-function indexKeysHeldScanSql(table, index, heartbeat = false) {
-  const keyIndex = primaryKeyIndexName(table);
-  if (keyIndex === null) return null;
-  const members = db.exec(
-    "SELECT name, coll FROM pragma.pragma_index_xinfo(?, 'main') WHERE key = 1 ORDER BY seqno",
-    [keyIndex]
-  )[0]?.values ?? [];
-  if (members.length === 0 || members.some(([name, coll]) => typeof name !== 'string' || typeof coll !== 'string')) return null;
-  const T = escapeMainIdentifier(table);
-  const held = members.map(([name, coll]) => {
-    const column = escapeIdentifier(name);
-    const stored = '+t.' + column;
-    const listed = '+i.' + column;
-    return 't.' + column + ' COLLATE ' + escapeIdentifier(coll) + ' = ' + listed +
-      ' AND typeof(' + stored + ') = typeof(' + listed + ') AND CASE typeof(' + listed + ") WHEN 'text' THEN CAST(" +
-      stored + ' AS BLOB) = CAST(' + listed + ' AS BLOB) ELSE ' + stored + ' = ' + listed + ' END';
-  }).join(' AND ');
-  const bad = 'NOT EXISTS (SELECT 1 FROM ' + T + ' AS t INDEXED BY ' + escapeIdentifier(keyIndex) + ' WHERE ' + held + ')';
-  const from = ' FROM ' + T + ' AS i INDEXED BY ' + escapeIdentifier(index);
-  return heartbeat
-    ? 'SELECT n, bad FROM (SELECT row_number() OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) AS n, ' + bad + ' AS bad' + from +
-      ') WHERE bad OR n % ' + KEY_ORDER_HEARTBEAT_ROWS + ' = 0'
-    : 'SELECT EXISTS (SELECT 1' + from + ' WHERE ' + bad + ')';
-}
-
-/** Whether a page of main.table read through an index lists only keys the table holds, as kept (keyHeldFacts). */
-function pageKeysHeld(table) {
-  if (!db || keyOrderUnsafe > 0) return false;
-  const tables = keyOrderTables();
-  return tables !== null && tables.has(table) && keyOrderFacts.pageKeysHeld.has(table);
-}
-
 // ---------------------------------------------------------------------------
 // The key order read between requests
 // ---------------------------------------------------------------------------
@@ -9573,9 +9506,8 @@ const KEY_ORDER_POSTED_RUN_MS = 50;
 /**
  * The rows between two answers of a read stepped in slices
  * (primaryKeyOrderScanSql heartbeat): one step, the longest a message the
- * page posted waits. The reads cost the same at 64 as at 1,024 (sql.js, a
- * million rows: the key order's 952-962 ms against 968-996, an index's keys
- * 717-724 against 714-720), and a step of 64 is about 0.06 ms.
+ * page posted waits. The read costs the same at 64 as at 1,024 (sql.js, a
+ * million rows: 952-962 ms against 968-996), and a step of 64 is about 0.06 ms.
  */
 const KEY_ORDER_HEARTBEAT_ROWS = 64;
 /**
@@ -9599,9 +9531,8 @@ const keyOrderBackground = {
   restartWord: false,
   timer: null,
   /**
-   * The read under way: {db, kind: 'order' (primaryKeyOrderScanSql) or
-   * 'index' (indexKeysHeldScanSql), table, index, indexes (the table's
-   * indexes when it began), tables, intent (its table is the one the page
+   * The read under way (primaryKeyOrderScanSql): {db, table, tables, intent
+   * (its table is the one the page
    * said is about to be edited, startKeyOrderRead), word (the word started
    * it, or started the read it starts again), openAtStart (a
    * transaction was open when it began), controller (native) | statement
@@ -9610,11 +9541,9 @@ const keyOrderBackground = {
    * the rows its last answer counted (WebAssembly), done}.
    */
   read: null,
-  /** What a read found out of order or not held under the key-order facts (keyOrderFacts) of the read: not read again in between. */
-  failed: { facts: null, reads: new Set() }
+  /** The tables a read found out of order under the key-order facts (keyOrderFacts) of the read: not read again in between. */
+  failed: { facts: null, tables: new Set() }
 };
-/** The key of a read in keyOrderBackground.failed. */
-const backgroundReadKey = (kind, table, index = '') => kind + '\u0000' + table + '\u0000' + index;
 
 /** fetchTableData: a page of a WITHOUT ROWID table was shown. */
 function noteKeyOrderShown(table) {
@@ -9714,7 +9643,7 @@ function noteKeyOrderIntent(table) {
   keyOrderIntent.table = table;
   noteKeyOrderShown(table);
   const read = keyOrderBackground.read;
-  if (read !== null && read.db === db && read.kind === 'order' && read.table === table) {
+  if (read !== null && read.db === db && read.table === table) {
     // Its read is under way: it goes on, and is joined as the page's.
     read.intent = true;
     keyOrderIntent.now = false;
@@ -9759,7 +9688,7 @@ function historyEntryTable(id) {
  */
 function keyOrderReadJoinedBy(read, content) {
   const payload = content?.payload;
-  if (read.kind !== 'order' || content?.kind !== 'invoke' || !Array.isArray(payload)) return false;
+  if (content?.kind !== 'invoke' || !Array.isArray(payload)) return false;
   if (content.targetMethod === 'updateCellBatch' || content.targetMethod === 'updateCell'
     || content.targetMethod === 'deleteRows' || content.targetMethod === 'replaceOversizedCell') return payload[0] === read.table;
   if (content.targetMethod === 'undoHistoryEntry' || content.targetMethod === 'redoHistoryEntry') return historyEntryTable(payload[0]) === read.table;
@@ -9818,32 +9747,12 @@ function keyOrderBackgroundCandidate(word = false) {
   }
   const tables = keyOrderTables();
   if (tables === null) return null;
-  const facts = keyOrderFacts;
-  const failed = keyOrderBackground.failed.facts === facts ? keyOrderBackground.failed.reads : null;
-  // The indexes are read only with writable_schema off, under which every
-  // write through SQLite removes the index entry it finds for a row or fails;
-  // a change of writable_schema drops these facts (consoleStatementKeepsKeyOrder).
-  let writableSchema;
+  const failed = keyOrderBackground.failed.facts === keyOrderFacts ? keyOrderBackground.failed.tables : null;
   for (let i = keyOrderWatched.length - 1; i >= 0; i--) {
     const table = keyOrderWatched[i];
     if (shared !== null && !shared.includes(table)) continue;
-    if (!tables.has(table)) {
-      if (!failed?.has(backgroundReadKey('order', table))) return { kind: 'order', table, tables, intent: table === intent, shared: shared !== null };
-      continue;
-    }
-    if (shared !== null || facts.pageKeysHeld.has(table)) continue;
-    writableSchema ??= Number(db.exec('SELECT writable_schema FROM pragma.pragma_writable_schema')[0]?.values?.[0]?.[0]) !== 0;
-    if (writableSchema) continue;
-    const indexes = nonKeyIndexes(table);
-    if (indexes.some(([, partial]) => Number(partial) !== 0)) continue;
-    const held = facts.indexesHeld.get(table);
-    const next = indexes.find(([name]) => !held?.has(name));
-    if (next === undefined) {
-      facts.pageKeysHeld.add(table);
-      continue;
-    }
-    if (indexes.some(([name]) => failed?.has(backgroundReadKey('index', table, name)))) continue;
-    return { kind: 'index', table, index: next[0], indexes: indexes.map(([name]) => name), tables };
+    if (tables.has(table) || failed?.has(table)) continue;
+    return { table, tables, intent: table === intent, shared: shared !== null };
   }
   return null;
 }
@@ -9892,19 +9801,14 @@ function settleKeyOrderBackground(read, inOrder, dataVersion = null) {
   if (tables === null || tables !== read.tables) return;
   const facts = keyOrderFacts;
   if (!inOrder) {
-    if (keyOrderBackground.failed.facts !== facts) keyOrderBackground.failed = { facts, reads: new Set() };
-    keyOrderBackground.failed.reads.add(backgroundReadKey(read.kind, read.table, read.index));
-  } else if (read.kind === 'order') {
+    if (keyOrderBackground.failed.facts !== facts) keyOrderBackground.failed = { facts, tables: new Set() };
+    keyOrderBackground.failed.tables.add(read.table);
+  } else {
     if (import.meta.env.DESKTOP_NATIVE_ENGINE && !read.openAtStart) {
       if (dataVersion === null) return;
       facts.provisional.set(read.table, dataVersion);
     }
     tables.add(read.table);
-  } else {
-    const held = facts.indexesHeld.get(read.table) ?? new Set();
-    held.add(read.index);
-    facts.indexesHeld.set(read.table, held);
-    if (read.indexes.every((name) => held.has(name))) facts.pageKeysHeld.add(read.table);
   }
 }
 
@@ -9924,24 +9828,15 @@ function startKeyOrderBackground(now = false, word = false) {
     // order is read by the edit's own statement, in one step that a message
     // the page posts stops (keyOrderAggregateSlice), KEY_ORDER_NOW_STARTS times
     // at most; after that, and with no word, by the statement stepped in slices.
-    aggregate = !import.meta.env.DESKTOP_NATIVE_ENGINE && candidate.kind === 'order' && pendingWord !== null
+    aggregate = !import.meta.env.DESKTOP_NATIVE_ENGINE && pendingWord !== null
       && keyOrderStartsOf(candidate.table) < KEY_ORDER_NOW_STARTS;
     const heartbeat = !import.meta.env.DESKTOP_NATIVE_ENGINE && !aggregate;
-    sql = quietly(() => (candidate.kind === 'order'
-      ? primaryKeyOrderScanSql(candidate.table, heartbeat)
-      : indexKeysHeldScanSql(candidate.table, candidate.index, heartbeat)));
-    // An index read finds each entry by a search of the key b-tree; one
-    // SQLite would run as a scan a row is not read at all (it would read the
-    // table once for each entry).
-    if (sql !== null && candidate.kind === 'index'
-      && !quietly(() => (db.exec('EXPLAIN QUERY PLAN ' + sql)[0]?.values ?? []).some((row) => /^SEARCH t USING PRIMARY KEY\b/.test(String(row[3]))))) {
-      sql = null;
-    }
+    sql = quietly(() => primaryKeyOrderScanSql(candidate.table, heartbeat));
   } catch {
     // A table gone or a schema that no longer reads: an edit meets that itself.
     return;
   }
-  const read = { ...candidate, db, now, word: word && candidate.kind === 'order' && candidate.intent === true, aggregate, openAtStart: connectionInTransaction() === true, controller: null, statement: null, sliceTimer: null, postedSince: null, rowsRead: 0, done: null };
+  const read = { ...candidate, db, now, word: word && candidate.intent === true, aggregate, openAtStart: connectionInTransaction() === true, controller: null, statement: null, sliceTimer: null, postedSince: null, rowsRead: 0, done: null };
   // Counted at the start: an interrupted read held the shared lock too.
   if (read.shared || now || aggregate) noteKeyOrderStart(read.table);
   if (sql === null) {
@@ -10182,7 +10077,7 @@ function holdKeyOrderBackground(handler, content) {
       // soon as the request ends, while the table has starts left (in WAL
       // mode, in a transaction that holds work, or the word's read:
       // keyOrderBackgroundCandidate).
-      if (read.now && read.kind === 'order' && keyOrderStartsOf(read.table) < KEY_ORDER_NOW_STARTS) {
+      if (read.now && keyOrderStartsOf(read.table) < KEY_ORDER_NOW_STARTS) {
         keyOrderBackground.restartNow = true;
         keyOrderBackground.restartWord ||= read.word;
       }
@@ -10191,7 +10086,7 @@ function holdKeyOrderBackground(handler, content) {
     return read.done;
   }
   const coexists = handler === startKeyOrderRead
-    ? read.kind === 'order' && Array.isArray(content?.payload) && content.payload[0] === read.table
+    ? Array.isArray(content?.payload) && content.payload[0] === read.table
     : KEY_ORDER_BACKGROUND_COEXISTS.has(handler);
   if (!coexists && !joined) endKeyOrderSlices(read);
   return undefined;
@@ -10241,7 +10136,7 @@ function afterKeyOrderRequest() {
  */
 function answerKeyOrderIntentWhileReading(content) {
   const read = keyOrderBackground.read;
-  if (read === null || read.db !== db || read.kind !== 'order' || content?.kind !== 'invoke'
+  if (read === null || read.db !== db || content?.kind !== 'invoke'
     || content.targetMethod !== 'startKeyOrderRead' || content.inSession !== undefined || content.payloadTransfer !== undefined) return false;
   const { messageId, payload } = content;
   if (typeof messageId !== 'string' || messageId.length === 0 || messageId.length > 256) return false;
@@ -10457,9 +10352,7 @@ function keyOrderBeforeWrite() {
       keyOrderFacts = {
         ...facts,
         tables: new Set([...facts.tables].filter(other)),
-        provisional: new Map([...facts.provisional].filter(([name]) => other(name))),
-        indexesHeld: new Map([...facts.indexesHeld].filter(([name]) => other(name))),
-        pageKeysHeld: new Set([...facts.pageKeysHeld].filter(other))
+        provisional: new Map([...facts.provisional].filter(([name]) => other(name)))
       };
     }
     readPrimaryKeyOrder(table, action, keyOrderTables(), locked || (connectionInTransaction() === true && transactionHoldsWork));
@@ -10481,7 +10374,7 @@ function keyOrderBeforeWrite() {
 function keyOrderSlicesFinishedFor(table) {
   const read = keyOrderBackground.read;
   if (import.meta.env.DESKTOP_NATIVE_ENGINE || read === null || read.statement === null
-    || read.db !== db || read.kind !== 'order' || read.table !== table) return false;
+    || read.db !== db || read.table !== table) return false;
   const inOrder = keyOrderSlicesToEnd(read);
   if (inOrder !== null) settleKeyOrderBackground(read, inOrder);
   return true;
@@ -10544,7 +10437,7 @@ function keyOrderSlicesWorthEnding(read) {
 function keyOrderSlicesBeforeWrite() {
   const read = keyOrderBackground.read;
   if (import.meta.env.DESKTOP_NATIVE_ENGINE || read === null || read.statement === null) return;
-  if (read.db !== db || read.kind !== 'order' || !keyOrderOwed.has(read.table)) {
+  if (read.db !== db || !keyOrderOwed.has(read.table)) {
     endKeyOrderSlices(read);
     return;
   }
