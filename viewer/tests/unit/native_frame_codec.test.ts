@@ -34,6 +34,8 @@ import {
     isNativeFrameError,
     readFrameHeader,
     toFrameErrorData,
+    utf8ByteLength,
+    countUtf8Bytes,
     FRAME_CELL_WIRE
 } from '../../core/native/frame-codec.js';
 import type { NativeFrameError } from '../../core/native/frame-codec.js';
@@ -348,6 +350,28 @@ describe('native frame outgoing cap', () => {
                 && (error as NativeFrameError).actualBytes! > limit
         );
     });
+    it('counts a text a slice at a time as its encoding counts it, lone surrogates and slice ends included', () => {
+        const units = ['a', '\u00e9', '\u6f22', '\u{1F600}', '\ud83d', '\ude00', '\0', '\uffff'];
+        const texts = ['', '\ud83d', '\ud83d'.repeat(140_000), '\ude00'.repeat(140_000), '\u{1F600}'.repeat(70_000), 'x' + '\u{1F600}'.repeat(70_000)];
+        // Every unit across each slice end (64 Ki units), alone and before each half of a pair.
+        for (const at of [65_535, 65_536, 65_537, 131_071, 131_072]) {
+            for (const unit of units) for (const tail of ['', 'z', '\ude00', '\ud83d']) texts.push('x'.repeat(at - 1) + unit + tail);
+        }
+        let seed = 7;
+        const random = () => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x80000000;
+        for (let index = 0; index < 20; index++) {
+            const parts: string[] = [];
+            const length = Math.floor(random() * 200_000);
+            for (let part = 0; part < length; part++) parts.push(units[Math.floor(random() * units.length)]);
+            texts.push(parts.join(''));
+        }
+        for (const text of texts) {
+            const bytes = new TextEncoder().encode(text).length;
+            assert.strictEqual(utf8ByteLength(text), bytes);
+            assert.strictEqual(countUtf8Bytes(text), bytes);
+        }
+    });
+
     // native-host sends a history-bearing write's answer from the text it
     // already encoded to measure it, rather than encoding the answer twice
     // more: the frame must be the one encodeFrame writes.

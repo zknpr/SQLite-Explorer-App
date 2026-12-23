@@ -553,12 +553,34 @@ export function decodeFrameValue(value) {
 
 // --- frames ----------------------------------------------------------------
 
+/** The text utf8ByteLength encodes at a time, and the most UTF-8 it can be. */
+const COUNT_SLICE_UNITS = 64 * 1024;
+let countScratch;
+
 /**
  * UTF-8 byte length without allocating the encoded buffer. Used only to report
  * the exact size of a frame that is about to be REJECTED, so an oversize
- * message never allocates its own encoding first.
+ * message never allocates its own encoding first. The runtime's encoder counts
+ * it, a slice at a time into one small buffer: a loop over the characters cost
+ * the sidecar's interpreter about 800 instructions each, on every answer of
+ * more than a third of the cap.
  */
-function utf8ByteLength(text) {
+export function utf8ByteLength(text) {
+    if (typeof TEXT_ENCODER.encodeInto !== 'function') return countUtf8Bytes(text);
+    countScratch ??= new Uint8Array(COUNT_SLICE_UNITS * 3);
+    let bytes = 0;
+    for (let start = 0; start < text.length;) {
+        let end = Math.min(start + COUNT_SLICE_UNITS, text.length);
+        // A surrogate pair stays in one slice: each half alone counts three bytes.
+        if (end < text.length && (text.charCodeAt(end - 1) & 0xfc00) === 0xd800) end--;
+        bytes += TEXT_ENCODER.encodeInto(text.slice(start, end), countScratch).written;
+        start = end;
+    }
+    return bytes;
+}
+
+/** utf8ByteLength where the encoder has no encodeInto. */
+export function countUtf8Bytes(text) {
     let bytes = 0;
     for (let index = 0; index < text.length; index++) {
         const code = text.charCodeAt(index);

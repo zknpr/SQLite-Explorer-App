@@ -61,6 +61,11 @@ export const FRAME_CELL_WIRE: import('../../src/core/cell-containment').CellWire
 
 /** Tag the values JSON cannot carry (BigInt, binary, non-finite REALs, Errors). */
 export function encodeFrameValue(value: unknown): unknown;
+
+/** A text's UTF-8 byte length, never allocating its whole encoding. */
+export function utf8ByteLength(text: string): number;
+/** `utf8ByteLength` for a runtime whose TextEncoder has no encodeInto. */
+export function countUtf8Bytes(text: string): number;
 /** encodeResponseFrame with the data as text and UTF-8 byte parts (console-json-rows.js). */
 export function encodeResponseFrameParts(
     messageId: string | number,
