@@ -1247,6 +1247,26 @@ test('exportTable assembles worker chunks and saves via bridge.saveFileAs', asyn
   assert.equal(savedAs.text, 'a,b\n1,2\n');
 });
 
+test('exportTable asks a WebAssembly worker for UTF-8 chunks and saves their bytes joined', async () => {
+  const file = new TextEncoder().encode('a,b\né,世界\n');
+  let saved: Uint8Array | undefined;
+  let recordedArgs: unknown[] = [];
+  const { host } = makeHost(
+    {
+      exportTable: (args: unknown[]) => {
+        recordedArgs = args;
+        // The second chunk starts inside a character.
+        return { contentChunks: [file.slice(0, 5), file.slice(5)], filename: 'users.csv', mimeType: 'text/csv' };
+      }
+    },
+    { saveFileAs: async (_name: string, b: Uint8Array) => { saved = b; return '/tmp/u.csv'; } }
+  );
+  await host.start();
+  await host.invoke('exportTable', [{ table: 'users' }, ['a', 'b'], null, null, { format: 'csv' }]);
+  assert.equal((recordedArgs[4] as Record<string, unknown>).utf8Chunks, true);
+  assert.deepEqual(Array.from(saved ?? []), Array.from(file));
+});
+
 test('exportTable injects the desktop export cap while preserving caller-passed options', async () => {
   let recordedArgs: unknown[] = [];
   const { host } = makeHost(

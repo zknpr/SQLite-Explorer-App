@@ -223,6 +223,21 @@ const BARRIER_METHODS = new Set([
 // 1 GiB hard sanity ceiling on maxExportBytes.
 const DESKTOP_EXPORT_MAX_BYTES = 512 * 1024 * 1024;
 
+/**
+ * A table export's file from the worker's chunks: UTF-8 bytes, a chunk of which
+ * may end inside a character, or strings (a database in another encoding).
+ */
+function exportFileBytes(chunks) {
+    if (!chunks.every((chunk) => chunk instanceof Uint8Array)) return new TextEncoder().encode(chunks.join(''));
+    const bytes = new Uint8Array(chunks.reduce((total, chunk) => total + chunk.length, 0));
+    let offset = 0;
+    for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return bytes;
+}
+
 // What a native request that may cross in pieces is checked against before it
 // is encoded, in place of the single-frame web transport limits: the largest
 // BLOB whose base64 fits one transfer, and a generous bound on the estimated
@@ -3394,11 +3409,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     (nativeDbId) => bridge.nativeExportTable(nativeDbId, argsJson));
                 return shellDialogOutcome(result);
             }
+            // The file's bytes as SQLite wrote them, as native-host.js asks for them.
+            args[4].utf8Chunks = true;
             const result = await callWorker(entry, 'exportTable', args);
-            const text = result.contentChunks.join('');
-            return dialogOutcome(
-                await bridge.saveFileAs(result.filename, new TextEncoder().encode(text))
-            );
+            return dialogOutcome(await bridge.saveFileAs(result.filename, exportFileBytes(result.contentChunks)));
         },
         /**
          * Answers the VS Code host's contract (hostBridge.ts refreshFile):
