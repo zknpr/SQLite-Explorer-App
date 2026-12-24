@@ -95,7 +95,7 @@ I/O via the bridge.
   table or database, Refresh and Reload finish the open editor, inline or large, before they go on
   (`finishCellEdit`, as Save does). So does every control that loads other rows of the table: the
   pager, a sort, a filter, the page size (`grid-actions.js` `loadOtherRows`, the only load there). The
-  native engine holds an edit against what its page showed only until it reads the table's next page.
+  native engine compares an edit with the page it was typed over, which has to be the last one read.
   A filter typed before the editor was opened waits until that is left. A refused value keeps the
   user there with the reason in the status line, and Escape drops the text. What the open editor holds
   now is what is stored, also while an earlier text is on its way (`storeEditor`): another cell's goes

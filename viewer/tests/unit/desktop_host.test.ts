@@ -8160,6 +8160,28 @@ for (const engine of ENGINES) {
   });
 }
 
+for (const engine of ENGINES) {
+  test(`a console run stopped while it waits for a cell edit holds up nothing asked for after it (${engine})`, async () => {
+    const { host, cell, hold, tick, isDirty } = await cellHost(engine);
+    initDesktopApi(host as Parameters<typeof initDesktopApi>[0]);
+    const read = hold('metadata');
+    const edited = backendApi.updateCell('t', 1, 'c', 'typed', null);
+    const run = host.invoke('runConsole', ['from the console', {}]);
+    await tick();
+    const save = host.saveToDisk();
+    await tick();
+    assert.equal((await host.stopConsoleRun(false)).outcome, 'stopped');
+    assert.equal((await run as { stopped: boolean }).stopped, true);
+    read();
+    await edited;
+    assert.equal((await save).success, true);
+    assert.deepEqual([cell.value, cell.file, isDirty()], ['typed', 'typed', false]);
+    assert.equal(host.hasUnsavedWork(host.activeDatabaseId()!), false);
+    await host.invoke('runConsole', ['from the console', {}]);
+    assert.equal(cell.value, 'from the console');
+  });
+}
+
 test('opening a file keeps the empty database while a console run is making something in it', async () => {
   const made = createDeferred<unknown>();
   const { host } = makeHost({ runConsole: () => made.promise });
