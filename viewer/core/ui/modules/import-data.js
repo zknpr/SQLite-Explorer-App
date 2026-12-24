@@ -38,6 +38,7 @@ import { loadTableData } from './grid.js';
 import { noteRowCountChanged } from './count-cache.js';
 import { saveHint } from './platform.js';
 import { getErrorMessage } from './utils.js';
+import { operationDatabase } from './operation-database.js';
 import {
     IMPORT_LIMIT_DESCRIPTION,
     mapImportRows,
@@ -585,6 +586,7 @@ async function submitImport() {
     const rows = mapImportRows(current.parsed, current.targets);
     const count = rows.length;
     const table = current.table;
+    const database = operationDatabase();
     current.submitting = true;
     setBusy(true);
     updateStatus(`Importing ${count.toLocaleString('en-US')} rows into ${table}…`);
@@ -602,10 +604,10 @@ async function submitImport() {
             && state.selectedTable === table
             && state.selectedTableType === 'table';
         if (targetIsCurrent) await loadTableData();
-        if (isCurrentConnection(current)) updateStatus(
-            `Imported ${imported.toLocaleString('en-US')} row${imported === 1 ? '' : 's'} into ${table} `
-            + `— one undoable edit, ${saveHint()}`
-        );
+        const done = `Imported ${imported.toLocaleString('en-US')} row${imported === 1 ? '' : 's'} into ${table}`;
+        // A switch closed the dialog, so the status line names the database it is about.
+        if (!database.isCurrent()) updateStatus(`${done} in ${database.name} - save it there`);
+        else if (isCurrentConnection(current)) updateStatus(`${done} — one undoable edit, ${saveHint()}`);
     } catch (error) {
         console.error('Import failed:', error);
         // No row is pending (the worker rolled them back, or the reason says
@@ -613,7 +615,9 @@ async function submitImport() {
         // failure here, desktop-host.js saveOnChange), so the modal stays open
         // for the user to adjust the mapping or pick another table.
         // The reason goes in its notice too: the status bar sits behind it.
-        if (session === current && isCurrentConnection(current)) {
+        if (session === current && !database.isCurrent()) {
+            updateStatus(`Import into ${table} failed in ${database.name}: ${describeImportFailure(error)}`);
+        } else if (session === current) {
             updateStatus(`Import failed: ${describeImportFailure(error)}`);
             if (/schema changed.*preview/i.test(getErrorMessage(error))) {
                 current.schemaVersion = null;
