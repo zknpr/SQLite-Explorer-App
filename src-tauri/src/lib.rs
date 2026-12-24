@@ -1915,7 +1915,7 @@ fn answer_on(
 ) -> bool {
     #[cfg(target_os = "linux")]
     if let Some(window) = window {
-        match gtk_dialog::ask(window, title, message, warning, buttons, gtk_dialog::Return::Ok) {
+        match gtk_dialog::ask(window.app_handle(), Some(window), title, message, warning, buttons, gtk_dialog::Return::Ok) {
             Ok(answer) => return answer,
             Err(e) => eprintln!(
                 "could not show \"{title}\" on window {}: {e}; asking unattached",
@@ -1931,12 +1931,14 @@ fn answer_on(
 /// The buttons of an unsaved-changes question, Cancel first: the first one is what Return
 /// presses on Windows. On macOS AppKit gives a first button named Cancel Escape and no
 /// button Return.
+#[cfg(not(target_os = "linux"))]
 fn discard_buttons(discard: &str) -> rfd::MessageButtons {
     rfd::MessageButtons::OkCancelCustom("Cancel".into(), discard.into())
 }
 
 /// Whether `answer` is a press of the button named `discard`. Escape, a closed dialog and
 /// one that could not be shown are rfd's plain `Cancel`.
+#[cfg(not(target_os = "linux"))]
 fn is_discard(answer: &rfd::MessageDialogResult, discard: &str) -> bool {
     matches!(answer, rfd::MessageDialogResult::Custom(pressed) if pressed == discard)
 }
@@ -1944,43 +1946,52 @@ fn is_discard(answer: &rfd::MessageDialogResult, discard: &str) -> bool {
 /// Asks on `window` whether unsaved changes may go: `true` only when the button named
 /// `discard` was pressed, so no other answer and no failure loses work. Asked of rfd
 /// itself, not through the dialog plugin, which answers Escape and a failed dialog as the
-/// second button, here the one that discards. Blocks: called off the main thread only.
+/// second button, here the one that discards. On Linux rfd's own answer is the same for
+/// both, so the shell's GTK dialog asks there, again without the window if it cannot be
+/// attached. Blocks: called off the main thread only.
 fn agrees_to_discard(app: &AppHandle, window: Option<&tauri::Window>, text: &str, discard: &str) -> bool {
     const TITLE: &str = "Unsaved Changes";
     #[cfg(target_os = "linux")]
-    if let Some(window) = window {
-        match gtk_dialog::ask(window, TITLE, text, true, Some((discard, "Cancel")), gtk_dialog::Return::Cancel) {
-            Ok(answer) => return answer,
-            Err(e) => eprintln!(
-                "could not show \"{TITLE}\" on window {}: {e}; asking unattached",
-                window.label()
-            ),
+    let agreed = {
+        let ask = |on: Option<&tauri::Window>| {
+            gtk_dialog::ask(app, on, TITLE, text, true, Some((discard, "Cancel")), gtk_dialog::Return::Cancel)
+        };
+        match (window, ask(window)) {
+            (Some(window), Err(e)) => {
+                eprintln!("could not show \"{TITLE}\" on window {}: {e}; asking unattached", window.label());
+                ask(None)
+            }
+            (_, answer) => answer,
         }
-    }
-    let (answer, answered) = std::sync::mpsc::channel();
-    let (window, text, buttons) = (window.cloned(), text.to_string(), discard_buttons(discard));
-    // The dialog is made on the main thread and waited for on another, as the plugin does.
-    let asked = app.run_on_main_thread(move || {
-        let mut dialog = rfd::AsyncMessageDialog::new()
-            .set_title(TITLE)
-            .set_description(text)
-            .set_level(rfd::MessageLevel::Warning)
-            .set_buttons(buttons);
-        if let Some(window) = &window {
-            dialog = dialog.set_parent(window);
-        }
-        let shown = dialog.show();
-        std::thread::spawn(move || {
-            let _ = answer.send(tauri::async_runtime::block_on(shown));
+    };
+    #[cfg(not(target_os = "linux"))]
+    let agreed = {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let (window, text, buttons) = (window.cloned(), text.to_string(), discard_buttons(discard));
+        // The dialog is made on the main thread and waited for on another, as the plugin does.
+        let asked = app.run_on_main_thread(move || {
+            let mut dialog = rfd::AsyncMessageDialog::new()
+                .set_title(TITLE)
+                .set_description(text)
+                .set_level(rfd::MessageLevel::Warning)
+                .set_buttons(buttons);
+            if let Some(window) = &window {
+                dialog = dialog.set_parent(window);
+            }
+            let shown = dialog.show();
+            std::thread::spawn(move || {
+                let _ = answer.send(tauri::async_runtime::block_on(shown));
+            });
         });
-    });
-    match asked.map_err(|e| e.to_string()).and_then(|()| answered.recv().map_err(|e| e.to_string())) {
-        Ok(answer) => is_discard(&answer, discard),
-        Err(e) => {
-            eprintln!("could not ask about unsaved changes, keeping them: {e}");
-            false
-        }
-    }
+        asked
+            .map_err(|e| e.to_string())
+            .and_then(|()| answered.recv().map_err(|e| e.to_string()))
+            .map(|answer| is_discard(&answer, discard))
+    };
+    agreed.unwrap_or_else(|e| {
+        eprintln!("could not ask about unsaved changes, keeping them: {e}");
+        false
+    })
 }
 
 /// A record of `generation` with no digest of its bytes: a change to its times alone
@@ -9163,7 +9174,7 @@ mod tests {
         }
         assert!(!live.contains(".show(|_| {})"), "a message shown without a window to attach to");
         let gtk = include_str!("gtk_dialog.rs");
-        assert!(gtk.contains("gtk::MessageDialog::new(\n        Some(&parent),"), "the GTK dialog has the window as its parent");
+        assert!(gtk.contains("gtk::MessageDialog::new(\n        parent.as_ref(),"), "the GTK dialog has the window as its parent");
         assert!(gtk.contains("gtk::DialogFlags::MODAL"));
         // The Linux session's logout message is one of these too.
         let session = include_str!("linux_session.rs");
@@ -9657,6 +9668,7 @@ mod tests {
 
     /// Unsaved work goes only by a press of the button that says so. That button is never
     /// the first one, which Return presses.
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn only_the_button_that_says_so_discards_unsaved_work() {
         use rfd::{MessageButtons, MessageDialogResult as Answer};
@@ -9670,6 +9682,19 @@ mod tests {
                 assert!(!is_discard(&kept, discard), "{kept:?} discarded unsaved work");
             }
         }
+    }
+
+    /// On Linux the unsaved-changes question is the shell's own dialog on every route: rfd's
+    /// GTK backend gives one answer for the second button and for Escape.
+    #[test]
+    fn the_linux_unsaved_question_never_asks_rfd() {
+        let source = include_str!("lib.rs");
+        let body = source.split("fn agrees_to_discard(").nth(1).expect("agrees_to_discard");
+        let body = &body[..body.find("\n}\n").expect("end of function")];
+        let (linux, others) = body.split_once("#[cfg(not(target_os = \"linux\"))]").expect("a route of its own for Linux");
+        assert!(linux.contains("#[cfg(target_os = \"linux\")]") && !linux.contains("rfd::"), "{linux}");
+        assert!(linux.contains("ask(window)") && linux.contains("ask(None)"), "attached first, then as a window of its own");
+        assert!(others.contains("rfd::AsyncMessageDialog::new("));
     }
 
     /// Both unsaved-changes prompts are sheets on a window. Unattached, rfd

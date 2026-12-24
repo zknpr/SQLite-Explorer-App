@@ -21,12 +21,13 @@ pub(crate) enum Return {
     Cancel,
 }
 
-/// Shows `message` on `window` and waits for the answer: `Ok(true)` only for the
-/// OK button. `buttons` is `(ok, cancel)` for a question, `None` for a message
+/// Shows `message` on `window`, or with `None` as a window of its own, and waits for the
+/// answer: `Ok(true)` only for the OK button. `buttons` is `(ok, cancel)` for a question, `None` for a message
 /// with one OK button. Return presses the button `on_return` names and Escape cancels.
 /// Blocks, so it is called off the main thread only.
 pub(crate) fn ask(
-    window: &tauri::Window,
+    app: &tauri::AppHandle,
+    window: Option<&tauri::Window>,
     title: &str,
     message: &str,
     warning: bool,
@@ -34,13 +35,13 @@ pub(crate) fn ask(
     on_return: Return,
 ) -> Result<bool, String> {
     let (answer, answered) = mpsc::channel::<Result<bool, String>>();
-    let target = window.clone();
+    let target = window.cloned();
     let title = title.to_string();
     let message = message.to_string();
     let buttons = buttons.map(|(ok, cancel)| (ok.to_string(), cancel.to_string()));
-    window
+    app
         .run_on_main_thread(move || {
-            if let Err(e) = present(&target, &title, &message, warning, buttons, on_return, answer.clone()) {
+            if let Err(e) = present(target.as_ref(), &title, &message, warning, buttons, on_return, answer.clone()) {
                 let _ = answer.send(Err(e));
             }
         })
@@ -51,7 +52,7 @@ pub(crate) fn ask(
 }
 
 fn present(
-    window: &tauri::Window,
+    window: Option<&tauri::Window>,
     title: &str,
     message: &str,
     warning: bool,
@@ -60,10 +61,10 @@ fn present(
     answer: mpsc::Sender<Result<bool, String>>,
 ) -> Result<(), String> {
     use gtk::prelude::*;
-    let parent = window.gtk_window().map_err(|e| e.to_string())?;
+    let parent = window.map(|window| window.gtk_window()).transpose().map_err(|e| e.to_string())?;
     let kind = if warning { gtk::MessageType::Warning } else { gtk::MessageType::Info };
     let dialog = gtk::MessageDialog::new(
-        Some(&parent),
+        parent.as_ref(),
         gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
         kind,
         gtk::ButtonsType::None,

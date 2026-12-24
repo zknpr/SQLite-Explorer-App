@@ -76,11 +76,6 @@ semver = "1"
 # package and no feature.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-# The unsaved-changes question (src/lib.rs `agrees_to_discard`), asked without the
-# dialog plugin, whose answer does not tell Escape from the second button. Already in
-# the lock at 0.17.2 underneath the plugin, declared as the plugin declares it, so this
-# adds no package and no feature.
-rfd = { version = "0.17", default-features = false, features = ["common-controls-v6"] }
 # The root side of a Linux update (src/update_root.rs `verify_package`, in the
 # update helper) checks the package's signature itself, as the updater plugin
 # does: the same minisign verifier, and base64 for the key and signature texts. Both are already in the
@@ -88,6 +83,13 @@ rfd = { version = "0.17", default-features = false, features = ["common-controls
 # base64 0.23.1), declared as the plugin declares them, so this adds no package.
 minisign-verify = "0.3"
 base64 = "0.23"
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+# The unsaved-changes question (src/lib.rs `agrees_to_discard`), asked without the
+# dialog plugin, whose answer does not tell Escape from the second button. Already in
+# the lock at 0.17.2 underneath the plugin, declared as the plugin declares it, so this
+# adds no package and no feature. On Linux src/gtk_dialog.rs asks.
+rfd = { version = "0.17", default-features = false, features = ["common-controls-v6"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # `applicationShouldTerminate:` — the only veto macOS offers on an OS-initiated
