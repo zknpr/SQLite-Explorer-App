@@ -224,9 +224,9 @@ export async function onCellInputKeydown(event) {
 
 export function onCellInputBlur() {
     // After the click that took the focus: it may leave the cell itself
-    // (leaveCellEdit), and storing the value draws the database's tabs anew,
-    // which would take a tab from under the press. One held for two seconds is
-    // not waited for.
+    // (leaveCellEdit), and storing the value can draw the grid anew, which
+    // would take a cell from under the press. One held for two seconds is not
+    // waited for.
     const editSession = state.editingCellInfo;
     let waits = 20;
     const commit = () => {

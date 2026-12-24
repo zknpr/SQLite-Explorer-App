@@ -105,8 +105,10 @@ I/O via the bridge.
   database does not wait longer than a second (`leaveDatabaseEdit`: a busy one takes no call), and a
   switch no click asked for (a file opened from Finder) not at all: the host says `leavingDatabase`
   just before the swap, so the write still goes to the database left. A refusal that comes later is told with the database, the cell and the
-  text. The commit a blur starts waits for the pointer to come up, since a stored value draws the
-  database tabs anew under the press. A refresh leaves a typed text in its editor
+  text. The commit a blur starts waits for the pointer to come up, since a stored value can draw the
+  grid anew under the press. The database tabs and the rows of Open Databases are the same elements
+  while their database is open (`db-tabs.js` `drawDatabases`), and a tab keeps room for the unsaved
+  mark, for that mark can change at any time. A refresh leaves a typed text in its editor
   (`releaseCellEdit`); when its table or the connection is gone, the status line tells the text.
   The rows of a load are always drawn, for a click acts on the rows in `state`: `renderDataGrid` takes
   an open inline editor along to its record's new cell, with its text and the focus (`holdCellEditor`).

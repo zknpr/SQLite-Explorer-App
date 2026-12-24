@@ -1072,11 +1072,11 @@ try {
         await page.locator('#pageSizeSelect').selectOption('5000');
         await table('people');
     });
-    await step('a press on a tab that stores the typed text, and so brings the unsaved mark, still opens or closes the tab', async () => {
+    await step('a tab still opens or closes when the unsaved mark comes while the mouse is down on it', async () => {
         const primaryTab = page.locator('.db-tab').filter({ hasText: 'primary.sqlite' });
         const mark = primaryTab.locator('.db-tab-dirty');
         // The left edge, which another tab's mark, or this one's, could push from under the mouse.
-        const pressWhileTyping = async (text, target) => {
+        const pressAsMarkComes = async (text, target) => {
             await saveDb();
             await mark.waitFor({ state: 'detached' });
             await cell(1, 1).dblclick();
@@ -1084,16 +1084,18 @@ try {
             const box = await target.boundingBox();
             await page.mouse.move(box.x + 2, box.y + box.height / 2);
             await page.mouse.down();
+            // As Enter pressed just before, whose answer comes during the press.
+            await page.evaluate(() => { document.querySelector('.cell-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
             await mark.waitFor();
             await page.mouse.up();
         };
         for (const [text, list] of [['pressed a tab', '.db-tab-select'], ['pressed a sidebar row', '.db-list-item .list-item-select']]) {
-            await pressWhileTyping(text, page.locator(list).filter({ hasText: 'secondary.sqlite' }));
+            await pressAsMarkComes(text, page.locator(list).filter({ hasText: 'secondary.sqlite' }));
             await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Second database'));
             await primaryTab.locator('.db-tab-select').click();
             await page.waitForFunction(text => document.querySelector('.data-row[data-rowid="1"] .data-cell[data-colidx="1"]')?.textContent.includes(text), text);
         }
-        await pressWhileTyping('Alice edited', primaryTab.locator('.db-tab-close'));
+        await pressAsMarkComes('Alice edited', primaryTab.locator('.db-tab-close'));
         const prompt = page.locator('#destructiveConfirmModal');
         await prompt.waitFor({ state: 'visible' });
         assert.match(await prompt.innerText(), /primary.sqlite.*unsaved/s);
