@@ -16,7 +16,7 @@ import { prepareBatchUpdates } from '../../core/ui/modules/batch-update-logic.js
 const utilsModulePath = '../../core/ui/modules/utils.js';
 
 const TYPES = ['INTEGER', 'INT', 'BIGINT', 'POINT', 'NUMERIC', 'DECIMAL(10,2)', 'DATE', 'BOOLEAN', 'STRING', 'JSON',
-    'REAL', 'DOUBLE', 'FLOAT', 'TEXT', 'VARCHAR(20)', 'CLOB', 'BLOB', ''];
+    'REAL', 'DOUBLE', 'FLOAT', 'TEXT', 'VARCHAR(20)', 'CLOB', 'BLOB', 'ANY', ''];
 const STRICT_TYPES = ['INTEGER', 'INT', 'REAL', 'TEXT', 'BLOB', 'ANY'];
 const NO_AFFINITY = new Set(['BLOB', '', 'STRICT BLOB', 'STRICT ANY']);
 const ADDRESS = '0xde0b295669a9fd93d5f28d9ec85e40f4cb697bae';
@@ -105,7 +105,7 @@ describe('text typed into a cell', () => {
         await withDatabase(db => {
             const differences: string[] = [];
             for (const [name, type, options] of COLUMNS) {
-                const column = { name: 'c', type };
+                const column = { name: 'c', type, isStrictAny: name === 'STRICT ANY' };
                 for (const text of TEXTS) {
                     const sent = parseGridInputValue(text, column);
                     const { stored, read } = store(db, type, options, sent);

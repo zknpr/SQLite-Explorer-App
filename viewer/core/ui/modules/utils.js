@@ -226,12 +226,12 @@ const SQLITE_NUMBER_TEXT = /^[\t-\r ]*([+-]?)(\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d
  * The value a column holds after `value` was sent to it, for a grid cell that
  * is updated without reading the row again. Integers a double cannot hold are
  * exact decimal text, as the engines send them. ANY converts nothing in a
- * STRICT table, the only place where it is a type of its own.
+ * STRICT table, the only place where it is a type of its own (isStrictAny).
  */
 export function storedEditValue(value, column) {
     if (typeof value !== 'string') return value;
     const type = String(column?.type ?? '').toUpperCase();
-    const integers = hasIntegerOrNumericAffinity(type) && type !== 'ANY';
+    const integers = hasIntegerOrNumericAffinity(type) && !column?.isStrictAny;
     const real = !/(INT|CHAR|CLOB|TEXT|BLOB)/.test(type) && /(REAL|FLOA|DOUB)/.test(type);
     const match = integers || real ? SQLITE_NUMBER_TEXT.exec(value) : null;
     if (!match) return value;

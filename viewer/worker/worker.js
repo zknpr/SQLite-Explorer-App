@@ -6429,7 +6429,7 @@ async function getTableInfo(table) {
   }
 
   // Property names must match VS Code extension format
-  return results[0].values
+  const columns = results[0].values
     .filter(row => Number(row[6] ?? 0) !== 1)
     .map(row => ({
       ordinal: row[0],
@@ -6442,6 +6442,13 @@ async function getTableInfo(table) {
       isRowidAlias: Number(row[7] ?? 0) === 1,
       ...(typeof row[8] === 'string' ? { primaryKeyCollation: row[8] } : {})
     }));
+  // The page shows an edit as it is stored, which for ANY depends on the table.
+  const declaredAny = columns.filter(column => String(column.declaredType).toUpperCase() === 'ANY');
+  if (declaredAny.length > 0) {
+    const typeOf = declaredColumnTypes(table);
+    for (const column of declaredAny) if (typeOf(column.identifier) === '') column.isStrictAny = true;
+  }
+  return columns;
 }
 
 function readImportSchemaVersion() {

@@ -56,7 +56,8 @@ export async function loadTableColumns() {
             dflt_value: r.defaultExpression,
             isPrimaryKey: r.primaryKeyPosition > 0,
             isGenerated: r.isGenerated === true,
-            isRowidAlias: r.isRowidAlias === true
+            isRowidAlias: r.isRowidAlias === true,
+            isStrictAny: r.isStrictAny === true
         })).sort((a, b) => a.cid - b.cid);
 
         // Sanitize state based on new columns

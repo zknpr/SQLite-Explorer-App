@@ -399,9 +399,11 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   the value (`worker.js` `negativeZeroFold`: `sqlite3AtoF`'s grammar for a number, and SQLite
   itself only for digits an exponent takes below the smallest REAL); an undo or redo writes
   what its entry recorded. A column of no affinity, TEXT or BLOB keeps what was sent, as does
-  a STRICT table's ANY column (`readDeclaredColumnTypes` reads its type as none), and a
-  console statement is SQLite's own to read, so a console `SET n = -0.0` stores REAL -0.0
-  natively and INTEGER 0 on WebAssembly, and such a cell then reads `0.0` in the grid. So is
+  a STRICT table's ANY column (`readDeclaredColumnTypes` reads its type as none, and
+  `getTableInfo` marks it `isStrictAny` for the page, which shows an edit there as typed and in
+  any other table's ANY column as the number SQLite makes of it), and a console statement is
+  SQLite's own to read, so a console `SET n = -0.0` stores REAL -0.0 natively and INTEGER 0 on
+  WebAssembly, and such a cell then reads `0.0` in the grid. So is
   a JSON merge, whose value `json_patch` computes
   (`lockstep/known-divergence/a-json-merge-stores-what-json-patch-computes`). Native lane
   `lockstep/negative-zero/*` (the same values by every route as 0.4.1 stored) and

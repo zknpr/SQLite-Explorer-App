@@ -10,7 +10,7 @@
  * it, and transports lists the values of pageTransport the engine's host sends.
  * WebAssembly's also has scans(), the COUNT(*) statements run so far.
  */
-import { formatCellValueAsText } from '../../../core/ui/modules/utils.js';
+import { formatCellValueAsText, parseGridInputValue, storedEditValue } from '../../../core/ui/modules/utils.js';
 import { encodeRowIds } from '../../../src/core/history-codec.ts';
 import { resultCsv } from '../../../src/core/sql-workspace.ts';
 import { WIDE_ROW_CASES } from './wide-row-cases.mjs';
@@ -459,6 +459,27 @@ export const TABLE_READ_CASES = [
         expect(show(unsorted) === show(['-9007199254740993', '3', '9007199254740993', '9007199254740995']), `unsorted ${show(unsorted)}`);
         const sorted = await rowIds({ pageTransport, orderBy: 's' });
         expect(show(sorted) === show(['9007199254740995', '9007199254740993', '3', '-9007199254740993']), `sorted ${show(sorted)}`);
+      }
+    }
+  },
+  {
+    name: 'an edit of a column declared ANY shows the value a page then reads, in a STRICT table and in any other',
+    schema: ['', ' STRICT'].map((options) => `CREATE TABLE "any${options}" (id INTEGER PRIMARY KEY, "V" ANY, w any, i INTEGER)${options}; INSERT INTO "any${options}" VALUES (1, 'v', 'w', 1);`).join(''),
+    async run(engine) {
+      for (const table of ['any', 'any STRICT']) {
+        const info = await engine.invoke('getTableInfo', table);
+        const strict = info.filter((column) => column.isStrictAny).map((column) => column.identifier);
+        expect(show(strict) === show(table === 'any' ? [] : ['V', 'w']), `${table}: ${show(info)}`);
+        for (const { identifier, declaredType, isStrictAny } of info.slice(1)) {
+          const column = { name: identifier, type: declaredType, isStrictAny };
+          for (const text of ['007', '+5', '1e3', '12']) {
+            const sent = parseGridInputValue(text, column);
+            await engine.invoke('updateCell', table, 1, identifier, sent);
+            const [[, stored]] = (await engine.page(table, request([identifier], { limit: 1, offset: 0 }))).rows;
+            const shown = storedEditValue(sent, column);
+            expect(shown === stored, `${table}.${identifier}: ${text} shows ${show(shown)} and is stored as ${show(stored)}`);
+          }
+        }
       }
     }
   },
