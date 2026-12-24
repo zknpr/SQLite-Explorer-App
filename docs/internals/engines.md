@@ -308,8 +308,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   table's last page was read under (`pageDataVersions`, `cellChangeCheck`), and is refused where
   they differ: every edit of such a page, since a session's first may meet a row that did not move. A moved `data_version` refuses nothing by itself: any commit in any
   table moves it. The refused edit's transaction is ended like any refused change's
-  (`endEmptyTransaction`), so the table chosen again reads the file as it is. Not compared: a batch, a row delete, an undo, and a row that holds the same
-  value in that column. The reading of `data_version` adds about 0.1 M instructions to a page
+  (`endEmptyTransaction`), so the table chosen again reads the file as it is. The reading of `data_version` adds about 0.1 M instructions to a page
   (December 23, 2026).
 - **The schema answer.** Natively SQLite writes `fetchSchema`'s answer as the JSON its frame carries
   (`row-identity.ts` `schemaAnswerJsonSql`, `worker.js` `readSchemaAnswerText`), and
