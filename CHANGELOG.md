@@ -61,7 +61,11 @@
 - Batch Update keeps what you typed when an update is refused or cancelled, and
   an emptied field says that it stores an empty string.
 - Replace takes a UTF-16 text file, shows the new value in the grid, and can be
-  tried again after its file chooser is cancelled.
+  tried again after its file chooser is cancelled. In a UTF-16 database it takes
+  a cell's own saved file in every language, and asks for a byte order mark
+  where a file could be UTF-8 or UTF-16.
+- An import that ends after you switched to another database says how it ended,
+  and in which database.
 - An edit is refused, with the reason, when another program changed the cell
   while it was on your screen (native engine).
 - Undo works for added, imported and deleted rows in tables of up to 1,998
@@ -73,8 +77,7 @@
 
 - Save, undo, redo and the SQL console wait for the changes asked for before
   them, and "Saved" means that those changes are in the file.
-- A change made while the file is being written stays marked as unsaved, and so
-  does what a console statement writes during a Save.
+- A change made while the file is being written stays marked as unsaved.
 - With Auto-Commit on, a change whose save is refused stays in the database as
   unsaved, and a line at the bottom says why. Undo and redo are saved too.
 - After a failed Save that lost the changes, the next Save no longer says
@@ -86,7 +89,8 @@
 - Closing a database without saving no longer leaves a journal file beside it,
   except where taking back a very large change does not end in time.
 - On the WebAssembly engine a save is refused, and your edits stay, while
-  another program is writing the file or has just opened it in WAL mode.
+  another program is writing the file or has just opened it in WAL mode, and
+  when another program changed the file at the moment of your last save.
 - A long statement in the SQL console is no longer given up after ten minutes.
 
 ### Opening files
@@ -95,6 +99,13 @@
   open instead.
 - Refresh From Disk opens the new file when the old one was replaced, and finds
   FTS3 and FTS4 tables that another program added.
+- On the WebAssembly engine, a database that another program writes while it is
+  being opened or refreshed is read again, so that old and new rows are not
+  mixed. If the writing goes on, the app says so.
+- A file whose tab was closed while it was being refreshed can be opened again
+  in the same window.
+- Opening a file no longer closes the empty untitled.db while the SQL console
+  is still working in it.
 - Configuration asks before it puts a database with FTS3 or FTS4 tables in WAL
   mode, where they cannot be shown.
 - Tables whose names start with "sqlite", and tables that use another program's
@@ -111,6 +122,10 @@
 
 ### Settings
 
+- Configuration no longer offers Journal Mode OFF: Save, undo and discard need
+  a journal.
+- Configuration says when SQLite did not take a setting, such as Auto Vacuum,
+  and what the change needs.
 - A setting changed in one window applies in all of them, and saving one no
   longer puts back an older value of another. A `settings.json` that is not
   valid JSON is kept beside the new one.
