@@ -153,6 +153,13 @@
 - Started from a terminal, the app keeps running after the terminal is closed
   (macOS and Linux).
 
+### Updates
+
+- On Windows, an update that waits for another open copy of the app now says so
+  in the installer's own window, in front of the other windows, and goes on by
+  itself when that copy is closed. In 0.5.0 its question could open behind the
+  other copy.
+
 ## 0.5.0
 
 On macOS and Linux, restart the app after updating from 0.4.1. Until then,

@@ -2020,15 +2020,31 @@ mod tests {
             "!define MUI_CUSTOMFUNCTION_GUIINIT WaitUntilAppIsClosedAtStart\nFunction WaitUntilAppIsClosedAtStart\n  \
              !insertmacro AppStartedThis\n  ${If} $R5 = 0\n    !insertmacro WaitUntilAppIsClosed "
         ));
-        // Asked in an update too, once the app that started it had time to exit: the
-        // app's other processes have unsaved edits of their own.
-        for step in ["PREINSTALL", "PREUNINSTALL"] {
-            let hook = format!("!macro NSIS_HOOK_{step}\n  !insertmacro WaitForTheUpdatedApp\n  !insertmacro WaitUntilAppIsClosed ");
-            assert!(hooks.contains(&hook), "{step}");
+        // An update waits too: the app's other processes have unsaved edits of their own.
+        for hook in [
+            "!macro NSIS_HOOK_PREINSTALL\n  !insertmacro WaitForTheUpdatedApp\n  !insertmacro WaitUntilAppIsClosed ",
+            "!macro NSIS_HOOK_PREUNINSTALL\n  !insertmacro WaitUntilAppIsClosed ",
+        ] {
+            assert!(hooks.contains(hook), "{hook}");
         }
-        let question = &hooks[hooks.find("!macro WaitUntilAppIsClosed onCancel\n").unwrap()..];
-        let question = &question[..question.find("!macroend").unwrap()];
+        let body = |head: &str| {
+            let rest = &hooks[hooks.find(head).unwrap_or_else(|| panic!("{head}"))..];
+            &rest[..rest.find("!macroend").unwrap()]
+        };
+        let question = body("!macro WaitUntilAppIsClosed onCancel\n");
         assert!(question.starts_with("!macro WaitUntilAppIsClosed onCancel\n  ${IfNot} ${Silent}\n    ${Do}\n"), "only a silent run is not asked");
+        // It waits on the installer's own page. A box that opens while another program
+        // is in front opens behind it.
+        let wait = body("!macro WaitForTheUpdatedApp\n");
+        assert!(!wait.contains("MessageBox"), "the wait opens a box");
+        let place = |after: &str| format!("  System::Call 'user32::SetWindowPos(p $HWNDPARENT, p {after}, i 0, i 0, i 0, i 0, i 0x13)'\n");
+        assert_eq!(body("!macro ShowInFront\n"), format!("!macro ShowInFront\n{}{}", place("-1"), place("-2")), "in front once, not left on top");
+        // Cancel stops the update before a file changes: a click sets the flag, which is
+        // read once more after the button is off.
+        assert!(hooks.contains("!define MUI_CUSTOMFUNCTION_ABORT StopTheWait\nFunction StopTheWait\n  ${If} $AppWait <> 0\n    StrCpy $AppWait 2\n    Abort\n"));
+        let order = ["!insertmacro AppIsOpen", "is still open\"", "StrCpy $AppWait 1", "EnableCancel 1", "ShowInFront", "${Loop}", "EnableCancel 0", "$AppWait = 2", "Quit", "StrCpy $AppWait 0"];
+        let end = order.iter().fold(0, |at, step| at + wait[at..].find(step).unwrap_or_else(|| panic!("{step}")) + step.len());
+        assert!(end < wait.len());
         // The names the template has not set yet where it includes the hooks.
         let app = config(include_str!("../tauri.conf.json"));
         assert!(app["mainBinaryName"].is_null() && windows["mainBinaryName"].is_null(), "the executable has the package's name");

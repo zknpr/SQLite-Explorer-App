@@ -94,13 +94,18 @@ Who may update the app, what is trusted, and what is checked before a release.
   (`NSIS_HOOK_PREUNINSTALL`). It finds the app as Tauri does, through the Restart Manager on
   the installed executable, and Tauri's check still runs after it. In an update the app
   starts (`/P /UPDATE`) the start is not asked: the app asked about its own unsaved work and
-  is exiting. Before the files are copied the installer gives it about twelve seconds to go
-  (`WaitForTheUpdatedApp`), then asks about what is still open: a file opened from Explorer
-  runs in a process of its own, whose edits the updating one does not know. Cancel leaves
-  the old version installed. A silent run (`/S`) is not asked and ends the app, as Tauri's
-  does. The template includes the file before it sets its names, so the executable's name is
-  written out there; `the_windows_installer_waits_for_an_open_app_to_be_closed` holds it to
-  the package's.
+  is exiting. What is still open about three seconds later, before the files are copied, is
+  another copy (`WaitForTheUpdatedApp`): a file opened from Explorer runs in a process of its
+  own, whose edits the updating one does not know. The installer says so on its own page and
+  goes on once the app is closed; Cancel, off on that page otherwise, ends it with nothing
+  changed (`StopTheWait` only sets a flag, so NSIS does not end the installer under its
+  running section). No message box there: the other copy comes to the front when the updating
+  one hides its windows, Windows can then refuse the front to the installer, and a box it
+  opens lies behind the active window. Its page can be put above that window
+  (`ShowInFront`), and does not stay on top: the user has to reach the copy to save and close
+  it. A silent run (`/S`) is not asked and ends the app, as Tauri's does. The template
+  includes the file before it sets its names, so the executable's name is written out there;
+  `the_windows_installer_waits_for_an_open_app_to_be_closed` holds it to the package's.
 
 - Viewer artifacts are sha256-manifested — run `node scripts/build-viewer.mjs --verify` and
   `npm run check:viewer` before building a release.
