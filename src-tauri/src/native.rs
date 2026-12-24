@@ -8709,16 +8709,20 @@ mod tests {
     /// The shell looks for a closing sidecar's exit again after a short pause, then ever
     /// less often: a close waits for the exit, not for a fixed pause. The second half
     /// closes real children that exit two milliseconds after their stdin ends, so the
-    /// first look finds each alive, and takes the quickest of them: a busy machine can
-    /// make any one of them slow, never quicker than the pauses allow.
+    /// first look finds each alive, until one close took less than 25 ms: a fixed pause of
+    /// 25 ms never allows that, and a busy machine only makes some of them slow.
     #[cfg(unix)]
     #[test]
     fn a_closing_sidecar_is_looked_for_after_short_pauses_first() {
         let pauses: Vec<u128> = exit_polls().take(8).map(|pause| pause.as_millis()).collect();
         assert_eq!(pauses, [1, 2, 4, 8, 16, 25, 25, 25]);
 
+        let fixed_pause = Duration::from_millis(25);
         let mut quickest = Duration::MAX;
-        for _ in 0..20 {
+        for _ in 0..100 {
+            if quickest < fixed_pause {
+                break;
+            }
             let mut child = Command::new("/bin/sh")
                 .args(["-c", "cat >/dev/null; sleep 0.002; exit 7"])
                 .stdin(Stdio::piped())
@@ -8734,7 +8738,7 @@ mod tests {
             quickest = quickest.min(asked.elapsed());
             assert!(status.contains("exit code 7"), "reaped with its own status: {status}");
         }
-        assert!(quickest < Duration::from_millis(20), "the quickest close waited {quickest:?}");
+        assert!(quickest < fixed_pause, "the quickest close waited {quickest:?}");
     }
 
     /// The hostile half-close interleave: the child closes ONLY its stdin
