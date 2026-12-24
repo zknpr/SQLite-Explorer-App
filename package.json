@@ -1,6 +1,6 @@
 {
   "name": "sqlite-explorer-desktop",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "SQLite Explorer: a desktop app for browsing and editing SQLite databases (Tauri v2 shell and web viewer)",
   "type": "module",
   "scripts": {
