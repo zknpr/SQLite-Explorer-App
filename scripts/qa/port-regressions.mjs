@@ -481,6 +481,13 @@ try {
             await page.waitForFunction(() => document.querySelectorAll('.data-row').length === 2);
         };
         await table('codes');
+        // One line high: a text wider than the cell stays on one line, whose end shows.
+        await cell(2, 1).dblclick();
+        await editor.fill('wider than the cell '.repeat(10));
+        await editor.press('End');
+        assert.deepEqual(await editor.evaluate(input => [input.scrollHeight - input.clientHeight <= 1, input.scrollTop, input.scrollLeft > 0]), [true, 0, true]);
+        await editor.press('Escape');
+        await page.waitForTimeout(200);
         await refuse();
         await page.locator('.header-cell[data-column="code"] .header-sort-button').click();
         await status('press Escape to keep the stored one\\.$');
@@ -503,6 +510,7 @@ try {
         await deleteRow(1, 1);
         assert.equal(await cell(2, 1).locator('.cell-input').inputValue(), 'by key');
         await editor.press('Escape');
+        await status('^codes\\.code keeps its stored value$');
         assert.equal(await cell(2, 1).innerText(), 'on its way');
         await undoDelete();
 

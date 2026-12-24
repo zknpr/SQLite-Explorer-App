@@ -165,6 +165,26 @@ describe('leaving a cell editor', () => {
         assert.deepEqual(writes, []);
     });
 
+    it('does not leave the reason of a refusal in the status line when its text is dropped', async () => {
+        answer = () => { throw new Error('UNIQUE constraint failed: people.name'); };
+        const drops: Array<(input: any) => unknown> = [
+            () => editor.onCellInputKeydown({ key: 'Escape', preventDefault() {}, stopPropagation() {} }),
+            input => { input.value = 'one'; return editor.saveCellEdit(); }
+        ];
+        for (const drop of drops) {
+            const input = typeInline('typed');
+            await editor.saveCellEdit();
+            assert.equal(status(), 'Save failed: UNIQUE constraint failed: people.name');
+            await drop(input);
+            assert.equal(state.editingCellInfo, null);
+            assert.equal(status(), 'people.name keeps its stored value');
+        }
+        typeInline('typed');
+        elements.get('statusText').textContent = '2 records';
+        editor.cancelCellEdit();
+        assert.equal(status(), '2 records', 'nothing was refused');
+    });
+
     it('leaves a text with CRLF or CR line breaks as it is when nothing was typed', async () => {
         const stored = ['one\r\ntwo', 'one\rtwo', 'a\r\nb\nc\rd', 'one\ntwo'];
         for (const text of stored) {

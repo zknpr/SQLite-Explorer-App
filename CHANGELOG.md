@@ -62,6 +62,8 @@
 - A text that the database refuses stays in its cell when the rows are drawn
   again, and the rows marked on the screen are the ones that Delete removes.
   Where its cell is gone, the line at the bottom repeats the text.
+- A text wider than its cell stays on one line while you type it, and the reason
+  of a refused text goes away with the text when you press Escape.
 - Format JSON and Compact JSON change white space only.
 - Batch Update keeps what you typed when an update is refused or cancelled, and
   an emptied field says that it stores an empty string.

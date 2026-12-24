@@ -702,7 +702,7 @@ async function saveCellEditAndMove(direction) {
 
 export function cancelCellEdit() {
     if (!state.editingCellInfo) return;
-    const { rowIdx, colIdx, originalValue } = state.editingCellInfo;
+    const { rowIdx, colIdx, originalValue, table, columnName, refusal } = state.editingCellInfo;
     const input = state.activeCellInput;
     state.editingCellInfo.ended = true;
     cleanupCellEdit();
@@ -711,6 +711,8 @@ export function cancelCellEdit() {
     const row = state.gridData[rowIdx];
     updateCellDom(rowIdx, colIdx, row ? getCellValue(row, colIdx) : originalValue);
     clearSelection();
+    // The reason was about a text that is gone now.
+    if (refusal) updateStatus(isTextTold() ? toldText : `${table}.${columnName} keeps its stored value`);
 }
 
 /**

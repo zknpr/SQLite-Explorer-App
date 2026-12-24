@@ -1027,6 +1027,10 @@ button.section-title:focus-visible,
     outline: none;
     resize: none;
     box-sizing: border-box;
+    /* One line high: a text wider than the cell scrolls sideways with the caret
+       instead of wrapping out of view, and no scrollbar covers it. */
+    white-space: pre;
+    overflow: hidden;
 }
 
 /* ================================================================
