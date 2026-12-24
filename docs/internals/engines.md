@@ -113,7 +113,11 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   (154-185; 0.4.1 6) and 391 ms at ten million (360-413; 0.4.1 7); sent 100 ms after the word, 5 ms
   (0.4.1 7), 60 ms (0.4.1 6) and 295 ms (0.4.1 6); 300 ms after, 5, 5 and 87 ms (0.4.1 5 each); 1 s
   after, 5.6, 6.7 and 6.4 ms (0.4.1 5.5, 5.9 and 5.2; at ten million one run in ten took 535 ms, the
-  metadata read sent with its word 1,528 ms, and the 100 ms series ran to 1,346 ms). In a
+  metadata read sent with its word 1,528 ms, and the 100 ms series ran to 1,346 ms). Those are 0.5.0's
+  figures. Since the aggregate stands directly over the walk (0.5.1), the edit sent at the word took 30,
+  107 and 263 ms at one, four and ten million rows against 0.5.0's 39, 144 and 357, sent 100 ms after it
+  4, 5 and 159 ms against 4, 42 and 252, and 300 ms after it 9, 5 and 4 ms against 9, 4 and 54 (the
+  host and the sidecar outside the app, rollback journal, medians of 10 alternating runs, load under 4). In a
   transaction that holds work it runs in either mode. On WebAssembly, in a worker holding the page's
   pending word (below), a table's first
   `KEY_ORDER_NOW_STARTS` reads are the edit's own statement, stepped once under a progress handler
