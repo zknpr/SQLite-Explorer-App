@@ -584,7 +584,10 @@ function toBindableParameters(values) {
  * an array index, the canonical decimal form of an integer from 0 to 2^32 - 2.
  */
 function isArrayIndexName(name) {
-    return /^(?:0|[1-9][0-9]*)$/.test(name) && Number(name) <= 4294967294;
+    // The length first: an index has at most ten digits, and QuickJS tries the
+    // pattern at every position of a name, which for an unnamed expression
+    // is the expression's whole text.
+    return name.length <= 10 && /^(?:0|[1-9][0-9]*)$/.test(name) && Number(name) <= 4294967294;
 }
 
 /**
@@ -2242,6 +2245,23 @@ export function createShimDatabase(config = {}, deps = {}) {
             const values = new Array(rows.length);
             for (let index = 0; index < rows.length; index++) values[index] = rows[index][key];
             return values;
+        },
+
+        /**
+         * readFirstColumnAsync for a read of the worker's own that a request
+         * waiting behind it may end (worker.js fetchTableCount). It keeps the
+         * request's lock wait. Failing with the transaction as it found it, an
+         * interrupt included, it is not a failed run (runQuietly).
+         */
+        async readFirstColumnQuietlyAsync(sql, params, signal) {
+            assertOpen();
+            const outer = quiet;
+            quiet = { open: backing.inTransaction };
+            try {
+                return await database.readFirstColumnAsync(sql, params, signal);
+            } finally {
+                quiet = outer;
+            }
         },
 
         /**

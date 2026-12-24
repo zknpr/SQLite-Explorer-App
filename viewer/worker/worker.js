@@ -65,6 +65,7 @@ import {
 } from '../src/core/schema-ddl.ts';
 import {
   assertUsableSqlIdentifier,
+  escapeColumnReference,
   escapeIdentifier,
   escapeMainIdentifier,
   validateRowId
@@ -151,7 +152,9 @@ import {
   parseMainTableRootPage,
   primaryKeyColumnsFromTableInfo,
   replacePrimaryKeyRecordIdValues,
+  NOT_RESERVED_SQL,
   TABLE_IDENTITY_METADATA_SQL,
+  schemaAnswerJsonSql,
   unresolvableTriggeredRowIdUpdateError
 } from '../src/core/row-identity.ts';
 import {
@@ -194,6 +197,7 @@ import {
   computeKeysetQueryTag,
   keyColumnOrderSql,
   keysetFallbackOrder,
+  keysetWalk,
   mintKeysetAnchors,
   ordersBySyntheticRowId,
   primaryKeyCollations,
@@ -201,6 +205,7 @@ import {
   ROW_ID_LOOKUP_ROW,
   rowIdLookupApplies
 } from '../src/core/keyset-pagination.ts';
+import { buildFilteredSortSelect, readFilteredSort } from '../src/core/filtered-sort.ts';
 import { buildFilterConditions } from '../src/core/query-builder.ts';
 import { isReadStatement } from '../src/core/read-statement.ts';
 import { normalizeTablePageOptions } from '../src/core/table-pagination.ts';
@@ -208,6 +213,7 @@ import {
   decodeCellMetadata,
   DEFAULT_CELL_READ_SESSION_ABSOLUTE_TIMEOUT_MS,
   DEFAULT_CELL_READ_SESSION_IDLE_TIMEOUT_MS,
+  MAX_CELL_READ_CHUNK_BYTES,
   normalizeCellReadTimeout,
   normalizeCellTextEncoding,
   validateCellReadTarget,
@@ -261,8 +267,19 @@ import {
   IMPORT_MAX_COLUMNS,
   IMPORT_MAX_ROWS
 } from '../src/core/bulk-import.ts';
+import {
+  assertEncodedImport,
+  decodeImportRows,
+  IMPORT_COLUMN_NEGATIVE_ZERO,
+  IMPORT_COLUMN_SCALED,
+  IMPORT_COLUMN_TAGGED,
+  IMPORT_SCALE_SHIFT,
+  IMPORT_SCALES,
+  importRowWidth,
+  isEncodedImport
+} from '../src/core/import-request.ts';
 import { estimateUndoMemoryBytes } from '../src/core/undo-history.ts';
-import { encodeRowIds, HISTORY_VALUE_TAG, pushKeyMemberValue } from '../src/core/history-codec.ts';
+import { encodeRowIds, HISTORY_VALUE_TAG, isShownValue, pushKeyMemberValue } from '../src/core/history-codec.ts';
 import { assertHistoryId, createEngineHistory, hasNumericAffinity, HistoryEntryGoneError, negativeZeroSql } from './engine-history.js';
 
 // ============================================================================
@@ -628,7 +645,7 @@ const MAX_KEPT_HISTORY_STATEMENTS = 64;
  * for one operation: used once, never kept.
  */
 const ONE_USE_HISTORY_SQL = /__sqlx_h\d|__sqlx_unit|__sqlx_at\b|^\s*(?:SAVEPOINT|RELEASE|ROLLBACK)\b/i;
-/** @type {null | {db: object, statements: Array<{sql: string, statement: object}>}} */
+/** @type {null | {db: object, statements: Array<{sql: string, statement: object, used: number}>, next: number, uses: number}} */
 let keptHistoryStatementsState = null;
 
 /**
@@ -648,7 +665,7 @@ let keptHistoryStatementsState = null;
  * kept. A kept statement that fails is freed, not reset and reused. The
  * statements belong to their connection: another `db` starts an empty set,
  * and closing a connection frees the ones it prepared. Bounded: past
- * MAX_KEPT_HISTORY_STATEMENTS the oldest is freed.
+ * MAX_KEPT_HISTORY_STATEMENTS the one used longest ago is freed.
  */
 function keptHistoryStatements() {
   // An array searched with ===, not a Map keyed by the text. In the native
@@ -658,10 +675,15 @@ function keptHistoryStatements() {
   // delete of a 51-column table recompiled its budget read and its capture,
   // and the statement each replaced was never freed. Why the lookup missed is
   // not known (three standalone tjs scripts did not reproduce it).
-  if (keptHistoryStatementsState?.db !== db) keptHistoryStatementsState = { db, statements: [] };
-  const { statements } = keptHistoryStatementsState;
+  if (keptHistoryStatementsState?.db !== db) keptHistoryStatementsState = { db, statements: [], next: 0, uses: 0 };
+  const state = keptHistoryStatementsState;
+  const { statements } = state;
   const indexOf = (sql) => {
-    for (let index = statements.length - 1; index >= 0; index--) {
+    // From where the last search ended: an operation runs its statements in
+    // one order, so a repeated one finds each at its first look.
+    const { length } = statements;
+    for (let step = 0, index = state.next; step < length; step++, index++) {
+      if (index >= length) index = 0;
       if (statements[index].sql === sql) return index;
     }
     return -1;
@@ -670,22 +692,23 @@ function keptHistoryStatements() {
     take(sql) {
       const index = indexOf(sql);
       if (index < 0) return undefined;
-      // Most recently used last, so the bound frees the oldest.
-      const [entry] = statements.splice(index, 1);
-      statements.push(entry);
-      return entry.statement;
+      state.next = index + 1;
+      statements[index].used = ++state.uses;
+      return statements[index].statement;
     },
     keep(sql, statement) {
       if (ONE_USE_HISTORY_SQL.test(sql)) return false;
       if (statements.length >= MAX_KEPT_HISTORY_STATEMENTS) {
-        const [oldest] = statements.splice(0, 1);
+        const [oldest] = statements.splice(
+          statements.reduce((least, entry, index) => (entry.used < statements[least].used ? index : least), 0), 1);
         try {
           oldest.statement.free();
         } catch (error) {
           console.warn('[Worker] Failed to free a kept statement:', getErrorMessage(error));
         }
       }
-      statements.push({ sql, statement });
+      statements.push({ sql, statement, used: ++state.uses });
+      state.next = statements.length;
       return true;
     },
     drop(sql, statement) {
@@ -1334,7 +1357,7 @@ async function resolveCellReadSqlTarget(target) {
 }
 
 function buildMainCellMetadataQuery(target) {
-  const column = escapeIdentifier(target.column);
+  const column = escapeColumnReference(target.column);
   return {
     sql:
       `SELECT typeof(${column}), ` +
@@ -1346,7 +1369,7 @@ function buildMainCellMetadataQuery(target) {
 }
 
 function buildMainCellChunkQuery(target) {
-  const column = escapeIdentifier(target.column);
+  const column = escapeColumnReference(target.column);
   return {
     // Offsets are bytes in SQLite's database encoding, so cast before substr.
     sql:
@@ -1414,15 +1437,15 @@ function probeGridRowPack() {
  * Step a packed page statement and decode each row from the heap while its
  * column BLOBs are still valid, so no row gets a copied backing store.
  *
- * With `plainPage`, rows are read as a plain page instead (cell-pack.ts
- * readPlainRow: their cells into columns, a copy of their bytes kept) for as
- * long as every one is plain. Returns `{ page }` when all were, with the
+ * With `plainPage` (startPlainPage's options), rows are read as a plain page
+ * instead (cell-pack.ts readPlainRow: their cells into columns, a copy of
+ * their bytes kept) for as long as every one is plain. Returns `{ page }` when all were, with the
  * decoder still holding the copies (decodeKeptRows gives the rows if the
  * caller declines the page), and `{ rows }` otherwise: from the first row
  * that is not, every row is decodeRow's, the rows before it from their
  * copies.
  */
-function readPackedRows(sql, params, heap, decoder, plainPage = false) {
+function readPackedRows(sql, params, heap, decoder, plainPage) {
   const { module } = heap;
   const statement = db.prepare(sql, params);
   try {
@@ -1438,8 +1461,8 @@ function readPackedRows(sql, params, heap, decoder, plainPage = false) {
     let bytes = module.HEAPU8;
     let view = new DataView(bytes.buffer);
     const rows = [];
-    let plain = plainPage;
-    if (plain) decoder.startPlainPage();
+    let plain = plainPage !== undefined;
+    if (plain) decoder.startPlainPage(plainPage);
     while (statement.step()) {
       for (let chunk = 0; chunk < decoder.chunkCount; chunk++) {
         // SQLITE_BLOB; sqlite3_column_blob before sqlite3_column_bytes.
@@ -1572,7 +1595,9 @@ async function openCellReadSession(target) {
       lastAccessAt: now,
       absoluteExpiresAt: now + cellReadSessionAbsoluteTimeoutMs,
       expiresAt: now + cellReadSessionIdleTimeoutMs,
-      expiryTimer: undefined
+      expiryTimer: undefined,
+      nextOffset: 0,
+      window: undefined
     };
     activeCellReadSession = session;
     scheduleCellReadSessionExpiry(session);
@@ -1602,6 +1627,9 @@ async function openCellReadSession(target) {
   }
 }
 
+/** What readCellChunk keeps of a value read from end to end: at most this much, while its session is open. */
+const CELL_READ_WINDOW_BYTES = 8 * MAX_CELL_READ_CHUNK_BYTES;
+
 async function readCellChunk(sessionId, byteOffset, maxBytes) {
   validateCellReadWindow(byteOffset, maxBytes);
   const session = activeCellReadSession;
@@ -1616,10 +1644,21 @@ async function readCellChunk(sessionId, byteOffset, maxBytes) {
     closeActiveCellReadSession(sessionId);
     throw new Error(`Cell read session ${sessionId} is closed or expired`);
   }
+  // Each query makes SQLite load the whole value again. A chunk that begins
+  // where the last one ended (Save Full, Load more) therefore reads
+  // CELL_READ_WINDOW_BYTES, and the chunks after it come from those: the
+  // session's snapshot does not change, and its close lets go of them.
+  const { window } = session;
+  const goesOn = byteOffset > 0 && byteOffset === session.nextOffset;
+  session.nextOffset = Math.min(byteOffset + maxBytes, session.metadata.byteLength);
+  if (window && byteOffset >= window.byteOffset && session.nextOffset <= window.byteOffset + window.bytes.byteLength
+    && byteOffset < session.nextOffset) {
+    return cellChunkAnswer(session, byteOffset, window.bytes.subarray(byteOffset - window.byteOffset, session.nextOffset - window.byteOffset));
+  }
   const query = buildMainCellChunkQuery(session.sqlTarget);
   const result = db.exec(
     query.sql,
-    normalizeBindParams([byteOffset, maxBytes, ...query.params])
+    normalizeBindParams([byteOffset, goesOn ? Math.max(maxBytes, CELL_READ_WINDOW_BYTES) : maxBytes, ...query.params])
   );
   const rows = result[0]?.values ?? [];
   if (rows.length !== 1) {
@@ -1636,6 +1675,11 @@ async function readCellChunk(sessionId, byteOffset, maxBytes) {
       `SQLite returned a non-BLOB chunk for ${session.target.table}.${session.target.column}`
     );
   }
+  if (goesOn) session.window = { byteOffset, bytes };
+  return cellChunkAnswer(session, byteOffset, bytes.subarray(0, maxBytes));
+}
+
+function cellChunkAnswer(session, byteOffset, bytes) {
   session.lastAccessAt = Date.now();
   scheduleCellReadSessionExpiry(session);
   return {
@@ -2187,6 +2231,12 @@ function connectionInTransaction() {
  * open (onmessage), so it never outlives its transaction there.
  */
 let transactionHoldsWork = false;
+/**
+ * Whether a console run or a pragma change ran in the open transaction. What
+ * they leave is not all counted as work (a TEMP object, a pragma's own write),
+ * so endEmptyTransaction leaves such a transaction open. Cleared as transactionHoldsWork is.
+ */
+let transactionMayHoldMore = false;
 
 /** engine-history.js settleDrops, after a call that may have ended a transaction; logged, never thrown. */
 function settleHistoryDrops(context) {
@@ -2955,7 +3005,7 @@ let consoleMarkRun = 0;
  * `pendingAtEnd` the run's changes still uncommitted in the transaction
  * open at its end.
  */
-function trackConsoleTransaction(countersAtStart = readConsoleCounters()) {
+function trackConsoleTransaction(countersAtStart) {
   const atStart = connectionInTransaction();
   let startLive = atStart === true;
   let inTxn = atStart;
@@ -2966,8 +3016,10 @@ function trackConsoleTransaction(countersAtStart = readConsoleCounters()) {
   let kept = false;
   let pending = false;
   // The counters as they stood before the next statement: read once at the
-  // start (the caller's baseline when it read them just before, with nothing
-  // run since) and then after each statement (nothing runs between two of them).
+  // start (the caller's baseline, just read, with nothing run since) and then
+  // after each statement (nothing runs between two of them). COUNTERS_NOT_READ
+  // until the caller reads them (rebase): every statement so far was a read
+  // under query_only, which moves none.
   let counters = countersAtStart;
   const state = { known: atStart !== null, ended: null, partial: false };
   const lastIndexOf = (name) => {
@@ -3000,13 +3052,15 @@ function trackConsoleTransaction(countersAtStart = readConsoleCounters()) {
       const ended = inTxn === true && now === false;
       const rollbackTo = succeeded && keyword === 'ROLLBACK' && /^ROLLBACK(\s+TRANSACTION)?\s+TO\b/i.test(text);
       const undoing = keyword === 'ROLLBACK' || (ended && !succeeded);
-      const after = refusedWrites && succeeded && counters !== null ? counters : readConsoleCounters();
+      const after = counters === COUNTERS_NOT_READ || (refusedWrites && succeeded && counters !== null)
+        ? counters
+        : readConsoleCounters();
       // The statement's own change, unless it took changes back.
       // Statements that write pages no counter sees (statistics, rebuilt
       // indexes) count as changes when they succeed.
       const writesUncounted = succeeded && (keyword === 'ANALYZE' || keyword === 'REINDEX'
         || (keyword === 'PRAGMA' && /^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?(?:optimize|incremental_vacuum)\b/i.test(text)));
-      const changed = counters === null || after === null
+      const changed = counters === COUNTERS_NOT_READ ? false : counters === null || after === null
         ? !undoing
         : !undoing && (writesUncounted || after.changes > counters.changes || after.schema !== counters.schema || after.header !== counters.header);
       counters = after;
@@ -3052,6 +3106,9 @@ function trackConsoleTransaction(countersAtStart = readConsoleCounters()) {
     }
   };
 }
+
+/** trackConsoleTransaction's counters while a run has only read (no counter is read for it). */
+const COUNTERS_NOT_READ = Symbol('console counters not read');
 
 /** readCounters' counters; null when unreadable. */
 function readConsoleCounters() {
@@ -3362,7 +3419,8 @@ function readCountersLine() {
 /**
  * The counters MUTATION_COUNTERS_SQL reads; throws when they cannot be read or
  * do not read as four integers (readConsoleCounters' callers count either as
- * a change; runConsole's first read, before anything runs, refuses the run).
+ * a change; runConsole's own read, before the first statement that may write,
+ * refuses that statement, and with it the run when nothing ran before it).
  * Under the query deadline: a run's reads are under its runner's
  * (watchProgress), and a read outside every runner arms one of its own, never
  * one inside another (its end would disarm the run's).
@@ -3374,6 +3432,11 @@ function readCounters() {
   }
   const [changes, schema, user, application] = line.split(',');
   return { changes: Number(changes), schema: Number(schema), header: user + ':' + application };
+}
+
+/** Whether a script's first statement is one of PURE_READ_KEYWORDS'. */
+function startsAsPureRead(sql) {
+  return typeof sql === 'string' && PURE_READ_KEYWORDS.has(String(nextStatementKeyword(sql) ?? '').toUpperCase());
 }
 
 async function runConsole(sql, options = {}, cancellationFlag) {
@@ -3406,19 +3469,24 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   // may write (the loop below); a run that only reads needs none.
   let mark = null;
   let markDue = options.explain !== true && !readOnlyMode;
-  const countersBefore = readCounters();
-  let { changes: changesBefore } = countersBefore;
-  const { schema: schemaBefore } = countersBefore;
+  // The counters before the run changed anything, read before the first
+  // statement that may write compiles: here when the run starts with it (one
+  // whose counters cannot be read is refused before anything runs), else in
+  // the loop below. SELECT and VALUES run under query_only and move none, so a
+  // run of them alone reads none and changed nothing.
+  let countersBefore = null;
+  if (options.explain === true || !startsAsPureRead(sql)) countersBefore = readCounters();
 
   // Read AFTER execution on both the success and the failure path, from the
   // before-values captured above: a script that failed halfway still changed
   // whatever its earlier statements changed.
   // `countersNow`: counters read since the last statement ran, if any.
   const mutationMetadata = (countersNow = null) => {
+    if (countersBefore === null) return { mutated: false, changes: 0, durationMs: Date.now() - startedAt };
     const { changes: changesAfter, schema: schemaAfter } = countersNow ?? readCounters();
     return {
-      mutated: changesAfter - changesBefore > 0 || schemaAfter !== schemaBefore,
-      changes: changesAfter - changesBefore,
+      mutated: changesAfter - countersBefore.changes > 0 || schemaAfter !== countersBefore.schema,
+      changes: changesAfter - countersBefore.changes,
       durationMs: Date.now() - startedAt
     };
   };
@@ -3474,8 +3542,8 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   const transactionAtStart = connectionInTransaction() === true;
   // Work earlier messages left in that transaction, whatever the page knew.
   const transactionWorkAtStart = transactionAtStart && transactionHoldsWork;
-  // The baseline just read, with nothing run since.
-  const consoleTransaction = trackConsoleTransaction(countersBefore);
+  // The baseline just read, with nothing run since, or none yet.
+  const consoleTransaction = trackConsoleTransaction(countersBefore ?? COUNTERS_NOT_READ);
   // The mark's write is not the run's change: the baseline and the tracker
   // move past it. (A TEMP table's CREATE leaves main's schema_version.)
   const markRun = () => {
@@ -3484,7 +3552,9 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     if (mark === null) return;
     const was = consoleTransaction.lastCounters;
     const now = readConsoleCounters();
-    if (was !== null && now !== null) changesBefore += now.changes - was.changes;
+    if (was !== null && now !== null) {
+      countersBefore = { ...countersBefore, changes: countersBefore.changes + now.changes - was.changes };
+    }
     consoleTransaction.rebase(now);
   };
   // The statement running, for the transaction tracker when it fails.
@@ -3552,8 +3622,14 @@ async function runConsole(sql, options = {}, cancellationFlag) {
         // takes nothing back without the transaction saying so
         // (trackConsoleTransaction), so a run of them needs no mark: its two
         // TEMP reads and two writes were a third of a native COUNT(*)'s.
-        if (markDue && nextKeyword !== '' && !PURE_READ_KEYWORDS.has(String(nextKeyword ?? '').toUpperCase())) markRun();
+        const mayWrite = nextKeyword !== '' && !PURE_READ_KEYWORDS.has(String(nextKeyword ?? '').toUpperCase());
         statementIndex++;
+        // The baseline first: the mark moves it past its own write.
+        if (mayWrite && countersBefore === null) {
+          countersBefore = readCounters();
+          consoleTransaction.rebase(countersBefore);
+        }
+        if (mayWrite && markDue) markRun();
         // A statement that may change a key b-tree's order or take back what
         // a key-order read saw, counted before it compiles (a pragma acts while
         // it is prepared) and again below from its compiled text: a run that
@@ -3635,7 +3711,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
               // statement may still be mutating rows (e.g. UPDATE ...
               // RETURNING), so total_changes must reflect the full run,
               // not just the collected prefix.
-              if (rows.length < maxRows) rows.push(statement.get());
+              if (rows.length < maxRows) rows.push(consoleRow(statement));
               else truncated = true;
               hasRow = statement.step();
             }
@@ -3686,7 +3762,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
             let truncated = false;
             await settle(bounded);
             while (bounded.step()) {
-              const row = bounded.get();
+              const row = consoleRow(bounded);
               // The subquery is the statement's own columns; anything else is
               // not the statement this reads for.
               if (row.length !== columnCount) return null;
@@ -3708,6 +3784,12 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           else script = null;
           boundedReadText = text.slice(statementStart(text));
           read = isReadStatement(boundedReadText);
+          // Compiled as a read's first word starts it, and not one: it runs
+          // with writes allowed, so it is measured as a write is.
+          if (!read && countersBefore === null) {
+            countersBefore = readCounters();
+            consoleTransaction.rebase(countersBefore);
+          }
           if (!consoleStatementKeepsKeyOrder(boundedReadText, writableSchemaOn)) keyOrderConsoleDrops += 1;
           currentStatementText = boundedReadText;
           // Compiled (it starts as a read can) but never stepped: a WITH that
@@ -3891,6 +3973,21 @@ async function runConsole(sql, options = {}, cancellationFlag) {
 }
 
 /**
+ * The row a console statement stands on: get()'s values, with an INTEGER past
+ * 2^53, which a number would round, as a BigInt. The page shows, copies and
+ * exports its digits as they are.
+ */
+function consoleRow(statement) {
+  // The runtime's binding makes only those a BigInt.
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE) return statement.get(null, { useBigInt: true });
+  const row = statement.get();
+  if (!row.some(value => Number.isInteger(value) && !Number.isSafeInteger(value))) return row;
+  // sql.js makes every INTEGER of the row a BigInt; a REAL stays a number.
+  const exact = statement.get(null, { useBigInt: true });
+  return row.map((value, index) => typeof exact[index] === 'bigint' && !Number.isSafeInteger(value) ? exact[index] : value);
+}
+
+/**
  * The console's answer, cut to what this engine can return. A run writes
  * before it answers, so an answer the native frame refused would leave its
  * writes in the session with the host never told the run mutated: no undo
@@ -4044,9 +4141,9 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
   // Each row's CSV record, JSON object or INSERT values are written by SQLite
   // (export-lines.ts), a slow cell left packed in its line.
   const lineFormat = format === 'excel' ? 'csv' : format;
-  // UTF-8 chunks (the native engine's file route, native-host.js) take each
-  // line's bytes from SQLite as they are, with no string to encode again; a
-  // line's bytes are its UTF-8 only in a UTF-8 database.
+  // UTF-8 chunks (the desktop's exports on either engine) take each line's
+  // bytes from SQLite as they are, with no string to encode again; a line's
+  // bytes are its UTF-8 only in a UTF-8 database.
   const utf8Chunks = utf8ChunksRequested === true && textEncoding === 'utf-8';
   const jsonKeys = lineFormat === 'json' ? jsonExportKeys(selectedColumns) : null;
   const jsonFixedText = jsonKeys ? jsonExportLineSql(selectedColumns, jsonKeys).fixedText : null;
@@ -4060,18 +4157,21 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
   // exportLineReadingOnce). Decided in the export's savepoint, below; null
   // while every column is read straight.
   let readOnce = null;
-  // One line per row stays within SQLite's 2,000-result-column ceiling;
-  // UTF-8 lines may also carry TEXT as its own bytes (rawText, export-lines.ts).
+  // One line per row stays within SQLite's 2,000-result-column ceiling. UTF-8
+  // lines carry any plain TEXT (textCheck, export-lines.ts); a string line's
+  // value tokens stay ASCII, which is what its byte count takes them for
+  // (resolveExportLine).
   // `select`: the cells subquery's select list, or null for none.
-  const lineFor = (rawText) => readOnce !== null
-    ? exportLineReadingOnce(lineFormat, selectedColumns, readOnce, jsonKeys, { rawText })
+  const lineOptions = { textCheck: utf8Chunks && cellHelpersApply(textEncoding) };
+  const lineRead = () => readOnce !== null
+    ? exportLineReadingOnce(lineFormat, selectedColumns, readOnce, jsonKeys, lineOptions)
     : {
       select: null,
       line: lineFormat === 'json'
-        ? jsonExportLineSql(selectedColumns, jsonKeys, { rawText }).sql
+        ? jsonExportLineSql(selectedColumns, jsonKeys, lineOptions).sql
         : lineFormat === 'sql'
-          ? sqlExportValuesSql(selectedColumns, { rawText })
-          : csvExportLineSql(selectedColumns, { rawText })
+          ? sqlExportValuesSql(selectedColumns, lineOptions)
+          : csvExportLineSql(selectedColumns, lineOptions)
     };
   // A line mentions its column many times: the typeof() that picks a branch,
   // then the text that branch writes. Read straight from a view, SQLite
@@ -4081,16 +4181,22 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
   // as a co-routine, a row at a time), so every mention reads the value that
   // was tested. The filter stays inside: it names the table's own identity
   // columns, which need not be selected.
-  const cellsFrom = (select, whereSql) => select !== null
-    ? `FROM (SELECT ${select.join(', ')} FROM ${escapeMainIdentifier(table)}${whereSql} LIMIT -1 OFFSET 0)`
-    : `FROM ${escapeMainIdentifier(table)}${whereSql}`;
+  const cellsFrom = (select, whereSql, uncollated) => {
+    // namesUnknownCollation: the columns under COLLATE BINARY, by their own names.
+    const source = `${uncollated
+      ? `(SELECT ${selectedColumns.map(column => `${escapeColumnReference(column)} COLLATE BINARY AS ${escapeIdentifier(column)}`).join(', ')} ` +
+        `FROM ${escapeMainIdentifier(table)}${whereSql})`
+      : `${escapeMainIdentifier(table)}${whereSql}`}`;
+    return select !== null
+      ? `FROM (SELECT ${select.join(', ')} FROM ${source} LIMIT -1 OFFSET 0)`
+      : `FROM ${source}`;
+  };
   const projectionOf = (line) =>
     `${utf8Chunks ? 'CAST(' : ''}${line}${utf8Chunks ? ' AS BLOB)' : ''} ` +
     `AS ${escapeIdentifier('__export_line')}`;
   const savepointName = createViewSavepointName('sp_export_rows');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
-  let rawRows = [];
-  let checkedLines = null;
+  const rawRows = [];
   try {
     let estimatedBytes = 1024;
     for (const predicate of predicateChunks) {
@@ -4111,44 +4217,31 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
     // definition judged here is the one the lines read, even where another
     // connection can change the schema (the native engine).
     readOnce = exportColumnsReadOnce(table, selectedColumns);
-    const readRows = (rawText) => {
-      const rows = [];
-      const { select, line } = lineFor(rawText);
-      for (const predicate of predicateChunks) {
-        const whereSql = predicate.sql ? ` WHERE ${predicate.sql}` : '';
-        const from = cellsFrom(select, whereSql);
-        // Raw TEXT tokens leave SQLite unmarked: each line is read with its
-        // U+0003 marks removed and its length with them, so a marked line is
-        // told by its length alone (checkRawTextLines) and its bytes need no
-        // JavaScript pass but validation. The OFFSET keeps SQLite from
-        // flattening the subquery, which would build each line twice; it runs
-        // as a co-routine instead, a row at a time, where a MATERIALIZED CTE
-        // copied the whole export into a temp table that spilled to a file in
-        // TMPDIR past the 16 MiB cache.
-        const sql = rawText
-          ? `SELECT CAST(replace(l, char(3), '') AS BLOB) AS ${escapeIdentifier('__export_line')}, ` +
-            `octet_length(l) AS ${escapeIdentifier('__export_marked')} ` +
-            `FROM (SELECT ${line} AS l ${from} LIMIT -1 OFFSET 0)`
-          : `SELECT ${projectionOf(line)} ${from}`;
-        const results = readRefusingWrites(() => db.exec(sql, predicate.params));
-        // One push per row: spreading a chunk's rows made them the arguments
-        // of one call, which V8 refuses past about 125,000 and the native
-        // runtime past 65,535.
-        for (const row of results[0]?.values ?? []) rows.push(row);
-      }
-      return rows;
+    const { select, line } = lineRead();
+    let uncollated = false;
+    const readLines = (predicate) => {
+      const whereSql = predicate.sql ? ` WHERE ${predicate.sql}` : '';
+      const sql = `SELECT ${projectionOf(line)} ${cellsFrom(select, whereSql, uncollated)}`;
+      return readRefusingWrites(() => db.exec(sql, predicate.params));
     };
-    rawRows = readRows(utf8Chunks);
-    if (utf8Chunks) {
-      checkedLines = checkRawTextLines(rawRows);
-      // Some TEXT SQLite wrote as its own bytes is not valid UTF-8: read the
-      // export again, in the same snapshot, with every such cell a slow one.
-      if (checkedLines === null) rawRows = readRows(false);
+    for (const predicate of predicateChunks) {
+      let results;
+      try {
+        results = readLines(predicate);
+      } catch (error) {
+        if (uncollated || !namesUnknownCollation(error)) throw error;
+        uncollated = true;
+        results = readLines(predicate);
+      }
+      // One push per row: spreading a chunk's rows made them the arguments
+      // of one call, which V8 refuses past about 125,000 and the native
+      // runtime past 65,535.
+      for (const row of results[0]?.values ?? []) rawRows.push(row);
     }
     runSingleStatement(`RELEASE ${savepointName}`);
   } catch (error) {
     safeRollbackSavepoint(savepointName, 'exportTable');
-    throw error;
+    throw withUnreadableNameReason(error);
   }
 
   const headers = selectedColumns;
@@ -4159,7 +4252,7 @@ async function exportTable(dbParams, columns, _dbOptions, _tableStore, exportOpt
     includeBlobBytes,
     textEncoding
   );
-  const lines = checkedLines ?? rawRows.map((row, rowIndex) => {
+  const lines = rawRows.map((row, rowIndex) => {
     if (row.length !== 1 || !(utf8Chunks ? row[0] instanceof Uint8Array : typeof row[0] === 'string')) {
       throw new Error(`SQLite returned an invalid export line for row ${rowIndex}`);
     }
@@ -4210,9 +4303,10 @@ function exportLimitError(capBytes) {
     );
   }
   const mebibytes = capBytes / (1024 * 1024);
+  // The same on both engines: each gathers the whole export under this cap.
   return new Error(
-    `Export exceeds the ${mebibytes} MiB (${capBytes} bytes) limit; the worker assembles ` +
-    'the whole file in memory, so larger exports need the native engine.'
+    `This export is too large: it can need more than the ${mebibytes} MiB (${capBytes} bytes) ` +
+    'an export may hold in memory. Choose fewer columns, or export a view that selects part of the rows.'
   );
 }
 
@@ -4372,17 +4466,17 @@ function buildBalancedSqlSum(expressions) {
 function estimateWebDemoExportBytes(table, columns, whereSql, params, format, capBytes) {
   // A left-deep `a + b + ...` exceeds SQLite's expression-depth limit on wide
   // tables. A balanced sum keeps the estimate in one snapshot-consistent scan.
+  // Every cell counts 64 bytes, TEXT six times its bytes more and a BLOB its
+  // encoded length; octet_length() reads no overflow page.
   const estimateCells = buildBalancedSqlSum(columns.map(column => {
-    const identifier = escapeIdentifier(column);
-    const blobBytes = `length(${identifier})`;
+    const identifier = escapeColumnReference(column);
+    const bytes = `octet_length(${identifier})`;
     const blobEstimate = format === 'csv' || format === 'excel'
-      ? '64'
+      ? ''
       : format === 'json'
-        ? `((${blobBytes} + 2) / 3) * 4 + 64`
-        : `${blobBytes} * 2 + 64`;
-    return `CASE typeof(${identifier}) ` +
-      `WHEN 'text' THEN length(CAST(${identifier} AS BLOB)) * 6 + 64 ` +
-      `WHEN 'blob' THEN ${blobEstimate} ELSE 64 END`;
+        ? `WHEN 'blob' THEN ((${bytes} + 2) / 3) * 4 `
+        : `WHEN 'blob' THEN ${bytes} * 2 `;
+    return `CASE typeof(${identifier}) WHEN 'text' THEN ${bytes} * 6 ${blobEstimate}ELSE 0 END`;
   }));
   const result = db.exec(
     `SELECT COUNT(*), COALESCE(SUM(${estimateCells}), 0) ` +
@@ -4391,7 +4485,7 @@ function estimateWebDemoExportBytes(table, columns, whereSql, params, format, ca
   );
   const row = result[0]?.values?.[0] ?? [0, 0];
   const rowCount = Number(row[0]);
-  const estimatedBytes = Number(row[1]) + rowCount * 128;
+  const estimatedBytes = Number(row[1]) + rowCount * (128 + 64 * columns.length);
   if (!Number.isSafeInteger(estimatedBytes) || estimatedBytes < 0) {
     // Overflow/corruption in the SQL SUM, not a real over-cap estimate -- this
     // refuses regardless of what cap was requested, but still needs it to
@@ -4488,8 +4582,9 @@ const UTF8_EXPORT_CHUNK_BYTES = 1024 * 1024;
 
 /**
  * WebDemoExportChunkCollector's counterpart for UTF-8 chunks (Uint8Array),
- * which only the native engine's file route asks for: it writes the chunks
- * to its file in turn, so a chunk may hold any part of a character.
+ * which the desktop's exports ask for: they are written to the file in turn
+ * (native-host.js) or joined as bytes (desktop-host.js), so a chunk may hold
+ * any part of a character.
  */
 class Utf8ExportChunkCollector {
   constructor(capBytes) {
@@ -4505,8 +4600,7 @@ class Utf8ExportChunkCollector {
     this.appendBytes(this.encoder.encode(value));
   }
 
-  // Counts by encoding: a line with TEXT SQLite wrote as its own bytes holds
-  // characters past ASCII that the caller's count leaves out.
+  // Counts by encoding, whatever the caller's count.
   appendCounted(value, _utf8Bytes) {
     this.append(value);
   }
@@ -4538,33 +4632,6 @@ class Utf8ExportChunkCollector {
     this.flush();
     return this.chunks;
   }
-}
-
-/**
- * The lines of a UTF-8 export that may hold TEXT written as its own bytes
- * (export-lines.ts rawText), read as [line less its marks, marked length]:
- * a line whose marks made it longer is validated with a fatal decoder. Null
- * when one is not valid UTF-8, which the export reads again without those
- * tokens.
- */
-function checkRawTextLines(rows) {
-  const lines = new Array(rows.length);
-  for (let rowIndex = 0; rowIndex < rows.length; rowIndex++) {
-    const row = rows[rowIndex];
-    if (row.length !== 2 || !(row[0] instanceof Uint8Array) || !Number.isSafeInteger(row[1])) {
-      throw new Error(`SQLite returned an invalid export line for row ${rowIndex}`);
-    }
-    const line = row[0];
-    if (row[1] !== line.length) {
-      try {
-        utf8ExportDecoder.decode(line);
-      } catch {
-        return null;
-      }
-    }
-    lines[rowIndex] = line;
-  }
-  return lines;
 }
 
 /**
@@ -4712,7 +4779,7 @@ const deterministicByDatabase = new WeakMap();
  */
 function readsOneValueAMention(source, columns) {
   try {
-    const program = explainProgram(`SELECT ${columns.length > 0 ? columns.map(escapeIdentifier).join(', ') : 'NULL'} FROM ${escapeMainIdentifier(source)}`);
+    const program = explainProgram(`SELECT ${columns.length > 0 ? columns.map(escapeColumnReference).join(', ') : 'NULL'} FROM ${escapeMainIdentifier(source)}`);
     if (program === null) return null;
     const called = new Set();
     // [first, end) of each OP_Once block: it runs on the first pass only.
@@ -5110,6 +5177,90 @@ function updateRowIdAliasCellBatchWithinSavepoint(
 }
 
 /**
+ * What gives SQLite a rowid table's rows in the order (column, rowid) without
+ * a sorter, so that it stops at a page's last row: 'index', an index on the
+ * column; 'table', its own b-tree (the column is its INTEGER PRIMARY KEY);
+ * null when it has to sort.
+ */
+const factSortOrderSource = (table, column) => schemaFact(schemaFactKey('sorted by index', table, column), () => {
+  const plan = db.exec(`EXPLAIN QUERY PLAN SELECT ${escapeIdentifier(column)}, "rowid" FROM ${escapeMainIdentifier(table)} ` +
+    `ORDER BY ${escapeIdentifier(column)}, "rowid" LIMIT 1`)[0]?.values ?? [];
+  const steps = plan.map(row => String(row[3]));
+  if (steps.length === 0 || steps.some(step => step.startsWith('USE TEMP B-TREE'))) return null;
+  return / USING (COVERING )?INDEX /.test(steps[0]) ? 'index' : 'table';
+});
+
+/**
+ * Below this OFFSET an unfiltered page an index orders is read by OFFSET when
+ * its seek would have to sort the page's keys: skipping an index entry costs
+ * 120 to 210 instructions, sorting a 5,000-row page's TEXT keys 24 million
+ * natively and 50 million in sql.js.
+ */
+const INDEX_OFFSET_MAX = 200_000;
+
+/**
+ * A rowid table's seek plan where an index supplies the sort. A walk down has
+ * the NULL run ahead of an anchor outside it, and a walk up every value ahead
+ * of one inside it: the plan then tells the seek to read index ranges only
+ * (plan.sortIndex, buildKeysetRanges). offset is the page's when no filter is
+ * active, else Infinity: near the start, a page whose seek sorts keys (one
+ * read backwards, one of two ranges) answers undefined and is read by OFFSET.
+ */
+function keysetPlanOverIndex(table, plan, offset) {
+  if (!plan.nullableSortKey || !plan.values) return plan;
+  const down = (plan.direction === 'DESC') !== (plan.mode === 'before');
+  const inNulls = plan.values[0] === null;
+  const column = plan.keyColumns[0];
+  if (down === inNulls && plan.mode !== 'before') return plan;
+  const sortedBy = factSortOrderSource(table, column);
+  if (sortedBy === null) return plan;
+  if (sortedBy === 'index' && offset <= INDEX_OFFSET_MAX) return undefined;
+  if (down === inNulls) return plan;
+  const hasNulls = inNulls || Number(readRefusingWrites(() => executeWithProgressHandler(() => db.exec(
+    `SELECT EXISTS (SELECT 1 FROM ${escapeMainIdentifier(table)} WHERE ${escapeIdentifier(column)} IS NULL)`
+  )))[0]?.values?.[0]?.[0]) !== 0;
+  return { ...plan, sortIndex: { hasNulls } };
+}
+
+/** The last exact row count read of each table, by connection: an estimate for readFilteredSort, never an answer. */
+const lastRowCounts = new WeakMap();
+
+/**
+ * The read of a filtered page an index orders, when it is not SQLite's own walk
+ * of that index (filtered-sort.ts), and what it reads; else undefined. key and
+ * plan are the page's; a page at an OFFSET keeps SQLite's walk. snapshot.open
+ * is set when this began the read transaction its reads and the page's share,
+ * so that another program's commit cannot fall between them: the caller ends it.
+ * Native only: sql.js has the whole file in memory, where a lookup costs little
+ * more than a scan's row, and the probe made most such pages dearer.
+ */
+function filteredSortOverIndex(table, key, plan, offset, limit, whereClauses, filterParams, snapshot) {
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || !key?.nullableSortKey || (!plan && offset !== 0)) return undefined;
+  const walk = plan ? keysetWalk(plan) : { direction: key.direction, limit };
+  if (!walk || factSortOrderSource(table, key.keyColumns[0]) !== 'index') return undefined;
+  const page = {
+    escapedTable: escapeMainIdentifier(table), keyColumns: key.keyColumns, filterSql: whereClauses.join(' AND '), filterParams, ...walk
+  };
+  if (connectionInTransaction() === false) {
+    db.exec('BEGIN');
+    snapshot.open = true;
+  }
+  const read = readRefusingWrites(() => executeWithProgressHandler(() => readFilteredSort({
+    ...page,
+    knownRows: lastRowCounts.get(db)?.get(table),
+    read: (sql, params) => db.exec(sql, params)[0].values[0],
+    now: () => performance.now()
+  })));
+  return read && { page, read };
+}
+
+/**
+ * Table -> main's data_version as its last page was read, natively
+ * (cellChangeCheck). A sidecar serves one database, so it is never emptied.
+ */
+const pageDataVersions = new Map();
+
+/**
  * Fetch table data with pagination and filtering.
  *
  * @param {string} table - Table name
@@ -5119,6 +5270,58 @@ function updateRowIdAliasCellBatchWithinSavepoint(
 async function fetchTableData(table, options = {}) {
   if (!db) throw new Error('No database initialized');
 
+  const read = async (uncollated) => {
+    const snapshot = { open: false };
+    // Before the read: a commit between the two leaves the page the older one.
+    const version = import.meta.env.DESKTOP_NATIVE_ENGINE ? db.dataVersion() : undefined;
+    try {
+      const page = await readTablePage(table, options, snapshot, uncollated);
+      if (version !== undefined) pageDataVersions.set(table, version);
+      return page;
+    } finally {
+      // It wrote nothing: this ends the read, as a statement's own end does.
+      if (snapshot.open && connectionInTransaction()) db.exec('COMMIT');
+    }
+  };
+  try {
+    return await read(false);
+  } catch (error) {
+    if (!namesUnknownCollation(error)) throw withUnreadableNameReason(error);
+    return read(true);
+  }
+}
+
+/**
+ * SQLite's refusal of a collation this connection does not have. A program can
+ * register its own (Android's LOCALIZED) and declare columns with it: SQLite
+ * reads such a column, but refuses to pass it on through a subquery or to
+ * compare it. The page and the export then read their columns once more under
+ * COLLATE BINARY, which changes no value. No stand-in is registered: a write
+ * would put rows in the wrong place in that program's indexes. What orders by
+ * such a column stays refused, with this error.
+ */
+function namesUnknownCollation(error) {
+  return /no such collation sequence: /.test(getErrorMessage(error));
+}
+
+/**
+ * "no such column" with its reason where the name is one no statement can ask
+ * for: bytes in the file that are not UTF-8 reach the page as U+FFFD.
+ */
+function withUnreadableNameReason(error) {
+  const message = getErrorMessage(error);
+  if (!/^no such column: .*\ufffd/s.test(message)) return error;
+  return new Error(
+    `${message}. This column's name is stored in the file in an encoding other than UTF-8, so its values cannot be ` +
+    'asked for by name. SELECT * in the SQL console shows them.'
+  );
+}
+
+/**
+ * fetchTableData's read, in the transaction filteredSortOverIndex may begin
+ * (snapshot), its columns under COLLATE BINARY where `uncollated` (namesUnknownCollation).
+ */
+async function readTablePage(table, options, snapshot, uncollated) {
   options = normalizeTablePageOptions(options, 1000);
 
   const {
@@ -5172,7 +5375,11 @@ async function fetchTableData(table, options = {}) {
     : (isRowIdTable ? tableIdentity : undefined);
   const keysetKey = computeKeysetKey(options, keysetIdentity);
   const keysetTag = keysetKey ? computeKeysetQueryTag(table, options) : undefined;
-  const keysetPlan = keysetKey ? resolveKeysetPlan(table, options, keysetIdentity) : undefined;
+  // An ordinary rowid table's sorted page sorts only its keys and reads its
+  // rows by rowid, as the extension's engines do (buildRowIdLookupSelect).
+  // A virtual table need not serve rowid IN without a scan.
+  const rowIdLookup = isRowIdTable && rowIdTableType !== 'virtual';
+  const seekPlan = keysetKey ? resolveKeysetPlan(table, options, keysetIdentity) : undefined;
 
   const splitSyntheticRowId = isRowIdTable
     && projectionColumns?.[0]?.toLowerCase() === 'rowid'
@@ -5181,6 +5388,8 @@ async function fetchTableData(table, options = {}) {
     ? projectionColumns.slice(1)
     : projectionColumns;
 
+  const valueColumn = (reference, column) =>
+    uncollated ? `${reference} COLLATE BINARY AS ${escapeIdentifier(column)}` : reference;
   // Build column list - if columns specified, use them; otherwise SELECT *
   let columnList;
   if (valueProjectionColumns && valueProjectionColumns.length > 0) {
@@ -5189,8 +5398,8 @@ async function fetchTableData(table, options = {}) {
     // obtain all columns before stepping a parameterized (filtered) page.
     columnList = valueProjectionColumns.map((column, index) =>
       isRowIdTable && index === 0 && column.toLowerCase() === 'rowid'
-        ? `${escapeIdentifier(column)} AS ${escapeIdentifier('rowid')}`
-        : escapeIdentifier(column)
+        ? `${escapeColumnReference(column)} AS ${escapeIdentifier('rowid')}`
+        : valueColumn(escapeColumnReference(column), column)
     ).join(', ');
   } else {
     columnList = '*';
@@ -5200,9 +5409,18 @@ async function fetchTableData(table, options = {}) {
   const { conditions: whereClauses, params: filterParams } = buildDemoFilterConditions(
     filters, globalFilter, columns, globalFilterColumns
   );
+  const keysetPlan = seekPlan && rowIdLookup
+    ? keysetPlanOverIndex(table, seekPlan, whereClauses.length === 0 ? offset : Infinity)
+    : seekPlan;
+  const filteredSort = rowIdLookup && whereClauses.length > 0
+    ? filteredSortOverIndex(table, keysetKey, keysetPlan, offset, limit, whereClauses, filterParams, snapshot)
+    : undefined;
   let params;
 
   const buildPageQuery = (selectListSql, rowIdLookupSelectListSql) => {
+    if (filteredSort && rowIdLookupSelectListSql !== undefined) {
+      return buildFilteredSortSelect(filteredSort.page, filteredSort.read, rowIdLookupSelectListSql, keysetKey.direction);
+    }
     if (keysetPlan) {
       // Validated seek: the shared assembly owns WHERE, ORDER BY, and LIMIT so
       // this worker cannot drift from the extension engines. Any invalid or
@@ -5260,14 +5478,16 @@ async function fetchTableData(table, options = {}) {
     querySql += pageSql;
     return { sql: querySql, params: filterParams };
   };
-  // An ordinary rowid table's sorted page sorts only its keys and reads its
-  // rows by rowid, as the extension's engines do (buildRowIdLookupSelect).
-  // A virtual table need not serve rowid IN without a scan.
-  const rowIdLookup = isRowIdTable && rowIdTableType !== 'virtual';
   const lookupColumn = column => `${ROW_ID_LOOKUP_ROW}.${escapeIdentifier(column)}`;
+  // The identity slot is named "rowid" here too, as in columnList: SQLite
+  // names a bare one after an INTEGER PRIMARY KEY, and a page whose header has
+  // no "rowid" mints no keyset anchor and keeps no rowid past 2^53 exact.
   const lookupColumnList = !rowIdLookup ? undefined
     : columnList === '*' ? `${ROW_ID_LOOKUP_ROW}.*`
-      : valueProjectionColumns.map(lookupColumn).join(', ');
+      : valueProjectionColumns.map((column, index) => index === 0 && column.toLowerCase() === 'rowid'
+        ? `${lookupColumn(column)} AS ${escapeIdentifier('rowid')}`
+        : valueColumn(lookupColumn(column), column)
+      ).join(', ');
   const { sql, params: pageParams } = buildPageQuery(columnList, lookupColumnList);
   params = pageParams;
   const rowIdQuery = splitSyntheticRowId
@@ -5278,6 +5498,9 @@ async function fetchTableData(table, options = {}) {
   const valueHeaders = sourceStatement.getColumnNames();
   const headers = splitSyntheticRowId ? ['rowid', ...valueHeaders] : valueHeaders;
   sourceStatement.free();
+  // The native shim reads the names through a view, and has none where SQLite
+  // refuses the view: read as the page is, the statement fails with the reason.
+  if (valueHeaders.length === 0) db.prepare(`SELECT * FROM (${sql})`).free();
   const requestedCellLimit = Number.isSafeInteger(options.maxInlineCellBytes)
     && options.maxInlineCellBytes > 0
     ? options.maxInlineCellBytes
@@ -5330,6 +5553,11 @@ async function fetchTableData(table, options = {}) {
     true
   );
   const transportQuery = containmentQuery.numericTransport;
+  // What a plain page's reader makes of a rowid outside Number's safe range
+  // (cell-pack.ts startPlainPage): the table's own is its exact text, as the
+  // rows below carry it. A first column of that name that is not known to be
+  // the rowid needs the authority read below, which only the rows route makes.
+  const bigRowId = headers[0]?.toLowerCase() !== 'rowid' ? undefined : isRowIdTable ? 'exact' : 'unknown';
   // The native engine answers a page the WebAssembly worker would send as
   // columns (plainPageAllowed below) as packed rows instead, when the host
   // asks (pageTransport 'packed', desktop-host.js): SQLite packs each row in
@@ -5356,6 +5584,7 @@ async function fetchTableData(table, options = {}) {
       inlineCellBytes: containmentQuery.effectiveInlineCellBytes,
       realTextChunks: transportQuery.packedRealTextColumnCount ?? 0,
       maxPageResponseBytes: containmentOptions.maxPageResponseBytes,
+      ...(bigRowId === 'exact' ? { rowId: true } : {}),
       ...(keysetKey && keysetTag !== undefined
         ? { keysetKey: { keyColumns: keysetKey.keyColumns, nullableSortKey: keysetKey.nullableSortKey }, keysetTag }
         : {})
@@ -5381,7 +5610,7 @@ async function fetchTableData(table, options = {}) {
   const packDecoder = !import.meta.env.DESKTOP_NATIVE_ENGINE && packHeap ? new CellPackDecoder(containmentQuery) : undefined;
   // A page whose cells are all plain crosses to the host as columns
   // (cell-pack.ts GridPageColumns) when the host asks for that: structured
-  // clone then copies one string and moves three buffers instead of a value
+  // clone then copies one string and moves the buffers instead of a value
   // per cell, and the page skips the stages below, whose answer for such a
   // page is its values. Never for a page whose rows the identity steps
   // rewrite (a primary key's record ids, a shadowed rowid).
@@ -5402,7 +5631,7 @@ async function fetchTableData(table, options = {}) {
         params,
         packHeap,
         packDecoder,
-        plainPageAllowed
+        plainPageAllowed ? { bigRowId } : undefined
       )))
     : undefined;
   if (packedRead?.page) {
@@ -5413,6 +5642,7 @@ async function fetchTableData(table, options = {}) {
       textCells: page.textCells,
       textBytes: page.textBytes,
       scalarCells: page.scalarCells,
+      blobLengths: page.columns.blobLengths,
       oversizedCells: page.oversizedCells,
       exactIntegerTexts: page.exactTexts,
       maxPageResponseBytes: containmentOptions.maxPageResponseBytes
@@ -5502,9 +5732,7 @@ async function fetchTableData(table, options = {}) {
   // whose statement reads an index can list a key the table does not hold: one
   // that reads the table's own key b-tree reads the keys it holds.
   const keyHeld = [];
-  // A table whose key order and every index were found sound needs neither
-  // (pageKeysHeld).
-  const keysReadThroughIndex = primaryKeyContext !== undefined && !pageKeysHeld(table) && statementReadsAnIndex(pageReadSql, params);
+  const keysReadThroughIndex = primaryKeyContext !== undefined && statementReadsAnIndex(pageReadSql, params);
   // Natively, the REAL texts that tell a key's INTEGER from its REAL
   // (unheldKeyRowsOf), where the transport read them.
   const realTextsRead = import.meta.env.DESKTOP_NATIVE_ENGINE && transportQuery.valueColumnCount !== undefined
@@ -5936,12 +6164,75 @@ function containWithinFrame(containPage, valueLimit, reservedAnchors) {
   }
 }
 
+/** The unfiltered row counts read of tables, each with its rowCountStamp, by connection. */
+const keptRowCounts = new WeakMap();
+/** The pragma schema's own tables answer for the connection, never a table of the file with their name. */
+const ROW_COUNT_STAMP_SQL = "SELECT total_changes() || ',' || (SELECT schema_version FROM pragma.pragma_schema_version) || ',' || " +
+  '(SELECT data_version FROM pragma.pragma_data_version)';
+
+/**
+ * What a table's row count is good under: the same text later means that no
+ * row of an ordinary table came or went. Every row this connection writes moves
+ * total_changes(), a trigger's and a cascade's too; another connection's commit
+ * moves data_version; another table under the name moves the schema cookie. A
+ * rollback puts none of them back or forward: the shim's schemaGeneration
+ * counts those, and a cookie written by hand; in WebAssembly schemaFactsEpoch,
+ * which every message that could hold one moves. Null for a file another
+ * connection can change under WebAssembly, whose pages it may have kept.
+ */
+function rowCountStamp() {
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE && storageMode !== 'memory') return null;
+  const generation = import.meta.env.DESKTOP_NATIVE_ENGINE ? db.schemaGeneration : schemaFactsEpoch;
+  return `${generation},${db.exec(ROW_COUNT_STAMP_SQL)[0].values[0][0]}`;
+}
+
+/**
+ * What ends a count for a request waiting behind it (fetchTableCount `yields`),
+ * or null where nothing can. Natively it is the sidecar's stop
+ * (core/native/native-host.js consoleStop), which the page sends out of band;
+ * on WebAssembly the count of messages the page has posted (pendingWord), which
+ * the progress handler reads.
+ */
+function countStopControl() {
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE) return engineConsoleStop?.() ?? null;
+  const word = pendingWord;
+  if (word === null) return null;
+  return {
+    signal: undefined,
+    stopped: false,
+    poll() { return (this.stopped ||= Atomics.load(word, 0) > 0); }
+  };
+}
+
+/**
+ * The count sql reads, or null when `stop` ended the read first. Only this read
+ * can be ended: natively it is the one statement on the connection while it
+ * runs on the runtime's thread pool, and its signal is let go as it settles.
+ * SQLite rolls nothing back for an interrupted read, and it runs while SQLite
+ * refuses every write.
+ */
+async function readCountUnlessStopped(sql, params, stop) {
+  if (stop.poll()) return null;
+  try {
+    return await readRefusingWritesAsync(() => executeWithProgressHandlerAsync(async () => (
+      import.meta.env.DESKTOP_NATIVE_ENGINE
+        ? (await db.readFirstColumnQuietlyAsync(sql, params, stop.signal))[0]
+        : db.exec(sql, params)[0]?.values[0]?.[0]
+    ), undefined, undefined, stop));
+  } catch (error) {
+    if (error?.name === 'ConsoleStoppedError') return null;
+    throw error;
+  }
+}
+
 /**
  * Count rows in a table.
  *
  * @param {string} table - Table name
- * @param {Object} options - Query options
- * @returns {Promise<{count: number, isExact: boolean}>} Exact count or safe upper bound
+ * @param {Object} options - Query options. `yields`: the count gives way to a
+ *   request that waits behind it (countStopControl) and answers `{stopped: true}`;
+ *   the caller asks again (desktop-host.js countRows).
+ * @returns {Promise<{count: number, isExact: boolean} | {stopped: true}>} Exact count or safe upper bound
  */
 async function fetchTableCount(table, options = {}) {
   if (!db) throw new Error('No database initialized');
@@ -5950,7 +6241,8 @@ async function fetchTableCount(table, options = {}) {
     columns = [],
     filters = [],
     globalFilter = '',
-    globalFilterColumns = null
+    globalFilterColumns = null,
+    yields = false
   } = options;
 
   let sql = `SELECT COUNT(*) FROM ${escapeMainIdentifier(table)}`;
@@ -6026,13 +6318,49 @@ async function fetchTableCount(table, options = {}) {
     }
   }
 
-  const results = readRefusingWrites(() => executeWithProgressHandler(() => db.exec(sql, params)));
+  // Read before the rows are, never after: a commit in between then costs the
+  // next call a scan, and no count is kept that it changed.
+  const stamp = whereClauses.length === 0 ? rowCountStamp() : null;
+  const kept = stamp === null ? undefined : keptRowCounts.get(db)?.get(table);
+  if (kept?.stamp === stamp) return { count: kept.count, isExact: true };
 
-  if (results.length === 0 || results[0].values.length === 0) {
-    return { count: 0, isExact: true };
+  const stop = yields === true ? countStopControl() : null;
+  const count = stop === null
+    ? readRefusingWrites(() => executeWithProgressHandler(() => db.exec(sql, params)))[0]?.values[0]?.[0]
+    : await readCountUnlessStopped(sql, params, stop);
+  if (count === undefined) return { count: 0, isExact: true };
+  if (count === null) return { stopped: true };
+  // Not a view or a virtual table, whose rows may come from anywhere, nor
+  // SQLite's own tables (sqlite_sequence), whose writes no change count shows.
+  if (stamp !== null && !/^sqlite_/i.test(table) && factIsMainTable(table)) {
+    if (!keptRowCounts.has(db)) keptRowCounts.set(db, new Map());
+    if (keptRowCounts.get(db).size >= MAX_SCHEMA_FACTS) keptRowCounts.get(db).clear();
+    keptRowCounts.get(db).set(table, { stamp, count });
   }
+  if (whereClauses.length === 0) {
+    if (!lastRowCounts.has(db)) lastRowCounts.set(db, new Map());
+    lastRowCounts.get(db).set(table, Number(count));
+  }
+  return { count, isExact: true };
+}
 
-  return { count: results[0].values[0][0], isExact: true };
+/** The key native-host.js finds an answer under that is already the JSON of its frame's data. */
+const NATIVE_JSON_ANSWER = Symbol.for('sqlite-explorer.native-json-answer');
+
+/**
+ * schemaAnswerJsonSql's text, or null where the answer has to be read as
+ * rows: SQLite found an item it does not write as the frame would, a name is
+ * not well formed text, or the statement failed (the rows then name the
+ * failure as they always did).
+ */
+function readSchemaAnswerText() {
+  let text;
+  try {
+    [text] = db.readFirstColumn(schemaAnswerJsonSql());
+  } catch {
+    return null;
+  }
+  return typeof text === 'string' && text.isWellFormed() && !text.includes('\ufffd') ? text : null;
 }
 
 /**
@@ -6042,12 +6370,16 @@ async function fetchTableCount(table, options = {}) {
  */
 async function fetchSchema() {
   if (!db) throw new Error('No database initialized');
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
+    const text = readSchemaAnswerText();
+    if (text !== null) return { [NATIVE_JSON_ANSWER]: text };
+  }
 
   // Get tables
   // Note: Property names must match VS Code extension format (identifier, parentTable, etc.)
   const tablesResult = db.exec(`
     SELECT name FROM sqlite_master
-    WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+    WHERE type = 'table' AND name ${NOT_RESERVED_SQL}
     ORDER BY name
   `);
   const identityResult = db.exec(TABLE_IDENTITY_METADATA_SQL);
@@ -6070,7 +6402,7 @@ async function fetchSchema() {
   // Get indexes
   const indexesResult = db.exec(`
     SELECT name, tbl_name FROM sqlite_master
-    WHERE type = 'index' AND name NOT LIKE 'sqlite_%'
+    WHERE type = 'index' AND name ${NOT_RESERVED_SQL}
     ORDER BY name
   `);
   const indexes = (indexesResult[0]?.values || []).map(row => ({
@@ -6097,7 +6429,7 @@ async function getTableInfo(table) {
   }
 
   // Property names must match VS Code extension format
-  return results[0].values
+  const columns = results[0].values
     .filter(row => Number(row[6] ?? 0) !== 1)
     .map(row => ({
       ordinal: row[0],
@@ -6110,6 +6442,13 @@ async function getTableInfo(table) {
       isRowidAlias: Number(row[7] ?? 0) === 1,
       ...(typeof row[8] === 'string' ? { primaryKeyCollation: row[8] } : {})
     }));
+  // The page shows an edit as it is stored, which for ANY depends on the table.
+  const declaredAny = columns.filter(column => String(column.declaredType).toUpperCase() === 'ANY');
+  if (declaredAny.length > 0) {
+    const typeOf = declaredColumnTypes(table);
+    for (const column of declaredAny) if (typeOf(column.identifier) === '') column.isStrictAny = true;
+  }
+  return columns;
 }
 
 function readImportSchemaVersion() {
@@ -6311,6 +6650,11 @@ async function setPragma(pragma, value) {
   ];
   if (!allowedPragmas.includes(pragma)) {
     throw new Error(`Invalid or disallowed PRAGMA: ${pragma}`);
+  }
+  // Every savepoint and ROLLBACK takes a change back from the journal. SQLite
+  // takes a mode by the start of its name, and `false` is written as OFF.
+  if (pragma === 'journal_mode' && /^of?f?$/i.test(value === false ? 'OFF' : String(value))) {
+    throw new Error('Journal Mode cannot be OFF here: Save, undo and discard need a journal.');
   }
 
   let sql;
@@ -6621,8 +6965,8 @@ async function insertRowInternal(
     statements.run(insertSql, normalizeBindParams(values));
     // The new row's rowid, and that exactly one row has it, in one read.
     const [metadata] = statements.rows(
-      'SELECT changes(), CAST(last_insert_rowid() AS TEXT), ' +
-      `(SELECT count(*) FROM (SELECT 1 FROM ${escapeMainIdentifier(table)} WHERE rowid = last_insert_rowid() LIMIT 2))`,
+      'SELECT changes() AS c, CAST(last_insert_rowid() AS TEXT) AS r, ' +
+      `(SELECT count(*) FROM (SELECT 1 FROM ${escapeMainIdentifier(table)} WHERE rowid = last_insert_rowid() LIMIT 2)) AS n`,
       []
     );
     if (!metadata || Number(metadata[0]) !== 1) {
@@ -6920,6 +7264,210 @@ function assertWriteAnswerFits(what, answer, hostAddedBytes = 0) {
 }
 
 /**
+ * The placeholder of parameter `number` in a column where an import has met a
+ * whole number past int32, which both engines bind as a double: INTEGER for
+ * such a number, as bindableIntegerValue has an edit store it, and any other
+ * value as it is bound. One text for every value, where bindPlaceholder's CAST
+ * would make a statement for each mix of such numbers and others in a row.
+ */
+function wholeNumberPlaceholder(number) {
+  const x = '?' + number;
+  return `CASE WHEN typeof(${x}) = 'real' AND abs(${x}) BETWEEN 2147483648 AND 9007199254740991 AND ${x} = CAST(${x} AS INTEGER) ` +
+    `THEN CAST(${x} AS INTEGER) ELSE ${x} END`;
+}
+
+/**
+ * The import's rows, each its own INSERT: rows of any column sets (a JSON row
+ * without a key takes that column's DEFAULT), one statement prepared per
+ * column/placeholder signature and bound again per row. Returns the rows'
+ * identities, in order.
+ */
+function importRowsOneAtATime(table, rows, rowColumns, identity) {
+  const textEncoding = getCellTextEncoding();
+  const rowIds = new Array(rows.length);
+  const statements = new Map();
+  const fold = negativeZeroFold(table);
+  // The columns whose placeholder is wholeNumberPlaceholder, each from the first
+  // row with such a number on: at most one more statement a column.
+  const wholeColumns = new Set();
+  // A file's rows name the same columns: the statement key's part for them
+  // is made once per run of such rows.
+  let keyedColumns = null;
+  let columnsKey = '';
+  let identityStatement = null;
+  try {
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index];
+      const columns = rowColumns[index];
+      const values = new Array(columns.length);
+      for (let k = 0; k < columns.length; k++) {
+        const value = row[columns[k]];
+        if (typeof value === 'number' && value !== (value | 0) && Number.isSafeInteger(value)) wholeColumns.add(columns[k]);
+        // negativeZeroFold's own first test, made here for every value of the file.
+        values[k] = (typeof value === 'string' ? value < '.' && value !== '' : value === 0 && 1 / value < 0) ? fold(columns[k], value) : value;
+      }
+      const placeholders = values.map(bindPlaceholder);
+      if (wholeColumns.size > 0) {
+        for (let k = 0; k < columns.length; k++) {
+          if (placeholders[k] === '?' && wholeColumns.has(columns[k])) placeholders[k] = wholeNumberPlaceholder(k + 1);
+        }
+      }
+      let sameColumns = keyedColumns !== null && keyedColumns.length === columns.length;
+      for (let k = 0; sameColumns && k < columns.length; k++) sameColumns = keyedColumns[k] === columns[k];
+      if (!sameColumns) {
+        columnsKey = JSON.stringify(columns);
+        keyedColumns = columns;
+      }
+      const signature = `${columnsKey}|${placeholders.join(',')}`;
+      let statement = statements.get(signature);
+      if (!statement) {
+        // A trigger program writing the target table behind the insert would
+        // make its post-image unreliable; refused once per column set.
+        assertMutationHasNoUntrackedPrograms('INSERT', table, columns);
+        statement = db.prepare(buildImportInsertSql(table, columns, placeholders, identity));
+        statements.set(signature, statement);
+      }
+      statement.bind(normalizeBindParams(values));
+      if (identity.kind === 'primaryKey') {
+        if (!statement.step()) {
+          throw new Error(`Import into ${table} did not return a primary-key identity`);
+        }
+        const returned = statement.get(null, { useBigInt: true });
+        if (!returned || statement.step()) {
+          throw new Error(
+            `Import into ${table} did not return exactly one primary-key identity`
+          );
+        }
+        statement.reset();
+        const candidateId = encodeByteFaithfulPrimaryKeyRecordId(
+          identity,
+          returned,
+          textEncoding,
+          `Cannot import into ${table}`
+        );
+        rowIds[index] = readPrimaryKeyRecordId(
+          table,
+          identity,
+          buildRecordIdentityPredicate(candidateId, identity)
+        );
+        continue;
+      }
+      statement.step();
+      statement.reset();
+      identityStatement ??= db.prepare('SELECT changes(), CAST(last_insert_rowid() AS TEXT)');
+      identityStatement.step();
+      const metadata = identityStatement.get(null, { useBigInt: true });
+      identityStatement.reset();
+      if (!metadata || Number(metadata[0]) !== 1) {
+        throw new Error(`Import into ${table} did not create exactly one row for row ${index + 1}`);
+      }
+      rowIds[index] = validateRowId(metadata[1]);
+    }
+  } finally {
+    for (const statement of statements.values()) statement.free();
+    identityStatement?.free();
+  }
+  return rowIds;
+}
+
+const SQLITE_BUSY_CODE = 5;
+const SQLITE_FULL_CODE = 13;
+const SQLITE_CONSTRAINT_CODE = 19;
+
+/**
+ * An import's request (src/core/import-request.ts) written by one
+ * INSERT ... SELECT over its JSON text, or null, with nothing written, where
+ * the rows have to go in one at a time. The rows' identities, in order.
+ *
+ * What one statement stores is what an INSERT a row stores: the rows go in in
+ * the request's order, each value takes its column's affinity as a bound one
+ * does, and no trigger runs (assertMutationHasNoUntrackedPrograms refuses a
+ * table with one before anything is written). What could differ is left to
+ * the row-at-a-time import:
+ *   - a WITHOUT ROWID table, whose rows are named by the key read back;
+ *   - a foreign key to the table itself: SQLite checks it as a statement ends,
+ *     so one statement would take a row that references a row after it;
+ *   - a virtual table, whose rowid RETURNING does not read;
+ *   - a DEFAULT or CHECK that asks changes() or total_changes(), which count
+ *     whole statements;
+ *   - a row the SELECT leaves out: not an array of the request's width, or
+ *     over the edit limit as a whole (each of its values may be within it);
+ *   - a refusal whose wording or order the row's own INSERT decides.
+ *
+ * RETURNING answers the rows as SQLite wrote them in: it keeps them in the
+ * order of the inserts and reads them back so (insert.c, returning in
+ * trigger.c). The SQLite documentation does not promise it, so
+ * import_set_based.test.ts and the native lane hold it on both engines.
+ */
+function importRowsInOneStatement(table, request, identity, maxEditValueBytes, savepointName) {
+  if (identity.kind !== 'rowid') return null;
+  const [foreignKeys, ownForeignKeys] = db.exec(
+    "SELECT count(*), coalesce(sum(\"table\" = ?1 COLLATE NOCASE), 0) FROM pragma.pragma_foreign_key_list(?1, 'main')", [table]
+  )[0].values[0].map(Number);
+  if (ownForeignKeys > 0) return null;
+  const { columns, kinds } = request;
+  assertMutationHasNoUntrackedPrograms('INSERT', table, columns);
+
+  let place = 0;
+  const values = columns.map((column, index) => {
+    const tagged = (kinds[index] & IMPORT_COLUMN_TAGGED) !== 0;
+    const value = tagged ? `(${engineHistory.decodeTagged('e.value', place)})` : `(e.value ->> ${place})`;
+    place += tagged ? 3 : 1;
+    const numeric = () => hasNumericAffinity(factDeclaredColumnTypes(table)(column));
+    if (kinds[index] >= IMPORT_COLUMN_SCALED) {
+      // A whole number INTEGER, any other REAL; a numeric affinity makes the
+      // same of either.
+      const scale = String(IMPORT_SCALES[kinds[index] >> IMPORT_SCALE_SHIFT]);
+      const real = `${value} / CAST(${scale} AS REAL)`;
+      return numeric() ? real
+        : `CASE WHEN ${value} % ${scale} = 0 THEN ${value} / ${scale} ELSE ${real} END`;
+    }
+    // negativeZeroFold, by SQLite, only in a column that holds such a value.
+    return (kinds[index] & IMPORT_COLUMN_NEGATIVE_ZERO) !== 0 && numeric()
+      ? `CASE WHEN ${negativeZeroSql(value)} THEN 0 ELSE ${value} END`
+      : value;
+  });
+  const sql = `INSERT OR ABORT INTO ${escapeMainIdentifier(table)} (${columns.map(escapeIdentifier).join(', ')}) ` +
+    `SELECT ${values.join(', ')} FROM pragma.jsonb_each(?1) AS e ` +
+    `WHERE e.type = 'array' AND json_array_length(e.value) = ${importRowWidth(request)} AND octet_length(e.value) <= ?2 ` +
+    'RETURNING rowid';
+
+  const rowIds = [];
+  let statement = null;
+  let failure = null;
+  try {
+    // EXPLAIN's columns are addr, opcode, p1, p2, p3, p4.
+    const program = db.exec('EXPLAIN ' + sql)[0]?.values ?? [];
+    if (program.some(row => row[1] === 'VUpdate' || /^(?:total_)?changes\(/.test(String(row[5])))) return null;
+    statement = db.prepare(sql);
+    statement.bind([request.rows, assertCellValuesWithinEditLimit([], maxEditValueBytes)]);
+    while (statement.step()) {
+      const rowId = statement.get(null, { useBigInt: true })[0];
+      const number = Number(rowId);
+      rowIds.push(Number.isSafeInteger(number) ? number : validateRowId(rowId));
+    }
+  } catch (error) {
+    // A constraint names itself, and the first row that meets it is the same
+    // one, unless a foreign key was waiting for the statement's end. A lock
+    // another program holds is not waited for twice, nor a full disk filled
+    // twice.
+    const code = sqliteCodeOf(error);
+    if ((code === SQLITE_CONSTRAINT_CODE && foreignKeys === 0) || code === SQLITE_BUSY_CODE || code === SQLITE_FULL_CODE) throw error;
+    failure = error;
+  } finally {
+    statement?.free();
+  }
+  if (failure === null && rowIds.length === request.n) return rowIds;
+  try {
+    runSingleStatement(`ROLLBACK TO ${savepointName}`);
+  } catch (error) {
+    // The transaction went with the failure: nothing is left to import into.
+    throw failure ?? error;
+  }
+  return null;
+}
+
+/**
  * Insert many rows as ONE guarded edit.
  *
  * Why a method of its own rather than N insertRowWithHistory calls: a
@@ -6931,14 +7479,15 @@ function assertWriteAnswerFits(what, answer, hostAddedBytes = 0) {
  * history entry (`importedRows`). Undo deletes those exact states and redo
  * re-inserts them through the same row-history paths `deleteRows` uses.
  *
- * Rows are plain `{column: value}` objects, already mapped by the page from a
- * CSV or JSON source; the worker never sees a file or a path. Rows may carry
- * different column sets (a JSON row without a key takes that column's
- * DEFAULT), so one statement is prepared per column/placeholder signature and
- * re-bound per row.
+ * Rows were mapped by the page from a CSV or JSON source; the worker never
+ * sees a file or a path. Rows that name the same columns cross as one JSON
+ * text (src/core/import-request.ts), written by one statement where that
+ * stores what an INSERT a row does (importRowsInOneStatement). Any others, and
+ * every import that statement did not take, are plain `{column: value}`
+ * objects written a row at a time (importRowsOneAtATime).
  *
  * @param {string} table
- * @param {Array<Record<string, CellValue>>} rows
+ * @param {Array<Record<string, CellValue>> | import('../src/core/import-request.ts').EncodedImportRows} source
  * @param {{
  *   maxEditValueBytes?: number,
  *   maxUndoSnapshotBytes?: number | {limitBytes: number, reservedBytes: number},
@@ -6952,12 +7501,20 @@ function assertWriteAnswerFits(what, answer, hostAddedBytes = 0) {
  *   released, so a refused import leaves no rows behind.
  * @returns {Promise<{ rowCount: number, snapshots: ImportedRowSnapshots }>}
  */
-async function importRows(table, rows, options = {}) {
+async function importRows(table, source, options = {}) {
   if (!db) throw new Error('No database initialized');
   assertWritableMutation('Row import');
   assertUsableSqlIdentifier(table, 'Table name');
   const limits = resolveImportOptions(options ?? {});
-  const rowColumns = validateImportRows(rows, limits.maxEditValueBytes);
+  const request = isEncodedImport(source) ? source : null;
+  let rowColumns = null;
+  if (request) {
+    assertEncodedImport(request);
+    for (const column of request.columns) assertUsableSqlIdentifier(column, 'Column name');
+  } else {
+    rowColumns = validateImportRows(source, limits.maxEditValueBytes);
+  }
+  const rowCount = request ? request.n : source.length;
 
   const savepointName = createViewSavepointName('sp_import_rows');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
@@ -6968,80 +7525,10 @@ async function importRows(table, rows, options = {}) {
     const identity = await resolveTableIdentity(table);
     // Its rows are found, and their history names them, by `rowid`.
     if (identity.kind === 'rowid' && !rowIdIsTheRowsOwn(table)) throw rowIdNotTheRowsOwnError(table);
-    const textEncoding = getCellTextEncoding();
-    const rowIds = new Array(rows.length);
-    const statements = new Map();
-    const fold = negativeZeroFold(table);
-    // A file's rows name the same columns: the statement key's part for them
-    // is made once per run of such rows.
-    let keyedColumns = null;
-    let columnsKey = '';
-    let identityStatement = null;
-    try {
-      for (let index = 0; index < rows.length; index++) {
-        const row = rows[index];
-        const columns = rowColumns[index];
-        const values = new Array(columns.length);
-        for (let k = 0; k < columns.length; k++) {
-          const value = row[columns[k]];
-          // negativeZeroFold's own first test, made here for every value of the file.
-          values[k] = (typeof value === 'string' ? value < '.' && value !== '' : value === 0 && 1 / value < 0) ? fold(columns[k], value) : value;
-        }
-        const placeholders = values.map(bindPlaceholder);
-        let sameColumns = keyedColumns !== null && keyedColumns.length === columns.length;
-        for (let k = 0; sameColumns && k < columns.length; k++) sameColumns = keyedColumns[k] === columns[k];
-        if (!sameColumns) {
-          columnsKey = JSON.stringify(columns);
-          keyedColumns = columns;
-        }
-        const signature = `${columnsKey}|${placeholders.join(',')}`;
-        let statement = statements.get(signature);
-        if (!statement) {
-          // A trigger program writing the target table behind the insert would
-          // make its post-image unreliable; refused once per column set.
-          assertMutationHasNoUntrackedPrograms('INSERT', table, columns);
-          statement = db.prepare(buildImportInsertSql(table, columns, placeholders, identity));
-          statements.set(signature, statement);
-        }
-        statement.bind(normalizeBindParams(values));
-        if (identity.kind === 'primaryKey') {
-          if (!statement.step()) {
-            throw new Error(`Import into ${table} did not return a primary-key identity`);
-          }
-          const returned = statement.get(null, { useBigInt: true });
-          if (!returned || statement.step()) {
-            throw new Error(
-              `Import into ${table} did not return exactly one primary-key identity`
-            );
-          }
-          statement.reset();
-          const candidateId = encodeByteFaithfulPrimaryKeyRecordId(
-            identity,
-            returned,
-            textEncoding,
-            `Cannot import into ${table}`
-          );
-          rowIds[index] = readPrimaryKeyRecordId(
-            table,
-            identity,
-            buildRecordIdentityPredicate(candidateId, identity)
-          );
-          continue;
-        }
-        statement.step();
-        statement.reset();
-        identityStatement ??= db.prepare('SELECT changes(), CAST(last_insert_rowid() AS TEXT)');
-        identityStatement.step();
-        const metadata = identityStatement.get(null, { useBigInt: true });
-        identityStatement.reset();
-        if (!metadata || Number(metadata[0]) !== 1) {
-          throw new Error(`Import into ${table} did not create exactly one row for row ${index + 1}`);
-        }
-        rowIds[index] = validateRowId(metadata[1]);
-      }
-    } finally {
-      for (const statement of statements.values()) statement.free();
-      identityStatement?.free();
+    let rowIds = request ? importRowsInOneStatement(table, request, identity, limits.maxEditValueBytes, savepointName) : null;
+    if (rowIds === null) {
+      const rows = request ? decodeImportRows(request) : source;
+      rowIds = importRowsOneAtATime(table, rows, rowColumns ?? validateImportRows(rows, limits.maxEditValueBytes), identity);
     }
     // The rows' images stay in the engine (engine-history.js keepRows). The
     // answer names the rows when the page could use their names (its refresh
@@ -7054,11 +7541,11 @@ async function importRows(table, rows, options = {}) {
       if (identityChars > MAX_ANSWERED_IMPORT_IDENTITY_CHARS) break;
     }
     const answer = {
-      rowCount: rows.length,
+      rowCount,
       history,
       ...(identityChars <= MAX_ANSWERED_IMPORT_IDENTITY_CHARS ? { rowIds } : {})
     };
-    assertWriteAnswerFits(`Importing ${rows.length} rows into ${table}`, answer);
+    assertWriteAnswerFits(`Importing ${rowCount} rows into ${table}`, answer);
     runSingleStatement(`RELEASE ${savepointName}`);
     return answer;
   } catch (error) {
@@ -8815,7 +9302,13 @@ function assertNoTempShadow(table) {
  *     a time; this holds if one ever does). That is how a console run, a DDL method, setPragma
  *     (foreign_keys changes the compiled programs), a TEMP trigger on a table
  *     or a TEMP object of its name (neither moves main's cookie), a
- *     schema_version written back, and any method added later drop them;
+ *     schema_version written back, and any method added later drop them. Not
+ *     the host's BEGIN and Save's COMMIT, by those exact texts: neither
+ *     changes a schema or a TEMP object, a schema another connection changed
+ *     between the two moves the cookie below, and the one pragma a COMMIT
+ *     sets, defer_foreign_keys off, changes no answer of the compiled
+ *     programs' checks (it turns a foreign key's RESTRICT action, which
+ *     writes nothing, and its counters on and off);
  *   - a failed message, whose failure may have rolled the session transaction
  *     back, and with it a schema change whose cookie number a different
  *     schema can then reach again;
@@ -9032,7 +9525,12 @@ let keyOrderConsoleDrops = 0;
 let keyOrderEpoch = 0;
 /** Messages in flight that are not KEY_ORDER_STABLE_METHODS: while any is, nothing is kept. */
 let keyOrderUnsafe = 0;
-/** @type {null | {db: object, epoch: number, generation: number, versions: string, tables: Set<string>, provisional: Map<string, string>, indexesHeld: Map<string, Set<string>>, pageKeysHeld: Set<string>}} */
+/**
+ * tables: those whose key order is kept. provisional: natively, the ones among
+ * them read with no transaction open, with the data_version each was read
+ * under, which its first write checks (keyOrderBeforeWrite).
+ * @type {null | {db: object, epoch: number, generation: number, versions: string, tables: Set<string>, provisional: Map<string, string>}}
+ */
 let keyOrderFacts = null;
 
 /**
@@ -9104,7 +9602,6 @@ function keepKeyOrderFrom(entry, open = true) {
     generation: Number(db.schemaGeneration ?? 0),
     versions: entry.facts.versions,
     tables,
-    ...keyHeldFacts(),
     // A key order read with no transaction open is still checked at its first write (keyOrderBeforeWrite).
     provisional: new Map([...entry.facts.provisional].filter(([table]) => tables.has(table)))
   };
@@ -9191,7 +9688,7 @@ function keyOrderTables() {
   const current = keyOrderFacts;
   if (current && current.db === db && current.epoch === keyOrderEpoch && current.generation === generation
     && current.versions === versions) return current.tables;
-  keyOrderFacts = { db, epoch: keyOrderEpoch, generation, versions, tables: new Set(), ...keyHeldFacts() };
+  keyOrderFacts = { db, epoch: keyOrderEpoch, generation, versions, tables: new Set(), provisional: new Map() };
   return keyOrderFacts.tables;
 }
 
@@ -9215,9 +9712,12 @@ function primaryKeyIndexName(table) {
 function primaryKeyOrderScanSql(table, heartbeat = false) {
   const keyIndex = primaryKeyIndexName(table);
   if (keyIndex === null) return null;
-  // Each member's name, direction and collation, and the database's encoding (the aggregate's spec).
+  // Each member's name, direction and collation, the database's encoding (the
+  // aggregate's spec), and whether a SELECT with no ORDER BY walks backwards.
   const members = db.exec(
-    'SELECT name, "desc", coll, (SELECT encoding FROM pragma.pragma_encoding) FROM pragma.pragma_index_xinfo(?, \'main\') WHERE key = 1 ORDER BY seqno',
+    'SELECT name, "desc", coll, (SELECT encoding FROM pragma.pragma_encoding), ' +
+    '(SELECT reverse_unordered_selects FROM pragma.pragma_reverse_unordered_selects) ' +
+    "FROM pragma.pragma_index_xinfo(?, 'main') WHERE key = 1 ORDER BY seqno",
     [keyIndex]
   )[0]?.values ?? [];
   if (members.length === 0 || members.some(([name, , coll]) => typeof name !== 'string' || typeof coll !== 'string')) return null;
@@ -9258,16 +9758,26 @@ function primaryKeyOrderScanSql(table, heartbeat = false) {
     // Read as one statement, the rows go to the runtime library's aggregate
     // (query-plan.c sqlite_explorer_key_order), which compares each with the
     // one before as the window read does and answers what its EXISTS answers,
-    // for an eighth of its cost natively and a tenth in sql.js. The rows come in the key's order, which
-    // the key's index yields (no sorter). Its ORDER BY names each column
-    // through its table: bare, a key column named c0 was the subquery's own
-    // alias c0 (+column), which SQLite sorted, and a table out of order read
-    // as in order.
-    const rows = 'SELECT ' + members.map((_, i) => '+' + column(i) + ' AS c' + i).join(', ') +
-      ' FROM ' + escapeMainIdentifier(table) + ' INDEXED BY ' + escapeIdentifier(keyIndex) +
-      ' ORDER BY ' + members.map((_, i) => escapeMainIdentifier(table) + '.' + column(i) + collation(i) + (descending(i) ? ' DESC' : '')).join(', ');
-    return "SELECT (SELECT sqlite_explorer_key_order('" + spec + "', " + members.map((_, i) => 'c' + i).join(', ') + ') FROM (' + rows + ')), ' +
-      '(SELECT data_version FROM pragma.pragma_data_version)';
+    // for about a tenth of its cost. The walk itself fixes their order: one
+    // table and no ORDER BY, so SQLite steps the key's index from its first
+    // entry to its last and has nothing to sort. Only PRAGMA
+    // reverse_unordered_selects steps it backwards, where a sound table reads
+    // out of order and one stored backwards reads in order. With it on, the
+    // rows come from a subquery with the key's ORDER BY, which the key's index
+    // yields (no sorter) for up to half more CPU: SQLite runs such a subquery as
+    // a coroutine, a row at a time. That ORDER BY names each column through
+    // its table: bare, a key column named c0 was the subquery's own alias c0
+    // (+column), which SQLite sorted, and a table out of order read as in
+    // order. The pragma cannot change between here and the read: only a
+    // console statement sets it, and none runs beside this read (it is run at
+    // once, or between requests, where a request stops it first).
+    const walk = ' FROM ' + escapeMainIdentifier(table) + ' INDEXED BY ' + escapeIdentifier(keyIndex);
+    const read = Number(members[0][4]) === 0
+      ? "sqlite_explorer_key_order('" + spec + "', " + members.map((_, i) => '+' + column(i)).join(', ') + ')' + walk
+      : "sqlite_explorer_key_order('" + spec + "', " + members.map((_, i) => 'c' + i).join(', ') + ') FROM (' +
+        'SELECT ' + members.map((_, i) => '+' + column(i) + ' AS c' + i).join(', ') + walk +
+        ' ORDER BY ' + members.map((_, i) => escapeMainIdentifier(table) + '.' + column(i) + collation(i) + (descending(i) ? ' DESC' : '')).join(', ') + ')';
+    return 'SELECT (SELECT ' + read + '), (SELECT data_version FROM pragma.pragma_data_version)';
   }
   return 'SELECT EXISTS (SELECT 1 FROM (' + scan + ') WHERE ' + bad + '), (SELECT data_version FROM pragma.pragma_data_version)';
 }
@@ -9302,75 +9812,6 @@ function primaryKeyOrder(table) {
   const sql = primaryKeyOrderScanSql(table);
   const row = sql === null ? undefined : db.exec(sql)[0]?.values?.[0];
   return { inOrder: row !== undefined && Number(row[0]) === 0, dataVersion: row === undefined ? null : String(row[1]) };
-}
-
-/**
- * What the key-order facts (keyOrderFacts) keep besides the key order: the
- * indexes of a table found to list only keys its key b-tree holds exactly
- * (indexesHeld: table -> Set of index names), and the tables all of whose
- * indexes were (pageKeysHeld). A page of such a table read through an index
- * lists only keys the table holds, so its rows need no check
- * (fetchTableData, unheldKeyRowsOf). Kept and dropped with the key order.
- * And, natively, the tables whose key order was read with no transaction
- * open, with the data_version it was read under (provisional: table ->
- * data_version), which their first write checks (keyOrderBeforeWrite).
- */
-function keyHeldFacts() {
-  return { indexesHeld: new Map(), pageKeysHeld: new Set(), provisional: new Map() };
-}
-
-/**
- * The indexes of main.table but its key's own, as [name, partial] rows. A
- * partial index lists only the rows its WHERE admits and is not read whole
- * (indexKeysHeldScanSql): such a table keeps its pages' check.
- */
-function nonKeyIndexes(table) {
-  return db.exec("SELECT name, partial FROM pragma.pragma_index_list(?, 'main') WHERE origin <> 'pk'", [table])[0]?.values ?? [];
-}
-
-/**
- * The read of whether main.table's index lists only keys its key b-tree
- * holds exactly: every entry's key members, as the index stores them (every
- * index of a WITHOUT ROWID table holds them; the read covers it), found in
- * the key b-tree by the key's comparison with the same storage class and
- * value (TEXT by its bytes). A statement whose one row says whether some
- * entry is not held, or null when the key cannot be read; heartbeat: rows
- * (n, bad) as primaryKeyOrderScanSql's. Run only once the table's key order
- * is kept: each entry is found by a search of the key b-tree. A crafted file
- * whose index lists another spelling of a key, a key the table does not hold,
- * or a number of the other storage class is found here, as the page check
- * finds the rows it shows.
- */
-function indexKeysHeldScanSql(table, index, heartbeat = false) {
-  const keyIndex = primaryKeyIndexName(table);
-  if (keyIndex === null) return null;
-  const members = db.exec(
-    "SELECT name, coll FROM pragma.pragma_index_xinfo(?, 'main') WHERE key = 1 ORDER BY seqno",
-    [keyIndex]
-  )[0]?.values ?? [];
-  if (members.length === 0 || members.some(([name, coll]) => typeof name !== 'string' || typeof coll !== 'string')) return null;
-  const T = escapeMainIdentifier(table);
-  const held = members.map(([name, coll]) => {
-    const column = escapeIdentifier(name);
-    const stored = '+t.' + column;
-    const listed = '+i.' + column;
-    return 't.' + column + ' COLLATE ' + escapeIdentifier(coll) + ' = ' + listed +
-      ' AND typeof(' + stored + ') = typeof(' + listed + ') AND CASE typeof(' + listed + ") WHEN 'text' THEN CAST(" +
-      stored + ' AS BLOB) = CAST(' + listed + ' AS BLOB) ELSE ' + stored + ' = ' + listed + ' END';
-  }).join(' AND ');
-  const bad = 'NOT EXISTS (SELECT 1 FROM ' + T + ' AS t INDEXED BY ' + escapeIdentifier(keyIndex) + ' WHERE ' + held + ')';
-  const from = ' FROM ' + T + ' AS i INDEXED BY ' + escapeIdentifier(index);
-  return heartbeat
-    ? 'SELECT n, bad FROM (SELECT row_number() OVER (ROWS BETWEEN CURRENT ROW AND CURRENT ROW) AS n, ' + bad + ' AS bad' + from +
-      ') WHERE bad OR n % ' + KEY_ORDER_HEARTBEAT_ROWS + ' = 0'
-    : 'SELECT EXISTS (SELECT 1' + from + ' WHERE ' + bad + ')';
-}
-
-/** Whether a page of main.table read through an index lists only keys the table holds, as kept (keyHeldFacts). */
-function pageKeysHeld(table) {
-  if (!db || keyOrderUnsafe > 0) return false;
-  const tables = keyOrderTables();
-  return tables !== null && tables.has(table) && keyOrderFacts.pageKeysHeld.has(table);
 }
 
 // ---------------------------------------------------------------------------
@@ -9417,9 +9858,8 @@ const KEY_ORDER_POSTED_RUN_MS = 50;
 /**
  * The rows between two answers of a read stepped in slices
  * (primaryKeyOrderScanSql heartbeat): one step, the longest a message the
- * page posted waits. The reads cost the same at 64 as at 1,024 (sql.js, a
- * million rows: the key order's 952-962 ms against 968-996, an index's keys
- * 717-724 against 714-720), and a step of 64 is about 0.06 ms.
+ * page posted waits. The read costs the same at 64 as at 1,024 (sql.js, a
+ * million rows: 952-962 ms against 968-996), and a step of 64 is about 0.06 ms.
  */
 const KEY_ORDER_HEARTBEAT_ROWS = 64;
 /**
@@ -9443,9 +9883,8 @@ const keyOrderBackground = {
   restartWord: false,
   timer: null,
   /**
-   * The read under way: {db, kind: 'order' (primaryKeyOrderScanSql) or
-   * 'index' (indexKeysHeldScanSql), table, index, indexes (the table's
-   * indexes when it began), tables, intent (its table is the one the page
+   * The read under way (primaryKeyOrderScanSql): {db, table, tables, intent
+   * (its table is the one the page
    * said is about to be edited, startKeyOrderRead), word (the word started
    * it, or started the read it starts again), openAtStart (a
    * transaction was open when it began), controller (native) | statement
@@ -9454,11 +9893,9 @@ const keyOrderBackground = {
    * the rows its last answer counted (WebAssembly), done}.
    */
   read: null,
-  /** What a read found out of order or not held under the key-order facts (keyOrderFacts) of the read: not read again in between. */
-  failed: { facts: null, reads: new Set() }
+  /** The tables a read found out of order under the key-order facts (keyOrderFacts) of the read: not read again in between. */
+  failed: { facts: null, tables: new Set() }
 };
-/** The key of a read in keyOrderBackground.failed. */
-const backgroundReadKey = (kind, table, index = '') => kind + '\u0000' + table + '\u0000' + index;
 
 /** fetchTableData: a page of a WITHOUT ROWID table was shown. */
 function noteKeyOrderShown(table) {
@@ -9558,7 +9995,7 @@ function noteKeyOrderIntent(table) {
   keyOrderIntent.table = table;
   noteKeyOrderShown(table);
   const read = keyOrderBackground.read;
-  if (read !== null && read.db === db && read.kind === 'order' && read.table === table) {
+  if (read !== null && read.db === db && read.table === table) {
     // Its read is under way: it goes on, and is joined as the page's.
     read.intent = true;
     keyOrderIntent.now = false;
@@ -9603,7 +10040,7 @@ function historyEntryTable(id) {
  */
 function keyOrderReadJoinedBy(read, content) {
   const payload = content?.payload;
-  if (read.kind !== 'order' || content?.kind !== 'invoke' || !Array.isArray(payload)) return false;
+  if (content?.kind !== 'invoke' || !Array.isArray(payload)) return false;
   if (content.targetMethod === 'updateCellBatch' || content.targetMethod === 'updateCell'
     || content.targetMethod === 'deleteRows' || content.targetMethod === 'replaceOversizedCell') return payload[0] === read.table;
   if (content.targetMethod === 'undoHistoryEntry' || content.targetMethod === 'redoHistoryEntry') return historyEntryTable(payload[0]) === read.table;
@@ -9662,32 +10099,12 @@ function keyOrderBackgroundCandidate(word = false) {
   }
   const tables = keyOrderTables();
   if (tables === null) return null;
-  const facts = keyOrderFacts;
-  const failed = keyOrderBackground.failed.facts === facts ? keyOrderBackground.failed.reads : null;
-  // The indexes are read only with writable_schema off, under which every
-  // write through SQLite removes the index entry it finds for a row or fails;
-  // a change of writable_schema drops these facts (consoleStatementKeepsKeyOrder).
-  let writableSchema;
+  const failed = keyOrderBackground.failed.facts === keyOrderFacts ? keyOrderBackground.failed.tables : null;
   for (let i = keyOrderWatched.length - 1; i >= 0; i--) {
     const table = keyOrderWatched[i];
     if (shared !== null && !shared.includes(table)) continue;
-    if (!tables.has(table)) {
-      if (!failed?.has(backgroundReadKey('order', table))) return { kind: 'order', table, tables, intent: table === intent, shared: shared !== null };
-      continue;
-    }
-    if (shared !== null || facts.pageKeysHeld.has(table)) continue;
-    writableSchema ??= Number(db.exec('SELECT writable_schema FROM pragma.pragma_writable_schema')[0]?.values?.[0]?.[0]) !== 0;
-    if (writableSchema) continue;
-    const indexes = nonKeyIndexes(table);
-    if (indexes.some(([, partial]) => Number(partial) !== 0)) continue;
-    const held = facts.indexesHeld.get(table);
-    const next = indexes.find(([name]) => !held?.has(name));
-    if (next === undefined) {
-      facts.pageKeysHeld.add(table);
-      continue;
-    }
-    if (indexes.some(([name]) => failed?.has(backgroundReadKey('index', table, name)))) continue;
-    return { kind: 'index', table, index: next[0], indexes: indexes.map(([name]) => name), tables };
+    if (tables.has(table) || failed?.has(table)) continue;
+    return { table, tables, intent: table === intent, shared: shared !== null };
   }
   return null;
 }
@@ -9736,19 +10153,14 @@ function settleKeyOrderBackground(read, inOrder, dataVersion = null) {
   if (tables === null || tables !== read.tables) return;
   const facts = keyOrderFacts;
   if (!inOrder) {
-    if (keyOrderBackground.failed.facts !== facts) keyOrderBackground.failed = { facts, reads: new Set() };
-    keyOrderBackground.failed.reads.add(backgroundReadKey(read.kind, read.table, read.index));
-  } else if (read.kind === 'order') {
+    if (keyOrderBackground.failed.facts !== facts) keyOrderBackground.failed = { facts, tables: new Set() };
+    keyOrderBackground.failed.tables.add(read.table);
+  } else {
     if (import.meta.env.DESKTOP_NATIVE_ENGINE && !read.openAtStart) {
       if (dataVersion === null) return;
       facts.provisional.set(read.table, dataVersion);
     }
     tables.add(read.table);
-  } else {
-    const held = facts.indexesHeld.get(read.table) ?? new Set();
-    held.add(read.index);
-    facts.indexesHeld.set(read.table, held);
-    if (read.indexes.every((name) => held.has(name))) facts.pageKeysHeld.add(read.table);
   }
 }
 
@@ -9768,24 +10180,15 @@ function startKeyOrderBackground(now = false, word = false) {
     // order is read by the edit's own statement, in one step that a message
     // the page posts stops (keyOrderAggregateSlice), KEY_ORDER_NOW_STARTS times
     // at most; after that, and with no word, by the statement stepped in slices.
-    aggregate = !import.meta.env.DESKTOP_NATIVE_ENGINE && candidate.kind === 'order' && pendingWord !== null
+    aggregate = !import.meta.env.DESKTOP_NATIVE_ENGINE && pendingWord !== null
       && keyOrderStartsOf(candidate.table) < KEY_ORDER_NOW_STARTS;
     const heartbeat = !import.meta.env.DESKTOP_NATIVE_ENGINE && !aggregate;
-    sql = quietly(() => (candidate.kind === 'order'
-      ? primaryKeyOrderScanSql(candidate.table, heartbeat)
-      : indexKeysHeldScanSql(candidate.table, candidate.index, heartbeat)));
-    // An index read finds each entry by a search of the key b-tree; one
-    // SQLite would run as a scan a row is not read at all (it would read the
-    // table once for each entry).
-    if (sql !== null && candidate.kind === 'index'
-      && !quietly(() => (db.exec('EXPLAIN QUERY PLAN ' + sql)[0]?.values ?? []).some((row) => /^SEARCH t USING PRIMARY KEY\b/.test(String(row[3]))))) {
-      sql = null;
-    }
+    sql = quietly(() => primaryKeyOrderScanSql(candidate.table, heartbeat));
   } catch {
     // A table gone or a schema that no longer reads: an edit meets that itself.
     return;
   }
-  const read = { ...candidate, db, now, word: word && candidate.kind === 'order' && candidate.intent === true, aggregate, openAtStart: connectionInTransaction() === true, controller: null, statement: null, sliceTimer: null, postedSince: null, rowsRead: 0, done: null };
+  const read = { ...candidate, db, now, word: word && candidate.intent === true, aggregate, openAtStart: connectionInTransaction() === true, controller: null, statement: null, sliceTimer: null, postedSince: null, rowsRead: 0, done: null };
   // Counted at the start: an interrupted read held the shared lock too.
   if (read.shared || now || aggregate) noteKeyOrderStart(read.table);
   if (sql === null) {
@@ -10026,7 +10429,7 @@ function holdKeyOrderBackground(handler, content) {
       // soon as the request ends, while the table has starts left (in WAL
       // mode, in a transaction that holds work, or the word's read:
       // keyOrderBackgroundCandidate).
-      if (read.now && read.kind === 'order' && keyOrderStartsOf(read.table) < KEY_ORDER_NOW_STARTS) {
+      if (read.now && keyOrderStartsOf(read.table) < KEY_ORDER_NOW_STARTS) {
         keyOrderBackground.restartNow = true;
         keyOrderBackground.restartWord ||= read.word;
       }
@@ -10035,7 +10438,7 @@ function holdKeyOrderBackground(handler, content) {
     return read.done;
   }
   const coexists = handler === startKeyOrderRead
-    ? read.kind === 'order' && Array.isArray(content?.payload) && content.payload[0] === read.table
+    ? Array.isArray(content?.payload) && content.payload[0] === read.table
     : KEY_ORDER_BACKGROUND_COEXISTS.has(handler);
   if (!coexists && !joined) endKeyOrderSlices(read);
   return undefined;
@@ -10085,7 +10488,7 @@ function afterKeyOrderRequest() {
  */
 function answerKeyOrderIntentWhileReading(content) {
   const read = keyOrderBackground.read;
-  if (read === null || read.db !== db || read.kind !== 'order' || content?.kind !== 'invoke'
+  if (read === null || read.db !== db || content?.kind !== 'invoke'
     || content.targetMethod !== 'startKeyOrderRead' || content.inSession !== undefined || content.payloadTransfer !== undefined) return false;
   const { messageId, payload } = content;
   if (typeof messageId !== 'string' || messageId.length === 0 || messageId.length > 256) return false;
@@ -10301,9 +10704,7 @@ function keyOrderBeforeWrite() {
       keyOrderFacts = {
         ...facts,
         tables: new Set([...facts.tables].filter(other)),
-        provisional: new Map([...facts.provisional].filter(([name]) => other(name))),
-        indexesHeld: new Map([...facts.indexesHeld].filter(([name]) => other(name))),
-        pageKeysHeld: new Set([...facts.pageKeysHeld].filter(other))
+        provisional: new Map([...facts.provisional].filter(([name]) => other(name)))
       };
     }
     readPrimaryKeyOrder(table, action, keyOrderTables(), locked || (connectionInTransaction() === true && transactionHoldsWork));
@@ -10325,7 +10726,7 @@ function keyOrderBeforeWrite() {
 function keyOrderSlicesFinishedFor(table) {
   const read = keyOrderBackground.read;
   if (import.meta.env.DESKTOP_NATIVE_ENGINE || read === null || read.statement === null
-    || read.db !== db || read.kind !== 'order' || read.table !== table) return false;
+    || read.db !== db || read.table !== table) return false;
   const inOrder = keyOrderSlicesToEnd(read);
   if (inOrder !== null) settleKeyOrderBackground(read, inOrder);
   return true;
@@ -10334,20 +10735,20 @@ function keyOrderSlicesFinishedFor(table) {
 /**
  * WebAssembly: what the read stepped in slices costs a row against the
  * statement an edit runs (primaryKeyOrderScanSql's heartbeat form against
- * the runtime library's aggregate, stepped to the end in sql.js: 1.02 s
- * against 0.062 s at a million rows, medians of 10, 15.6 to 17.3 times run
- * by run), rounded up: a cost set too high frees a read nearly done and the
+ * the runtime library's aggregate, stepped to the end in sql.js: 1.27 s
+ * against 0.056 s of CPU at a million rows, medians of 10, a TEXT key; 28
+ * times for an INTEGER one), rounded up: a cost set too high frees a read nearly done and the
  * request reads the table, one aggregate read, where one set too low steps
  * the rest of a read just begun.
  */
-const KEY_ORDER_HEARTBEAT_COST = 17;
+const KEY_ORDER_HEARTBEAT_COST = 23;
 
 /**
  * WebAssembly: steps read's statement to its end and frees it; whether the
  * table is in order, or null when it was not read. A read that has less than
  * KEY_ORDER_HEARTBEAT_COST times cheaper left to step than a read of the whole
  * table by the request's own statement is freed unread instead (null), and
- * the request reads it itself: a read just begun cost about 16 times what
+ * the request reads it itself: a read just begun cost about 23 times what
  * that would.
  */
 function keyOrderSlicesToEnd(read) {
@@ -10388,7 +10789,7 @@ function keyOrderSlicesWorthEnding(read) {
 function keyOrderSlicesBeforeWrite() {
   const read = keyOrderBackground.read;
   if (import.meta.env.DESKTOP_NATIVE_ENGINE || read === null || read.statement === null) return;
-  if (read.db !== db || read.kind !== 'order' || !keyOrderOwed.has(read.table)) {
+  if (read.db !== db || !keyOrderOwed.has(read.table)) {
     endKeyOrderSlices(read);
     return;
   }
@@ -10569,6 +10970,61 @@ function aliasedKeyProjection(identity, alias) {
   ].join(', ');
 }
 
+/**
+ * The check of a one-cell edit against the value the page showed, for
+ * engine-history.js editCells; undefined where none is made. Another program
+ * can delete, reload or renumber rows while a page is on screen (VACUUM gives
+ * the rows of a table with no index new rowids, and a deleted last rowid is
+ * given out again), and the identity the edit names is then another row, or
+ * the cell has a newer value. That can be so for every edit of a page read
+ * before such a commit, not for a session's first alone, though the write lock
+ * keeps other programs out from there on. Only where data_version has moved
+ * since the page was read; that alone refuses nothing, as any other program's
+ * commit, in any table, moves it. Never on WebAssembly, which edits its own
+ * copy of the file.
+ */
+function cellChangeCheck(table, request, textEncoding) {
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || request.n !== 1 || !Array.isArray(request.shown)) return undefined;
+  const readAt = pageDataVersions.get(table);
+  if (readAt === undefined) return undefined;
+  const shown = decodeHistoryValueForJs(request.shown, 0, textEncoding);
+  return (readPrior) => {
+    if (db.dataVersion() === readAt || isShownValue(readPrior(), shown)) return;
+    throw new Error(
+      'Another program changed this row after it was read: "' + request.columns[0] + '" no longer holds the value shown. ' +
+      'Nothing was changed. Select the table again to reload it, then edit the cell.'
+    );
+  };
+}
+
+/**
+ * Ends the session transaction a refused change was sent in, when it holds
+ * nothing: core/native/native-host.js withSessionState, as the refusal is sent
+ * and past the reply savepoint. Left open, it would keep reading the file as it
+ * was, keep a lock the refused statement took, and under a rollback journal keep
+ * other programs from committing, with nothing for the user to save. True when
+ * ended, which the answer tells the host: nothing went with it. Never the
+ * transaction of a cell read session, which its close ends.
+ */
+function endEmptyTransaction() {
+  if (connectionInTransaction() !== true || transactionHoldsWork || transactionMayHoldMore || activeCellReadSession) return false;
+  // Nothing was written in it, so the key order kept so far holds after it, as after a COMMIT.
+  const keyOrder = keyOrderOnEntry(updateCellBatch);
+  try {
+    db.run('ROLLBACK');
+  } catch (error) {
+    console.error('[Worker] Could not end the empty session transaction:', getErrorMessage(error));
+    return false;
+  }
+  if (keyOrder !== null) keepKeyOrderFrom(keyOrder, false);
+  settleHistoryDrops('endEmptyTransaction');
+  return true;
+}
+
+if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
+  self.__sqliteExplorerEndEmptyTransaction = endEmptyTransaction;
+}
+
 async function updateCellBatchWithEngineHistory(table, request, maxEditValueBytes, maxUndoSnapshotBytes) {
   if (!db) throw new Error('No database initialized');
   assertWritableMutation('Batch cell updates');
@@ -10602,6 +11058,7 @@ async function updateCellBatchWithEngineHistory(table, request, maxEditValueByte
     ? changedIdentityUndoBytes(decodeCellEditsForJs(request, identity, textEncoding), identity, aliasColumn)
     : 0;
   const answer = engineHistory.editCells(request, {
+    refuseChangedCell: cellChangeCheck(table, request, textEncoding),
     table,
     identity,
     aliasColumn,
@@ -11162,19 +11619,20 @@ self.onmessage = async (event) => {
   // schema facts read keeps any from being kept while it runs and drops them
   // when it ends; so does any failure (schemaFactsFor).
   schemaFactsMessage += 1;
-  const keepsSchemaFacts = SCHEMA_STABLE_METHODS.has(handler);
+  // The host's BEGIN and Save's COMMIT change no schema, pragma or row a fact reads.
+  const sessionEdge = handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT');
+  const keepsSchemaFacts = sessionEdge || SCHEMA_STABLE_METHODS.has(handler);
   if (!keepsSchemaFacts) schemaFactsUnsafe += 1;
-  // The same for the key order the writes by key rely on (keyOrderTables);
-  // the host's BEGIN and Save's COMMIT change no row.
-  const keepsKeyOrder = KEY_ORDER_STABLE_METHODS.has(handler)
-    || (handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT'));
+  // The same for the key order the writes by key rely on (keyOrderTables).
+  const keepsKeyOrder = sessionEdge || KEY_ORDER_STABLE_METHODS.has(handler);
   if (!keepsKeyOrder) keyOrderUnsafe += 1;
   // A console run keeps it too when none of its statements drops it.
   const consoleDropsAtStart = keyOrderConsoleDrops;
   const openAtStart = connectionInTransaction() === true;
   // What a failure of this message may keep (keyOrderAfterFailure).
   const keyOrderAtEntry = keyOrderOnEntry(handler, payload);
-  if (!openAtStart) transactionHoldsWork = false;
+  if (!openAtStart) transactionHoldsWork = transactionMayHoldMore = false;
+  if (handler === runConsole || handler === setPragma) transactionMayHoldMore = true;
   try {
     // A read of the key order between requests stops for this one
     // (holdKeyOrderBackground; released in the finally below); natively
@@ -11208,8 +11666,8 @@ self.onmessage = async (event) => {
     // clone copy before constructing the download Blob.
     if (targetMethod === 'fetchTableData' && result?.columns) {
       // A plain page's typed arrays move to the host, each its own buffer.
-      const { kinds, numbers, units } = result.columns;
-      self.postMessage(response, [kinds.buffer, numbers.buffer, units.buffer]);
+      const { kinds, numbers, units, integers, blobLengths, blobs } = result.columns;
+      self.postMessage(response, [kinds.buffer, numbers.buffer, units.buffer, integers.buffer, blobLengths.buffer, blobs.buffer]);
     } else if (targetMethod === 'exportDatabase' && result instanceof Uint8Array) {
       const transferableResult = result.byteOffset === 0
         && result.byteLength === result.buffer.byteLength
@@ -11269,7 +11727,7 @@ self.onmessage = async (event) => {
       && !(handler === closeCellReadSession && cellReadSessionEndedItsTransaction)) {
       keyOrderEpoch += 1;
     }
-    if (openAtEnd !== true) transactionHoldsWork = false;
+    if (openAtEnd !== true) transactionHoldsWork = transactionMayHoldMore = false;
     keyOrderOwed.clear();
     if (!import.meta.env.DESKTOP_NATIVE_ENGINE) releaseKeyOrderBackground();
   }

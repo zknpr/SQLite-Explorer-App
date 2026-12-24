@@ -559,6 +559,7 @@ fn updater(app: &AppHandle) -> Result<tauri_plugin_updater::Updater, Unanswered>
         builder.on_before_exit(move || {
             crate::close_all_sidecars(&app);
             ENGINES_CLOSED.store(true, Ordering::Release);
+            crate::finish_state_writes(&app);
         })
     };
     builder.build().map_err(|e| Unanswered::Failed(e.to_string()))

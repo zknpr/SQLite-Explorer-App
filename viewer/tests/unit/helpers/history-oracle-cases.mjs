@@ -233,7 +233,7 @@ export function outcomeOf(error) {
 }
 
 /** Two FNV-1a passes with different seeds: a digest of a long rendering. */
-function digest(text) {
+export function digest(text) {
   if (text.length <= 160) return text;
   let a = 0x811c9dc5; let b = 0x01000193 ^ 0x5bd1e995;
   for (let i = 0; i < text.length; i++) {

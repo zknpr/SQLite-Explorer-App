@@ -14,7 +14,7 @@ const TEXTS = [
   '\u200b\u2060\u00ad\ufffe'
 ];
 /** Names and keys a character apart: each must reach its own row and its own table. */
-export const TWINS = ['key', MARK + 'key', 'k' + MARK + 'ey', 'key' + MARK];
+const TWINS = ['key', MARK + 'key', 'k' + MARK + 'ey', 'key' + MARK];
 const EDIT_LIMIT = 1e6;
 const UNDO = { limitBytes: 1e8, reservedBytes: 0 };
 
@@ -39,11 +39,9 @@ export const TEXT_FIDELITY_SCHEMA = [
 /**
  * Run the cases through `invoke(method, ...payload)`, which answers the
  * method's data or throws, on a database holding TEXT_FIDELITY_SCHEMA;
- * `check(name, got, want)` compares. `asRead` is how a console result
- * has a stored text: sql.js reads one without a leading U+FEFF, so `names` are the
- * twins to reach by table and column name.
+ * `check(name, got, want)` compares.
  */
-export async function runTextFidelity(invoke, check, asRead = (text) => text, names = TWINS) {
+export async function runTextFidelity(invoke, check) {
   const rows = async (sql) => ((await invoke('runQuery', sql))[0]?.rows ?? []).map((row) => Array.from(row));
   const hexes = TEXTS.map(hexOf);
   const inRows = async (from) => (await rows('SELECT hex(CAST(a AS BLOB)) FROM t WHERE id BETWEEN ' + from + ' AND ' + (from + 99) + ' ORDER BY id')).map(([hex]) => hex);
@@ -87,11 +85,12 @@ export async function runTextFidelity(invoke, check, asRead = (text) => text, na
   const keyed = async () => new Map(await rows('SELECT hex(CAST(k AS BLOB)), v FROM k'));
   const tables = async () => {
     const found = [];
-    for (const name of names) found.push((await invoke('fetchTableData', name, { columns: ['x'], limit: 5, offset: 0 })).rows.map((row) => row[0]));
+    for (const name of TWINS) found.push((await invoke('fetchTableData', name, { columns: ['x'], limit: 5, offset: 0 })).rows.map((row) => row[0]));
     return found;
   };
-  const tableOf = (name) => 'table ' + TWINS.indexOf(name);
-  check('pages by table name', await tables(), names.map((name) => [tableOf(name)]));
+  check('pages by table name', await tables(), TWINS.map((_, i) => ['table ' + i]));
+  const listed = (await invoke('fetchSchema')).tables.map((entry) => entry.identifier);
+  check('the schema names every table', TWINS.map((name) => listed.filter((identifier) => identifier === name).length), TWINS.map(() => 1));
   for (const [i, key] of TWINS.entries()) {
     const at = ['no such character', 'at the start', 'inside', 'at the end'][i];
     const rowId = encodePrimaryKeyRecordId([{ identifier: 'k', declaredType: 'TEXT', position: 1 }], [key]);
@@ -105,11 +104,10 @@ export async function runTextFidelity(invoke, check, asRead = (text) => text, na
     await undo(removed);
     check('a delete by key, ' + at + ', undone', [...await keyed()], [...want]);
 
-    if (!names.includes(key)) continue;
     const inTable = await edit(key, [{ rowId: 1, column: 'x', value: 'edited' }]);
-    check('an edit by table name, ' + at, await tables(), names.map((name) => [name === key ? 'edited' : tableOf(name)]));
+    check('an edit by table name, ' + at, await tables(), TWINS.map((_, j) => [j === i ? 'edited' : 'table ' + j]));
     await undo(inTable);
-    check('an edit by table name, ' + at + ', undone', await tables(), names.map((name) => [tableOf(name)]));
+    check('an edit by table name, ' + at + ', undone', await tables(), TWINS.map((_, j) => ['table ' + j]));
     const inColumn = await edit('c', [{ rowId: 1, column: key, value: 'edited' }]);
     check('an edit by column name, ' + at, await rows('SELECT * FROM c'), [[1, ...TWINS.map((_, j) => (j === i ? 'edited' : null))]]);
     await undo(inColumn);
@@ -120,7 +118,7 @@ export async function runTextFidelity(invoke, check, asRead = (text) => text, na
   const page = await invoke('fetchTableData', 'stored', { columns: ['a', 'b'], limit: 100, offset: 0 });
   check('a grid page', page.rows.map((row) => text(row[0])), READ);
   const run = await invoke('runConsole', 'SELECT a, b FROM stored ORDER BY id', {});
-  check('a console result', run.results[0].rows.map((row) => row[0]), READ.map(asRead));
+  check('a console result', run.results[0].rows.map((row) => row[0]), READ);
   for (const utf8Chunks of [false, true]) {
     const exported = await invoke('exportTable', { table: 'stored' }, ['a', 'b'], {}, {}, { format: 'json', utf8Chunks, maxExportBytes: 1e8 });
     const decoder = new TextDecoder('utf-8', { ignoreBOM: true });

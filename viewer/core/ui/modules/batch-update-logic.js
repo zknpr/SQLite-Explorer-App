@@ -9,7 +9,7 @@
  * Types live in batch-update-logic.d.ts.
  */
 
-import { hasIntegerOrNumericAffinity } from './utils.js';
+import { parseGridInputValue } from './utils.js';
 
 /**
  * Group the selected cells by column index.
@@ -61,7 +61,7 @@ export function summarizeColumnValue(values) {
  * ({ value, dataset:{ isnull, ispatch } }) — in the browser these are the
  * real <input> elements; in tests they are plain stand-ins. Mirrors the
  * batch form's rules: skip cells left blank (unless explicitly NULL), tag
- * json_patch operations, and coerce numeric column types.
+ * json_patch operations, and convert typed text as the cell editors do.
  */
 export function prepareBatchUpdates(
     selectedCells,
@@ -101,20 +101,7 @@ export function prepareBatchUpdates(
         } else if (isPatch) {
             operation = 'json_patch';
         } else {
-            // Coerce numeric column types when the input parses as a number.
-            // Normalize case: SQLite stores the declared type verbatim, so a column
-            // may report e.g. 'integer' rather than 'INTEGER'.
-            const colType = (colDef.type || '').toUpperCase();
-            const numericValue = Number(value);
-            if ((usesDeclaredPrimaryKey && colDef.isPrimaryKey || colDef.isRowidAlias === true)
-                && hasIntegerOrNumericAffinity(colType)
-                && /^[+-]?\d+$/.test(value.trim())
-                && !Number.isSafeInteger(numericValue)) {
-                finalValue = value.trim();
-            } else if ((colType === 'INTEGER' || colType === 'REAL' || colType === 'NUMERIC')
-                && !isNaN(Number(value)) && value.trim() !== '') {
-                finalValue = numericValue;
-            }
+            finalValue = parseGridInputValue(value, colDef, usesDeclaredPrimaryKey && colDef.isPrimaryKey === true);
         }
 
         updates.push({

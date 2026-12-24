@@ -1,5 +1,154 @@
 # Changelog
 
+## 0.5.1
+
+### Speed
+
+- Importing CSV or JSON on the native engine takes about a quarter of the time:
+  100,000 rows in 0.35 s against 1.4 s in 0.5.0 (Apple Silicon Mac).
+- Single edits, with their undo and redo, take about half the time on the
+  native engine. The first change after a Save is faster too, most of all in
+  tables with many columns.
+- The grid does about half the work in a fast scroll, and clicking a table,
+  undo and redo no longer rebuild the list of tables.
+- On the native engine, tables with BLOBs or integers past 2^53 open and scroll
+  as fast as others.
+- Paging through a sorted table with an `INTEGER PRIMARY KEY` no longer slows
+  down with the page number.
+- On the native engine, a filter with few matches is found faster in a large
+  table sorted by an indexed column. Some other filtered pages take a few
+  milliseconds longer.
+- On a later page of a large table, Refresh From Disk, undo and console changes
+  show the rows before the table is counted. Going back to an unchanged table
+  no longer counts its rows again.
+- Undoing a large edit of a table with unique, check or foreign key rules is
+  several times faster, and clearing a large selection no longer freezes the
+  grid.
+- Saving a large cell to a file takes a fraction of the time.
+- Table exports to CSV, JSON and SQL take less processor time on both engines.
+- The check of the key order before the first edit in a very large
+  `WITHOUT ROWID` table takes about a quarter less processor time than in
+  0.5.0. Viewing such a table with indexes no longer keeps a processor core
+  busy in the background.
+- Databases with thousands of tables open and refresh faster, and creating or
+  changing tables and views is faster where there are many triggers.
+- Closing a tab and opening a file no longer wait for a fixed pause or for the
+  list of recent files to reach the disk.
+- Starting the app by opening a file takes about a third of the processor time
+  it took in 0.5.0, up to the moment the file shows (measured in the page
+  alone, Apple Silicon Mac).
+- You can click, edit and turn pages while the rows of a large table are still
+  being counted.
+- Large results in the SQL console show, scroll and open again faster.
+
+### Editing
+
+- A long scroll jump while a cell has the focus stays where you put it.
+- An edit of several columns can still be undone after a `UNIQUE` index was
+  made on its table.
+- A JSON import stores whole numbers past 2,147,483,647 as integers. Before,
+  3000000000 became 3000000000.0 in a column without a type and in a `TEXT`
+  column.
+- A sorted page shows row ids past 2^53 exactly.
+- The WebAssembly engine, too, now keeps the invisible character U+FEFF at the
+  start of a text or a name.
+- Text typed in a cell, the inspector, Add Row or Batch Update is stored the way
+  SQLite stores it: leading zeros, a plus sign, hexadecimal and long numbers in
+  a `TEXT` column stay as typed. The line breaks of a text stay as they are.
+- Text typed in a cell is stored when you click elsewhere, also on another page,
+  a sort or a filter, and the app asks about it when you close the tab, the
+  window or the app. So is text typed while an earlier one is still being
+  stored, and Save includes it.
+- A text that the database refuses stays in its cell when the rows are drawn
+  again, and the rows marked on the screen are the ones that Delete removes.
+  Where its cell is gone, the line at the bottom repeats the text.
+- A text wider than its cell stays on one line while you type it, and the reason
+  of a refused text goes away with the text when you press Escape.
+- Format JSON and Compact JSON change white space only.
+- Batch Update keeps what you typed when an update is refused or cancelled, and
+  an emptied field says that it stores an empty string.
+- Replace can be used again after you cancel its file chooser. Before, its
+  button stayed on "Selecting..." until the inspector was closed.
+- Replace takes a UTF-16 text file and shows the new value in the grid. In a
+  UTF-16 database it takes a cell's own saved file in every language, and asks
+  for a byte order mark where a file could be UTF-8 or UTF-16.
+- An import that ends after you switched to another database says how it ended,
+  and in which database.
+- An edit is refused, with the reason, when another program changed the cell
+  while it was on your screen (native engine).
+- Undo works for added, imported and deleted rows in tables of up to 1,998
+  columns.
+- A new table, an import, a deleted row or a changed setting is no longer
+  reported as failed after 60 seconds while it is still being made.
+
+### Saving
+
+- Save, undo, redo and the SQL console wait for the changes asked for before
+  them, and "Saved" means that those changes are in the file.
+- A change made while the file is being written stays marked as unsaved.
+- With Auto-Commit on, a change whose save is refused stays in the database as
+  unsaved, and a line at the bottom says why. Undo and redo are saved too.
+- After a failed Save that lost the changes, the next Save no longer says
+  "Saved". Errors say when unsaved changes were discarded with them.
+- A change that the database refuses no longer keeps other programs from
+  writing when nothing is unsaved.
+- Closing a tab, a window or the app asks about a change that is still being
+  made.
+- A click on a database tab counts also when the tabs change under the mouse,
+  as after typing in a cell.
+- Closing a database without saving no longer leaves a journal file beside it,
+  except where taking back a very large change does not end in time.
+- On the WebAssembly engine a save is refused, and your edits stay, while
+  another program is writing the file or has just opened it in WAL mode, and
+  when another program changed the file at the moment of your last save.
+- On Windows, a save on the WebAssembly engine that fails because another
+  program has the file open says so, instead of "Access is denied".
+- A long statement in the SQL console is no longer given up after ten minutes.
+- Point at the line at the bottom to read a message that is too long for it.
+- When macOS ends the process that shows a window with unsaved changes, the
+  window loads again and says that they are lost. Before, it stayed empty.
+
+### Opening files
+
+- A database opened by a symbolic link opens read-only and names the file to
+  open instead.
+- When several files are opened at once, the line at the bottom names each one
+  that could not be opened, also when others open after it.
+- Refresh From Disk opens the new file when the old one was replaced, and finds
+  FTS3 and FTS4 tables that another program added.
+- On the WebAssembly engine, a database that another program writes while it is
+  being opened or refreshed is read again, so that old and new rows are not
+  mixed. If the writing goes on, the app says so.
+- A file whose tab was closed while it was being refreshed can be opened again
+  in the same window.
+- Opening a file no longer closes the empty untitled.db while the SQL console
+  is still working in it.
+- Configuration asks before it puts a database with FTS3 or FTS4 tables in WAL
+  mode, where they cannot be shown.
+- Tables whose names start with "sqlite", and tables that use another program's
+  own collation, can be opened and exported.
+- A column that another program renamed or removed is reported, instead of
+  shown as its own name in every row.
+
+### Export and SQL console
+
+- The SQL console shows and exports integers past 2^53 exactly.
+- Tables exported as SQL keep Windows line ends.
+- An export of selected rows says so, and an export says how it ended also
+  after you switch to another database.
+
+### Settings
+
+- Configuration no longer offers Journal Mode OFF: Save, undo and discard need
+  a journal.
+- Configuration says when SQLite did not take a setting, such as Auto Vacuum,
+  and what the change needs.
+- A setting changed in one window applies in all of them, and saving one no
+  longer puts back an older value of another. A `settings.json` that is not
+  valid JSON is kept beside the new one.
+- Started from a terminal, the app keeps running after the terminal is closed
+  (macOS and Linux).
+
 ## 0.5.0
 
 On macOS and Linux, restart the app after updating from 0.4.1. Until then,

@@ -203,6 +203,8 @@ export interface ColumnMetadata {
   isRowidAlias?: boolean;
   /** The collation a WITHOUT ROWID primary key compares this member with. */
   primaryKeyCollation?: string;
+  /** True for a STRICT table's ANY column, which stores a text as it was typed. */
+  isStrictAny?: boolean;
 }
 
 /**
@@ -741,6 +743,8 @@ export interface CellUpdate {
   column: string;
   value: CellValue;
   originalValue?: CellValue;
+  /** The value the cell's editor was opened on (history-codec.ts encodeShownValue); only an edit of one cell sends it. */
+  shown?: CellValue;
   operation?: CellUpdateOperation;
 }
 

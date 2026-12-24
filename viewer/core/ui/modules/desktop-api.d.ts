@@ -15,8 +15,11 @@ import type { RecordId, CellValue, ColumnMetadata } from '../../../src/core/type
 export interface DesktopApiHost {
     readonly writesCopies?: boolean;
     activeDatabaseId?(): string | null;
+    listDatabases?(): ReadonlyArray<{ dbId: string; name: string }>;
+    noteCellDraft?(dbId: string | null, hasDraft: boolean): void;
     /** On the active database, or on `dbId`. */
     invoke(method: string, args: unknown[], dbId?: string): Promise<unknown>;
+    changeComing?(): () => void;
 }
 
 export const RPC_TIMEOUT_MS: number;
@@ -36,6 +39,8 @@ export function getVsCodeState(): object | undefined;
 export function saveVsCodeState(stateObj: unknown): void;
 
 export interface DesktopBackendApi {
+    databaseName(dbId: string | null): string | undefined;
+    noteCellDraft(dbId: string | null, hasDraft: boolean): void;
     initialize(): Promise<unknown>;
     saveSidebarState(state: unknown): Promise<unknown>;
     exportDb(filename: string): Promise<unknown>;

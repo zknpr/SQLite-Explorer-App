@@ -2,12 +2,14 @@ import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createDeferred } from './helpers/deferred';
 import { createDesktopHost, MAX_OPEN_DATABASES } from '../../core/ui/modules/desktop-host.js';
+import { backendApi, initDesktopApi } from '../../core/ui/modules/desktop-api.js';
 import { estimateUndoMemoryBytes as estimateEntryBytes } from '../../src/core/undo-history.ts';
 import { MAX_FRAME_BYTES as FRAME_CAP, encodeFrameValue as encodeWire, decodeFrameValue as decodeWire } from '../../core/native/frame-codec.js';
 import { encodeTransferText as transferText, sliceTransferText as slicePieces } from '../../core/native/native-transfer.js';
 import { HISTORY_VALUE_TAG } from '../../src/core/history-codec.ts';
 import { encodePackedPageFrame } from '../../core/native/packed-page-frame.js';
 import { PENDING_WORDS, PENDING_WORD_CHANNEL, SHARED_WORDS_PROBE } from '../../src/core/console-stop.ts';
+import { MAX_CELL_READ_CHUNK_BYTES, validateCellReadWindow } from '../../src/core/cell-read.ts';
 
 // Untyped UI modules: resolved through a path variable inside a hook, so tsc
 // does not demand declaration files for them — the same convention the other
@@ -16,6 +18,7 @@ import { PENDING_WORDS, PENDING_WORD_CHANNEL, SHARED_WORDS_PROBE } from '../../s
 // the same live instances the host mutates.
 const stateModulePath = '../../core/ui/modules/state.js';
 const dbUiStateModulePath = '../../core/ui/modules/db-ui-state.js';
+const countCacheModulePath = '../../core/ui/modules/count-cache.js';
 /** The live viewer state singleton the desktop host swaps per database. */
 let state: Record<string, any>;
 let PER_DB_STATE_FIELDS: readonly string[];
@@ -49,6 +52,7 @@ type Envelope = {
  * replying would hide a closed database still serving.
  */
 function makeFakeWorker(handlers: Record<string, (args: unknown[]) => unknown>, posted: Envelope[]) {
+  let busy: Promise<void> | null = null;
   const worker = {
     terminated: false,
     onmessage: null as null | ((ev: { data: unknown }) => void),
@@ -60,21 +64,30 @@ function makeFakeWorker(handlers: Record<string, (args: unknown[]) => unknown>, 
       if (msg?.channel !== 'rpc') return;
       posted.push(msg);
       const { messageId, targetMethod, payload } = msg.content;
-      queueMicrotask(() => {
+      const answer = (data: unknown) => {
+        if (data === NO_REPLY) return;   // stays in flight on purpose
+        worker.onmessage?.({ data: { channel: 'rpc', content: { kind: 'response', messageId, success: true, data } } });
+      };
+      const refuse = (error: unknown) => worker.onmessage?.({ data: { channel: 'rpc', content: {
+        kind: 'response', messageId, success: false,
+        errorMessage: error instanceof Error ? error.message : String(error)
+      } } });
+      const run = () => {
         if (worker.terminated) return;
         try {
           const handler = handlers[targetMethod];
           if (!handler) throw new Error(`no fake for ${targetMethod}`);
           const data = handler(payload);
-          if (data === NO_REPLY) return;   // stays in flight on purpose
-          worker.onmessage?.({ data: { channel: 'rpc', content: { kind: 'response', messageId, success: true, data } } });
+          // A handler that answers later holds up the calls behind it, as a
+          // worker busy with a statement does.
+          if (data instanceof Promise) busy = data.then(answer, refuse);
+          else answer(data);
         } catch (error) {
-          worker.onmessage?.({ data: { channel: 'rpc', content: {
-            kind: 'response', messageId, success: false,
-            errorMessage: error instanceof Error ? error.message : String(error)
-          } } });
+          refuse(error);
         }
-      });
+      };
+      if (busy) busy = busy.then(run);
+      else queueMicrotask(run);
     },
     terminate() { worker.terminated = true; }
   };
@@ -691,9 +704,117 @@ test('updateExtensionSetting translates autoCommit onto instantCommit', async ()
   let settings = await host.invoke('getExtensionSettings', []) as Record<string, unknown>;
   assert.equal(settings.autoCommit, true);
   await host.invoke('updateExtensionSetting', ['autoCommit', false]);
-  assert.deepEqual(saved.settings, {});   // back to default → empty delta
+  assert.deepEqual(saved.settings, { instantCommit: null });   // back to its default: out of the file
   settings = await host.invoke('getExtensionSettings', []) as Record<string, unknown>;
   assert.equal(settings.autoCommit, false);
+});
+
+/**
+ * Two windows of one app over one settings.json: `file` is what the shell's
+ * save_settings and load_settings make of it (lib.rs merge_settings), and a
+ * window hears of another's save, never of its own.
+ */
+function twoWindows(file: Record<string, unknown>) {
+  const listeners: Array<(() => void) | undefined> = [];
+  const saves: Array<Record<string, unknown>[]> = [[], []];
+  const themes: unknown[][] = [[], []];
+  const windows = [0, 1].map(at => {
+    const { host, saved } = makeHost({ updateCell: () => 1, exportDatabase: () => new Uint8Array([9]) }, {
+      loadSettings: async () => ({ ...file }),
+      saveSettings: async (changes: Record<string, unknown>) => {
+        saves[at].push(changes);
+        for (const [key, value] of Object.entries(changes)) {
+          if (value === null) delete file[key];
+          else file[key] = value;
+        }
+        listeners[1 - at]?.();
+      },
+      onSettingsChanged: (handler: () => void) => { listeners[at] = handler; }
+    });
+    host.setWebviewMethods({
+      refreshContent: async () => ({ success: true }),
+      updateTheme: async (value: unknown) => { themes[at].push(value); }
+    });
+    return { host, saved };
+  });
+  return { windows, saves, themes };
+}
+const settled = () => new Promise(resolve => setTimeout(resolve, 5));
+
+test('auto-commit turned off in one window is off in the other one, and stays off', async () => {
+  const file: Record<string, unknown> = { instantCommit: 'always', maxFileSize: 0 };
+  const { windows: [a, b], saves, themes } = twoWindows(file);
+  await a.host.start();
+  await b.host.start();
+  await b.host.openFromShellPath('/tmp/b.db');
+
+  await a.host.invoke('updateExtensionSetting', ['autoCommit', false]);
+  await settled();
+  // The other window stops writing each edit into its file.
+  await b.host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  assert.equal(b.saved.path, undefined, 'the edit waits for a save');
+  assert.equal(b.host.hasUnsavedChanges(), true);
+  assert.deepEqual(saves[1], [], 'hearing of a setting saves nothing');
+
+  // What it saves for itself afterwards brings nothing back, and takes out
+  // nothing the user put into the file by hand.
+  await b.host.invoke('updateExtensionSetting', ['consoleHistory', ['SELECT 1']]);
+  await b.host.invoke('updateExtensionSetting', ['theme', 'nord']);
+  await settled();
+  assert.deepEqual(file, { maxFileSize: 0, consoleHistory: ['SELECT 1'], theme: 'nord' });
+  assert.deepEqual(themes, [['nord'], []]);
+});
+
+test('a setting read while this window saves its own change does not take it back', async () => {
+  const answers: Array<() => void> = [];
+  let file: Record<string, unknown> = {};
+  let changed = () => {};
+  const { host, saved } = makeHost({ updateCell: () => 1, exportDatabase: () => new Uint8Array([9]) }, {
+    loadSettings: async () => {
+      const read = { ...file };
+      if (answers.length > 0 || Object.keys(file).length > 0) await new Promise<void>(answer => answers.push(answer));
+      return read;
+    },
+    saveSettings: async (changes: Record<string, unknown>) => { file = { ...file, ...changes }; },
+    onSettingsChanged: (handler: () => void) => { changed = handler; }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/w.db');
+
+  // Another window turned auto-commit on; this window turns it off while it
+  // still waits for the answer that says so.
+  file = { instantCommit: 'always' };
+  changed();
+  await settled();
+  await host.invoke('updateExtensionSetting', ['autoCommit', false]);
+  answers[0]?.();
+  await settled();
+  answers[1]?.();
+  await settled();
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  assert.equal(saved.path, undefined, 'the edit waits for a save');
+  assert.equal(answers.length, 2, 'the settings were read once more');
+});
+
+test('a refused setting goes back alone', async () => {
+  const answers: Array<(error?: Error) => void> = [];
+  const { host } = makeHost({}, {
+    saveSettings: () => new Promise<void>((resolve, reject) => {
+      answers.push(error => error ? reject(error) : resolve());
+    })
+  });
+  await host.start();
+  const refused = host.invoke('updateExtensionSetting', ['autoCommit', true]);
+  const taken = host.invoke('updateExtensionSetting', ['theme', 'nord']);
+  await settled();
+  answers[1]();
+  await taken;
+  answers[0](new Error('disk full'));
+  await assert.rejects(refused, /disk full/);
+  const settings = await host.invoke('getExtensionSettings', []) as Record<string, unknown>;
+  assert.equal(settings.autoCommit, false);
+  assert.equal(settings.theme, 'nord');
 });
 
 test('cell-edit behavior is pushed to the webview at start and on change', async () => {
@@ -1126,6 +1247,101 @@ test('open → edit → saveToDisk writes exported bytes to the opened path and 
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
+/**
+ * A WebAssembly host over one cell that keeps its value, whose file writes
+ * wait for `write()`: whether the database is unsaved can be held to what the
+ * file holds. `tick` lets everything already answered settle.
+ */
+async function hostWithSlowWrites(bridgeOverrides: Record<string, unknown> = {}, engine: Record<string, (args: unknown[]) => unknown> = {}) {
+  const cell = { value: 'original', file: 'original' };
+  const undo: string[] = [];
+  const redo: string[] = [];
+  const writes: Array<{ image: string; done: () => void; fail: (error: Error) => void }> = [];
+  const write = (bytes: Uint8Array, target: string | undefined) => new Promise<string | undefined>((resolve, reject) => {
+    const image = new TextDecoder().decode(bytes);
+    writes.push({ image, done: () => { cell.file = image; resolve(target); }, fail: reject });
+  });
+  const made = makeHost({
+    updateCell: (args) => { undo.push(cell.value); redo.length = 0; cell.value = String(args[3]); return 1; },
+    undoModification: () => { redo.push(cell.value); cell.value = undo.pop()!; return { success: true }; },
+    redoModification: () => { undo.push(cell.value); cell.value = redo.pop()!; return { success: true }; },
+    exportDatabase: () => new TextEncoder().encode(cell.value),
+    ...engine
+  }, {
+    saveDatabase: (_path: string, bytes: Uint8Array) => write(bytes, undefined),
+    saveDatabaseAs: (_name: string, bytes: Uint8Array) => write(bytes, '/tmp/as.db'),
+    ...bridgeOverrides
+  });
+  await made.host.start();
+  made.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  const tick = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  const editTo = (value: string) => made.host.invoke('updateCell', ['t', 1, 'c', value, null, 1048576]);
+  const isDirty = () => made.host.listDatabases()[0].isDirty;
+  return { ...made, cell, writes, tick, editTo, isDirty };
+}
+
+test('an edit made while a Save writes the file stays unsaved, and the next Save writes it', async () => {
+  const { host, cell, writes, tick, editTo, isDirty } = await hostWithSlowWrites();
+  await host.openFromShellPath('/tmp/a.db');
+  await editTo('first');
+  const save = host.saveToDisk();
+  await tick();
+  assert.equal(writes[0].image, 'first');
+  await editTo('second');
+  writes[0].done();
+  assert.equal((await save).success, true);
+  assert.deepEqual([cell.file, isDirty()], ['first', true]);
+  const next = host.saveToDisk();
+  await tick();
+  writes[1].done();
+  await next;
+  assert.deepEqual([cell.file, isDirty()], ['second', false]);
+});
+
+test('more edits than the history holds, made while a Save writes the file, stay unsaved', async () => {
+  const { host, cell, writes, tick, editTo, isDirty } = await hostWithSlowWrites();
+  await host.openFromShellPath('/tmp/a.db');
+  await editTo('first');
+  const save = host.saveToDisk();
+  await tick();
+  for (let edit = 1; edit <= 101; edit++) await editTo(`later ${edit}`);
+  writes[0].done();
+  await save;
+  assert.equal(isDirty(), true);
+  while ((await host.invoke('triggerUndo', []) as { performed: boolean }).performed) { /* all that is left */ }
+  assert.deepEqual([cell.file, cell.value, isDirty()], ['first', 'later 1', true]);
+});
+
+test('an edit made while a database without a file is being saved to a new one stays unsaved', async () => {
+  const { host, cell, writes, tick, editTo, isDirty } = await hostWithSlowWrites();
+  await editTo('first');
+  const save = host.saveToDisk();
+  await tick();
+  await editTo('second');   // while the save dialog is open
+  writes[0].done();
+  assert.deepEqual(await save, { success: true, savedAs: 'as.db' });
+  assert.deepEqual([cell.file, isDirty()], ['first', true]);
+});
+
+test('Saves on each edit write the file one after another, the newest image last', async () => {
+  const { host, cell, writes, tick, editTo, isDirty } = await hostWithSlowWrites({ loadSettings: async () => ({ instantCommit: 'always' }) });
+  await host.openFromShellPath('/tmp/a.db');
+  const first = editTo('first');
+  await tick();
+  const second = editTo('second');
+  await tick();
+  assert.deepEqual(writes.map(write => write.image), ['first'], 'the second waits for the first');
+  // A refused write keeps its edit, which is answered as made, and holds up nothing.
+  writes[0].fail(new Error('disk full'));
+  await first;
+  assert.equal(isDirty(), true);
+  await tick();
+  assert.deepEqual(writes.map(write => write.image), ['first', 'second']);
+  writes[1].done();
+  await second;
+  assert.deepEqual([cell.file, isDirty()], ['second', false]);
+});
+
 // The maxFileSize bound is the SHELL's to enforce (read_database_bytes refuses
 // before it allocates, native_open before it spawns): the host's job is to
 // hand the configured bound to both lanes and surface the refusal sentence.
@@ -1245,6 +1461,26 @@ test('exportTable assembles worker chunks and saves via bridge.saveFileAs', asyn
   await host.invoke('exportTable', [{ table: 'users' }, ['a', 'b'], null, null, { format: 'csv' }]);
   assert.equal(savedAs.name, 'users.csv');
   assert.equal(savedAs.text, 'a,b\n1,2\n');
+});
+
+test('exportTable asks a WebAssembly worker for UTF-8 chunks and saves their bytes joined', async () => {
+  const file = new TextEncoder().encode('a,b\né,世界\n');
+  let saved: Uint8Array | undefined;
+  let recordedArgs: unknown[] = [];
+  const { host } = makeHost(
+    {
+      exportTable: (args: unknown[]) => {
+        recordedArgs = args;
+        // The second chunk starts inside a character.
+        return { contentChunks: [file.slice(0, 5), file.slice(5)], filename: 'users.csv', mimeType: 'text/csv' };
+      }
+    },
+    { saveFileAs: async (_name: string, b: Uint8Array) => { saved = b; return '/tmp/u.csv'; } }
+  );
+  await host.start();
+  await host.invoke('exportTable', [{ table: 'users' }, ['a', 'b'], null, null, { format: 'csv' }]);
+  assert.equal((recordedArgs[4] as Record<string, unknown>).utf8Chunks, true);
+  assert.deepEqual(Array.from(saved ?? []), Array.from(file));
 });
 
 test('exportTable injects the desktop export cap while preserving caller-passed options', async () => {
@@ -1494,7 +1730,17 @@ type NativeLog = {
  */
 function makeNativeBridgeMembers(
   handlers: Record<string, (args: unknown[], dbId: string) => unknown>,
-  opts: { available?: boolean; openError?: string } = {}
+  opts: {
+    available?: boolean; openError?: string;
+    /**
+     * The sidecar's session transaction (core/native/native-host.js
+     * dispatchFrame): a change sent inSession opens one when none is open, and
+     * a refused change or COMMIT says whether one is open after it. A refused
+     * change ends a transaction that holds nothing and says so. Without it the
+     * answers say nothing, as a lost one does, and the host probes.
+     */
+    session?: { isOpen: () => boolean; begin: () => unknown; rollback: () => unknown };
+  } = {}
 ) {
   const log: NativeLog = {
     opens: [], openedIds: [], closes: 0, closedIds: [],
@@ -1502,6 +1748,8 @@ function makeNativeBridgeMembers(
   };
   const live = new Set<string>();
   let idSeq = 0;
+  /** Whether the session transaction may hold something (worker.js transactionHoldsWork, transactionMayHoldMore). */
+  let holds = false;
   const requireLive = (dbId: string) => {
     if (!live.has(dbId)) throw new Error(`ERR_NATIVE_UNKNOWN_DB: ${String(dbId)}`);
   };
@@ -1526,11 +1774,24 @@ function makeNativeBridgeMembers(
       const respond = (success: boolean, data: unknown, errorMessage?: string, more?: Record<string, unknown>) =>
         JSON.stringify({ channel: 'rpc', content: { kind: 'response', messageId, success, data, errorMessage, ...more } });
       if (!handler) return respond(false, undefined, `no native fake for ${targetMethod}`);
+      const { session } = opts;
+      const inSession = (envelope.content as { inSession?: boolean }).inSession === true;
+      const saysSession = session !== undefined && (inSession || (targetMethod === 'runQuery' && payload[0] === 'COMMIT'));
       try {
-        const answer = handler(payload, dbId);
+        if (session && !session.isOpen()) holds = false;
+        if (session && inSession && !session.isOpen()) session.begin();
+        if (targetMethod === 'runConsole' || targetMethod === 'setPragma') holds = true;
+        const given = handler(payload, dbId);
+        const answer = given instanceof Promise ? await given : given;
+        if (inSession) holds = true;
         return answer instanceof WithContent ? respond(true, answer.data, undefined, answer.more) : respond(true, answer);
       } catch (error) {
-        return respond(false, undefined, error instanceof Error ? error.message : String(error), (error as { more?: Record<string, unknown> })?.more);
+        const heldNothing = saysSession && inSession && !holds && session!.isOpen();
+        if (heldNothing) session!.rollback();
+        return respond(false, undefined, error instanceof Error ? error.message : String(error), {
+          ...(error as { more?: Record<string, unknown> })?.more,
+          ...(saysSession ? { nativeSession: { open: session!.isOpen(), ...(heldNothing ? { heldNothing } : {}) } } : {})
+        });
       }
     },
     // Deliberately NOT idempotent, matching the shell: a second close of the
@@ -1676,8 +1937,23 @@ function inFrameConsole(
     const session = options?.nativeSession as { begin: boolean } | undefined;
     if (session === undefined) return run(args, dbId);
     const { nativeSession: _session, ...runOptions } = options!;
-    let data: unknown;
+    const refuse = (error: unknown): never => {
+      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { more: { nativeSession: { open: txn.open } } });
+    };
     let began = false;
+    const finish = (data: unknown) => {
+      let state: Record<string, unknown> = { open: txn.open };
+      if (began && !(data as { mutated?: boolean } | undefined)?.mutated && txn.open) {
+        try {
+          exec('COMMIT');
+          state = { open: txn.open };
+        } catch (error) {
+          state = { open: txn.open, commitError: { name: 'Error', message: (error as Error).message } };
+        }
+      }
+      return new WithContent(data, { nativeSession: state });
+    };
+    let data: unknown;
     try {
       if (session.begin && !txn.open) {
         exec('BEGIN');
@@ -1685,42 +1961,38 @@ function inFrameConsole(
       }
       data = run([args[0], runOptions, ...args.slice(2)], dbId);
     } catch (error) {
-      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { more: { nativeSession: { open: txn.open } } });
+      return refuse(error);
     }
-    let state: Record<string, unknown> = { open: txn.open };
-    if (began && !(data as { mutated?: boolean } | undefined)?.mutated && txn.open) {
-      try {
-        exec('COMMIT');
-        state = { open: txn.open };
-      } catch (error) {
-        state = { open: txn.open, commitError: { name: 'Error', message: (error as Error).message } };
-      }
-    }
-    return new WithContent(data, { nativeSession: state });
+    return data instanceof Promise ? data.then(finish, refuse) : finish(data);
   };
 }
 
+/** A native host's handlers, or what makes them from the transaction fake's `exec`. */
+type NativeHandlers = Record<string, (args: unknown[]) => unknown>
+  | ((exec: (sql: unknown) => unknown) => Record<string, (args: unknown[]) => unknown>);
+
 function makeNativeHost(
-  nativeHandlers: Record<string, (args: unknown[]) => unknown> = {},
+  nativeHandlers: NativeHandlers = {},
   workerHandlers: Record<string, (args: unknown[]) => unknown> = {},
   bridgeOverrides: Record<string, unknown> = {},
-  nativeOpts: { available?: boolean; openError?: string; txnFlavor?: 'classic' | 'fork' } = {},
+  nativeOpts: { available?: boolean; openError?: string; txnFlavor?: 'classic' | 'fork'; reportsSession?: boolean } = {},
   hostOptions: Record<string, unknown> = {}
 ) {
-  const { txn, exec } = makeTxnFake(nativeOpts.txnFlavor);
+  const { txn, exec, mutate } = makeTxnFake(nativeOpts.txnFlavor);
   const handlers: Record<string, (args: unknown[], dbId: string) => unknown> = {
     // Re-init opens a fresh engine session: any transaction is implicitly gone.
     initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
     runQuery: (args) => exec(args[0]),
     ping: () => true,
-    ...nativeHandlers
+    ...(typeof nativeHandlers === 'function' ? nativeHandlers(exec) : nativeHandlers)
   };
   // The frame runs its BEGIN and COMMIT as the statements runQuery runs, so a
   // test's runQuery fake (a failing COMMIT) answers them too.
   if (handlers.runConsole) handlers.runConsole = inFrameConsole(handlers.runConsole, txn, (sql) => handlers.runQuery([sql], ''));
-  const { members, log } = makeNativeBridgeMembers(handlers, nativeOpts);
+  const { members, log } = makeNativeBridgeMembers(handlers, nativeOpts.reportsSession
+    ? { ...nativeOpts, session: { isOpen: () => txn.open, begin: () => exec('BEGIN'), rollback: () => exec('ROLLBACK') } } : nativeOpts);
   const made = makeHost(workerHandlers, { ...members, ...bridgeOverrides }, hostOptions);
-  return { ...made, nativeLog: log, txn, execTxnSql: exec };
+  return { ...made, nativeLog: log, txn, execTxnSql: exec, mutateTxn: mutate };
 }
 
 /** targetMethods of everything sent over the native transport, in order. */
@@ -2017,6 +2289,202 @@ test("instantCommit='always' on native commits each mutation immediately", async
   await host.invoke('updateCell', ['t', 1, 'c', 'v2', 'v1', 1048576]);
   assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
   assert.equal(host.hasUnsavedChanges(), false);
+});
+
+/**
+ * A database with Auto-Commit on whose Saves are refused while `refusal.now`
+ * holds a reason, the change staying pending: natively the COMMIT, on
+ * WebAssembly the shell's write.
+ */
+async function autoCommitHost(engine: 'native' | 'wasm') {
+  const refusal: { now: string | null } = { now: null };
+  const notices: Array<{ dbId: string; name: string; reason: string }> = [];
+  const shell: Array<[boolean, number]> = [];
+  let title = '';
+  let refreshes = 0;
+  const changes = {
+    updateCell: () => 1,
+    undoModification: () => ({ success: true }),
+    redoModification: () => ({ success: true }),
+    addColumn: () => undefined,
+    runConsole: () => ({ results: [], mutated: true, changes: 1, durationMs: 1 })
+  };
+  const bridge = {
+    loadSettings: async () => ({ instantCommit: 'always' }),
+    setTitle: async (text: string) => { title = text; },
+    setUnsavedState: async (unsaved: boolean, count: number) => { shell.push([unsaved, count]); }
+  };
+  const made = engine === 'native'
+    ? makeNativeHost((exec) => ({
+      ...changes,
+      runQuery: ([sql]) => {
+        if (sql === 'COMMIT' && refusal.now) throw new Error(refusal.now);
+        return exec(sql);
+      }
+    }), {}, bridge, { reportsSession: true })
+    : makeHost({ ...changes, exportDatabase: () => new Uint8Array([1]) }, {
+      ...bridge,
+      saveDatabase: async () => { if (refusal.now) throw new Error(refusal.now); }
+    });
+  const { host } = made;
+  await host.start();
+  host.setWebviewMethods({
+    refreshContent: async () => { refreshes += 1; return { success: true }; },
+    changeNotSaved: (notice: any) => { notices.push(notice); }
+  });
+  await host.openFromShellPath('/tmp/y.db');
+  const edit = () => host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  /** What the title, the shell and the tab say: all three, or a list of what differs. */
+  const unsaved = () => {
+    const said = [title.includes('Edited'), shell.at(-1)![0], host.listDatabases()[0].isDirty];
+    return said.every(value => value === said[0]) ? said[0] : said;
+  };
+  return { host, refusal, notices, edit, unsaved, refreshes: () => refreshes };
+}
+
+for (const engine of ['native', 'wasm'] as const) {
+  test(`Auto-Commit (${engine}): a change whose Save is refused is answered as made, stays unsaved, and the page is told why`, async () => {
+    const { host, refusal, notices, edit, unsaved, refreshes } = await autoCommitHost(engine);
+    const steps: Array<[string, () => Promise<unknown>, unknown]> = [
+      ['a cell edit', edit, 1],
+      ['an undo', () => host.invoke('triggerUndo', []), { performed: true }],
+      ['a redo', () => host.invoke('triggerRedo', []), { performed: true }],
+      ['a schema change', () => host.invoke('addColumn', ['t', 'd', 'TEXT', null]), undefined]
+    ];
+    // An undo or redo has something to replay, saved before it.
+    await edit();
+    assert.equal(unsaved(), false);
+    for (const [what, change, answer] of steps) {
+      refusal.now = null;
+      await host.saveToDisk();
+      refusal.now = 'database is locked';
+      const before = notices.length;
+      assert.deepEqual(await change(), answer, what);
+      assert.equal(unsaved(), true, what);
+      assert.deepEqual(notices.slice(before), [{ dbId: notices.at(-1)?.dbId, name: 'y.db', reason: 'database is locked' }], what);
+      refusal.now = null;
+      await host.saveToDisk();
+      assert.equal(unsaved(), false, what);
+    }
+    refusal.now = 'database is locked';
+    const refreshed = refreshes();
+    const run = await host.invoke('runConsole', ['UPDATE t SET c = 1', {}]) as { mutated: boolean };
+    assert.deepEqual([run.mutated, unsaved(), notices.length, refreshes()], [true, true, steps.length + 1, refreshed + 1]);
+  });
+
+  test(`Auto-Commit (${engine}) saves an undo and a redo as it saves the change`, async () => {
+    const { host, edit, unsaved, notices } = await autoCommitHost(engine);
+    await edit();
+    assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+    assert.equal(unsaved(), false, 'after the undo');
+    assert.deepEqual(await host.invoke('triggerRedo', []), { performed: true });
+    assert.equal(unsaved(), false, 'after the redo');
+    assert.deepEqual(notices, []);
+  });
+}
+
+test('Auto-Commit: a change whose COMMIT ended the transaction is refused, since it may be lost', async () => {
+  const notices: unknown[] = [];
+  const { host, txn } = makeNativeHost({ updateCell: () => 1 }, {}, { loadSettings: async () => ({ instantCommit: 'always' }) },
+    { reportsSession: true });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }), changeNotSaved: (notice) => { notices.push(notice); } });
+  await host.openFromShellPath('/tmp/y.db');
+  txn.autoRollbackNextCommit = true;
+  await assert.rejects(host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]), /may or may not be in the database file/);
+  assert.deepEqual([host.hasUnsavedChanges(), notices], [false, []]);
+});
+
+test('Auto-Commit: an undo back to what the file holds ends the transaction its refused Save left open', async () => {
+  const { host, refusal, edit, unsaved, notices } = await autoCommitHost('native');
+  refusal.now = 'database is locked';
+  await edit();
+  refusal.now = null;
+  await host.invoke('triggerUndo', []);
+  assert.deepEqual([unsaved(), notices.length], [false, 1]);
+});
+
+/** A database on `engine` that takes an edit and a console write, and the changes and runs its engine was sent, in order. */
+async function changesAndRuns(engine: 'native' | 'wasm') {
+  const handlers = { updateCell: () => 1, runConsole: () => ({ results: [], mutated: true, changes: 1, durationMs: 1 }) };
+  const bridge = { nativeStopConsole: async () => 'idle' };
+  const made = engine === 'native' ? makeNativeHost(handlers, {}, bridge, { reportsSession: true })
+    : makeHost({ ...handlers, exportDatabase: () => new Uint8Array([1]) }, bridge);
+  await made.host.start();
+  made.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await made.host.openFromShellPath('/tmp/y.db');
+  const sent = () => (engine === 'native' ? (made as ReturnType<typeof makeNativeHost>).nativeLog.envelopes : made.posted)
+    .map(({ content }) => content.targetMethod).filter(method => method === 'updateCellBatch' || method === 'runConsole');
+  const tick = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  return { host: made.host, sent, tick, edit: () => made.host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]) };
+}
+
+test('a refused change the sidecar ended the empty session of keeps the history, and the next change opens one', async () => {
+  let refuse = false;
+  let refreshes = 0;
+  const { host, txn } = makeNativeHost({
+    updateCell: () => { if (refuse) throw new Error('UNIQUE constraint failed: t.c'); return 1; },
+    undoModification: () => ({ success: true })
+  }, {}, {}, { reportsSession: true });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => { refreshes += 1; return { success: true }; } });
+  await host.openFromShellPath('/tmp/y.db');
+  const edit = () => host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  await edit();
+  await host.saveToDisk();
+  refuse = true;
+  const refreshed = refreshes;
+  await assert.rejects(edit(), { message: 'UNIQUE constraint failed: t.c' });
+  assert.deepEqual([txn.open, host.hasUnsavedChanges(), refreshes], [false, false, refreshed]);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+  assert.deepEqual([txn.open, host.hasUnsavedChanges()], [true, true]);
+  // Now there is unsaved work, which a refused change leaves where it is.
+  await assert.rejects(edit(), /UNIQUE/);
+  assert.deepEqual([txn.open, host.hasUnsavedChanges()], [true, true]);
+});
+
+for (const engine of ['native', 'wasm'] as const) {
+  test(`a console run (${engine}) runs after the change the page was about to ask for`, async () => {
+    const { host, sent, tick, edit } = await changesAndRuns(engine);
+    const asked = host.changeComing();   // the page reads the cell first
+    const run = host.invoke('runConsole', ['UPDATE t SET c = 1', {}]);
+    await tick();
+    assert.deepEqual(sent(), []);
+    const edited = edit();
+    asked();
+    await Promise.all([edited, run]);
+    assert.deepEqual(sent(), ['updateCellBatch', 'runConsole']);
+  });
+
+  test(`a console run (${engine}) stopped while it waits for a change never runs, and the change is made`, async () => {
+    const { host, sent, tick, edit } = await changesAndRuns(engine);
+    const asked = host.changeComing();
+    const run = host.invoke('runConsole', ['UPDATE t SET c = 1', {}]) as Promise<{ stopped: boolean; mutated: boolean }>;
+    await tick();
+    assert.equal((await host.stopConsoleRun(false)).outcome, 'stopped');
+    const { stopped, mutated } = await run;
+    assert.deepEqual([stopped, mutated], [true, false]);
+    const edited = edit();
+    asked();
+    await edited;
+    await host.saveToDisk();   // its turn is not held up by the run
+    assert.deepEqual([sent(), host.hasUnsavedChanges()], [['updateCellBatch'], false]);
+  });
+}
+
+test('Auto-Commit: a WebAssembly database whose worker died while its file was written refuses the change', async () => {
+  let workers: FakeWorker[] = [];
+  const notices: unknown[] = [];
+  const made = makeHost({ updateCell: () => 1, exportDatabase: () => new Uint8Array([1]) }, {
+    loadSettings: async () => ({ instantCommit: 'always' }),
+    saveDatabase: async () => { workers.at(-1)!.onerror?.({ message: 'gone' }); throw new Error('disk full'); }
+  });
+  workers = made.workers;
+  await made.host.start();
+  made.host.setWebviewMethods({ refreshContent: async () => ({ success: true }), changeNotSaved: (notice) => { notices.push(notice); } });
+  await made.host.openFromShellPath('/tmp/y.db');
+  await assert.rejects(made.host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]), /disk full/);
+  assert.deepEqual(notices, []);
 });
 
 test('undo/redo replay through the native engine inside the open session transaction', async () => {
@@ -2317,21 +2785,31 @@ test('BEGIN tolerance: a console-opened transaction is adopted instead of failin
   assert.deepEqual(nativeSql(nativeLog), ['BEGIN', 'COMMIT']);         // adopted, then committed
 });
 
-test('COMMIT tolerance: a console-committed transaction still saves cleanly', async () => {
+test('a COMMIT that finds no transaction saves nothing: tolerated with nothing unsaved, a failure with unsaved edits', async () => {
+  let commits = 0;
   const { host } = makeNativeHost({
     runQuery: (args) => {
-      if (args[0] === 'COMMIT') throw new Error('cannot commit - no transaction is active');
-      return [];
+      if (args[0] !== 'COMMIT') return [];
+      commits += 1;
+      throw new Error('cannot commit - no transaction is active');
     },
-    updateCell: () => 1
+    updateCell: () => 1,
+    undoModification: () => ({ success: true })
   });
   await host.start();
   host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
   await host.openFromShellPath('/tmp/y.db');
+  // Nothing unsaved: an edit and its undo, whose transaction the engine ended.
   await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
-  const ok = await host.saveToDisk();
-  assert.equal(ok.success, true);
+  await host.invoke('triggerUndo', []);
+  assert.equal((await host.saveToDisk()).success, true);
+  assert.equal(commits, 1);
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  await assert.rejects(() => host.saveToDisk(), COMMIT_ENDED);
+  assert.equal(commits, 2);
+  // The table shows the file again, and so does the history: nothing is left to save or undo.
   assert.equal(host.hasUnsavedChanges(), false);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
 });
 
 test('a genuine BEGIN failure fails the mutation before it executes', async () => {
@@ -3223,7 +3701,10 @@ test('an auto-rolled-back COMMIT is a loud failure, not a fake save (fork messag
 
   txn.autoRollbackNextCommit = true;
   await assert.rejects(() => host.saveToDisk(), COMMIT_ENDED);
-  assert.equal(host.hasUnsavedChanges(), true);          // checkpoint never ran — no fake "saved"
+  // The edit is gone from the engine, so it is neither unsaved nor undoable:
+  // left "Edited", the next Save had nothing to commit and said "Saved".
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
   assert.equal(txn.open, false);                          // engine really is in autocommit
   assert.equal(refreshes, 1);                             // grid told to reload the engine truth
   // Edit txn, the engine's auto-rollback, then the classifying probe's own
@@ -3236,6 +3717,103 @@ test('an auto-rolled-back COMMIT is a loud failure, not a fake save (fork messag
   const ok = await host.saveToDisk();
   assert.equal(ok.success, true);
   assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+});
+
+test('a failed Save takes the history back to the last one: earlier edits stay undoable, an undone one is applied again', async () => {
+  const undone: unknown[] = [];
+  const { host, txn } = makeNativeHost({
+    updateCell: () => 1,
+    undoModification: (args) => { undone.push(args[0]); return { success: true }; }
+  }, {}, {}, { reportsSession: true });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  for (const value of ['saved 1', 'saved 2']) await host.invoke('updateCell', ['t', 1, 'c', value, 'o', 1048576]);
+  await host.saveToDisk();
+  await host.invoke('triggerUndo', []);
+  await host.invoke('updateCell', ['t', 1, 'c', 'lost', 'o', 1048576]);
+  txn.autoRollbackNextCommit = true;
+  await assert.rejects(() => host.saveToDisk(), COMMIT_ENDED);
+  assert.equal(host.hasUnsavedChanges(), false);
+  // The second saved edit is in the file, so it is the next one undone.
+  await host.invoke('triggerUndo', []);
+  assert.deepEqual(undone, [2, 2]);
+  assert.equal(host.hasUnsavedChanges(), true);
+});
+
+test('an edit made while a Save fails is kept unsaved, and only the lost ones leave the history', async () => {
+  const { host, txn } = makeNativeHost({ updateCell: () => 1 }, {}, {}, { reportsSession: true });
+  await host.start();
+  let refreshes = 0;
+  host.setWebviewMethods({ refreshContent: async () => { refreshes++; return { success: true }; } });
+  await host.openFromShellPath('/tmp/y.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'lost', 'o', 1048576]);
+  refreshes = 0;
+  txn.autoRollbackNextCommit = true;
+  const save = host.saveToDisk().then(() => null, (error: Error) => error);
+  // Queued behind the COMMIT, in a transaction its own frame opens.
+  const edit = host.invoke('updateCell', ['t', 2, 'c', 'late', 'o', 1048576]);
+  COMMIT_ENDED((await save)!);
+  await edit;
+  assert.equal(refreshes, 1);
+  // No question of the host's own ran between: the COMMIT's answer said it.
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN']);
+  assert.equal(host.hasUnsavedChanges(), true);
+  assert.equal((await host.saveToDisk()).success, true);
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  assert.equal(host.hasUnsavedChanges(), false);
+});
+
+test('a Save whose failure cannot be read is not saved by the next one', async () => {
+  // The COMMIT rolled the changes back, and the question after it failed too
+  // (a file with a damaged page, a disk that went away).
+  let broken = false;
+  const { host, txn, execTxnSql } = makeNativeHost({
+    updateCell: () => 1,
+    runQuery: (args) => {
+      if (broken && args[0] === 'BEGIN') { broken = false; throw new Error('disk I/O error'); }
+      return execTxnSql(args[0]);
+    }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  txn.autoRollbackNextCommit = true;
+  broken = true;
+  await assert.rejects(() => host.saveToDisk(), /disk I\/O error/);
+  assert.equal(host.hasUnsavedChanges(), true);
+  await assert.rejects(() => host.saveToDisk(), COMMIT_ENDED);
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.equal(txn.applied.includes('COMMIT'), false);
+});
+
+test('a Save after one that lost the changes is not "Saved" while the table still shows them', async () => {
+  let unreadable = false;
+  const { host, txn } = makeNativeHost({ updateCell: () => 1 });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => {
+    if (unreadable) throw new Error('disk I/O error');
+    return { success: true };
+  } });
+  await host.openFromShellPath('/tmp/y.db');
+  const edit = () => host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  await edit();
+  txn.autoRollbackNextCommit = true;
+  unreadable = true;
+  await assert.rejects(() => host.saveToDisk(), /disk is full.* Use Refresh From Disk to see what the file holds/);
+  await assert.rejects(() => host.saveToDisk(), /disk is full.* Use Refresh From Disk to see what the file holds/);
+  unreadable = false;
+  await assert.rejects(() => host.saveToDisk(), /disk is full.* The table now shows what the file holds/);
+  assert.equal((await host.saveToDisk()).success, true);
+  // A later change is saved whether or not the table could be reloaded.
+  await edit();
+  txn.autoRollbackNextCommit = true;
+  unreadable = true;
+  await assert.rejects(() => host.saveToDisk(), /disk is full/);
+  await edit();
+  assert.equal((await host.saveToDisk()).success, true);
+  assert.equal(txn.applied.at(-1), 'COMMIT');
 });
 
 test('an auto-rolled-back ROLLBACK stays tolerated: the discard intent was fulfilled', async () => {
@@ -3297,7 +3875,9 @@ test('an auto-rolled-back mutation reconciles to engine truth: no phantom edits,
   txn.autoRollbackNextMutation = true;                    // disk fills up on edit 3
   await assert.rejects(
     () => host.invoke('updateCell', ['t', 1, 'c', 'v3', 'v2', 1048576]),
-    /disk is full/                                        // the ORIGINAL mutation error, not a probe artifact
+    // The mutation's own error, not a probe artifact, and what went with it.
+    { message: 'database or disk is full. SQLite rolled back the open transaction: the unsaved changes to y.db '
+      + 'were discarded, back to the last Save. The undo history was cleared.' }
   );
   // Engine truth adopted: the whole session was discarded, so nothing is
   // pending anymore (no "Edited" title over phantom values) and the grid was
@@ -3323,6 +3903,86 @@ test('an auto-rolled-back mutation reconciles to engine truth: no phantom edits,
   assert.equal(ok.success, true);
   assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
   assert.equal(host.hasUnsavedChanges(), false);
+});
+
+test('a change whose failure ended the transaction names only what was unsaved before it', async () => {
+  const { host, txn } = makeNativeHost({
+    updateCell: () => mutate(),
+    undoModification: () => mutate()
+  }, {}, {}, { reportsSession: true });
+  function mutate() {
+    if (txn.autoRollbackNextMutation) {
+      txn.autoRollbackNextMutation = false;
+      txn.open = false;
+      throw new Error('disk I/O error');
+    }
+    return 1;
+  }
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  const editTo = (value: string) => host.invoke('updateCell', ['t', 1, 'c', value, null, 1048576]);
+  const failNext = () => { txn.autoRollbackNextMutation = true; };
+  // The first change since the last Save, and an undo of a saved one.
+  failNext();
+  await assert.rejects(editTo('a'), { message: 'disk I/O error' });
+  await editTo('b');
+  await host.saveToDisk();
+  failNext();
+  await assert.rejects(host.invoke('triggerUndo', []) as Promise<unknown>, { message: 'disk I/O error' });
+  assert.equal(host.hasUnsavedChanges(), false);
+  // With a change queued behind it, which opens a transaction of its own:
+  // what was unsaved before the failure is gone, and only that change is kept.
+  await editTo('c');
+  failNext();
+  const failed = assert.rejects(editTo('d'), /unsaved changes to y\.db were discarded/);
+  await editTo('e');
+  await failed;
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
+});
+
+test('a console statement whose failure rolled back the session says which changes went with it', async () => {
+  const { host, txn } = makeNativeHost({
+    updateCell: () => 1,
+    runConsole: () => {
+      txn.open = false;
+      return {
+        results: [], error: 'statement 1: database or disk is full (SQLITE_FULL)', mutated: false, changes: 0,
+        rolledBack: true, rolledBackTo: 'transaction'
+      };
+    }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  const run = () => host.invoke('runConsole', ['INSERT INTO t SELECT * FROM t']) as Promise<{ notice?: string }>;
+  assert.equal((await run()).notice, undefined, 'nothing was unsaved');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v1', 'o', 1048576]);
+  assert.equal((await run()).notice, 'SQLite rolled back the open transaction: the unsaved changes to y.db were discarded, back to the last Save.');
+  assert.equal(host.hasUnsavedChanges(), false);
+});
+
+test('a statement that meets damage while changes are unsaved says that a Save may be refused', async () => {
+  const damage = 'database disk image is malformed (SQLITE_CORRUPT)';
+  const { host } = makeNativeHost({
+    updateCell: () => 1,
+    fetchTableData: () => { throw new Error(damage); },
+    runConsole: () => ({ results: [], error: `statement 1: ${damage}`, mutated: false, changes: 0, rolledBack: false })
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  const look = () => host.invoke('fetchTableData', ['log', {}]) as Promise<unknown>;
+  const run = () => host.invoke('runConsole', ['SELECT * FROM log']) as Promise<{ notice?: string }>;
+  await assert.rejects(look(), { message: damage });
+  assert.equal((await run()).notice, undefined);
+  await host.invoke('updateCell', ['t', 1, 'c', 'v1', 'o', 1048576]);
+  const warning = 'The file is damaged, and SQLite may now refuse to save the unsaved changes to y.db. '
+    + 'A SELECT in the SQL console still reads them: copy what you need before you save.';
+  await assert.rejects(look(), { message: `${damage}. ${warning}` });
+  assert.equal((await run()).notice, warning);
+  assert.equal(host.hasUnsavedChanges(), true);
 });
 
 // The probe must CLASSIFY, not blanket-discard: a statement-level failure
@@ -3413,7 +4073,7 @@ test('an auto-rolled-back undo replay reconciles AND leaves no dangling history 
   refreshes = 0;
 
   txn.autoRollbackNextMutation = true;                    // the replay hits the abort
-  await assert.rejects(() => host.invoke('triggerUndo', []), /disk is full/);
+  await assert.rejects(() => host.invoke('triggerUndo', []), /disk is full\. .*unsaved changes to y\.db were discarded/);
   assert.equal(host.hasUnsavedChanges(), false);          // whole session gone — nothing pending
   assert.equal(txn.open, false);
   assert.equal(refreshes, 1);
@@ -3486,7 +4146,8 @@ test('an auto-rolled-back redo replay reconciles symmetrically', async () => {
   assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
 
   txn.autoRollbackNextMutation = true;
-  await assert.rejects(() => host.invoke('triggerRedo', []), /disk is full/);
+  // The one edit was undone, so nothing was unsaved and nothing is said to be lost.
+  await assert.rejects(() => host.invoke('triggerRedo', []), { message: 'database or disk is full' });
   assert.equal(host.hasUnsavedChanges(), false);          // no stepForward-dangled entry on the fresh tracker
   assert.equal(txn.open, false);
   assert.deepEqual(await host.invoke('triggerRedo', []), { performed: false, reason: 'empty' });
@@ -3597,6 +4258,68 @@ test('two open databases keep independent undo history, dirty state and session 
   // …and B's history was never consumed by A's undo.
   await host.setActiveDb(dbB);
   assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true });
+});
+
+test('a database that comes back says whether its rows can have moved while another was in front', async () => {
+  const { currentRowOrder, noteCellValuesChanged } = await import(countCacheModulePath);
+  let slow: Promise<unknown> | null = null;
+  const { host } = makeMultiNativeHost({ updateCell: () => (slow === null ? 1 : slow.then(() => 1)) });
+  await host.start();
+  let unmoved: unknown;
+  host.setWebviewMethods({
+    refreshContent: async (_name: unknown, connection: any) => { unmoved = connection?.rowsUnmoved; return { success: true }; }
+  });
+  await host.openFromShellPath('/tmp/a.db');
+  const a = host.activeDatabaseId()!;
+  await host.openFromShellPath('/tmp/b.db');
+  const b = host.activeDatabaseId()!;
+  const edit = (dbId: string) => host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576], dbId);
+  /** Leaves a.db with a page read just now, does `meanwhile`, and comes back. */
+  const awayAndBack = async (meanwhile: () => unknown = () => {}, leave: () => unknown = () => {}) => {
+    await host.setActiveDb(a);
+    state.keysetAnchors = { rowOrder: currentRowOrder() };
+    await leave();
+    await host.setActiveDb(b);
+    await meanwhile();
+    await host.setActiveDb(a);
+    return unmoved;
+  };
+  assert.equal(await awayAndBack(), true, 'nothing changed');
+  assert.equal(await awayAndBack(() => edit(b)), true, 'the other database changed');
+  assert.equal(await awayAndBack(() => edit(a)), undefined, 'a change made behind the other');
+  assert.equal(await awayAndBack(undefined, () => noteCellValuesChanged('t')), undefined, 'a page older than the last change');
+  let answer!: () => void;
+  let late: Promise<unknown> | null = null;
+  const leaveWithAnEdit = () => { slow = new Promise<void>(resolve => { answer = resolve; }); late = edit(a); slow = null; };
+  assert.equal(await awayAndBack(async () => { answer(); await late; }, leaveWithAnEdit), undefined, 'a change answered behind the other');
+  assert.equal(await awayAndBack(() => host.invoke('triggerUndo', [], a)), undefined, 'an undo behind the other');
+  assert.equal(await awayAndBack(), true, 'nothing changed since');
+});
+
+test('the page is told before another database takes the place of the one in front, and what it writes then goes to that one', async () => {
+  const { host, nativeLog, txnFor } = makeMultiNativeHost({ updateCell: () => 1, fetchSchema: () => ({ tables: [], views: [], indexes: [] }) });
+  await host.start();
+  let write: Promise<unknown> | null = null;
+  let told = 0;
+  host.setWebviewMethods({
+    refreshContent: async () => ({ success: true }),
+    // What the page does with a text still in a cell editor.
+    leavingDatabase: async () => { if (told++ > 0) write = host.invoke('updateCell', ['t', 1, 'c', 'typed', 'o', 1048576]); }
+  });
+  await host.openFromShellPath('/tmp/a.db');
+  const dbA = host.activeDatabaseId()!;
+  assert.equal(told, 1, 'the boot placeholder');
+  // An open that does not come from the page: Finder, a drop, the menu.
+  await host.openFromShellPath('/tmp/b.db');
+  assert.equal(told, 2);
+  await write;
+  const [idA, idB] = nativeLog.openedIds;
+  assert.deepEqual([txnFor(idA).txn.applied, txnFor(idB).txn.applied], [['BEGIN'], []]);
+  assert.deepEqual(host.listDatabases().map(d => [d.name, d.isDirty]), [['a.db', true], ['b.db', false]]);
+  // A click on the tab in front is no switch.
+  await host.setActiveDb(host.activeDatabaseId()!);
+  assert.equal(told, 2);
+  assert.notEqual(host.activeDatabaseId(), dbA);
 });
 
 test('every native envelope carries its own database\'s sidecar id — never another\'s', async () => {
@@ -4351,9 +5074,8 @@ test('two concurrent opens of one path resolve to a single database, not two sid
 // descriptor were per-database while its input is transient, switching BACK to
 // a database left mid-edit would restore a non-null editingCellInfo with a null
 // activeCellInput — a state the codebase reads as "an editor is live":
-// loadTableData skips renderDataGrid (leaving the OUTGOING database's rows on
-// screen over the incoming one's gridData), editorHoldsWindow() returns true so
-// the virtual window freezes, and grid clicks/Enter/shortcuts are swallowed.
+// editorHoldsWindow() returns true so the virtual window freezes, and grid
+// clicks/Enter/shortcuts are swallowed.
 // Reachable with no tab strip at all — Open Recent and the open-dedupe switch
 // both call setActiveDb.
 test('an inline edit does not survive a database switch in either direction', async () => {
@@ -4677,6 +5399,45 @@ test('the unsaved summary is pushed to the shell on every dirty-state and regist
   assert.equal(host.hasUnsavedChanges(), true);
 });
 
+test('a typed cell text counts as unsaved work in the push while it lasts, once for each database', async () => {
+  const pushes: Array<[boolean, number]> = [];
+  const { host } = makeHost({ updateCell: () => 7 }, {
+    setUnsavedState: async (hasUnsaved: boolean, count: number) => { pushes.push([hasUnsaved, count]); }
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/a.db');
+  const dbA = host.activeDatabaseId()!;
+  pushes.length = 0;
+  for (const has of [true, true, true]) host.noteCellDraft(dbA, has);
+  assert.deepEqual(pushes, [[true, 1]], 'pushed when it starts, not on every key');
+  assert.equal(host.hasCellDraft(dbA), true);
+  assert.equal(host.hasUnsavedWork(dbA), true);
+  assert.equal(host.hasUnsavedChanges(), true);
+  assert.equal(host.listDatabases()[0].isDirty, false, 'the engine holds no change');
+  host.noteCellDraft(dbA, false);
+  host.noteCellDraft(dbA, false);
+  assert.deepEqual(pushes.splice(0), [[true, 1], [false, 0]]);
+
+  // Stored: the change takes its place with no moment between them.
+  host.noteCellDraft(dbA, true);
+  await host.invoke('updateCell', ['t', 7, 'c', 'v', 'o', 1048576]);
+  host.noteCellDraft(dbA, false);
+  assert.deepEqual([...new Set(pushes.splice(0).map(String))], ['true,1']);
+
+  // One left behind with its answer due stays counted until it comes, or its database is closed.
+  await host.openFromShellPath('/tmp/b.db');
+  const dbB = host.activeDatabaseId()!;
+  host.noteCellDraft(dbB, true);
+  assert.deepEqual(pushes.at(-1), [true, 2]);
+  await host.setActiveDb(dbA);
+  assert.deepEqual(pushes.at(-1), [true, 2]);
+  await host.closeDatabase(dbB);
+  assert.deepEqual(pushes.at(-1), [true, 1]);
+  host.noteCellDraft(dbB, true);
+  assert.deepEqual(pushes.at(-1), [true, 1], 'a closed database has none');
+});
+
 test('the same push reports which files this window has open', async () => {
   // The shell refuses a second window opening a file this one already has —
   // two editable copies of one database silently overwrite each other — and
@@ -4783,7 +5544,8 @@ test('a WebAssembly page asks for columns and reaches its caller as rows; a nati
   const seen: unknown[] = [];
   const columns = {
     rowCount: 2, columnCount: 2,
-    kinds: new Uint8Array([3, 1, 0, 3]), numbers: new Float64Array([5]), units: new Uint32Array([2, 1]), text: 'abc'
+    kinds: new Uint8Array([3, 1, 0, 3]), numbers: new Float64Array([5]), units: new Uint32Array([2, 1]), text: 'abc',
+    integers: new BigInt64Array(0), blobLengths: new Uint32Array(0), blobs: new Uint8Array(0)
   };
   const answers: unknown[] = [
     { headers: ['a', 'b'], columns, exactIntegerTexts: undefined, oversizedCells: { 1: { 1: { storageClass: 'text', byteLength: 70000 } } }, keysetAnchors: { first: 'f' } },
@@ -4935,6 +5697,8 @@ test('importRows on a native database asks for no transport cap and opens the se
   await host.invoke('importRows', ['t', [{ id: 1, name: 'a' }], { maxEditValueBytes: 10 }]);
   const envelope = nativeLog.envelopes.find(e => e.content.targetMethod === 'importRows');
   assert.ok(envelope, 'the import rode the native transport');
+  // The rows as one JSON text (import-request.ts), which one statement writes.
+  assert.deepEqual(envelope!.content.payload.slice(0, 2), ['t', { columns: ['id', 'name'], kinds: [0, 0], n: 1, rows: '[[1,"a"]]' }]);
   const options = envelope!.content.payload[2] as Record<string, unknown>;
   assert.equal(options.maxEditValueBytes, 10);
   assert.equal((options.maxUndoSnapshotBytes as { limitBytes: number }).limitBytes, 50 * 1024 * 1024);
@@ -4946,6 +5710,19 @@ test('importRows on a native database asks for no transport cap and opens the se
   assert.deepEqual(nativeSql(nativeLog), ['BEGIN']);
   assert.equal(txn.open, true);
   assert.equal(host.hasUnsavedChanges(), true);
+});
+
+test('importRows on a native database sends rows that are not alike as objects', async () => {
+  const { host, nativeLog } = makeNativeHost({
+    importRows: () => ({ rowCount: 2, history: { id: 4, bytes: 200, rows: 2 }, rowIds: [1, 2] })
+  });
+  await host.start();
+  await host.openFromShellPath('/tmp/import-target.db');
+  // The second row leaves b to its DEFAULT; and a value over the edit limit is the worker's to refuse.
+  const rows = [[{ a: 1, b: 2 }, { a: 3 }], [{ a: 'x'.repeat(11) }]];
+  for (const sent of rows) await host.invoke('importRows', ['t', sent, { maxEditValueBytes: 10 }]);
+  const envelopes = nativeLog.envelopes.filter(e => e.content.targetMethod === 'importRows');
+  assert.deepEqual(envelopes.map(e => e.content.payload[1]), rows);
 });
 
 // 7 Mi control characters: 14 MiB of undo memory (two bytes a character),
@@ -5276,6 +6053,29 @@ test('a sidecar that exits during a reload\'s initializeDatabase still falls bac
   assert.deepEqual(log.openedIds, ['db_0', 'db_1']);
 });
 
+test('a database opened by a link to it is read-only, and the file to open instead is named', async () => {
+  const { members } = makeNativeBridgeMembers({});
+  const { host, saved } = makeHost({
+    initializeDatabase: (args) => ({ isReadOnly: (args[1] as Record<string, unknown>)?.readOnlyMode === true, storage: 'memory' }),
+    fetchSchema: () => ({ tables: [], views: [], indexes: [] })
+  }, {
+    ...members,
+    nativeOpen: async () => { throw new Error('ERR_NATIVE_PATH_NOT_ALLOWED: the final path component is a symlink'); },
+    databaseWritable: async () => '/data/real.db'
+  });
+  const shown: Array<Record<string, unknown> | undefined> = [];
+  host.setWebviewMethods({
+    refreshContent: async (...args: unknown[]) => { shown.push(args[1] as Record<string, unknown> | undefined); return { success: true }; }
+  });
+  await host.start();
+  await host.openFromShellPath('/tmp/shortcut.db');
+  const reason = 'This is a link to /data/real.db, so it is open read-only. Open that file itself to edit the database.';
+  assert.equal(shown.at(-1)?.isReadOnly, true);
+  assert.equal(shown.at(-1)?.readOnlyReason, reason);
+  assert.deepEqual(await host.saveToDisk(), { success: false, reason: 'read-only', savedAs: 'shortcut.db', message: reason });
+  assert.equal(saved.path, undefined);
+});
+
 test('a file the shell reports as replaced at a reload\'s initializeDatabase still falls back to WebAssembly', async () => {
   const shell = { initRefused: false };
   const { members, log } = makeNativeBridgeMembers({
@@ -5309,11 +6109,12 @@ test('a file the shell reports as replaced at a reload\'s initializeDatabase sti
   assert.deepEqual(await host.invoke('fetchSchema', []), { tables: [], views: [], indexes: [] });
 });
 
-test('a console run in flight when a reload moves the database to WebAssembly leaves the reloaded database open', async () => {
+test('a read in flight when a reload moves the database to WebAssembly leaves the reloaded database open, and a console run waits for the reload', async () => {
   // The reload of a retired database binds a fresh sidecar, finds tables only
   // the WebAssembly engine can read, and closes that sidecar to switch. A
-  // console run sent to it meanwhile is answered as the sidecar exiting; that
-  // refusal is about the sidecar the reload replaced, not the database.
+  // read sent to it meanwhile is answered as the sidecar exiting; that
+  // refusal is about the sidecar the reload replaced, not the database. A
+  // console run is not sent: it was meant for the connection before.
   const refuse = () => { throw new Error('Ad hoc SQL execution is unavailable because the database is read-only'); };
   const fts = { on: false };
   const readAnswer = (sql: string) => {
@@ -5330,12 +6131,13 @@ test('a console run in flight when a reload moves the database to WebAssembly le
     fetchSchema: () => ({ tables: [], views: [], indexes: [] }),
     ping: () => true
   }, {});
+  const sent: string[] = [];
   const closed = new Set<string>();
   const closeWaiters = new Map<string, () => void>();
   const whenClosed = (dbId: string) => new Promise<void>(resolve => {
     if (closed.has(dbId)) resolve(); else closeWaiters.set(dbId, resolve);
   });
-  const shell = { replaced: false, console: null as Promise<unknown> | null };
+  const shell = { replaced: false, read: null as Promise<unknown> | null, console: null as Promise<unknown> | null };
   let host!: ReturnType<typeof makeHost>['host'];
   const made = makeHost({
     initializeDatabase: () => ({ isReadOnly: true, storage: 'memory' }),
@@ -5348,12 +6150,14 @@ test('a console run in flight when a reload moves the database to WebAssembly le
       if (shell.replaced) throw new Error(FILE_CHANGED_REFUSAL);
       const content = (JSON.parse(json) as Envelope).content;
       const sql = String((content.payload as unknown[])?.[0] ?? '');
-      if (fts.on && content.targetMethod === 'executeReadQuery' && /pragma_journal_mode/.test(sql) && !shell.console) {
-        // The reload's last module-check read: a console run issued now waits
-        // its turn behind it, and is in flight when the switch closes the sidecar.
+      if (fts.on && content.targetMethod === 'executeReadQuery' && /pragma_journal_mode/.test(sql) && !shell.read) {
+        // The reload's last module-check read: a read issued now waits its
+        // turn behind it, and is in flight when the switch closes the sidecar.
+        shell.read = host.invoke('fetchSchema', []).then(() => 'resolved', (error: Error) => error);
         shell.console = host.invoke('runConsole', ['SELECT 1', {}]).then(() => 'resolved', (error: Error) => error);
       }
-      if (fts.on && content.targetMethod === 'runConsole') {
+      sent.push(content.targetMethod);
+      if (fts.on && content.targetMethod === 'fetchSchema') {
         await whenClosed(dbId);
         throw new Error(SIDECAR_EXITED_REFUSAL);
       }
@@ -5364,11 +6168,11 @@ test('a console run in flight when a reload moves the database to WebAssembly le
       closed.add(dbId);
       closeWaiters.get(dbId)?.();
     },
-    // The switch reads the file after closing the sidecar; the run's refusal
+    // The switch reads the file after closing the sidecar; the call's refusal
     // is handled while that read is still out, with the database not yet
     // on its new engine.
     readDatabaseBytes: async () => {
-      await shell.console;
+      await shell.read;
       return new Uint8Array([1]);
     }
   });
@@ -5382,8 +6186,9 @@ test('a console run in flight when a reload moves the database to WebAssembly le
   shell.replaced = false;
   fts.on = true;
   await host.invoke('refreshFile', []);
-  const consoleOutcome = await shell.console;
-  assert.ok(consoleOutcome instanceof Error, 'the run in flight fails');
+  assert.ok(await shell.read instanceof Error, 'the read in flight fails');
+  assert.match(String(await shell.console), /was reloaded meanwhile/);
+  assert.equal(sent.includes('runConsole'), false);
   await settle();
   const after = await host.invoke('initialize', []) as Record<string, unknown>;
   assert.equal(after.engine, 'wasm');
@@ -5495,6 +6300,23 @@ for (const [label, answer, causeMessage] of [
     assert.equal(host.hasUnsavedChanges(), false);
   });
 }
+
+test('a console run of unknown outcome that left no transaction open leaves nothing to save', async () => {
+  const { host, txn, shell } = makeConsoleOutcomeHost();
+  await host.start();
+  await host.openFromShellPath('/tmp/a.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  // The script committed, or rolled back, and its answer was lost.
+  shell.next = { ran: true, answer: () => { txn.open = false; return refusedBy(RPC_TIMEOUT_REFUSAL)(); } };
+  await assert.rejects(() => host.invoke('runConsole', ['INSERT INTO t DEFAULT VALUES; COMMIT', {}]), (error: Error) => {
+    assert.equal((error as { code?: string }).code, 'ERR_CONSOLE_OUTCOME_UNKNOWN');
+    assert.match(error.message, /are in the file or were rolled back\. The table now shows what the file holds\.$/);
+    return true;
+  });
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'runConsole' });
+  assert.equal((await host.saveToDisk()).success, true);
+});
 
 for (const [label, refusal] of [
   ['the probe is abandoned too', RPC_TIMEOUT_REFUSAL],
@@ -5710,7 +6532,7 @@ const FILE_CHANGED_MESSAGE = 'The database file was replaced, moved, deleted, or
 
 /**
  * A native host whose shell can be told to refuse every envelope as
- * file-changed (`shell.replaced = true`), plus a readDatabaseBytes the test
+ * file-changed (`shell.replaced = true`, or one sidecar's by its id), plus a readDatabaseBytes the test
  * can fail, so both reload lanes can be driven.
  */
 function makeReplaceableNativeHost(nativeOpts: { available?: boolean; openError?: string } = {}) {
@@ -5723,18 +6545,18 @@ function makeReplaceableNativeHost(nativeOpts: { available?: boolean; openError?
     fetchSchema: () => ({ tables: [], views: [], indexes: [] }),
     ping: () => true
   }, nativeOpts);
-  const shell = { replaced: false, failRead: false };
+  const shell: { replaced: boolean | string; failRead: boolean } = { replaced: false, failRead: false };
   const reads: unknown[][] = [];
   const refreshes: Array<Record<string, unknown>> = [];
   const made = makeHost({}, {
     ...members,
     nativeRpc: async (dbId: string, json: string) => {
-      if (shell.replaced) throw new Error(FILE_CHANGED_REFUSAL);
+      if (shell.replaced === true || shell.replaced === dbId) throw new Error(FILE_CHANGED_REFUSAL);
       return members.nativeRpc(dbId, json);
     },
     // The page route, refused alike; otherwise the sidecar's JSON answer.
     nativeReadPage: async (dbId: string, json: string) => {
-      if (shell.replaced) throw new Error(FILE_CHANGED_REFUSAL);
+      if (shell.replaced === true || shell.replaced === dbId) throw new Error(FILE_CHANGED_REFUSAL);
       return new TextEncoder().encode(await members.nativeRpc(dbId, json));
     },
     readDatabaseBytes: async (...args: unknown[]) => {
@@ -5858,6 +6680,95 @@ test('Reload of a retired database reopens the same file in place: a fresh sidec
     'every envelope after the reload is addressed to the NEW sidecar');
 });
 
+for (const unsaved of [false, true]) {
+  test(`Refresh From Disk opens a file that replaced the open one (${unsaved ? 'unsaved changes, discarded' : 'nothing unsaved'})`, async () => {
+    const nativeOpts: { openError?: string } = {};
+    const { host, nativeLog, txn, shell } = makeReplaceableNativeHost(nativeOpts);
+    await host.start();
+    await host.openFromShellPath('/tmp/a.db');
+    const dbId = host.activeDatabaseId();
+    if (unsaved) await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+    // Nothing was read since: Refresh is the first to find out.
+    shell.replaced = nativeLog.openedIds[0];
+    await host.refreshFromDisk();
+    assert.deepEqual(host.listDatabases().map(d => [d.dbId, d.name, d.engine, d.isDirty]), [[dbId, 'a.db', 'native', false]]);
+    assert.deepEqual([nativeLog.openedIds.length, nativeLog.closedIds.length, txn.open], [2, 1, false]);
+    assert.equal((await host.invoke('initialize', []) as Record<string, unknown>).reloadRequiredReason, undefined);
+    await host.invoke('fetchSchema', []);
+
+    // A file that cannot be opened leaves the database there to reload.
+    shell.replaced = nativeLog.openedIds[1];
+    nativeOpts.openError = 'ERR_NATIVE_PATH_NOT_ALLOWED: cannot resolve /tmp/a.db';
+    shell.failRead = true;
+    await assert.rejects(host.refreshFromDisk(), { message: 'EACCES: permission denied' });
+    assert.deepEqual(host.listDatabases().map(d => d.name), ['a.db']);
+    assert.match(String((await host.invoke('initialize', []) as Record<string, unknown>).reloadRequiredReason), /EACCES/);
+    nativeOpts.openError = undefined;
+    await host.refreshFromDisk();
+    await host.invoke('fetchSchema', []);
+  });
+}
+
+for (const during of ['the open of its engine', 'the engine\'s first call']) {
+  test(`a database closed while it is reloaded, in ${during}, leaves no engine behind`, async () => {
+    const { host, nativeLog, shell, bridge, workers, reads } = makeReplaceableNativeHost();
+    await host.start();
+    await host.openFromShellPath('/tmp/a.db');
+    const dbId = host.activeDatabaseId()!;
+    await host.openFromShellPath('/tmp/b.db');
+    await host.setActiveDb(dbId);
+    shell.replaced = nativeLog.openedIds[0];
+    await assert.rejects(() => host.invoke('fetchSchema', []), { name: 'DatabaseFileChangedError' });
+    await settle();
+    const native = bridge as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    const held = createDeferred<void>();
+    const method = during === 'the open of its engine' ? 'nativeOpen' : 'nativeRpc';
+    const real = native[method];
+    native[method] = async (...args) => {
+      if (method === 'nativeOpen' || (args[0] === nativeLog.openedIds[2] && String(args[1]).includes('initializeDatabase'))) await held.promise;
+      return real(...args);
+    };
+    const [booted, read] = [workers.length, reads.length];
+    const reload = host.invoke('refreshFile', []).then(() => 'reloaded', (error: Error) => error.message);
+    await settle();
+    await host.closeDatabase(dbId);
+    held.resolve();
+    assert.match(await reload, /"a\.db" (is|was) closed/);
+    assert.deepEqual(host.listDatabases().map(d => d.name), ['b.db']);
+    assert.deepEqual(nativeLog.openedIds.filter(id => !nativeLog.closedIds.includes(id)), [nativeLog.openedIds[1]]);
+    assert.deepEqual([workers.length - booted, reads.length - read], [0, 0], 'nor the file in a worker of its own');
+  });
+}
+
+for (const first of ['the open', 'the reload']) {
+  test(`a replaced file opened again and reloaded at once, ${first} first, keeps its tab and one engine`, async () => {
+    const { host, nativeLog, shell, bridge } = makeReplaceableNativeHost();
+    await host.start();
+    await host.openFromShellPath('/tmp/a.db');
+    const dbId = host.activeDatabaseId();
+    shell.replaced = nativeLog.openedIds[0];
+    await assert.rejects(() => host.invoke('fetchSchema', []), { name: 'DatabaseFileChangedError' });
+    await settle();
+    const native = bridge as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    const held = createDeferred<void>();
+    const { nativeOpen } = native;
+    native.nativeOpen = async (...args) => { await held.promise; return nativeOpen(...args); };
+    const asked = [() => host.openFromShellPath('/tmp/a.db'), () => host.refreshFromDisk()];
+    if (first === 'the reload') asked.reverse();
+    const answers: Promise<unknown>[] = [];
+    for (const ask of asked) {
+      answers.push(ask());
+      await settle();
+    }
+    held.resolve();
+    await Promise.all(answers);
+    assert.deepEqual(host.listDatabases().map(d => [d.dbId, d.name]), [[dbId, 'a.db']]);
+    assert.equal(nativeLog.openedIds.length - nativeLog.closedIds.length, 1);
+    assert.equal((await host.invoke('initialize', []) as Record<string, unknown>).reloadRequiredReason, undefined);
+    await host.invoke('fetchSchema', []);
+  });
+}
+
 test('a failed reopen keeps the database retired with the NEW reason; a later Reload can still succeed (and may land on WASM)', async () => {
   const nativeOpts: { available?: boolean; openError?: string } = {};
   const { host, nativeLog, shell, reads } = makeReplaceableNativeHost(nativeOpts);
@@ -5976,6 +6887,27 @@ test('a WASM save the shell refuses as stale (ERR_FILE_CHANGED) surfaces the sen
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
+test('a WASM save refused while another program writes the file is told in words and keeps the edits', async () => {
+  const refusal = 'ERR_DATABASE_LOCKED: Another program is writing "w.db" or keeps it locked, so it was not saved: '
+    + 'what that program writes would be lost. Your unsaved changes remain available: save again once it has '
+    + 'finished, or use File > Export Database to save them to a different file.';
+  let locked = true;
+  const { host } = makeHost(
+    { updateCell: () => 1, exportDatabase: () => new Uint8Array([9]) },
+    { saveDatabase: async () => { if (locked) throw new Error(refusal); } }
+  );
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/w.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+
+  await assert.rejects(() => host.saveToDisk(), { message: refusal.slice('ERR_DATABASE_LOCKED: '.length) });
+  assert.equal(host.hasUnsavedChanges(), true);
+  locked = false;
+  assert.deepEqual(await host.saveToDisk(), { success: true, savedAs: 'w.db' });
+  assert.equal(host.hasUnsavedChanges(), false);
+});
+
 test('the reload-required reason is per-database UI state', () => {
   assert.equal(PER_DB_STATE_FIELDS.includes('reloadRequiredReason'), true,
     'a retired database\'s Reload prompt must not follow the user to another tab');
@@ -6010,6 +6942,25 @@ test('stored-cell download preserves UTF-16 bytes and closes its snapshot before
   const result = await host.invoke('openCellEditor', [{ table: 't' }, 0, 'generated', {}, { download: true, type: { ext: 'txt' } }]);
   assert.deepEqual(result, { success: true, savedAs: 'exact.txt', mode: 'download' });
   assert.deepEqual(downloaded, bytes);
+});
+
+test('stored-cell download reads a large value in the largest chunks the worker answers', async () => {
+  const bytes = Uint8Array.from({ length: 2 * MAX_CELL_READ_CHUNK_BYTES + 12345 }, (_, index) => (index * 31 + (index >>> 9)) & 255);
+  const asked: unknown[] = [];
+  let downloaded: Uint8Array | undefined;
+  const { host } = makeHost({
+    openCellReadSession: () => ({ sessionId: 'raw', metadata: { storageClass: 'blob', byteLength: bytes.length } }),
+    readCellChunk: ([, offset, wanted]: any) => {
+      asked.push([offset, wanted]);
+      validateCellReadWindow(offset, wanted);
+      return { byteOffset: offset, bytes: bytes.slice(offset, offset + wanted), done: offset + wanted >= bytes.length };
+    },
+    closeCellReadSession: () => {}
+  }, { saveFileAs: async (_name: string, data: Uint8Array) => { downloaded = data; return '/tmp/large.bin'; } });
+  await host.start();
+  await host.invoke('openCellEditor', [{ table: 't' }, 1, 'value', {}, { download: true }]);
+  assert.deepEqual(asked, [[0, MAX_CELL_READ_CHUNK_BYTES], [MAX_CELL_READ_CHUNK_BYTES, MAX_CELL_READ_CHUNK_BYTES], [2 * MAX_CELL_READ_CHUNK_BYTES, 12345]]);
+  assert.ok(Buffer.from(downloaded!).equals(Buffer.from(bytes)));
 });
 
 for (const failure of ['oversized', 'truncated', 'offset', 'read', 'close']) {
@@ -6919,6 +7870,561 @@ test('edits past the 100-entry history send dropHistoryEntries with exactly the 
   assert.equal(drops.length, 1, 'the cut entry waits with the next evictions');
 });
 
+/** A host with /tmp/a.db open on the named engine, over the same handlers on both. */
+async function hostOn(
+  engine: 'native' | 'wasm',
+  handlers: NativeHandlers,
+  bridgeOverrides: Record<string, unknown> = {},
+  hostOptions: Record<string, unknown> = {}
+) {
+  const made = engine === 'native'
+    ? makeNativeHost(handlers, {}, bridgeOverrides, {}, hostOptions)
+    : { ...makeHost(typeof handlers === 'function' ? handlers(() => []) : handlers, bridgeOverrides, hostOptions), nativeLog: null, txn: null };
+  await made.host.start();
+  made.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await made.host.openFromShellPath('/tmp/a.db');
+  assert.equal((await made.host.invoke('initialize', []) as { engine: string }).engine, engine);
+  return made;
+}
+const ENGINES = ['native', 'wasm'] as const;
+
+/**
+ * A host over one cell on the named engine, with a history, a file that only
+ * a Save changes, and calls a test can hold back: `hold` stops the next one of
+ * its kind before it does anything and returns what lets it go on, or fail. An engine takes one call after another, so what is sent behind a held
+ * call waits for it.
+ */
+async function cellHost(engine: 'native' | 'wasm', hostOptions: Record<string, unknown> = {}) {
+  const cell = { value: 'original' as unknown, file: 'original' as unknown };
+  const history = new Map<number, { before: unknown; after: unknown }>();
+  /** How many databases the shell was told have unsaved work, at each push. */
+  const told: number[] = [];
+  const held = new Map<string, Promise<void>>();
+  const hold = (call: 'open' | 'begin' | 'edit' | 'undo' | 'redo' | 'save' | 'metadata' | 'console') => {
+    let release!: (error?: Error) => void;
+    held.set(call, new Promise<void>((resolve, reject) => { release = (error) => (error ? reject(error) : resolve()); }));
+    return release;
+  };
+  const gated = (call: string, run: () => unknown) => {
+    const gate = held.get(call);
+    held.delete(call);
+    return gate ? gate.then(run) : run();
+  };
+  const opened = () => {
+    cell.value = cell.file;
+    return { isReadOnly: false, storage: 'memory' };
+  };
+  const move = (id: unknown, from: 'before' | 'after', to: 'before' | 'after') => {
+    const entry = history.get(id as number)!;
+    if (cell.value !== entry[from]) throw new Error('the cell no longer holds what the history recorded');
+    cell.value = entry[to];
+    return { success: true };
+  };
+  const made = await hostOn(engine, (exec) => ({
+    initializeDatabase: ([name]) => (name !== 'a.db' ? { isReadOnly: false, storage: 'memory' } : engine === 'native' ? gated('open', opened) : opened()),
+    getCellMetadata: () => gated('metadata', () => ({ storageClass: 'text', byteLength: 5 })),
+    updateCellBatch: (args) => gated('edit', () => {
+      const [edit] = decodeCellEditsForTest(args[1] as Parameters<typeof decodeCellEditsForTest>[0]);
+      const id = history.size + 1;
+      history.set(id, { before: cell.value, after: edit.value });
+      cell.value = edit.value;
+      return { history: { id, bytes: 100, cells: 1, rows: 1 }, moved: [] };
+    }),
+    undoHistoryEntry: ([id]) => gated('undo', () => move(id, 'after', 'before')),
+    redoHistoryEntry: ([id]) => gated('redo', () => move(id, 'before', 'after')),
+    // A console run writes its script's text into the cell.
+    runConsole: ([sql]) => gated('console', () => {
+      cell.value = sql;
+      return { results: [], mutated: true, rolledBack: false, changes: 1 };
+    }),
+    exportDatabase: () => new TextEncoder().encode(JSON.stringify(cell.value)),
+    ...(engine === 'native' ? {
+      runQuery: ([sql]: unknown[]) => (sql === 'COMMIT'
+        ? gated('save', () => { exec(sql); cell.file = cell.value; return []; })
+        : sql === 'BEGIN' ? gated('begin', () => exec(sql)) : exec(sql))
+    } : {})
+  }), {
+    readDatabaseBytes: async () => gated('open', () => new Uint8Array([1, 2, 3])) as Promise<Uint8Array>,
+    saveDatabase: async (_path: string, bytes: Uint8Array) => {
+      await gated('save', () => { cell.file = JSON.parse(new TextDecoder().decode(bytes)); });
+    },
+    nativeStopConsole: async () => 'idle',
+    setUnsavedState: async (_unsaved: boolean, count: number) => { told.push(count); }
+  }, hostOptions);
+  const tick = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setTimeout(resolve, 0)); };
+  const editTo = (value: unknown, label?: string) =>
+    made.host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'c', value }], label, 1048576]);
+  const undo = () => made.host.invoke('triggerUndo', []);
+  const redo = () => made.host.invoke('triggerRedo', []);
+  const isDirty = () => made.host.hasUnsavedChanges();
+  return { ...made, cell, hold, tick, editTo, undo, redo, isDirty, told };
+}
+
+for (const engine of ENGINES) {
+  test(`a change on its way is unsaved work: at once for its tab, for the shell once it takes long (${engine})`, async (t) => {
+    const { host, hold, editTo, undo, told } = await cellHost(engine);
+    const dbId = host.activeDatabaseId()!;
+    const unsaved = () => [host.hasUnsavedWork(dbId), host.listDatabases()[0].isDirty];
+    let drawn = 0;
+    host.setWebviewMethods({ refreshContent: async () => ({ success: true }), databasesChanged: async () => { drawn += 1; } });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve)); };
+    // Out for as long as the test holds it, then answered or refused.
+    const slow = async (call: 'edit' | 'undo' | 'save' | 'console' | 'metadata', ask: () => Promise<unknown>, answer?: Error) => {
+      told.length = 0;
+      const release = hold(call);
+      const asked = ask().then(() => 'answered', () => 'refused');
+      await settle();
+      const seen = { atOnce: unsaved(), told: [] as number[], outcome: '' };
+      t.mock.timers.tick(199);
+      assert.deepEqual(told, [], 'a quick change costs no message');
+      const before = drawn;
+      t.mock.timers.tick(1);
+      await settle();
+      assert.equal(drawn, before, 'the tabs are for what is answered');
+      seen.told = told.splice(0);
+      release(answer);
+      seen.outcome = await asked;
+      await settle();
+      return seen;
+    };
+
+    assert.deepEqual(await slow('edit', () => editTo('refused'), new Error('no')), { atOnce: [true, false], told: [1], outcome: 'refused' });
+    assert.deepEqual([told, unsaved()], [[0], [false, false]], 'a refused change leaves nothing');
+    assert.deepEqual(await slow('edit', () => editTo('typed')), { atOnce: [true, false], told: [1], outcome: 'answered' });
+    assert.deepEqual([[...new Set(told)], unsaved()], [[1], [true, true]], 'counted without a moment between');
+    // The history is back at the last Save as the undo is asked for, the engine when it answers.
+    assert.deepEqual(await slow('undo', undo), { atOnce: [true, false], told: [1], outcome: 'answered' });
+    assert.deepEqual([told.at(-1), unsaved()], [0, [false, false]]);
+    // The page's word that a change is coming, before the host is asked for it.
+    const asked = host.changeComing();
+    assert.deepEqual(unsaved(), [true, false]);
+    asked();
+    assert.deepEqual(unsaved(), [false, false]);
+
+    told.length = 0;
+    await editTo('quick');
+    const pushed = told.length;
+    t.mock.timers.tick(10_000);
+    assert.deepEqual([told.at(-1), told.length], [1, pushed]);
+    // A Save changes nothing in the database.
+    assert.deepEqual(await slow('save', () => host.saveToDisk()), { atOnce: [true, true], told: [], outcome: 'answered' });
+    assert.deepEqual([told.at(-1), unsaved()], [0, [false, false]]);
+
+    // Closed under it: the database is gone from the count, and nothing is said of it later.
+    const release = hold('edit');
+    const lost = editTo('lost').then(() => 'answered', () => 'refused');
+    await settle();
+    t.mock.timers.tick(200);
+    assert.equal(told.at(-1), 1);
+    await host.closeDatabase(dbId);
+    assert.deepEqual([told.at(-1), host.hasUnsavedWork(dbId)], [0, false]);
+    release();
+    assert.equal(await lost, 'refused');
+    await settle();
+    t.mock.timers.tick(10_000);
+    assert.equal(told.at(-1), 0);
+  });
+
+  test(`a console run on its way is unsaved work unless its text can only read (${engine})`, async () => {
+    const { host, hold, tick } = await cellHost(engine);
+    const dbId = host.activeDatabaseId()!;
+    const counted = async (sql: string, options = {}) => {
+      const release = hold('console');
+      const run = host.invoke('runConsole', [sql, options]).catch(() => {});
+      await tick();
+      const answer = host.hasUnsavedWork(dbId);
+      release(new Error('refused before it ran'));
+      await run;
+      assert.equal(host.hasUnsavedWork(dbId), false, sql);
+      return answer;
+    };
+    for (const sql of ['SELECT 1', '  values (1);  ', 'explain DELETE FROM t']) assert.equal(await counted(sql), false, sql);
+    assert.equal(await counted('DELETE FROM t', { explain: true }), false);
+    for (const sql of ['UPDATE t SET c = 1', 'SELECT 1; DELETE FROM t', 'WITH a AS (SELECT 1) DELETE FROM t', 'PRAGMA user_version = 3', 'selection', '']) {
+      assert.equal(await counted(sql), true, sql);
+    }
+  });
+}
+
+test('changes asked for right after a Save reach the engine in the order they were asked for', async () => {
+  const reached: unknown[] = [];
+  let begun = 0;
+  const { host } = await hostOn('native', (exec) => ({
+    runQuery: async ([sql]: unknown[]) => {
+      if (sql === 'BEGIN') await new Promise(resolve => setTimeout(resolve, 20));
+      try { return exec(sql); } finally { if (sql === 'BEGIN') begun += 1; }
+    },
+    updateCellBatch: (args) => {
+      const [change] = decodeCellEditsForTest(args[1] as Parameters<typeof decodeCellEditsForTest>[0]);
+      reached.push(change.value);
+      return { history: { id: reached.length, bytes: 100, cells: 1, rows: 1 }, moved: [] };
+    }
+  }));
+  const change = (value: string) => host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'c', value }], undefined, 1048576]);
+  const asked = [change('first'), change('second')];
+  while (begun === 0) await new Promise(resolve => setTimeout(resolve, 1));
+  // The session is open now, and the second change may not have been sent yet.
+  await new Promise(resolve => setTimeout(resolve, 5));
+  asked.push(change('third'));
+  await Promise.all(asked);
+  assert.deepEqual(reached, ['first', 'second', 'third']);
+});
+
+test('a change waits for the BEGIN of one asked for before it, though another has opened the session', async () => {
+  const { host, cell, hold, tick } = await cellHost('native');
+  const answered: string[] = [];
+  const change = (value: string) => host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'c', value }], undefined, 1048576])
+    .then(() => { answered.push(value); });
+  await change('saved');
+  const commit = hold('save');
+  const save = host.saveToDisk();
+  await tick();
+  // Sent behind the COMMIT: its own frame opens the next session.
+  const opens = change('opens the session');
+  const answer = hold('edit');
+  commit();
+  await save;
+  const begin = hold('begin');
+  const second = change('second');
+  answer();
+  await opens;
+  const third = change('third');
+  begin();
+  await Promise.all([second, third]);
+  assert.deepEqual(answered, ['saved', 'opens the session', 'second', 'third']);
+  assert.equal(cell.value, 'third');
+});
+
+for (const engine of ENGINES) {
+  test(`what is asked for while Refresh From Disk runs waits for it and is refused by name (${engine})`, async () => {
+    const made = await cellHost(engine);
+    const { host, cell, hold, tick, editTo, isDirty } = made;
+    const reloaded = hold('open');
+    const refresh = host.refreshFromDisk();
+    await tick();
+    const answers: string[] = [];
+    const asked = Object.entries({
+      edit: () => editTo('typed meanwhile'), undo: made.undo, run: () => host.invoke('runConsole', ['from the console', {}]), save: () => host.saveToDisk()
+    }).map(([what, ask]) => ask().then((answer: unknown) => { answers.push(what + ': ' + JSON.stringify(answer)); }, (error: Error) => { answers.push(what + ': ' + error.message); }));
+    await tick();
+    assert.deepEqual(answers, []);
+    reloaded();
+    await refresh;
+    await Promise.all(asked);
+    assert.equal(answers.length, 4);
+    for (const answer of answers) assert.match(answer, /the database "a\.db" was reloaded meanwhile/);
+    assert.deepEqual([cell.value, cell.file, isDirty()], ['original', 'original', false]);
+    await editTo('after');
+    assert.deepEqual([cell.value, isDirty()], ['after', true]);
+  });
+
+  test(`Refresh From Disk asks about a change that was still on its way (${engine})`, async () => {
+    const questions: unknown[] = [];
+    let discard = false;
+    const { host, cell, hold, tick, editTo, isDirty } = await cellHost(engine, { confirmAction: async (question: unknown) => { questions.push(question); return discard; } });
+    const edited = hold('edit');
+    const edit = editTo('typed');
+    const refresh = host.refreshFromDisk();
+    await tick();
+    assert.equal(questions.length, 0);
+    edited();
+    await edit;
+    assert.deepEqual(await refresh, { cancelled: true });
+    assert.deepEqual([questions.length, cell.value, isDirty()], [1, 'typed', true]);
+    // Two at once: the second reads the file again, with nothing left to ask about.
+    discard = true;
+    await Promise.all([host.refreshFromDisk(), host.refreshFromDisk()]);
+    assert.deepEqual([questions.length, isDirty()], [2, false]);
+  });
+}
+
+for (const engine of ENGINES) {
+  test(`a console run that waits for a cell edit still comes before the Save or undo asked for after it (${engine})`, async () => {
+    for (const next of ['save', 'undo']) {
+      const { host, cell, hold, tick, undo, isDirty } = await cellHost(engine);
+      initDesktopApi(host as Parameters<typeof initDesktopApi>[0]);
+      const read = hold('metadata');
+      const edited = backendApi.updateCell('t', 1, 'c', 'typed', null);
+      const run = host.invoke('runConsole', ['from the console', {}]);
+      await tick();
+      const after = next === 'save' ? host.saveToDisk() : undo();
+      await tick();
+      read();
+      await Promise.all([edited, run]);
+      const answer = await after as { success?: boolean; performed?: boolean };
+      assert.equal(cell.value, 'from the console');
+      if (next === 'save') assert.deepEqual([answer.success, cell.file, isDirty()], [true, 'from the console', false]);
+      else assert.equal(answer.performed, false, 'nothing undoes what a console run did');
+    }
+  });
+}
+
+for (const engine of ENGINES) {
+  test(`a console run stopped while it waits for a cell edit holds up nothing asked for after it (${engine})`, async () => {
+    const { host, cell, hold, tick, isDirty } = await cellHost(engine);
+    initDesktopApi(host as Parameters<typeof initDesktopApi>[0]);
+    const read = hold('metadata');
+    const edited = backendApi.updateCell('t', 1, 'c', 'typed', null);
+    const run = host.invoke('runConsole', ['from the console', {}]);
+    await tick();
+    const save = host.saveToDisk();
+    await tick();
+    assert.equal((await host.stopConsoleRun(false)).outcome, 'stopped');
+    assert.equal((await run as { stopped: boolean }).stopped, true);
+    read();
+    await edited;
+    assert.equal((await save).success, true);
+    assert.deepEqual([cell.value, cell.file, isDirty()], ['typed', 'typed', false]);
+    assert.equal(host.hasUnsavedWork(host.activeDatabaseId()!), false);
+    await host.invoke('runConsole', ['from the console', {}]);
+    assert.equal(cell.value, 'from the console');
+  });
+}
+
+test('opening a file keeps the empty database while a console run is making something in it', async () => {
+  const made = createDeferred<unknown>();
+  const { host } = makeHost({ runConsole: () => made.promise });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  const run = host.invoke('runConsole', ['CREATE TABLE made AS SELECT 1', {}]);
+  await host.openFromShellPath('/tmp/a.db');
+  made.resolve({ results: [], mutated: true, rolledBack: false, changes: 1 });
+  assert.equal((await run as { mutated: boolean }).mutated, true);
+  assert.deepEqual(host.listDatabases().map(d => [d.name, d.isDirty]), [['untitled.db', true], ['a.db', false]]);
+});
+
+test('a console run waits for a change whose BEGIN is still on its way', async () => {
+  const { host, cell, hold, tick, editTo } = await cellHost('native');
+  const begin = hold('begin');
+  const edited = editTo('edited');
+  const run = host.invoke('runConsole', ['from the console', {}]);
+  await tick();
+  begin();
+  await Promise.all([edited, run]);
+  assert.equal(cell.value, 'from the console', 'the run came last');
+});
+
+for (const engine of ENGINES) {
+  test(`undo pressed while a change is on its way takes back that change (${engine})`, async () => {
+    const { cell, hold, tick, editTo, undo, redo, isDirty } = await cellHost(engine);
+    await editTo('first');
+    const release = hold('edit');
+    const clear = editTo(null, 'Clear cells');
+    const pressed = undo();
+    await tick();
+    release();
+    await clear;
+    assert.deepEqual(await pressed, { performed: true });
+    assert.deepEqual([cell.value, isDirty()], ['first', true]);
+    await undo();
+    assert.deepEqual([cell.value, isDirty()], ['original', false]);
+    await redo();
+    await redo();
+    assert.deepEqual([cell.value, isDirty()], [null, true]);
+    // A change that was refused leaves the one before it to undo.
+    const refuse = hold('edit');
+    const refused = assert.rejects(editTo('third'), /no space/);
+    const next = undo();
+    await tick();
+    refuse(new Error('no space'));
+    await refused;
+    assert.deepEqual(await next, { performed: true });
+    assert.equal(cell.value, 'first');
+  });
+
+  test(`undo and redo pressed while a Save runs leave a database that differs from its file (${engine})`, async () => {
+    const { host, cell, hold, tick, editTo, undo, redo, isDirty } = await cellHost(engine);
+    await editTo('first');
+    await editTo('second');
+    const during = async (press: () => Promise<unknown>) => {
+      const release = hold('save');
+      const save = host.saveToDisk();
+      await tick();
+      const step = press();
+      await tick();
+      release();
+      assert.equal((await save).success, true);
+      assert.deepEqual(await step, { performed: true });
+    };
+    await during(undo);
+    assert.deepEqual([cell.file, cell.value, isDirty()], ['second', 'first', true]);
+    await undo();
+    await during(redo);
+    assert.deepEqual([cell.file, cell.value, isDirty()], ['original', 'first', true]);
+    await host.saveToDisk();
+    assert.deepEqual([cell.file, cell.value, isDirty()], ['first', 'first', false]);
+  });
+
+  test(`a Save asked for while an undo runs saves what the undo leaves (${engine})`, async () => {
+    const { host, cell, hold, tick, editTo, undo, isDirty } = await cellHost(engine);
+    await editTo('first');
+    await editTo('second');
+    const refuse = hold('undo');
+    const refused = assert.rejects(undo(), /refused/);
+    const first = host.saveToDisk();
+    await tick();
+    refuse(new Error('refused'));
+    await refused;
+    await first;
+    assert.deepEqual([cell.file, cell.value, isDirty()], ['second', 'second', false]);
+    const release = hold('undo');
+    const step = undo();
+    const second = host.saveToDisk();
+    await tick();
+    release();
+    await Promise.all([step, second]);
+    assert.deepEqual([cell.file, cell.value, isDirty()], ['first', 'first', false]);
+  });
+
+  test(`what waits for an undo does not reach a database closed meanwhile (${engine})`, async () => {
+    const { host, cell, hold, tick, editTo, undo } = await cellHost(engine);
+    await editTo('first');
+    hold('undo');
+    const waiting = [undo(), editTo('second'), host.saveToDisk()].map(call => assert.rejects(call, /closed/));
+    await tick();
+    await host.closeDatabase(host.activeDatabaseId()!);
+    await Promise.all(waiting);
+    assert.deepEqual([cell.file, cell.value], ['original', 'first']);
+  });
+}
+
+for (const engine of ENGINES) {
+  test(`a Save waits for the changes asked for before it, and saves them (${engine})`, async () => {
+    const { host, cell, hold, tick, editTo, isDirty } = await cellHost(engine);
+    const savedAfter = async (call: Parameters<typeof hold>[0], change: () => Promise<unknown>) => {
+      const release = hold(call);
+      const changed = change();
+      let waiting = 0;
+      let answered = false;
+      const save = host.saveToDisk(null, () => { waiting += 1; }).then(result => { answered = true; return result; });
+      await tick();
+      assert.deepEqual([answered, waiting > 0], [false, true]);
+      release();
+      await changed;
+      assert.equal((await save).success, true);
+      return [cell.file, isDirty()];
+    };
+    // The first change since the last Save: nothing is unsaved until it is answered.
+    assert.deepEqual(await savedAfter('edit', () => editTo('first')), ['first', false]);
+    assert.deepEqual(await savedAfter('console', () => host.invoke('runConsole', ['written by a script'])), ['written by a script', false]);
+    // As the grid edits a cell: it reads the cell's size before it asks for the change.
+    initDesktopApi(host);
+    const gridEdit = () => backendApi.updateCell('t', 1, 'c', 'typed', null);
+    assert.deepEqual(await savedAfter('metadata', gridEdit), ['typed', false]);
+    // Nothing to wait for: it says nothing.
+    await editTo('last');
+    await host.saveToDisk(null, () => assert.fail('no change is on its way'));
+    assert.deepEqual([cell.file, isDirty()], ['last', false]);
+  });
+
+  test(`a change that is refused holds up neither a Save nor undo (${engine})`, async () => {
+    const { host, cell, hold, tick, editTo, undo, isDirty } = await cellHost(engine);
+    initDesktopApi(host);
+    await editTo('first');
+    const refuseEdit = hold('edit');
+    const refusedEdit = assert.rejects(editTo('second'), /no space/);
+    const save = host.saveToDisk();
+    await tick();
+    refuseEdit(new Error('no space'));
+    await refusedEdit;
+    await save;
+    assert.deepEqual([cell.file, isDirty()], ['first', false]);
+    const refuseRead = hold('metadata');
+    const refusedRead = assert.rejects(backendApi.updateCell('t', 1, 'c', 'typed', null), /no such row/);
+    const step = undo();
+    await tick();
+    refuseRead(new Error('no such row'));
+    await refusedRead;
+    assert.deepEqual(await step, { performed: true });
+    assert.deepEqual([cell.value, isDirty()], ['original', true]);
+  });
+}
+
+test('a console run that waits for an undo can be stopped, and none of it runs', async () => {
+  const { host, hold, tick, editTo, undo, nativeLog } = await cellHost('native');
+  await editTo('first');
+  const release = hold('undo');
+  const step = undo();
+  const run = host.invoke('runConsole', ['DELETE FROM t']) as Promise<{ stopped: boolean; notice: string }>;
+  await tick();
+  assert.equal((await host.stopConsoleRun(false)).outcome, 'stopped');
+  const { stopped, notice } = await run;
+  assert.deepEqual([stopped, notice], [true, 'Stopped. The run was waiting for an earlier call on this database, and none of it ran.']);
+  release();
+  await step;
+  await tick();
+  assert.equal(nativeMethods(nativeLog!).includes('runConsole'), false);
+});
+
+for (const engine of ENGINES) {
+  test(`a database whose oldest unsaved edits left the history stays Edited when the rest are undone (${engine})`, async () => {
+    const MiB = 1024 * 1024;
+    let ids = 0;
+    const handlers = {
+      updateCell: () => 1,
+      deleteRows: () => ({ history: { id: ++ids, bytes: 30 * MiB, rows: 1 } }),
+      undoModification: () => ({ success: true }),
+      dropHistoryEntries: (args: unknown[]) => ({ dropped: (args[0] as number[]).length }),
+      exportDatabase: () => new Uint8Array([1])
+    };
+    // 101 edits: the history holds 100, so one stays in the database.
+    const edits = await hostOn(engine, handlers);
+    for (let edit = 1; edit <= 101; edit++) await edits.host.invoke('updateCell', ['users', 1, 'name', `v${edit}`, null, 1048576]);
+    while ((await edits.host.invoke('triggerUndo', []) as { performed: boolean }).performed) { /* all that is left */ }
+    assert.equal(edits.host.hasUnsavedChanges(), true);
+    await edits.host.saveToDisk();
+    assert.equal(edits.host.hasUnsavedChanges(), false);
+    // Two deletes of 30 MiB of history each against the 50 MiB limit.
+    const deletes = await hostOn(engine, handlers);
+    await deletes.host.invoke('deleteRows', ['users', [1]]);
+    await deletes.host.invoke('deleteRows', ['users', [2]]);
+    assert.deepEqual(await deletes.host.invoke('triggerUndo', []), { performed: true });
+    assert.deepEqual(await deletes.host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
+    assert.equal(deletes.host.hasUnsavedChanges(), true, 'the first delete is still in the database');
+    // The control: nothing left the history, and all of it is undone.
+    const control = await hostOn(engine, handlers);
+    await control.host.invoke('updateCell', ['users', 1, 'name', 'v1', null, 1048576]);
+    await control.host.invoke('triggerUndo', []);
+    assert.equal(control.host.hasUnsavedChanges(), false);
+  });
+}
+
+for (const engine of ENGINES) {
+  test(`changes after an unsaved schema change are recorded past the history's limits, and none is refused (${engine})`, async () => {
+    const MiB = 1024 * 1024;
+    const applied: string[] = [];
+    let ids = 0;
+    const handlers = {
+      addColumn: () => { applied.push('addColumn'); },
+      updateCell: () => { applied.push('edit'); return 1; },
+      replaceOversizedCell: () => { applied.push('replace'); return { success: true }; },
+      deleteRows: () => { applied.push('delete'); return { history: { id: ++ids, bytes: 30 * MiB, rows: 1 } }; },
+      undoModification: () => ({ success: true }),
+      dropHistoryEntries: (args: unknown[]) => ({ dropped: (args[0] as number[]).length }),
+      exportDatabase: () => new Uint8Array([1])
+    };
+    const { host } = await hostOn(engine, handlers);
+    await host.invoke('addColumn', ['users', 'extra', 'TEXT', null]);
+    for (let edit = 1; edit <= 120; edit++) await host.invoke('updateCell', ['users', 1, 'name', `v${edit}`, null, 1048576]);
+    assert.equal(applied.length, 121);
+    let undone = 0;
+    while ((await host.invoke('triggerUndo', []) as { performed: boolean }).performed) undone++;
+    assert.equal(undone, 100, 'the newest 100 are undone, the rest are still there');
+    assert.equal(host.hasUnsavedChanges(), true);
+    await host.saveToDisk();
+    assert.equal(host.hasUnsavedChanges(), false);
+    // The same by memory: a large cell replaced (its old value is not kept, so
+    // no undo passes it), 60 MiB of history behind it, and a change after that.
+    const large = await hostOn(engine, handlers);
+    await large.host.invoke('replaceOversizedCell', ['users', 9, 'data', 'new', { storageClass: 'blob', byteLength: 14680064 }]);
+    for (const row of [1, 2]) await large.host.invoke('deleteRows', ['users', [row]]);
+    await large.host.invoke('updateCell', ['users', 3, 'name', 'last', null, 1048576]);
+    assert.deepEqual(await large.host.invoke('triggerUndo', []), { performed: true });
+    assert.equal(large.host.hasUnsavedChanges(), true);
+  });
+}
+
 test('an edit after an undo sends the cut redo entries\' ids once they hold a MiB of history, with what waits', async () => {
   // A cut entry is unreachable, so a small one waits for the batch
   // (dropEngineHistory); a large one is sent with the edit that cut it.
@@ -7206,17 +8712,23 @@ test('a native page crosses as packed bytes; a page the reader declines is asked
   assert.deepEqual(reads[0].content.payload, ['t', { limit: 10, maxInlineCellBytes: 1048576, pageTransport: 'packed' }]);
   assert.equal(nativeMethods(nativeLog).includes('fetchTableData'), false, 'one round trip, over the page route');
 
-  // A BLOB on the second row: declined, and asked for again as rows.
+  // A BLOB crosses the same way.
   answer = (envelope) => packedAnswer(envelope.content.messageId, [packedRow(5, 'ab'), packedRow(6, new Uint8Array([0, 255]))]);
+  assert.deepEqual(await host.invoke('fetchTableData', ['b', { limit: 10 }]), { headers: ['a', 'b'], rows: [[5, 'ab'], [6, new Uint8Array([0, 255])]], exactIntegerTexts: undefined });
+  assert.equal(reads.length, 2);
+  assert.deepEqual(asRows, []);
+
+  // TEXT that is not plain on the second row (it leads with a BOM): declined, and asked for again as rows.
+  answer = (envelope) => packedAnswer(envelope.content.messageId, [packedRow(5, 'ab'), packedRow(6, '\ufeffx')]);
   assert.deepEqual(await host.invoke('fetchTableData', ['t', { limit: 10 }]), { headers: ['a', 'b'], rows: [[9, 'json']] });
   assert.deepEqual(asRows, [{ limit: 10, maxInlineCellBytes: 1048576 }]);
   // The rest of that table's pages go as rows at once; another table's are still packed.
   assert.deepEqual(await host.invoke('fetchTableData', ['t', { limit: 10, offset: 10 }]), { headers: ['a', 'b'], rows: [[9, 'json']] });
-  assert.equal(reads.length, 2, 'the declined table is not asked for packed rows again');
+  assert.equal(reads.length, 3, 'the declined table is not asked for packed rows again');
   assert.deepEqual(asRows.at(-1), { limit: 10, offset: 10, maxInlineCellBytes: 1048576 });
   answer = (envelope) => packedAnswer(envelope.content.messageId, [packedRow(7, 'cd')]);
   assert.deepEqual(await host.invoke('fetchTableData', ['u', { limit: 10 }]), { headers: ['a', 'b'], rows: [[7, 'cd']], exactIntegerTexts: undefined });
-  assert.equal(reads.length, 3);
+  assert.equal(reads.length, 4);
   asRows.length = 0;
 
   // The sidecar's JSON answer settles the call: an error is the caller's.

@@ -14,13 +14,16 @@ import {
     getOversizedCellMetadata,
     getPageSize,
     getRowDataOffset,
-    remapDisplayedRowIdentity,
-    resolveDisplayedCell
+    getRowId,
+    clearExactIntegerText,
+    clearOversizedCellMetadata
 } from './data-utils.js';
 import { validateRowId, escapeIdentifier, getErrorMessage } from './utils.js';
 import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-change-guard.js';
 import { saveHint } from './platform.js';
+import { operationDatabase } from './operation-database.js';
 import { noteEditIntent } from './edit-intent.js';
+import { unmountedRows } from './result-window.js';
 import { createCsvTextInspection, inspectCsvTextChunk } from '../../../src/core/export-encoding.ts';
 
 const TRUNCATED_COPY_NOTICE =
@@ -168,11 +171,11 @@ const HTML_SPECIAL = /[&<>"\t\r\n]|^ | $| {2}/;
 
 /**
  * The copy's cells as an HTML table, each needing the text mark marked, or
- * null when none needs it. `rows`: the cells as text, a row an array. A
- * marked cell starts with TEXT_CELL, '<td style', an unmarked one with
- * '<td>': the fourth code unit tells them apart.
+ * null when none needs it, unless `always`. `rows`: the cells as text, a row
+ * an array. A marked cell starts with TEXT_CELL, '<td style', an unmarked one
+ * with '<td>': the fourth code unit tells them apart.
  */
-function cellsHtml(rows) {
+function cellsHtml(rows, always = false) {
     let html = '<meta charset="utf-8"><table>';
     let marked = false;
     for (const cells of rows) {
@@ -184,7 +187,7 @@ function cellsHtml(rows) {
         }
         html += '</tr>';
     }
-    return marked ? html + '</table>' : null;
+    return marked || always ? html + '</table>' : null;
 }
 
 /**
@@ -625,6 +628,9 @@ function writeThroughCopyEvent(clipboardText, html) {
  * (selectedTableRows), otherwise cut at the text's tabs and line breaks, short
  * rows filled with empty cells. Any other copy is left to the browser, and so is one from a text field or an editor, or
  * one already handled (the inspector's, which writes its own the same way).
+ * The browser cannot copy the rows a large console result leaves out of its
+ * table: a selection that spans some is always written here, as the browser
+ * would write it from the whole table where no piece could start a formula.
  * Registered for the document's copy events, which the keyboard and a menu
  * both cause.
  */
@@ -633,13 +639,59 @@ export function guardSelectedTextCopy(event) {
     if (event.target?.closest?.('input, textarea, [contenteditable]')) return;
     const selection = document.getSelection();
     const selected = selection?.toString() ?? '';
-    if (!needsTextMark(selected)) return;
+    const unmounted = selectsUnmountedRows(selection);
+    if (!unmounted && !needsTextMark(selected)) return;
 
-    const rows = selectedTableRows(selection, selected)
+    let rows = selectedTableRows(selection, selected)
         ?? cellsOfPlainText(selected);
+    if (unmounted && !needsTextMark(textOfRows(rows))) {
+        writeRows(event.clipboardData, rows);
+        event.preventDefault();
+        return;
+    }
     const width = rows.reduce((most, row) => Math.max(most, row.length), 0);
+    rows = rows.map(row => row.map(text => text.replace(/\r\n|[\t\r\n]/g, ' ')));
     for (const row of rows) while (row.length < width) row.push('');
-    writeSelectedTextCopy(event, rows.map(row => row.join('\t')).join('\n'), rows);
+    writeSelectedTextCopy(event, textOfRows(rows), rows);
+}
+
+/**
+ * Gives a drag of selected text the rows that a large console result leaves
+ * out of its table, as guardSelectedTextCopy gives them to a copy. Any other
+ * drag is the browser's own. Registered for the document's dragstart events.
+ */
+export function completeSelectedTextDrag(event) {
+    const selection = document.getSelection();
+    if (event.defaultPrevented || !event.dataTransfer || !selectsUnmountedRows(selection)) return;
+    if (!selection.containsNode(event.target, true)) return;
+    const selected = selection.toString();
+    writeRows(event.dataTransfer, selectedTableRows(selection, selected) ?? cellsOfPlainText(selected));
+}
+
+/** Rows of cells as the text a table's rows copy as. */
+function textOfRows(rows) {
+    return rows.map(row => row.join('\t')).join('\n');
+}
+
+/** Writes rows of cells as text and as an HTML table, the two flavors a browser copies a table's cells in. */
+function writeRows(transfer, rows) {
+    transfer.setData('text/plain', textOfRows(rows));
+    transfer.setData('text/html', cellsHtml(rows, true));
+}
+
+/** Whether the selection spans rows that are not in the page (result-window.js). */
+function selectsUnmountedRows(selection) {
+    if (!selection || selection.rangeCount !== 1) return false;
+    const range = selection.getRangeAt(0);
+    const { commonAncestorContainer: ancestor } = range;
+    return [...(ancestor.nodeType === Node.ELEMENT_NODE ? ancestor : ancestor.parentElement)
+        ?.querySelectorAll('.sql-console-results-gap') ?? []].some(row => spansGap(range, row));
+}
+
+/** Whether a range goes over a gap row that is shown, from before it to after it. */
+function spansGap(range, row) {
+    return range.intersectsNode(row) && row.getClientRects().length > 0
+        && !row.contains(range.startContainer) && !row.contains(range.endContainer);
 }
 
 /** A text's cells, a row an array, cut at its tabs and line breaks. */
@@ -654,8 +706,8 @@ function cellsOfPlainText(text) {
  * the selection's own text has a line break, not a tab, between two of the
  * grid's cells, whose text is in a block of its own. The grid's row numbers and
  * headers are left out, also where the browser selects them: WebKitGTK 2.52
- * does, whatever their user-select says. A tab or line break in a cell is a
- * space, as in the grid's own copy, so the text splits back into the cells.
+ * does, whatever their user-select says. The rows a large console result
+ * leaves out of its table come from the result.
  */
 function selectedTableRows(selection, selected) {
     if (selection.rangeCount !== 1) return null;
@@ -664,9 +716,21 @@ function selectedTableRows(selection, selected) {
     const root = ancestor.nodeType === Node.ELEMENT_NODE ? ancestor : ancestor.parentElement;
     const ownRow = root?.closest('tr');
     const tables = new Map();
+    let spansGaps = false;
     for (const row of ownRow ? [ownRow] : root?.querySelectorAll('tr') ?? []) {
         // A row that is not shown (a closed console's) is not in the selected text.
         if (!range.intersectsNode(row) || row.getClientRects().length === 0) continue;
+        const table = row.closest('table');
+        if (!tables.has(table)) tables.set(table, { rows: [], everything: '' });
+        const found = tables.get(table);
+        const unmounted = unmountedRows(row);
+        if (unmounted) {
+            // Not in the selected text either: only the rows in the table are looked for there.
+            if (!spansGap(range, row)) continue;
+            for (const cells of unmounted) found.rows.push(cells);
+            spansGaps = true;
+            continue;
+        }
         const cells = [];
         let everything = '';
         for (const cell of row.cells) {
@@ -680,11 +744,8 @@ function selectedTableRows(selection, selected) {
             if (cell.matches('.row-number, .header-cell, .virtual-column-spacer')) continue;
             // The selection only touches this cell, at its start or end.
             if (text === '' && cell.textContent !== '') continue;
-            cells.push(text.replace(/\r\n|[\t\r\n]/g, ' '));
+            cells.push(text);
         }
-        const table = row.closest('table');
-        if (!tables.has(table)) tables.set(table, { rows: [], everything: '' });
-        const found = tables.get(table);
         if (cells.length > 0) found.rows.push(cells);
         found.everything += everything;
     }
@@ -711,7 +772,8 @@ function selectedTableRows(selection, selected) {
             inTable = letters(rows.flat().join(''));
             from = all.indexOf(inTable, taken);
         }
-        if (from === -1) return null;
+        // The rows left out of a table are not in the selected text at all.
+        if (from === -1) return spansGaps ? [...tables.values()].flatMap(table => table.rows) : null;
         result.push(...outside(take(from - taken)), ...rows);
         take(inTable.length);
     }
@@ -935,6 +997,46 @@ export async function copySelectedRowsToClipboard() {
     }
 }
 
+/**
+ * Show a clear on the page before its reload: the cleared values, and the new
+ * identity of each row whose key a cleared column was part of. The live cells
+ * are found by identity: a sort or reload may have moved both indices while the
+ * mutation was pending. Each lookup is built once, since a selection can hold
+ * every cell of the page.
+ */
+function showClearedCells(updates, outcomes) {
+    const movedRows = new Map();
+    for (const { rowId, newRowId } of outcomes) {
+        if (newRowId !== undefined && newRowId !== rowId) movedRows.set(rowId, newRowId);
+    }
+    const rowIndexes = new Map(state.gridData.map((row, index) => [getRowId(row, index), index]));
+    const columnIndexes = new Map(state.tableColumns.map((column, index) => [column.name, index]));
+    for (const update of updates) {
+        // Under its new identity where the page was reloaded meanwhile.
+        const rowIdx = rowIndexes.get(update.rowId) ?? rowIndexes.get(movedRows.get(update.rowId));
+        const colIdx = columnIndexes.get(update.column);
+        if (rowIdx === undefined || colIdx === undefined) continue;
+        state.gridData[rowIdx][colIdx + getRowDataOffset()] = update.value;
+        clearExactIntegerText(rowIdx, colIdx);
+        clearOversizedCellMetadata(rowIdx, colIdx);
+    }
+
+    if (movedRows.size === 0) return;
+    for (const [rowId, newRowId] of movedRows) {
+        const rowIdx = rowIndexes.get(rowId);
+        if (rowIdx !== undefined && state.selectedTableType === 'table') state.gridData[rowIdx][0] = newRowId;
+    }
+    for (const rowIds of [state.selectedRowIds, state.pinnedRowIds]) {
+        // Every old identity out before any new one goes in: a row may have
+        // taken the identity another gave up.
+        const held = [...movedRows].filter(([rowId]) => rowIds.delete(rowId));
+        for (const [, newRowId] of held) rowIds.add(newRowId);
+    }
+    for (const cell of state.selectedCells) {
+        cell.rowId = movedRows.get(cell.rowId) ?? cell.rowId;
+    }
+}
+
 export async function clearSelectedCellValues() {
     if (isClearingSelectedCellValues || state.selectedCells.length === 0) return;
     if (state.isReadOnly || state.selectedTableType !== 'table') {
@@ -970,6 +1072,8 @@ export async function clearSelectedCellValues() {
 
     const label = `Clear ${updates.length} cell${updates.length > 1 ? 's' : ''}`;
     const targetTable = state.selectedTable;
+    const database = operationDatabase();
+    const isOnTargetTable = () => database.isCurrent() && state.selectedTable === targetTable;
     const targetSelectionSignature = cellSelectionSignature();
     isClearingSelectedCellValues = true;
     try {
@@ -980,34 +1084,8 @@ export async function clearSelectedCellValues() {
         // Cleared values may leave an active filter's match set, so the
         // table's cached filtered counts are no longer trustworthy.
         noteCellValuesChanged(targetTable);
-        const stillOnTargetTable = state.selectedTable === targetTable;
-        for (const outcome of stillOnTargetTable ? outcomes ?? [] : []) {
-            const currentCell = resolveDisplayedCell(
-                targetTable,
-                outcome.rowId,
-                outcome.columnName
-            ) ?? (outcome.newRowId !== undefined
-                ? resolveDisplayedCell(
-                    targetTable,
-                    outcome.newRowId,
-                    outcome.columnName
-                )
-                : null);
-            remapDisplayedRowIdentity(
-                targetTable,
-                outcome.rowId,
-                outcome.newRowId,
-                currentCell
-            );
-        }
-
-        // Resolve the live cell by identity: a sort or reload may have moved
-        // both indices while the mutation was pending.
-        for (const update of stillOnTargetTable ? updates : []) {
-            const currentCell = resolveDisplayedCell(targetTable, update.rowId, update.column);
-            if (!currentCell) continue;
-            state.gridData[currentCell.rowIdx][currentCell.colIdx + getRowDataOffset()] = update.value;
-        }
+        const stillOnTargetTable = isOnTargetTable();
+        if (stillOnTargetTable) showClearedCells(updates, outcomes ?? []);
 
         if (stillOnTargetTable && cellSelectionSignature() === targetSelectionSignature) {
             state.selectedCells = [];
@@ -1018,15 +1096,20 @@ export async function clearSelectedCellValues() {
         if (stillOnTargetTable) {
             await reloadAfterOwnMutation(
                 contentGenerationBeforeClear,
-                () => state.selectedTable === targetTable
+                isOnTargetTable
             );
+        }
+        if (isOnTargetTable()) {
             updateToolbarButtons();
             updateStatus(`${label} - ${saveHint()}`);
+        } else if (!database.isCurrent()) {
+            updateStatus(`${label}: done in ${database.name} - save it there`);
         }
 
     } catch (err) {
         console.error('Clear cells failed:', err);
-        if (state.selectedTable === targetTable) updateStatus(`Clear failed: ${getErrorMessage(err)}`);
+        if (isOnTargetTable()) updateStatus(`Clear failed: ${getErrorMessage(err)}`);
+        else updateStatus(`Clear failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}: ${getErrorMessage(err)}`);
     } finally {
         isClearingSelectedCellValues = false;
     }

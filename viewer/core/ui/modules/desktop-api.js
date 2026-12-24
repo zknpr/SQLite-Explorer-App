@@ -9,9 +9,10 @@
  * host.invoke(method, args), set once via initDesktopApi(host).
  */
 
-import { RPC_TIMEOUT_MS, getRpcTimeoutMs } from './rpc-constants.js';
+import { CHANGE_NAMES, RPC_TIMEOUT_MS, getRpcTimeoutMs } from './rpc-constants.js';
 import { MAX_WEBVIEW_BINARY_VALUE_BYTES } from './transport.js';
 import { modLabel } from './platform.js';
+import { state } from './state.js';
 import { confirmDestructiveAction, nameParts } from './modals.js';
 import {
     CellEditPolicyError,
@@ -56,11 +57,44 @@ function withoutTrailingUndefined(args) {
     return end === args.length ? args : args.slice(0, end);
 }
 
-export async function sendRpcRequest(method, args, dbId) {
+/** How long a change runs before the status line says so, where nothing else does. */
+const STILL_RUNNING_MS = 10_000;
+
+/**
+ * A change has no deadline, so one that takes long is named in the status line,
+ * unless that already tells of something under way ("Inserting row...") or says
+ * something new since. Returns what ends it.
+ */
+function tellStillRunning(name) {
+    const line = globalThis.document?.getElementById('statusText');
+    if (!line) return () => {};
+    const { dbId } = state;
+    const before = line.textContent;
+    const said = `${name} is still running...`;
+    const timer = setTimeout(() => {
+        if (line.textContent === before && !/(\.\.\.|…)$/.test(before) && state.dbId === dbId) line.textContent = said;
+    }, STILL_RUNNING_MS);
+    return () => {
+        clearTimeout(timer);
+        if (line.textContent === said) line.textContent = 'Ready';
+    };
+}
+
+/** `partOf`: the change a read belongs to, waited for as that change is. */
+export async function sendRpcRequest(method, args, dbId, partOf = method) {
     if (!host) throw new Error('Desktop host not initialized');
-    const timeoutMs = getRpcTimeoutMs(method);
+    const timeoutMs = getRpcTimeoutMs(partOf);
     const invocation = host.invoke(method, withoutTrailingUndefined(args), dbId);
-    if (timeoutMs === undefined) return invocation;
+    if (timeoutMs === undefined) {
+        const name = Object.hasOwn(CHANGE_NAMES, partOf) ? CHANGE_NAMES[partOf] : null;
+        if (name === null) return invocation;
+        const ended = tellStillRunning(name);
+        try {
+            return await invocation;
+        } finally {
+            ended();
+        }
+    }
     // The Promise executor below runs synchronously on construction, so
     // timeoutId is already assigned before Promise.race is even evaluated —
     // `finally` can always find it, whichever side of the race wins.
@@ -89,8 +123,30 @@ export async function sendRpcRequest(method, args, dbId) {
  */
 function requestsForThisDatabase() {
     const dbId = host?.activeDatabaseId?.() ?? undefined;
-    return (method, args) => sendRpcRequest(method, args, dbId);
+    return (method, args, partOf) => sendRpcRequest(method, args, dbId, partOf);
 }
+
+/** The name of an open database, for a message about one that is not in front. */
+const databaseName = (dbId) => host?.listDatabases?.().find(database => database.dbId === dbId)?.name;
+
+/**
+ * Asks the question of an `operation` that begins now, over its own database
+ * only: over another one it would be read as that one's. Null when the user
+ * agreed, else the operation's answer, with what to tell them when they had
+ * gone to another database.
+ */
+function questionsForThisDatabase(operation) {
+    const { dbId } = state;
+    return async (question) => {
+        if (state.dbId === dbId && await confirmDestructiveAction(question) && state.dbId === dbId) return null;
+        if (state.dbId === dbId) return { cancelled: true };
+        const name = databaseName(dbId) ?? 'its own database';
+        return { cancelled: true, message: `${operation} cancelled: it has to be confirmed in ${name}, and another database is in front` };
+    };
+}
+
+/** How the requests of each open cell read session are sent: to the database that opened it. */
+const cellReadRequests = new Map();
 
 // Import-parity no-ops: the desktop build has no message channel.
 export function handleRpcResponse(_message) {}
@@ -121,6 +177,8 @@ export function saveVsCodeState(_stateObj) {}
 
 // Backend API proxy
 export const backendApi = {
+    databaseName,
+    noteCellDraft: (dbId, hasDraft) => host?.noteCellDraft?.(dbId, hasDraft),
     initialize: () => sendRpcRequest('initialize', []),
     // (side, position) — ui.js calls it that way and api.js forwards both, but
     // this lane declared ONE parameter, so the width was dropped on the floor
@@ -134,25 +192,36 @@ export const backendApi = {
     // Database operations
     updateCell: async (table, rowId, column, value, originalValue) => {
         const send = requestsForThisDatabase();
+        const ask = questionsForThisDatabase('Replacing the large value');
         // Bounded like web-api.js: a prior that keeps changing under the
         // confirmation is reported, not chased forever.
+        // The change is asked for once the read below is answered: a Save, undo
+        // or redo pressed meanwhile waits for it, but not for the user's answer.
+        const asked = host?.changeComing?.() ?? (() => {});
         for (let attempt = 1; attempt <= MAX_OVERSIZED_CELL_REPLACEMENT_ATTEMPTS; attempt++) {
-            const metadata = await send('getCellMetadata', [{
-                table,
-                rowId,
-                column
-            }]);
+            let metadata;
+            try {
+                metadata = await send('getCellMetadata', [{
+                    table,
+                    rowId,
+                    column
+                }], 'updateCell');
+            } catch (error) {
+                asked();
+                throw error;
+            }
             if (
                 (metadata.storageClass === 'text' || metadata.storageClass === 'blob')
                 && metadata.byteLength > DEFAULT_MAX_CELL_EDIT_BYTES
             ) {
-                const approved = await confirmDestructiveAction({
+                asked();
+                const declined = await ask({
                     title: 'Replace oversized value',
                     message: [formatOversizedCellReplacementWarning(table, column, metadata)],
                     confirmLabel: 'Replace'
                 });
-                if (!approved) {
-                    throw new Error('Oversized cell replacement cancelled');
+                if (declined) {
+                    throw new Error(declined.message ?? 'Oversized cell replacement cancelled');
                 }
                 try {
                     return await send('replaceOversizedCell', [
@@ -177,7 +246,7 @@ export const backendApi = {
                 }
             }
             try {
-                return await send('updateCell', [
+                const change = send('updateCell', [
                     table,
                     rowId,
                     column,
@@ -185,6 +254,8 @@ export const backendApi = {
                     originalValue,
                     DEFAULT_MAX_CELL_EDIT_BYTES
                 ]);
+                asked();
+                return await change;
             } catch (error) {
                 // The prior grew past the limit between the metadata read and
                 // the write (a console script, another window): back through
@@ -202,11 +273,19 @@ export const backendApi = {
         throw new Error(OVERSIZED_CELL_REPLACEMENT_RETRY_EXHAUSTED_MESSAGE);
     },
     getCellMetadata: (target) => sendRpcRequest('getCellMetadata', [target]),
-    openCellReadSession: (target) => sendRpcRequest('openCellReadSession', [target]),
+    openCellReadSession: async (target) => {
+        const send = requestsForThisDatabase();
+        const session = await send('openCellReadSession', [target]);
+        if (typeof session?.sessionId === 'string') cellReadRequests.set(session.sessionId, send);
+        return session;
+    },
     readCellChunk: (sessionId, byteOffset, maxBytes) =>
-        sendRpcRequest('readCellChunk', [sessionId, byteOffset, maxBytes]),
-    closeCellReadSession: (sessionId) =>
-        sendRpcRequest('closeCellReadSession', [sessionId]),
+        (cellReadRequests.get(sessionId) ?? sendRpcRequest)('readCellChunk', [sessionId, byteOffset, maxBytes]),
+    closeCellReadSession: (sessionId) => {
+        const send = cellReadRequests.get(sessionId) ?? sendRpcRequest;
+        cellReadRequests.delete(sessionId);
+        return send('closeCellReadSession', [sessionId]);
+    },
     insertRow: (table, data) => sendRpcRequest(
         'insertRow',
         [table, data, DEFAULT_MAX_CELL_EDIT_BYTES]
@@ -239,6 +318,7 @@ export const backendApi = {
      */
     deleteColumns: async (table, columns) => {
         const send = requestsForThisDatabase();
+        const ask = questionsForThisDatabase('Drop column');
         const dependentIndexes = await send('findDependentIndexes', [table, columns]);
         if (!Array.isArray(dependentIndexes)) {
             throw new Error('Invalid dependent-index response from the worker');
@@ -269,12 +349,12 @@ export const backendApi = {
             ]);
         }
         paragraphs.push('This cannot be undone with ' + modLabel('Z') + ' — it ends the undo history for this database.');
-        const approved = await confirmDestructiveAction({
+        const declined = await ask({
             title: columns.length === 1 ? 'Drop column' : 'Drop columns',
             message: paragraphs,
             confirmLabel: columns.length === 1 ? 'Drop column' : 'Drop columns'
         });
-        if (!approved) return { cancelled: true };
+        if (declined) return declined;
         // OMIT the third argument when there is nothing to confirm rather than
         // pass `undefined`: on the native lane the argument list is serialised
         // as JSON, which has no `undefined`, so a trailing hole would arrive
@@ -299,6 +379,7 @@ export const backendApi = {
     createView: (view, selectSql) => sendRpcRequest('createView', [view, selectSql]),
     editView: async (view, selectSql, preserveTriggers, expectedSql, expectedTriggers) => {
         const send = requestsForThisDatabase();
+        const ask = questionsForThisDatabase('Edit view');
         let triggerSnapshot = expectedTriggers;
         if (!preserveTriggers) {
             const current = await send('getViewDefinition', [view]);
@@ -307,7 +388,7 @@ export const backendApi = {
             triggerSnapshot ??= current.triggers ?? [];
             if (current.triggers?.length > 0) {
                 const triggerNames = current.triggers.map(trigger => trigger.identifier);
-                const approved = await confirmDestructiveAction({
+                const declined = await ask({
                     title: 'Drop INSTEAD OF triggers',
                     message: [[
                         'Editing view "', { name: view }, '" without preserving triggers will permanently drop '
@@ -315,9 +396,7 @@ export const backendApi = {
                     ]],
                     confirmLabel: 'Edit view'
                 });
-                if (!approved) {
-                    return { cancelled: true };
-                }
+                if (declined) return declined;
             }
         }
         return send('editView', [
@@ -330,6 +409,7 @@ export const backendApi = {
     },
     dropView: async (view) => {
         const send = requestsForThisDatabase();
+        const ask = questionsForThisDatabase('Drop view');
         const current = await send('getViewDefinition', [view]);
         const triggerSnapshot = current.triggers ?? [];
         const triggerNames = triggerSnapshot.map(trigger => trigger.identifier);
@@ -337,14 +417,12 @@ export const backendApi = {
             ? [['Drop view "', { name: view }, '"? This will permanently drop its INSTEAD OF triggers: ',
                 ...nameParts(triggerNames), '.']]
             : [['Drop view "', { name: view }, '"?']];
-        const approved = await confirmDestructiveAction({
+        const declined = await ask({
             title: 'Drop view',
             message,
             confirmLabel: 'Drop view'
         });
-        if (!approved) {
-            return { cancelled: true };
-        }
+        if (declined) return declined;
         return send('dropView', [view, current.sql, triggerSnapshot]);
     },
     updateCellBatch: (table, updates, label) => sendRpcRequest(
@@ -393,7 +471,22 @@ export const backendApi = {
         }]
     ),
     getPragmas: () => sendRpcRequest('getPragmas', []),
-    setPragma: (pragma, value) => sendRpcRequest('setPragma', [pragma, value]),
+    setPragma: async (pragma, value) => {
+        // Only the WebAssembly engine reads FTS3 and FTS4 tables, and it takes no
+        // file in WAL mode (desktop-host.js wasmOnlyTables).
+        if (pragma === 'journal_mode' && String(value).toUpperCase() === 'WAL' && host?.walHidesTables?.()) {
+            const approved = await confirmDestructiveAction({
+                title: 'Change to WAL mode',
+                message: [
+                    'This database has full-text tables (FTS3 or FTS4), which SQLite Explorer cannot read in a database that is in WAL mode.',
+                    'They can be read until the file is closed. After that, change Journal Mode back to DELETE, close the file and open it again. Other programs are not affected.'
+                ],
+                confirmLabel: 'Change to WAL'
+            });
+            if (!approved) return { cancelled: true };
+        }
+        return sendRpcRequest('setPragma', [pragma, value]);
+    },
     getExtensionSettings: () => sendRpcRequest('getExtensionSettings', []),
     updateExtensionSetting: (key, value) => sendRpcRequest('updateExtensionSetting', [key, value]),
     ping: () => sendRpcRequest('ping', []),
@@ -499,9 +592,14 @@ export const backendApi = {
                     cleanup();
                 }
             };
+            input.oncancel = () => {
+                cleanup();
+                resolve(undefined);
+            };
+            // It stays in the page until the chooser answers: WebKit may collect an
+            // input that left it, and the chosen file is then never reported.
             parent.appendChild(input);
             input.click();
-            setTimeout(cleanup, 1000);
         });
     }
 };

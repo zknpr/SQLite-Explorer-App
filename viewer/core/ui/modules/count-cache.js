@@ -70,6 +70,18 @@ const countsByTable = new Map();
 // Bumped by every mutation/invalidation; gates stores of in-flight fetches.
 let cacheEpoch = 0;
 
+// Advanced by every change after which a row may have joined, left or moved in
+// some table's order: a page read before it may start at another row since.
+let rowOrderEpoch = 0;
+
+/** The row order now, to compare with the one a page was read under. */
+export const currentRowOrder = () => rowOrderEpoch;
+
+function noteChange(rowOrderKept = false) {
+    cacheEpoch++;
+    if (!rowOrderKept) rowOrderEpoch++;
+}
+
 // The demo and VS Code webviews are separate bundles, so this module-local
 // switch cannot leak between surfaces or alter the host cache contract.
 let demoMode = false;
@@ -175,7 +187,7 @@ export function prepareCountStore(identity) {
  * signed `delta`. Call it only after the engine confirmed the mutation.
  */
 export function noteRowCountChanged(table, delta) {
-    cacheEpoch++;
+    noteChange();
     const tableCounts = countsByTable.get(table);
     if (!tableCounts) return;
     const unfiltered = tableCounts.get(UNFILTERED_SUB_KEY);
@@ -196,9 +208,11 @@ export function noteRowCountChanged(table, delta) {
 /**
  * A webview-initiated cell edit in `table`: the row count is unchanged, but
  * the edited value may have entered or left a filter's match set.
+ * `rowOrderKept` where the caller knows that it moved no row either
+ * (grid-data.js editKeepsRowOrder).
  */
-export function noteCellValuesChanged(table) {
-    cacheEpoch++;
+export function noteCellValuesChanged(table, rowOrderKept = false) {
+    noteChange(rowOrderKept);
     const tableCounts = countsByTable.get(table);
     if (!tableCounts) return;
     const unfiltered = tableCounts.get(UNFILTERED_SUB_KEY);
@@ -213,7 +227,7 @@ export function noteCellValuesChanged(table) {
  * identity of each table in `tables` and drop everything else, views included.
  */
 export function keepTableRowCounts(tables) {
-    cacheEpoch++;
+    noteChange();
     const kept = new Set(tables);
     for (const [name, tableCounts] of countsByTable) {
         const unfiltered = tableCounts.get(UNFILTERED_SUB_KEY);
@@ -228,7 +242,7 @@ export function keepTableRowCounts(tables) {
 
 /** Drop every identity of one table/view (e.g. its definition changed). */
 export function invalidateTableCounts(table) {
-    cacheEpoch++;
+    noteChange();
     countsByTable.delete(table);
 }
 
@@ -237,6 +251,6 @@ export function invalidateTableCounts(table) {
  * any reload prompted by changes this webview cannot account for.
  */
 export function invalidateAllCounts() {
-    cacheEpoch++;
+    noteChange();
     countsByTable.clear();
 }

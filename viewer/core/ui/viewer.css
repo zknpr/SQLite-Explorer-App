@@ -530,6 +530,10 @@ button.section-title:focus-visible,
     overflow: auto;
     position: relative;
     border: 2px solid transparent;
+    /* The spacers above and below the rows keep every row's place, so the
+       browser must not correct the scroll when the rows between them change:
+       with a cell focused, Chromium moved a jump away from it back up. */
+    overflow-anchor: none;
 }
 
 /* The container holds focus parked from a cell that left the rendered window,
@@ -910,16 +914,26 @@ button.section-title:focus-visible,
     background: var(--active-bg);
 }
 
+/* A page holds thousands of these, so a cell is neither positioned nor a clip
+   of its own: either makes the engine keep a paint layer for it. .cell-text
+   clips the text, and the rule below positions the one cell that needs it. */
 .data-cell {
-    position: relative;
     padding: 4px 8px;
     border-bottom: 1px solid var(--border-color);
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
     box-sizing: border-box;
     height: var(--row-height);
     max-height: var(--row-height);
+}
+
+/* What is placed against the cell's own box: the expand button, which shows in
+   these states only, the inline editor, and the active match's z-index. */
+.data-cell:focus,
+.data-cell:focus-within,
+.data-cell.has-overflow:hover,
+.data-cell.editing,
+.data-cell.active-match-cell {
+    position: relative;
 }
 
 /* Row number column (#) - subtle background to distinguish from data */
@@ -929,6 +943,8 @@ button.section-title:focus-visible,
     text-align: center;
     font-size: 0.85em;
     user-select: none;
+    overflow: hidden;
+    text-overflow: ellipsis;
     box-shadow: 1px 0 0 0 var(--border-color);
 }
 
@@ -1011,6 +1027,10 @@ button.section-title:focus-visible,
     outline: none;
     resize: none;
     box-sizing: border-box;
+    /* One line high: a text wider than the cell scrolls sideways with the caret
+       instead of wrapping out of view, and no scrollbar covers it. */
+    white-space: pre;
+    overflow: hidden;
 }
 
 /* ================================================================
@@ -1076,6 +1096,13 @@ button.section-title:focus-visible,
     font-size: 12px;
     flex-wrap: wrap;
     gap: 4px 12px;
+}
+
+/* A row of its own above the status line; the reason wraps. */
+.unsaved-notice {
+    flex: 1 0 100%;
+    color: var(--error-color);
+    overflow-wrap: anywhere;
 }
 
 .footer-left {
@@ -1993,6 +2020,18 @@ input[type="checkbox"]:focus-visible {
     line-height: 1;
 }
 
+/* A tab keeps the mark's place free (10px and the gap) while it has none: the
+   mark comes and goes with an edit, and would move the tabs after it, and this
+   tab's close button, under the pointer mid-click. */
+.db-tab-dirty {
+    width: 10px;
+    text-align: center;
+}
+
+.db-tab-engine:last-child {
+    margin-right: 16px;
+}
+
 .db-tab-close {
     display: flex;
     align-items: center;
@@ -2253,6 +2292,9 @@ input[type="checkbox"]:focus-visible {
     flex: 1;
     min-height: 0;
     overflow: auto;
+    /* As the grid's: the browser must not correct the scroll when the rows
+       between two gaps change. */
+    overflow-anchor: none;
 }
 
 .sql-console-results-pane[hidden] {
@@ -2291,6 +2333,31 @@ input[type="checkbox"]:focus-visible {
     border-bottom: 1px solid var(--border-color);
     white-space: pre;
     vertical-align: top;
+}
+
+/* A large result's table holds the rows around the view (result-window.js).
+   Its rows are as high as their lines, whatever font a glyph comes from, and
+   each column as wide as its widest line, which its header cell lays out with
+   no height. */
+.sql-console-results-table.windowed td {
+    line-height: 14px;
+}
+
+.sql-console-results-table.windowed th::after {
+    content: attr(data-widest);
+    display: block;
+    height: 0;
+    overflow: hidden;
+    visibility: hidden;
+    font-weight: normal;
+    white-space: pre;
+}
+
+/* The rows left out, as one of their height. */
+.sql-console-results-table.windowed .sql-console-results-gap td {
+    padding: 0;
+    border: 0;
+    user-select: none;
 }
 
 /* Mirrors .data-cell.null-value: console cells carry `null-value` WITHOUT

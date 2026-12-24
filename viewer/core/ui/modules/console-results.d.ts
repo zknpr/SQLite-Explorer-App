@@ -80,9 +80,9 @@ export function formatStatus(result: ConsoleRunResult): string;
 /**
  * Renders `payload` into `container`, replacing its previous content. Success
  * payloads render a status line, a tab strip when (and only when) there is
- * more than one result set, and one table per set; error payloads render the
- * message plus, when `multiStatement`, the fixed note
- * `Statements before the error were applied.`
+ * more than one result set, and one pane per set, whose table is built when the
+ * pane is first shown; error payloads render the message plus, when
+ * `multiStatement`, the fixed note `Statements before the error were applied.`
  *
  * Total: a payload matching neither shape (nullish, a blank/whitespace-only
  * `error`, a non-array or sparse `results`, a set without array

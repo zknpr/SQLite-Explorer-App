@@ -45,17 +45,18 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   browser would then give every site SharedArrayBuffer: strip it there. `linux_shares_memory_with_web_workers_first_and_keeps_it_from_the_shells_children`
   holds the order, the scope, the unset-only rule and that list of children.
 
-- **The console's stop** (`native_stop_console`, bridge `nativeStopConsole`). Out of band on
+- **The console's stop** (`native_stop_console`, bridge `nativeStopConsole`), which also ends a row
+  count that gives way to the next request (`engines.md`, "A count gives way"). Out of band on
   purpose: a `native_rpc` waits behind the statement it would stop, at the page (one call per
   database in flight), the shell and the sidecar (`frameChain`). The page sends the DbId, the
-  messageId of the run's `runConsole` envelope and `force`; the shell resolves the DbId in the
+  messageId of the run's `runConsole` (or the count's `fetchTableCount`) envelope and `force`; the shell resolves the DbId in the
   calling window's own registry (`core_for`, as `native_rpc`), holds the run to a page messageId
   (1-256 UTF-16 units, never `__shell`: `check_stop_run`), sends nothing when that request is
   not pending (a stop after its run ended is `idle`), and builds the `{channel:"shell",
   kind:"stop-console"}` frame itself under its own `__shell_stop_<n>` id. The sidecar acts on it
-  only for a console run it holds under that id, so a late stop cannot reach the next run. No
-  path, no SQL, no method: a page can only interrupt a console statement it started, which it
-  could equally end by closing the database. Bounded (`STOP_TIMEOUT`, 5 s, awaited on a oneshot;
+  only for a console run, or a count asked with `yields`, it holds under that id, so a late stop
+  cannot reach the next run. No path, no SQL, no method: a page can only interrupt a console
+  statement or a count it started, which it could equally end by closing the database. Bounded (`STOP_TIMEOUT`, 5 s, awaited on a oneshot;
   a full write queue is refused at once) and parks no thread. Cargo tests cover each refusal and
   the late stop.
 
@@ -81,7 +82,9 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   refuses a document load on the app's own origin (a reload: WebView2's F5 and Ctrl+R, a
   context menu's Reload, `location.reload()`) while the window's page reports unsaved
   work (`navigation_refusal`): the document's heap is where every pending edit lives,
-  and the shell reaps the window's sidecars on the next page load.
+  and the shell reaps the window's sidecars on the next page load. On macOS, when the
+  system ends the page's own process, that report is dropped before the page is loaded
+  again, and the user is told what was lost (`page_process_ended`).
 
 - **Windows menu shortcuts** (`shell_keys.rs`): a focused WebView2 sends its keys to
   the browser process, so no menu accelerator fires. WebView2's `AcceleratorKeyPressed`
@@ -125,9 +128,15 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   MAIN thread; `#[tauri::command(async)]` on a sync body runs on a WORKER of tauri's shared
   tokio runtime, which is only `available_parallelism()` deep — fewer than the 16 sidecars
   one window may open, so blocking bodies there froze every command in every window. Every
-  blocking body is now an `async fn` that hands its body to `crate::blocking` (tokio's
-  blocking pool); `native_rpc` and `native_read_page` await, because their wait is the unbounded
-  one (`native_read_page` runs its gate and both identity `stat`s on the blocking pool first);
+  blocking body but `save_settings` is now an `async fn` that hands its body to
+  `crate::blocking` (tokio's blocking pool); `save_settings` reads, changes and
+  flushes its small file on the main thread, where the saves of all windows are made one after
+  the other, a page's own in the order it sent them, and are answered after the write (a page
+  takes a refused setting back). A save that changed the file tells each other window
+  (`desktop-settings`, which carries nothing); its page reads the settings again
+  (`desktop-host.js` `readSettingsAgain`), so auto-commit turned off in one window stops in all; `native_rpc` and
+  `native_read_page` await, because their wait is the unbounded one (`RPC_TIMEOUT` ends it after
+  10 minutes, a console run's never while its sidecar lives; `native_read_page` runs its gate and both identity `stat`s on the blocking pool first);
   `native_stop_console` awaits its answer too, bounded by `STOP_TIMEOUT`, and blocks on nothing.
   `no_command_body_blocks_the_main_thread_or_a_shared_runtime_worker` holds this.
 
@@ -224,7 +233,12 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   break, not a tab, between two grid cells; row numbers and grid headers are left out, also where the browser has
   them in the selection's text, as WebKitGTK 2.52 does and Chromium, WebView2 and macOS 27's WebKit do not), with the selected text outside the
   table in rows of its own, or, when the selected text does not hold a table's cells in one piece, the text cut at its
-  tabs and line breaks; short rows are filled with empty cells. The cell inspector's
+  tabs and line breaks; short rows are filled with empty cells. A selection that spans rows a large console result
+  leaves out of its table (`architecture.md`, "A large console result") is always written by the page, whether or not a
+  cell needs the mark, for the browser has only the rows in the table: the rows between its ends come from the result
+  (`unmountedRows`), the mark is decided over all of them, and where none needs it the event gets the text as the
+  browser joins it, tabs and line breaks in cells kept, and an HTML table. A drag of such a selection gets the same
+  (`completeSelectedTextDrag`). The cell inspector's
   copy is the selected text exactly, as one cell. For both, the event writes the two flavors itself
   (`writeSelectedTextCopy`), and the shell's route is taken only once the shell has issued the ticket, while the page has
   focus and no other copy or cut was made in it; otherwise the event's flavors stay. Any other such copy is the
@@ -272,8 +286,12 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   its head; a packed page reaches only a `native_read_page` waiter (`Responder::respond_page`:
   any other waiter gets `ERR_NATIVE_PAGE_ROUTE`, a malformed page naming its request gets
   `ERR_NATIVE_PAGE_MALFORMED`, never a hang). The page re-checks the structure and every head
-  field and reads it with the WebAssembly engine's plain-page reader, which bounds every read;
-  any page it would not read as plain is declined and asked for again over `native_rpc`. No
+  field and reads it with the WebAssembly engine's plain-page reader, which bounds every read:
+  NULL, INTEGERs (one outside Number's safe range as its Number with its text in
+  `exactIntegerTexts`; the table's own rowid, which the head's `rowId` says the first column is, as
+  its text), REALs, plain UTF-8 TEXT and BLOBs, TEXT and BLOBs also clipped, each BLOB copied into
+  bytes of its own. Any page it would not read (TEXT that is not plain, a big INTEGER in a first
+  column only named `rowid`) is declined and asked for again over `native_rpc`. No
   path, SQL or authority travels in either direction that `native_rpc` did not already carry.
 
 - **Undo and redo carry ids, not values** (`check_history_payload`). The four engine-history
@@ -289,7 +307,8 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   the engine's own history. `REQUEST_TRANSFER_METHODS` is exactly `updateCellBatch`,
   `deleteRows`, `insertRowWithHistory` and `importRows`, in `native.rs` and
   `native-transfer.js` alike (build-viewer pins them); undo and redo no longer cross in
-  pieces. History memory sits in the worker or the sidecar, bounded by `admitEntry` and
+  pieces. `replaceOversizedCell` takes one frame: the page refuses a larger one before it is sent
+  (`exchangeNativeCall`) and names the way through, a small value first and then an ordinary edit. History memory sits in the worker or the sidecar, bounded by `admitEntry` and
   `maxUndoMemory`, not in the page.
 
 - **The page's word that a table is about to be edited carries one name** (`startKeyOrderRead`,

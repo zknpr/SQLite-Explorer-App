@@ -14,7 +14,7 @@ import { buildCellContainmentQuery, decodeCellContainment } from '../../src/core
 import { buildCellPackWrappedQuery, CellPackDecoder } from '../../src/core/cell-pack';
 import { withGridPageRows } from '../../src/core/grid-page-columns';
 import { normalizeIntegerRowsForTransport } from '../../src/core/integer-utils';
-import { mintKeysetAnchors } from '../../src/core/keyset-pagination';
+import { decodeKeysetAnchor, mintKeysetAnchors } from '../../src/core/keyset-pagination';
 import {
   encodePackedPageFrame,
   isPackedPagePayload,
@@ -77,7 +77,7 @@ async function packedPage(setup: string, request: PageRequest, messageId = 'rpc_
 }
 
 /** decodeRow, the normalization and the containment over the same packs: the eager answer. */
-function eager(query: ReturnType<typeof buildCellContainmentQuery>, rows: Uint8Array[][]) {
+function eager(query: ReturnType<typeof buildCellContainmentQuery>, rows: Uint8Array[][], rowId = false) {
   const decoder = new CellPackDecoder(query);
   const decoded = rows.map((row, index) => {
     const starts: number[] = [];
@@ -88,7 +88,7 @@ function eager(query: ReturnType<typeof buildCellContainmentQuery>, rows: Uint8A
     row.forEach((blob, chunk) => bytes.set(blob, starts[chunk]));
     return decoder.decodeRow(bytes, new DataView(bytes.buffer), starts, lengths, index);
   });
-  const normalized = normalizeIntegerRowsForTransport(decoded, undefined, undefined, undefined, undefined, undefined, decoder.exactTexts);
+  const normalized = normalizeIntegerRowsForTransport(decoded, undefined, undefined, rowId ? 0 : undefined, undefined, undefined, decoder.exactTexts);
   const contained = decodeCellContainment(normalized.rows, query.valueColumnCount, normalized.exactIntegerTexts, undefined, query.metadataMayBeNull);
   return { rows: contained.rows, oversizedCells: contained.oversizedCells, exactIntegerTexts: contained.exactIntegerTexts, decoded };
 }
@@ -208,8 +208,6 @@ describe('the page reading a packed page', () => {
 
   it('declines every page the plain-page reader does not read', async () => {
     for (const [setup, why] of [
-      ["CREATE TABLE b (v); INSERT INTO b VALUES (1), (x'00ff10')", 'a BLOB'],
-      ["CREATE TABLE b (v); INSERT INTO b VALUES (1), (9007199254740992)", 'an INTEGER past 2^53'],
       ["CREATE TABLE b (v TEXT); INSERT INTO b VALUES ('a' || char(0) || 'b')", 'TEXT holding NUL'],
       ["CREATE TABLE b (v TEXT); INSERT INTO b VALUES (char(65279) || 'x')", 'BOM-leading TEXT'],
       ["CREATE TABLE b (v TEXT); INSERT INTO b VALUES (CAST(x'ff41fe' AS TEXT))", 'malformed UTF-8']
@@ -218,6 +216,31 @@ describe('the page reading a packed page', () => {
       assert.equal(readPackedPage(payload), undefined, why);
       assert.equal(nativePageResponse(payload, 'rpc_1').content.data, NATIVE_PAGE_DECLINED, why);
     }
+  });
+
+  it('reads BLOBs, clipped ones too, and INTEGERs past 2^53 into the eager answer', async () => {
+    const setup = "CREATE TABLE b (id INTEGER PRIMARY KEY, v, w); INSERT INTO b VALUES " +
+      "(-9223372036854775808, x'', 9007199254740993), (1, x'00', -9007199254740992), (2, zeroblob(16), x'ff'), " +
+      "(3, zeroblob(17), 'text'), (9007199254740992, x'00ff10', 9223372036854775807)";
+    const keyset = { keyColumns: ['rowid'], nullableSortKey: false, tag: 't' };
+    const { payload, query, rows, headers, head } = await packedPage(setup, {
+      sql: 'SELECT "rowid" AS "rowid", "v", "w" FROM "main"."b" ORDER BY "rowid" ASC LIMIT 10 OFFSET 0', columnCount: 3, limit: 10, maxInlineCellBytes: 16, keyset
+    });
+    // Without the worker's word that the first column is the table's rowid, a big one there is not read.
+    assert.equal(readPackedPage(payload), undefined);
+    const bytes = rows.reduce((sum, row) => sum + row[0].length, 0);
+    const page = readPackedPage(encodePackedPageFrame({ ...head, rowId: true }, rows, 1, bytes, FRAME_CAP).subarray(4))!;
+    const expected = eager(query, rows, true);
+    const read = withGridPageRows(page) as unknown as Record<string, unknown>;
+    assert.deepEqual(read.rows, expected.rows);
+    assert.deepEqual(read.oversizedCells, expected.oversizedCells);
+    assert.deepEqual(read.oversizedCells, { 3: { 1: { storageClass: 'blob', byteLength: 17 } } });
+    assert.deepEqual(read.exactIntegerTexts, expected.exactIntegerTexts);
+    assert.deepEqual((read.rows as unknown[][]).map((row) => row[0]), ['-9223372036854775808', 1, 2, 3, '9007199254740992']);
+    const anchors = mintKeysetAnchors({ tag: 't', key: { ...keyset, direction: 'ASC' }, projectionColumns: headers, rows: expected.decoded });
+    assert.ok(anchors?.first && anchors.last);
+    assert.deepEqual(page.keysetAnchors, anchors);
+    assert.deepEqual(decodeKeysetAnchor(anchors.last), { tag: 't', values: ['9007199254740992'], valueClasses: ['integer'] });
   });
 
   it('refuses a head it does not accept, and a page for another request', async () => {
@@ -235,6 +258,8 @@ describe('the page reading a packed page', () => {
       [{ realTextChunks: 2 }, 'REAL text chunks'],
       [{ maxPageResponseBytes: 0 }, 'page budget'],
       [{ maxPageResponseBytes: FRAME_CAP + 1 }, 'page budget'],
+      [{ rowId: true }, 'rowid column'],
+      [{ rowId: 1, headers: ['rowid', 'i', 'r', 't', 'n'] }, 'rowid column'],
       [{ keysetTag: 't' }, 'keyset key'],
       [{ keysetKey: { keyColumns: [], nullableSortKey: false }, keysetTag: 't' }, 'keyset key'],
       [{ keysetKey: { keyColumns: ['rowid'], nullableSortKey: 1 }, keysetTag: 't' }, 'keyset key']

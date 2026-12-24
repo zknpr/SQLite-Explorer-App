@@ -319,6 +319,33 @@ describe('a WebAssembly reopen of an unchanged file', () => {
         assert.equal(await scalar('SELECT v FROM t WHERE id = 1'), 'refreshed');
     });
 
+    it('closed while Refresh From Disk reads, opens the file as it is now', async () => {
+        const shell = makeShell();
+        shell.write(A, await imageOf(SEED));
+        const { host, scalar, close } = await makeHost(shell);
+        await host.openFromShellPath(A);
+        shell.write(A, await imageOf(SEED + " UPDATE t SET v = 'theirs' WHERE id = 1;"));
+        const read = shell.bridge.readDatabaseBytes;
+        let reads!: () => void;
+        const reading = new Promise<void>(resolve => { reads = resolve; });
+        let deliver!: () => void;
+        const delivered = new Promise<void>(resolve => { deliver = resolve; });
+        shell.bridge.readDatabaseBytes = async (filePath: string) => {
+            const bytes = await read(filePath);
+            reads();
+            await delivered;
+            return bytes;
+        };
+        const refresh = host.refreshFromDisk();
+        await reading;
+        await close();
+        deliver();
+        await assert.rejects(refresh, /is closed/);
+        shell.bridge.readDatabaseBytes = read;
+        await host.openFromShellPath(A);
+        assert.equal(await scalar('SELECT v FROM t WHERE id = 1'), 'theirs');
+    });
+
     it('after a Save, reads the saved file', async () => {
         const shell = makeShell();
         shell.write(A, await imageOf(SEED));

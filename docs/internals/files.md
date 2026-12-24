@@ -199,7 +199,9 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   meet keep the path-based code's messages.
 
 - **One editable copy per file, app-wide, on EVERY engine** (`native::OpenFiles`).
-  Per-window registries and the page-side host both dedupe within one window only; two
+  Per-window registries and the page-side host both dedupe within one window only (the host by the
+  path as asked for and by the canonical one the shell bound a sidecar to, kept on a database that then
+  moved to WebAssembly: `findEntryByPath`); two
   windows opening one file is silent data loss. One app-global registry, canonical path →
   owning window, fed by two kinds of evidence: the shell OBSERVES the native open/close
   pair, so `native_open` takes a `NativeHold` released by `Drop` on the sidecar handle (no
@@ -248,7 +250,8 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   as a database. `read_import_text` reads only paths the import dialog returned, at
   most `IMPORT_MAX_BYTES` (64 MiB, checked from the descriptor before allocating),
   UTF-8-validated, through the same `O_NONBLOCK`+`fstat` gate as the database read.
-  The worker method behind it, `importRows`, carries a table name, row objects and
+  The worker method behind it, `importRows`, carries a table name, the rows (as one JSON
+  text with their column names, or as row objects: `import-request.ts`, `engines.md`) and
   byte budgets — no path — which is why layer 3 admits it. `an_import_pick_never_
   widens_the_database_allowlist` and `the_import_cap_matches_the_viewer_parser` hold
   this.
@@ -259,9 +262,36 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   tidiness: a compromised page that could write a recent entry would only need one
   innocent user click on the Open Recent menu to launder an arbitrary path (`/etc/…`)
   into the read allowlist. Recent/association opens allowlist only OS- or
-  native-menu-delivered paths. The only webview-reachable command added for all of this
-  is `viewer_ready` — no arguments, its sole effect is flushing a path the OS already
-  delivered.
+  native-menu-delivered paths. The only webview-reachable commands added for all of this
+  are `viewer_ready` — no arguments, its sole effect is flushing a path the OS already
+  delivered — and `opens_waiting`, which takes none, changes nothing and answers one bit:
+  whether `viewer_ready` will release an open for the calling window.
+  A page sends `save_settings` only what it changed (a value, or null for a setting back at
+  its default), and the shell puts that into the file as it is now (`merge_settings`): every
+  window holds a copy of the settings, and one that wrote its whole copy would write back
+  what another window, or the user in the file by hand, had changed. Only the keys of the
+  page's `DEFAULT_SETTINGS` are taken (`SETTINGS_KEYS`); any other key in the file stays.
+  A file that is no JSON object starts the app with the defaults, without a word, and is
+  renamed to `settings-unreadable-<n>.json` beside it before the first change replaces it,
+  never over an earlier one; one that cannot be read at all refuses the change. Two
+  processes of the app share the file without a lock, so of two saves in the same instant
+  one can be lost.
+
+- **`recents.json` and `window-state.json` are written by a thread of their own**
+  (`state_writer.rs`, `StateWriter`), still through `write_atomically` with both its
+  flushes. The list and the menu change at
+  once and the open goes on: the page's own open comes back through the main thread, so a
+  flush there held it as well. Every change goes through `change_recents`, which queues the
+  list under `RecentsStore`'s lock; one thread writes at a time, and a newer list takes the
+  place of one still waiting, so the file ends with the list the app holds and a cleared
+  list stays cleared (`the_last_list_written_is_the_one_the_app_holds`). A list the file
+  already holds is not written again, which is asked of the file, so a failed save (told on
+  stderr) is made up for by the next open. `finish_app_exit` and the Windows updater's
+  `on_before_exit` wait for what is queued (`finish_state_writes`), after the sidecars are
+  stopped. A crash in the milliseconds after an open can lose that one entry. The zoom is
+  queued the same way by each step (a held key saves the last), and a new window waits for
+  it before it reads the file. `settings.json` is not: see "Where command bodies run" in
+  `page-and-shell.md`.
 
 - **External replacement is detected by the shell, keyed on the DbId — never by a
   webview path.** `native_open` pins the bound file's identity (device + inode, from the
@@ -401,7 +431,8 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   never executes another statement a request sends — least of all a COMMIT the user
   would see reported as saved. The page retires the database on that refusal and offers Reload Database;
   a refused `initializeDatabase` retires nothing, since the open or reload that sent it falls
-  back to WebAssembly.
+  back to WebAssembly. Refresh From Disk, whose `ROLLBACK` or `initializeDatabase` may be the first to
+  meet that refusal, retires the database and opens the new file at once (`refreshFile`).
   Device + inode ONLY: size and mtime change on every ordinary SQLite write (another
   process's DML, a WAL checkpoint, VACUUM), none of which orphan the handle. The WASM
   lane is the opposite by design: it holds a SNAPSHOT, so `read_database_bytes` records
@@ -427,9 +458,13 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   `COARSE_TICK` (10 s: FAT32's 2, and room for a server's clock) of a write time in whole
   seconds, since a volume that keeps such times can give a later write the same one
   (`GenerationRecord::tick_open`); a volume with finer times reads nothing for it
-  (`an_untouched_file_is_not_read_again_where_its_times_answer`). So is, on Unix, a save
-  after one whose folder was moved while it wrote and whose path names another file since
-  (`Published`, `record_written`). The
+  (`an_untouched_file_is_not_read_again_where_its_times_answer`). So is a save after one
+  that found, when it recorded the file at the path, another file, size or write time than
+  the written file had right before the rename (`Published`, `record_written`; taken from the
+  descriptor on Unix, and on Windows from the closed temp file opened again, since the write
+  time settles at the close): another program wrote the new file at once, or the folder was
+  moved while it was written and the path names another
+  (`a_write_between_the_rename_and_the_record_of_a_save_is_found_by_the_next`). The
   connection is not retired there; Export and Reload are the remedies. A WAL writer
   changes only its `-wal` until it checkpoints, which no generation sees, so the WASM
   read and save also refuse a file with a log beside it (`log_beside`: a `-wal` holding
@@ -457,7 +492,32 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   itself cannot answer is different: a failed `F_GETLK`, or a `LockFileEx` try that fails
   with anything but a lock violation (logged on stderr), reads as "no lock held", because
   SQLite needs those same locks to run a connection there, so no WAL-mode or EXCLUSIVE
-  connection can be holding one.
+  connection can be holding one. The read takes none of SQLite's locks, so another program's
+  transaction can change the file under it. With the bytes in, it looks again
+  (`written_while_read`): for a log beside the file, then at the length and write time of the
+  descriptor, in that order, since a transaction keeps its journal until its last page is in
+  the file. If either shows a write, the bytes may be part of one state and part of the next:
+  the page never gets them, and the file is read again after `DATABASE_READ_PAUSE`, looked at
+  `DATABASE_READS` times in all and no more once `DATABASE_READS_WITHIN` has passed. Then the
+  open, reopen or Refresh From Disk is refused, with the log's sentence or as
+  `ERR_DATABASE_LOCKED`, and the record stays that of the last read the page was handed. A
+  change time alone is no write, and a file nobody writes is read once
+  (`a_database_written_while_it_is_read_is_read_again`,
+  `a_database_that_is_written_all_the_time_is_refused_in_words`). A save asks more than a
+  read: a program inside a transaction that writes, or one that keeps a rollback-journal file in EXCLUSIVE locking
+  mode, leaves a file that can be read, but the save puts a new file at the name and what
+  that program commits goes to the old one. So right before the rename, with the image
+  written and flushed, the save (`write_over_database`) looks again for a log beside the
+  file (`snapshot_refusal`: a program that opened a WAL-mode database meanwhile writes only
+  its log, and leaves the file and its generation as they were), then for any write lock on
+  SQLite's lock bytes (RESERVED, PENDING, EXCLUSIVE; `write_lock_refusal`,
+  `ERR_DATABASE_LOCKED`; Windows leaves PENDING out, which a reader takes for a moment) and
+  then at the generation once more, for a program that wrote the file and committed. It holds
+  no lock itself, so a write begun between that look and the rename is not seen. Windows
+  replaces no file another program has open without sharing its deletion, as SQLite opens a
+  database, even one that only reads it: there the rename fails, and the save says so
+  (`in_place_write_error`, `windows_security::held_open`), also as `ERR_DATABASE_LOCKED`.
+  Export and Save As still go ahead. `a_save_is_refused_while_another_program_writes_the_file` holds this.
 
 - **A file this process may not write opens read-only on both engines.** The native engine
   finds out from SQLite. For WebAssembly, which holds a copy, the page asks the shell beside
@@ -473,7 +533,13 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   at an existing read-only file (`adoption_refusal`), both as `ERR_FILE_READ_ONLY`. A plain
   export over such a file is not checked: the user picked it in the system's dialog and the
   database does not stay there. A folder that cannot be written is found only by the save,
-  which then writes nothing.
+  which then writes nothing. A database picked by a link to the file itself opens read-only
+  too: the native engine binds no such path (`resolve_bound_path`), and a save puts a new file
+  at the name rather than write through the link, so it would leave the database as it was and
+  a second one in place of the link. `database_writable` answers the file the link leads to
+  (`linked_file`), which the page shows as the one to open; it opens nothing, since the
+  allowlist holds the path that was picked. A link in a folder further up is resolved as
+  before. `a_database_reached_by_a_link_to_it_is_not_saved_over_the_link` holds this.
   `a_read_only_file_is_known_before_an_edit_and_never_replaced_in_place` and
   `wasm_reopen.test.ts` hold this.
 
@@ -505,7 +571,8 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   write rolled back keeps its changes with no commit) and by the page for 5 minutes after the
   close; a close with a call or console run in flight on the database takes nothing, and
   otherwise waits at most 250 ms for the worker to hand it back. Dropped when the path
-  is read, opened or saved again. Opens in flight count against the budget from their admission
+  is read, opened or saved again, by a Refresh From Disk before its read (that read's record is not of
+  this image). Opens in flight count against the budget from their admission
   (`imageHolders`), so a Finder multi-selection cannot exceed it. In the shipped app the kept
   bytes serve every reopen that reaches the WebAssembly engine: the native engine is absent or
   its open fails, or it hands an FTS3/FTS4 file over (`wasmEntryForMissingModules`); a file

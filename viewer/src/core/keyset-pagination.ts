@@ -13,7 +13,7 @@
  * parameters. A stale-but-well-formed anchor degrades to the unchanged
  * LIMIT/OFFSET query; a malformed one is rejected loudly.
  */
-import { escapeIdentifier } from './sql-utils';
+import { escapeColumnReference, escapeIdentifier } from './sql-utils';
 import { getActiveFilterValue } from './filter-utils';
 import {
   encodePrimaryKeyValue,
@@ -92,8 +92,8 @@ export function primaryKeyCollations(identity: TableIdentity | undefined): Map<s
 /** An ORDER BY or seek operand: the column, under its key collation when it has one. */
 export function keyColumnOrderSql(column: string, collation: string | undefined): string {
   return collation === undefined
-    ? escapeIdentifier(column)
-    : `${escapeIdentifier(column)} COLLATE ${escapeIdentifier(collation)}`;
+    ? escapeColumnReference(column)
+    : `${escapeColumnReference(column)} COLLATE ${escapeIdentifier(collation)}`;
 }
 
 /**
@@ -126,6 +126,12 @@ export interface ResolvedKeysetPlan extends KeysetKey {
   valueClasses?: KeysetAnchorValueClass[];
   /** Effective LIMIT: the request's limit, or the remainder row count for 'last'. */
   limit: number;
+  /**
+   * Set by an engine that knows an index supplies the sorted order (it read
+   * the plan): whether the sort column holds a NULL now. The seek then reads
+   * index ranges only (buildKeysetRanges).
+   */
+  sortIndex?: { hasNulls: boolean };
 }
 
 /**
@@ -434,8 +440,13 @@ function tupleCompare(
     : `(${escapedColumns.join(', ')}) ${operator} (${placeholders.join(', ')})`;
 }
 
+/** A WHERE term and its parameters. */
+interface KeysetRange { sql: string; params: CellValue[] }
+
 /**
- * Build the seek predicate for a plan carrying anchor values.
+ * Build the seek predicate for a plan carrying anchor values: one range, or
+ * two in execution order, where the page is the first one's rows and then the
+ * second one's.
  *
  * 'before' executes in the reversed direction (rows are re-reversed by the
  * outer SELECT), so its predicate is "after the anchor" along the reversed
@@ -454,8 +465,15 @@ function tupleCompare(
  * would skip or repeat rows, and an index on such a column could not serve
  * the comparison. Without it the column's own affinity decides, as for a
  * plain '?' bind.
+ *
+ * Where the NULL run lies ahead the predicate is an OR, which SQLite does not
+ * turn into index ranges: it reads the index from the end the execution starts
+ * at and tests every entry before the anchor (a Prev on the third page of an
+ * ascending sort read nearly the whole index). With an index supplying the
+ * order (plan.sortIndex) each side of the OR is a range of its own. Without
+ * one, two ranges would be two scans of the table, so the OR stays.
  */
-function buildKeysetPredicate(plan: ResolvedKeysetPlan): { sql: string; params: CellValue[] } {
+function buildKeysetRanges(plan: ResolvedKeysetPlan): KeysetRange[] {
   const values = plan.values!;
   const reversed = plan.mode === 'before';
   const executionDirection = reversed
@@ -475,7 +493,7 @@ function buildKeysetPredicate(plan: ResolvedKeysetPlan): { sql: string; params: 
   });
 
   if (!plan.nullableSortKey) {
-    return { sql: tupleCompare(escapedColumns, operator, placeholders), params: values };
+    return [{ sql: tupleCompare(escapedColumns, operator, placeholders), params: values }];
   }
 
   const sortColumn = escapedColumns[0];
@@ -484,24 +502,41 @@ function buildKeysetPredicate(plan: ResolvedKeysetPlan): { sql: string; params: 
   const identityValues = values.slice(1);
   if (sortValue === null) {
     const identityCompare = tupleCompare(identityColumns, operator, placeholders.slice(1));
+    const nullRun = { sql: `(${sortColumn} IS NULL AND ${identityCompare})`, params: identityValues };
     // Seeking forward from inside the NULL run: in ASC, every non-NULL row
     // still lies ahead; in DESC, only the rest of the NULL run does.
-    return executionDirection === 'ASC'
-      ? {
-          sql: `((${sortColumn} IS NULL AND ${identityCompare}) OR ${sortColumn} IS NOT NULL)`,
-          params: identityValues
-        }
-      : {
-          sql: `(${sortColumn} IS NULL AND ${identityCompare})`,
-          params: identityValues
-        };
+    if (executionDirection === 'DESC') return [nullRun];
+    return plan.sortIndex
+      ? [nullRun, { sql: `${sortColumn} IS NOT NULL`, params: [] }]
+      : [{ sql: `(${nullRun.sql} OR ${sortColumn} IS NOT NULL)`, params: identityValues }];
   }
   const rowValueCompare = tupleCompare(escapedColumns, operator, placeholders);
   // Seeking forward from a non-NULL anchor: the NULL run lies ahead only in
   // DESC execution (NULLs sort last there).
-  return executionDirection === 'ASC'
-    ? { sql: rowValueCompare, params: values }
-    : { sql: `(${rowValueCompare} OR ${sortColumn} IS NULL)`, params: values };
+  const compared = { sql: rowValueCompare, params: values };
+  if (executionDirection === 'ASC' || plan.sortIndex?.hasNulls === false) return [compared];
+  return plan.sortIndex
+    ? [compared, { sql: `${sortColumn} IS NULL`, params: [] }]
+    : [{ sql: `(${rowValueCompare} OR ${sortColumn} IS NULL)`, params: values }];
+}
+
+/** The order a plan's page is read in: against the display order for a page read backwards. */
+function keysetExecutionDirection(plan: ResolvedKeysetPlan): 'ASC' | 'DESC' {
+  const reversed = plan.mode === 'before' || plan.mode === 'last';
+  return reversed === (plan.direction === 'ASC') ? 'DESC' : 'ASC';
+}
+
+/**
+ * What a plan's page reads of the index that orders it, for filtered-sort.ts:
+ * the direction, the range it starts in (none for a first or last page), and
+ * how many rows. Undefined for a page of two ranges.
+ */
+export function keysetWalk(
+  plan: ResolvedKeysetPlan
+): { direction: 'ASC' | 'DESC'; range?: { sql: string; params: CellValue[] }; limit: number } | undefined {
+  const [range, rest] = plan.mode === 'first' || plan.mode === 'last' ? [] : buildKeysetRanges(plan);
+  if (rest) return undefined;
+  return { direction: keysetExecutionDirection(plan), ...(range ? { range } : {}), limit: plan.limit };
 }
 
 /** The alias buildRowIdLookupSelect gives the page's rows; its select list qualifies columns with it. */
@@ -521,20 +556,28 @@ export function rowIdLookupApplies(orderedColumns: readonly string[]): boolean {
  * only the key columns, the join reads each page row by rowid, and the outer
  * ORDER BY over the inner columns is the display order. Over an index SQLite
  * keeps the inner order and adds no sort; without one it sorts key records
- * instead of every column of every row. A forward page needs no outer sort,
- * and a reversed one sorts at most a page. The trailing OFFSET keeps SQLite
+ * instead of every column of every row. A forward page needs no outer sort. A
+ * reversed one, and one of two ranges, sorts the page's keys before the join,
+ * so no sort holds whole rows. The trailing OFFSET keeps SQLite
  * from flattening this into a wrapping query and dropping its ORDER BY.
  */
 export function buildRowIdLookupSelect(input: {
   /** Columns qualified with ROW_ID_LOOKUP_ROW. */
   selectListSql: string;
   escapedTable: string;
+  /** Keep the inner query off every index (filtered-sort.ts). */
+  notIndexed?: boolean;
   whereSql: string;
   keyColumns: readonly string[];
   innerDirection: 'ASC' | 'DESC';
   outerDirection: 'ASC' | 'DESC';
   /** The inner query's LIMIT and OFFSET. */
   pageSql: string;
+  /**
+   * A second range (buildKeysetRanges): its rows follow the first one's, up to
+   * `limit` of both together. It is not read when the first fills the page.
+   */
+  rest?: { whereSql: string; limit: number };
 }): string {
   // Qualified, because ORDER BY resolves a bare name to a result alias first:
   // a column named "k1" would otherwise sort by the rowid.
@@ -542,8 +585,21 @@ export function buildRowIdLookupSelect(input: {
   const keys = input.keyColumns.map((column, index) => `${key(column)} AS "k${index}"`).join(', ');
   const innerOrder = input.keyColumns.map(column => `${key(column)} ${input.innerDirection}`).join(', ');
   const outerOrder = input.keyColumns.map((_, index) => `"page_keys"."k${index}" ${input.outerDirection}`).join(', ');
-  return `SELECT ${input.selectListSql} FROM (SELECT ${keys} FROM ${input.escapedTable}${input.whereSql} ` +
-    `ORDER BY ${innerOrder}${input.pageSql}) AS "page_keys" CROSS JOIN ${input.escapedTable} AS ${ROW_ID_LOOKUP_ROW} ` +
+  const keyRange = (whereSql: string, pageSql: string) =>
+    `SELECT ${keys} FROM ${input.escapedTable}${input.notIndexed ? ' NOT INDEXED' : ''}${whereSql} ORDER BY ${innerOrder}${pageSql}`;
+  const names = input.keyColumns.map((_, index) => `"k${index}"`);
+  let pageKeys = keyRange(input.whereSql, input.pageSql);
+  if (input.rest) {
+    pageKeys = `WITH "page_near" AS MATERIALIZED (${pageKeys}) SELECT ${names.join(', ')} FROM "page_near" UNION ALL ` +
+      `SELECT ${names.join(', ')} FROM (${keyRange(input.rest.whereSql,
+        ` LIMIT ${input.rest.limit} - (SELECT count(*) FROM "page_near") OFFSET 0`)})`;
+  }
+  if (input.rest || input.innerDirection !== input.outerDirection) {
+    pageKeys = `SELECT ${names.join(', ')} FROM (${pageKeys}) ` +
+      `ORDER BY ${names.map(name => `${name} ${input.outerDirection}`).join(', ')} LIMIT -1 OFFSET 0`;
+  }
+  return `SELECT ${input.selectListSql} FROM (${pageKeys}) ` +
+    `AS "page_keys" CROSS JOIN ${input.escapedTable} AS ${ROW_ID_LOOKUP_ROW} ` +
     `ON ${ROW_ID_LOOKUP_ROW}."rowid" = "page_keys"."k${input.keyColumns.length - 1}" ` +
     `ORDER BY ${outerOrder} LIMIT -1 OFFSET 0`;
 }
@@ -568,18 +624,19 @@ export function assembleKeysetSelect(input: {
   rowIdLookupSelectListSql?: string;
 }): { sql: string; params: CellValue[] } {
   const { plan } = input;
-  const reversedExecution = plan.mode === 'before' || plan.mode === 'last';
-  const executionDirection = reversedExecution
-    ? (plan.direction === 'ASC' ? 'DESC' : 'ASC')
-    : plan.direction;
+  const executionDirection = keysetExecutionDirection(plan);
+  const reversedExecution = executionDirection !== plan.direction;
 
-  const whereClauses = [...input.whereClauses];
-  const params: CellValue[] = [...input.filterParams];
-  if (plan.mode !== 'first' && plan.mode !== 'last') {
-    const predicate = buildKeysetPredicate(plan);
-    whereClauses.push(predicate.sql);
-    params.push(...predicate.params);
-  }
+  const rowIdLookup = input.rowIdLookupSelectListSql !== undefined && rowIdLookupApplies(plan.keyColumns);
+  const [range, rest] = plan.mode === 'first' || plan.mode === 'last'
+    ? []
+    // Only the rowid lookup reads a page from two ranges.
+    : buildKeysetRanges(rowIdLookup ? plan : { ...plan, sortIndex: undefined });
+  const whereSqlOf = (range: KeysetRange | undefined) => {
+    const whereClauses = [...input.whereClauses, ...(range ? [range.sql] : [])];
+    return whereClauses.length > 0 ? ` WHERE ${whereClauses.join(' AND ')}` : '';
+  };
+  const params: CellValue[] = [...input.filterParams, ...(range?.params ?? []), ...(rest ? [...input.filterParams, ...rest.params] : [])];
 
   const escapedKeyColumns = plan.keyColumns.map((column, slot) => (
     keyColumnOrderSql(column, plan.keyCollations?.[slot])
@@ -587,17 +644,18 @@ export function assembleKeysetSelect(input: {
   const orderBySql = (direction: 'ASC' | 'DESC') =>
     escapedKeyColumns.map(column => `${column} ${direction}`).join(', ');
 
-  const whereSql = whereClauses.length > 0 ? ` WHERE ${whereClauses.join(' AND ')}` : '';
-  if (input.rowIdLookupSelectListSql !== undefined && rowIdLookupApplies(plan.keyColumns)) {
+  const whereSql = whereSqlOf(range);
+  if (rowIdLookup) {
     return {
       sql: buildRowIdLookupSelect({
-        selectListSql: input.rowIdLookupSelectListSql,
+        selectListSql: input.rowIdLookupSelectListSql!,
         escapedTable: input.escapedTable,
         whereSql,
         keyColumns: plan.keyColumns,
         innerDirection: executionDirection,
         outerDirection: plan.direction,
-        pageSql: ` LIMIT ${plan.limit} OFFSET 0`
+        pageSql: ` LIMIT ${plan.limit} OFFSET 0`,
+        ...(rest ? { rest: { whereSql: whereSqlOf(rest), limit: plan.limit } } : {})
       }),
       params
     };

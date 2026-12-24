@@ -905,11 +905,13 @@ function encodedBase64Bytes(byteLength: number): number {
   return 4 * Math.ceil(byteLength / 3);
 }
 
+function blobCellWireBytes(byteLength: number): number {
+  return encodedBase64Bytes(byteLength) + WEBVIEW_BINARY_MARKER_OVERHEAD_BYTES;
+}
+
 /** Match the webview transport estimator for one already-decoded cell value. */
 function transportedCellWireBytes(value: CellValue): number {
-  if (value instanceof Uint8Array) {
-    return encodedBase64Bytes(value.byteLength) + WEBVIEW_BINARY_MARKER_OVERHEAD_BYTES;
-  }
+  if (value instanceof Uint8Array) return blobCellWireBytes(value.byteLength);
   if (typeof value === 'string') return utf8ByteLength(value) + 2;
   return 8;
 }
@@ -996,12 +998,13 @@ function estimateReadOnlyRowReasonsWireBytes(
 
 /**
  * Whether decodeCellContainment, on the webview's wire, keeps every value of
- * a page whose cells are numbers, NULLs and `textCells` TEXT strings of
- * `textBytes` UTF-8 bytes in all, with `oversizedCells` from the SQL-clipped
- * cells' metadata: then neither the page budget nor the transport's aggregate
- * is reached, nothing is emptied, and the contained rows are the values. The
- * same accounting as containCells' exact pass (a string costs its bytes and
- * two quotes, any other cell 8), for a page read without building its rows
+ * a page whose cells are `scalarCells` numbers and NULLs, `textCells` strings
+ * of `textBytes` UTF-8 bytes in all, and BLOBs of `blobLengths` bytes, with
+ * `oversizedCells` from the SQL-clipped cells' metadata: then neither the
+ * page budget nor the transport's aggregate is reached, nothing is emptied,
+ * and the contained rows are the values. The same accounting as containCells'
+ * exact pass (a string costs its bytes and two quotes, a BLOB its base64
+ * marker, any other cell 8), for a page read without building its rows
  * (cell-pack.ts readPlainRow).
  */
 export function plainPageFitsContainment(page: {
@@ -1010,6 +1013,7 @@ export function plainPageFitsContainment(page: {
   textCells: number;
   textBytes: number;
   scalarCells: number;
+  blobLengths: ArrayLike<number>;
   oversizedCells?: OversizedCellMap;
   exactIntegerTexts?: ExactIntegerTextMap;
   maxPageResponseBytes?: number;
@@ -1017,12 +1021,19 @@ export function plainPageFitsContainment(page: {
   wire?: CellWireModel;
 }): boolean {
   const pageByteBudget = positiveIntegerOr(page.maxPageResponseBytes ?? DEFAULT_MAX_PAGE_RESPONSE_BYTES, DEFAULT_MAX_PAGE_RESPONSE_BYTES);
+  let blobBytes = 0;
+  let blobWireBytes = 0;
+  for (let index = 0; index < page.blobLengths.length; index++) {
+    blobBytes += page.blobLengths[index];
+    blobWireBytes += blobCellWireBytes(page.blobLengths[index]);
+  }
   // Every cell's inline bytes are non-negative, so no prefix of the page
   // passes the budget unless the whole page does.
-  if (page.textBytes > pageByteBudget) return false;
+  if (page.textBytes + blobBytes > pageByteBudget) return false;
   const rowsWireBytes = 2 + Math.max(0, page.rowCount - 1)
     + page.rowCount * (2 + Math.max(0, page.columnCount - 1))
     + page.textBytes + 2 * page.textCells
+    + blobWireBytes
     + 8 * page.scalarCells;
   return rowsWireBytes
     + estimateOversizedCellsWireBytes(page.oversizedCells)

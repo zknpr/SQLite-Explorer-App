@@ -255,7 +255,10 @@ function renderPragmaForm(pragmaResult, settingsResult) {
     const journalSelect = document.createElement('select');
     journalSelect.className = 'setting-pragma';
     journalSelect.dataset.name = 'journal_mode';
-    createOptions(['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL', 'OFF'], pragmas.journal_mode).forEach(opt => journalSelect.appendChild(opt));
+    // OFF is no choice here (worker.js setPragma refuses it), but a console can have set it.
+    const journalModes = ['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL'];
+    if (String(pragmas.journal_mode).toUpperCase() === 'OFF') journalModes.push('OFF');
+    createOptions(journalModes, pragmas.journal_mode).forEach(opt => journalSelect.appendChild(opt));
     appendField('Journal Mode', journalSelect, 'Database journaling mode (WAL is recommended for concurrency)');
 
     // Foreign Keys
@@ -349,14 +352,31 @@ export async function updateExtensionSetting(key, value) {
     }
 }
 
+/** What a pragma that SQLite kept as it was, without an error, would need. */
+const KEPT_PRAGMA_NEEDS = {
+    auto_vacuum: 'SQLite switches between NONE and the other modes only while VACUUM rebuilds the file',
+    foreign_keys: 'SQLite ignores the change while a transaction is open'
+};
+
+/** The sentence for a change SQLite did not take (worker.js setPragma answers its value before and after), else null. */
+function keptPragmaMessage(name, asked, result) {
+    if (result?.value === undefined || result.value === null) return null;
+    const [wanted, previous, value] = [asked, result.previous, result.value].map(each => String(each).toLowerCase());
+    if (value === wanted || value !== previous) return null;
+    return `${name} not changed: ${KEPT_PRAGMA_NEEDS[name] ?? `SQLite kept ${result.value}`}`;
+}
+
 export async function updatePragma(name, value) {
     showModalError('settingsModal', '');
     try {
         updateStatus(`Updating ${name}...`);
-        await backendApi.setPragma(name, value);
+        const result = await backendApi.setPragma(name, value);
         // Reload to verify (some pragmas normalize values)
         await loadPragmas();
-        updateStatus(`Updated ${name}`);
+        const kept = keptPragmaMessage(name, value, result);
+        updateStatus(kept ?? (result?.cancelled ? `${name} not changed` : `Updated ${name}`));
+        // The Configuration dialog stays open over the status bar.
+        if (kept) showModalError('settingsModal', kept);
     } catch (err) {
         console.error(`Failed to set ${name}:`, err);
         updateStatus(`Error: ${getErrorMessage(err)}`);

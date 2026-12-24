@@ -1176,6 +1176,16 @@ describe('BlobInspector oversized containment', () => {
         }
     }
 
+    it('shows a JSON value with its numbers and repeated keys as they are stored', async () => {
+        const { BlobInspector } = await import(inspectorModulePath);
+        const { inspector, previewContainer } = streamedInspectorHarness(BlobInspector);
+        (globalThis as any).document = { createElement: previewElement, getElementById() { return null; } };
+        const stored = '{"id":1234567890123456789,"price":1.10,"a":1,"a":2}';
+        inspector.inspect(new TextEncoder().encode(stored), 1, 'payload', 0, 0);
+        assert.strictEqual(previewText(previewContainer.children.at(-1)).textContent,
+            '{\n  "id": 1234567890123456789,\n  "price": 1.10,\n  "a": 1,\n  "a": 2\n}');
+    });
+
     it('rejects an over-edit-limit replacement before reading the file', async () => {
         const { BlobInspector } = await import(inspectorModulePath);
         const { backendApi } = await import(apiModulePath);
@@ -1469,6 +1479,237 @@ describe('BlobInspector oversized containment', () => {
         }
     });
 
+    describe('replacing a TEXT cell from a file', () => {
+        const utf16 = (text: string, encoding: 'utf-16le' | 'utf-16be') => {
+            const bytes = new Uint8Array(text.length * 2);
+            const view = new DataView(bytes.buffer);
+            for (let i = 0; i < text.length; i++) view.setUint16(i * 2, text.charCodeAt(i), encoding === 'utf-16le');
+            return bytes;
+        };
+        const utf8 = (text: string) => new TextEncoder().encode(text);
+
+        /**
+         * Replace one TEXT cell through uploadFile; `encoding` is the database's, `known` whether the cell was
+         * read from it, `loaded` how many of its bytes the inspector holds, `preview` whether it holds the
+         * decoded text the grid gave it instead of stored bytes.
+         */
+        async function replace(file: Uint8Array, { current = utf8('old'), encoding = 'utf-8', known = true, loaded = current.byteLength, preview = false }:
+            { current?: Uint8Array, encoding?: string, known?: boolean, loaded?: number, preview?: boolean } = {}) {
+            const { BlobInspector } = await import(inspectorModulePath);
+            const { backendApi } = await import(apiModulePath);
+            const { state } = await import(stateModulePath);
+            const originals = {
+                updateCell: backendApi.updateCell,
+                openCellReadSession: backendApi.openCellReadSession,
+                closeCellReadSession: backendApi.closeCellReadSession
+            };
+            const status = { textContent: '' };
+            const consoleError = mock.method(console, 'error', () => {});
+            const stored: unknown[] = [];
+            const sessions: string[] = [];
+            backendApi.updateCell = async (...args: unknown[]) => { stored.push(args[3]); return 1; };
+            backendApi.openCellReadSession = async () => {
+                sessions.push('open');
+                return { sessionId: 's', metadata: { storageClass: 'text', byteLength: current.byteLength, textEncoding: encoding } };
+            };
+            backendApi.closeCellReadSession = async () => { sessions.push('close'); };
+            Object.assign(state, {
+                isReadOnly: false, selectedTable: 'items', selectedTableType: 'table',
+                tableColumns: [{ name: 'body', type: 'TEXT' }], gridData: [[1, 'old']], gridExactIntegerTexts: {}, gridOversizedCells: {}
+            });
+            (globalThis as any).document = { getElementById: (id: string) => (id === 'statusText' ? status : null) };
+            const inspector = Object.create(BlobInspector.prototype);
+            Object.assign(inspector, {
+                currentData: preview ? utf8(new TextDecoder(encoding, { ignoreBOM: true }).decode(current).slice(0, loaded)) : current.slice(0, loaded),
+                currentHexNeedsSnapshot: preview, currentType: { type: 'text' }, currentStorageClass: 'text', currentRowId: 1, currentColName: 'body',
+                currentCellInfo: { rowIdx: 0, colIdx: 0 }, isUploading: false, setUploadState() {}, inspect() {},
+                currentOversizedMetadata: known
+                    ? { storageClass: 'text', byteLength: current.byteLength, textEncoding: encoding } : null
+            });
+            try {
+                await inspector.uploadFile({
+                    name: 't.txt', size: file.byteLength,
+                    arrayBuffer: async () => file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength)
+                });
+            } finally {
+                Object.assign(backendApi, originals);
+                consoleError.mock.restore();
+            }
+            return { stored, status: status.textContent, sessions };
+        }
+
+        for (const encoding of ['utf-16le', 'utf-16be'] as const) {
+            for (const known of [true, false]) {
+                it(`stores the text of an exported ${encoding} value, ${known ? 'read' : 'not read'} from the database before`, async () => {
+                    for (const text of ['plain ascii '.repeat(50), 'caff\u00e8 \ud83d\ude00\n'.repeat(50), '\u4e2d\u6587 \u4e00\u4e8c\r\n'.repeat(50), 'x']) {
+                        const { stored, sessions } = await replace(utf16(text, encoding), { current: utf16('old', encoding), encoding, known });
+                        assert.deepStrictEqual(stored, [text]);
+                        assert.deepStrictEqual(sessions, known ? [] : ['open', 'close']);
+                    }
+                });
+            }
+        }
+
+        it('reads a file with a UTF-16 byte order mark in that encoding, in any database', async () => {
+            for (const encoding of ['utf-16le', 'utf-16be'] as const) {
+                const { stored, sessions } = await replace(utf16('\ufeffcaff\u00e8', encoding), { known: false });
+                assert.deepStrictEqual(stored, ['caff\u00e8']);
+                assert.deepStrictEqual(sessions, []);
+            }
+        });
+
+        it('keeps a leading U+FEFF where the value it replaces has one, and drops a byte order mark elsewhere', async () => {
+            assert.deepStrictEqual((await replace(utf8('\ufeffline'), { current: utf8('\ufeffold') })).stored, ['\ufeffline']);
+            assert.deepStrictEqual((await replace(utf16('\ufeffline', 'utf-16le'),
+                { current: utf16('\ufeffold', 'utf-16le'), encoding: 'utf-16le' })).stored, ['\ufeffline']);
+            assert.deepStrictEqual((await replace(utf8('\ufeffline'))).stored, ['line']);
+        });
+
+        it('keeps UTF-8 text, with or without NUL characters, as it is', async () => {
+            for (const encoding of ['utf-8', 'utf-16le', 'utf-16be']) {
+                for (const text of ['caff\u00e8', 'first\0second\0', 'a\0', '']) {
+                    // The bytes of 'a' in UTF-16LE: that text in such a database, and refused in a UTF-16BE one (below).
+                    if (text === 'a\0' && encoding !== 'utf-8') continue;
+                    assert.deepStrictEqual((await replace(utf8(text), { encoding })).stored, [text]);
+                }
+                for (const text of ['first\0seconds\0', 'id,name\n1,\0\n2,abcd\0\n']) {
+                    assert.deepStrictEqual((await replace(utf8(text), { encoding })).stored, [text]);
+                }
+            }
+        });
+
+        // The first article of the Universal Declaration of Human Rights, and a line with emoji.
+        const PROSE = {
+            English: 'All human beings are born free and equal in dignity and rights. They are endowed with reason and conscience and should act towards one another in a spirit of brotherhood.\n',
+            Russian: 'Все люди рождаются свободными и равными в своем достоинстве и правах. Они наделены разумом и совестью и должны поступать в отношении друг друга в духе братства.\n',
+            Arabic: 'يولد جميع الناس أحرارا متساوين في الكرامة والحقوق. وقد وهبوا عقلا وضميرا وعليهم أن يعامل بعضهم بعضا بروح الإخاء.\n',
+            Hindi: 'सभी मनुष्यों को गौरव और अधिकारों के मामले में जन्मजात स्वतन्त्रता और समानता प्राप्त है। उन्हें बुद्धि और अन्तरात्मा की देन प्राप्त है और परस्पर उन्हें भाईचारे के भाव से बर्ताव करना चाहिए।\n',
+            Thai: 'มนุษย์ทั้งหลายเกิดมามีอิสระและเสมอภาคกันในเกียรติศักดิ์และสิทธิ ต่างมีเหตุผลและมโนธรรม และควรปฏิบัติต่อกันด้วยเจตนารมณ์แห่งภราดรภาพ\n',
+            Greek: 'Όλοι οι άνθρωποι γεννιούνται ελεύθεροι και ίσοι στην αξιοπρέπεια και τα δικαιώματα. Είναι προικισμένοι με λογική και συνείδηση, και οφείλουν να συμπεριφέρονται μεταξύ τους με πνεύμα αδελφοσύνης.\n',
+            Chinese: '人人生而自由，在尊严和权利上一律平等。他们赋有理性和良心，并应以兄弟关系的精神相对待。\n',
+            Japanese: '　すべての人間は、生まれながらにして自由であり、かつ、尊厳と権利とについて平等である。人間は、理性と良心とを授けられており、互いに同胞の精神をもって行動しなければならない。\n',
+            Korean: '모든 인간은 태어날 때부터 자유로우며 그 존엄과 권리에 있어 동등하다. 인간은 천부적으로 이성과 양심을 부여받았으며 서로 형제애의 정신으로 행동하여야 한다.\n',
+            emoji: 'Fête 🎉 👩‍👩‍👧 🦀 👍🏽 🇮🇹 ❤️ 😀\n'
+        };
+
+        for (const encoding of ['utf-16le', 'utf-16be'] as const) {
+            for (const [language, sentence] of Object.entries(PROSE)) {
+                const text = sentence.repeat(40);
+                it(`stores the ${language} text of a cell's own saved file in a ${encoding} database`, async () => {
+                    const file = utf16(text, encoding);
+                    for (const loaded of [file.byteLength, 1001]) {
+                        assert.deepStrictEqual((await replace(file, { current: file, encoding, loaded })).stored, [text]);
+                    }
+                });
+                it(`stores the ${language} text of a file saved from another value in a ${encoding} database`, async () => {
+                    const file = utf16(text, encoding);
+                    for (const known of [true, false]) assert.deepStrictEqual((await replace(file, { encoding, known })).stored, [text]);
+                });
+                it(`keeps ${language} text, CSV and JSON in UTF-8 as they are in a ${encoding} database`, async () => {
+                    const line = sentence.trim();
+                    for (const saved of [text, `id,body\n1,"${line}"\n2,\n`, JSON.stringify([{ id: 1, body: line }]), `[${JSON.stringify(line)}]`]) {
+                        assert.deepStrictEqual((await replace(utf8(saved), { encoding })).stored, [saved]);
+                    }
+                });
+                it(`refuses ${language} UTF-16 text in the byte order a ${encoding} database does not use`, async () => {
+                    const { stored, status } = await replace(utf16(text, encoding === 'utf-16le' ? 'utf-16be' : 'utf-16le'), { encoding });
+                    assert.deepStrictEqual(stored, []);
+                    assert.match(status, /byte order mark/);
+                });
+            }
+
+            it(`stores a short value's own saved file in a ${encoding} database, whatever its bytes read as`, async () => {
+                // Several of these are printable ASCII byte for byte.
+                for (const text of ['你好', '再见', '一', 'これは', 'привет', 'हिन्दी', '5\n', 'a\u0001b', '\ufeff你好', '😀']) {
+                    const file = utf16(text, encoding);
+                    assert.deepStrictEqual((await replace(file, { current: file, encoding })).stored, [text]);
+                    // The inspector shows a value it has just stored, which was not read back from the database.
+                    assert.deepStrictEqual((await replace(file, { current: utf8(text), encoding, known: false })).stored, [text]);
+                }
+            });
+        }
+
+        it('knows a value\'s own saved file by the part of its text the grid showed', async () => {
+            for (const encoding of ['utf-16le', 'utf-16be'] as const) {
+                const text = 'раздел\u001e'.repeat(400);
+                const file = utf16(text, encoding);
+                assert.deepStrictEqual((await replace(file, { current: file, encoding, loaded: 300, preview: true })).stored, [text]);
+            }
+        });
+
+        it('stores the value the inspector shows from its own UTF-8 file, control characters included', async () => {
+            const text = 'a\0b!';
+            for (const encoding of ['utf-8', 'utf-16le', 'utf-16be']) {
+                assert.deepStrictEqual((await replace(utf8(text), { current: utf8(text), encoding, known: false })).stored, [text]);
+            }
+        });
+
+        it('refuses in words a file that could be UTF-8 or UTF-16', async () => {
+            const { stored, status } = await replace(utf8('a\0'), { encoding: 'utf-16be' });
+            assert.deepStrictEqual(stored, []);
+            assert.strictEqual(status, 'Replace failed: t.txt could be UTF-8 or UTF-16 and cannot replace a TEXT cell. Save it with a byte order mark.');
+        });
+
+        it('shows the new value in the grid, on the row its new key names', async () => {
+            const { installFakeDom, uninstallFakeDom } = await import('./helpers/fake-dom');
+            const { BlobInspector } = await import(inspectorModulePath);
+            const { backendApi } = await import(apiModulePath);
+            const { state } = await import(stateModulePath);
+            const originalUpdateCell = backendApi.updateCell;
+            for (const [type, file, shown, moved] of [
+                ['TEXT', 'NEW TEXT VALUE', 'NEW TEXT VALUE', 'k2'],
+                ['INTEGER', ' 42\n', '42', undefined]
+            ] as const) {
+                const document = installFakeDom() as any;
+                const row = document.createElement('tr');
+                row.className = 'data-row';
+                row.dataset.rowid = 'k1';
+                const cell = document.createElement('td');
+                cell.id = 'cell-0-0';
+                cell.textContent = 'old text';
+                Object.defineProperty(cell, 'classList', { value: { add() {}, remove() {}, toggle: () => false } });
+                row.appendChild(cell);
+                const status = { textContent: '' };
+                const byId = document.getElementById.bind(document);
+                document.getElementById = (id: string) => (id === 'statusText' ? status : id === 'cell-0-0' ? cell : byId(id));
+                document.querySelectorAll = (selector: string) => (selector === '#gridContainer tr.data-row' ? [row] : []);
+                Object.assign(state, {
+                    isReadOnly: false, selectedTable: 'items', selectedTableType: 'table', tableColumns: [{ name: 'body', type }],
+                    gridData: [['k1', 'old text']], gridExactIntegerTexts: {}, gridOversizedCells: {}
+                });
+                const inspector = Object.create(BlobInspector.prototype);
+                Object.assign(inspector, {
+                    currentData: utf8('old text'), currentStorageClass: 'text', currentRowId: 'k1', currentColName: 'body',
+                    currentCellInfo: { rowIdx: 0, colIdx: 0 }, isUploading: false, setUploadState() {}, inspect() {}
+                });
+                backendApi.updateCell = async () => moved;
+                try {
+                    const bytes = utf8(file);
+                    await inspector.uploadFile({ name: 'new.txt', size: bytes.byteLength, arrayBuffer: async () => bytes.buffer });
+                    assert.strictEqual(status.textContent, 'Replaced with new.txt');
+                    assert.strictEqual(cell.textContent + cell.children.map((child: any) => child.textContent).join(''), shown);
+                    assert.strictEqual(row.dataset.rowid, moved ?? 'k1');
+                    assert.strictEqual(String(state.gridData[0][1]), shown);
+                } finally {
+                    backendApi.updateCell = originalUpdateCell;
+                    uninstallFakeDom();
+                }
+            }
+        });
+
+        it('refuses a file it cannot read as text and says which encodings it reads', async () => {
+            for (const file of [
+                Uint8Array.of(0x63, 0x61, 0x66, 0xe9), // Latin-1
+                utf16('caff\u00e8 '.repeat(9), 'utf-16be'), // the other byte order
+                Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d) // a PNG header
+            ]) {
+                const { stored, status } = await replace(file, { encoding: 'utf-16le' });
+                assert.deepStrictEqual(stored, []);
+                assert.match(status, /t\.txt is not valid UTF-8 and cannot replace a TEXT cell\. Save it as UTF-8, or as UTF-16 with a byte order mark/);
+            }
+        });
+    });
+
     it('does not retarget a pending file picker after the inspector is reopened', async () => {
         const { BlobInspector } = await import(inspectorModulePath);
         const { backendApi } = await import(apiModulePath);
@@ -1688,11 +1929,103 @@ describe('BlobInspector oversized containment', () => {
             assert.deepStrictEqual(inspectedRows, []);
             assert.strictEqual(inspector.currentRowId, 2);
             assert.deepStrictEqual(inspector.currentData, Uint8Array.of(0x02));
-            assert.strictEqual(status.textContent, 'Viewing row 2');
+            assert.strictEqual(status.textContent, 'items.payload replaced with replacement.bin');
             assert.deepStrictEqual(state.gridData[0][1], Uint8Array.of(0xaa));
         } finally {
             backendApi.updateCell = originalUpdateCell;
         }
+    });
+
+    describe('an action that ends after its inspector was closed', () => {
+        async function closedWhile(api: Record<string, (...args: any[]) => unknown>, act: (inspector: any) => Promise<unknown>) {
+            const { BlobInspector } = await import(inspectorModulePath);
+            const { backendApi } = await import(apiModulePath);
+            const { state } = await import(stateModulePath);
+            const originals = Object.fromEntries(Object.keys(api).map(name => [name, backendApi[name]]));
+            const status = { textContent: '' };
+            const modalError = { textContent: '', hidden: true };
+            const modal = { classList: { contains: () => true, add() {}, remove() {} }, querySelector: () => modalError };
+            const consoleError = mock.method(console, 'error', () => {});
+            (globalThis as any).document = {
+                getElementById: (id: string) => (id === 'statusText' ? status : id === 'blob-inspector-modal' ? modal : null)
+            };
+            Object.assign(state, {
+                isReadOnly: false, isDesktop: true, selectedTable: 'items', selectedTableType: 'table',
+                tableColumns: [{ name: 'payload' }], gridData: [[1, Uint8Array.of(1)]], gridExactIntegerTexts: {}, gridOversizedCells: {}
+            });
+            const inspector = Object.create(BlobInspector.prototype);
+            Object.assign(inspector, {
+                currentTable: 'items', currentData: Uint8Array.of(1), currentType: { type: 'binary', ext: 'bin' },
+                currentRowId: 1, currentColName: 'payload', currentCellInfo: { rowIdx: 0, colIdx: 0 },
+                currentOversizedMetadata: null, previewGeneration: 1, isUploading: false,
+                setUploadState() {}, inspect() { assert.fail('a closed inspector must not open again'); }
+            });
+            const close = () => {
+                inspector.previewGeneration++;
+                Object.assign(inspector, { activeReplacement: null, activeFullContent: null, activeDownload: null, currentRowId: null });
+            };
+            for (const [name, answer] of Object.entries(api)) {
+                backendApi[name] = async (...args: unknown[]) => {
+                    if (name !== 'getExtensionSettings') close();
+                    return answer(...args);
+                };
+            }
+            try {
+                await act(Object.assign(inspector, { closeNow: close }));
+            } finally {
+                Object.assign(backendApi, originals);
+                consoleError.mock.restore();
+            }
+            assert.strictEqual(modalError.textContent, '', 'the inspector shows nothing about it');
+            return status.textContent;
+        }
+        const file = { name: 'e.txt', size: 1, arrayBuffer: async () => Uint8Array.of(0xaa).buffer };
+        const upload = (inspector: any) => inspector.uploadFile(file);
+        const saveFull = (inspector: any) => {
+            inspector.currentOversizedMetadata = { storageClass: 'blob', byteLength: 1e9 };
+            return inspector.openFullContent(true);
+        };
+        const native = { getExtensionSettings: () => ({ fileOperations: 'native' }) };
+
+        it('says that Replace stored the file, or why it did not', async () => {
+            assert.strictEqual(await closedWhile({ updateCell: () => undefined }, upload), 'items.payload replaced with e.txt');
+            assert.strictEqual(await closedWhile({
+                updateCell: () => { throw new Error('CHECK constraint failed: length(c) > 100'); }
+            }, upload), 'Replace failed for items.payload: CHECK constraint failed: length(c) > 100');
+        });
+
+        it('says that a chosen file was not written when the inspector closed first', async () => {
+            const unchanged = 'Replace cancelled: items.payload was not changed';
+            const updateCell = () => assert.fail('nothing is written');
+            assert.strictEqual(await closedWhile({ updateCell }, inspector => inspector.uploadFile({
+                ...file, arrayBuffer: async () => { inspector.closeNow(); return new ArrayBuffer(1); }
+            })), unchanged);
+            const bytes = { name: 'e.txt', data: Uint8Array.of(1) };
+            assert.strictEqual(await closedWhile({ ...native, updateCell, selectFile: () => bytes },
+                inspector => inspector.handleReplace()), unchanged);
+            assert.strictEqual(await closedWhile({ ...native, updateCell, selectFile: () => undefined },
+                inspector => inspector.handleReplace()), '');
+        });
+
+        it('says where Save Full wrote the value, or why it did not', async () => {
+            assert.strictEqual(await closedWhile({
+                openCellEditor: () => ({ success: true, mode: 'download', savedAs: 'big.bin' })
+            }, saveFull), 'Saved big.bin');
+            assert.strictEqual(await closedWhile({ openCellEditor: () => ({ success: false, cancelled: true }) }, saveFull),
+                'Save cancelled');
+            assert.strictEqual(await closedWhile({
+                openCellEditor: () => { throw new Error('could not write the file: No space left on device'); }
+            }, saveFull), 'Full content unavailable for items.payload: could not write the file: No space left on device');
+        });
+
+        it('says where Download wrote the value, or why it did not', async () => {
+            const download = (inspector: any) => inspector.download();
+            assert.strictEqual(await closedWhile({ ...native, saveFile: () => ({ success: true, savedAs: 'b.bin' }) }, download),
+                'Saved b.bin');
+            assert.strictEqual(await closedWhile({
+                ...native, saveFile: () => { throw new Error('No space left on device'); }
+            }, download), 'Download failed for blob_1.bin: No space left on device');
+        });
     });
 
     it('replaces a BLOB on rowid zero', async () => {

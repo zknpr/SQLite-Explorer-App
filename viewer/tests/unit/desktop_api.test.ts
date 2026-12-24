@@ -1,5 +1,6 @@
 import { afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { initDesktopApi, backendApi, getVsCodeState, saveVsCodeState, getRpcTimeoutMs } from '../../core/ui/modules/desktop-api.js';
 import { DEFAULT_MAX_CELL_EDIT_BYTES } from '../../src/core/cell-edit-policy';
 import { encodeFrameValue, decodeFrameValue } from '../../core/native/frame-codec.js';
@@ -11,6 +12,7 @@ import { modLabel } from '../../core/ui/modules/platform.js';
 // on the desktop), so these tests need a document to render into.
 const dom = installFakeDom();
 const modalsModulePath = '../../core/ui/modules/modals.js';
+const rpcConstantsPath = '../../core/ui/modules/rpc-constants.js';
 
 before(async () => {
   const modals = await import(modalsModulePath);
@@ -606,9 +608,83 @@ test('the import methods route through host.invoke: pick/read are bare, importRo
   // A client deadline on importRows that rejected while the worker went on to
   // release the import would leave rows with no history entry; the pick is a
   // dialog and the read may come off a slow volume.
-  for (const method of ['importRows', 'pickImportSource', 'readImportSource']) {
+  // Undo and redo wait for an import asked for before them.
+  for (const method of ['importRows', 'pickImportSource', 'readImportSource', 'triggerUndo', 'triggerRedo']) {
     assert.equal(getRpcTimeoutMs(method), undefined, `${method} must not have a client deadline`);
   }
+});
+
+test('no change the page can ask for has a client deadline: reported as failed at 60 s, it would still be made', async () => {
+  const { CHANGE_NAMES } = await import(rpcConstantsPath);
+  // The host's own lists, under the names the engine has for them; the page asks for a row's insert as insertRow.
+  const host = readFileSync(new URL('../../core/ui/modules/desktop-host.js', import.meta.url), 'utf8');
+  const listed = ['UNDOABLE_METHODS', 'BARRIER_METHODS'].flatMap(name => {
+    const list = new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)\\]\\)`).exec(host);
+    assert.ok(list, name);
+    return [...list[1].matchAll(/'(\w+)'/g)].map(match => match[1]);
+  });
+  assert.ok(listed.length >= 13);
+  const changes = [...new Set(listed.map(name => name === 'insertRowWithHistory' ? 'insertRow' : name)), 'updateCell', 'triggerUndo', 'triggerRedo'];
+  for (const method of changes) assert.equal(getRpcTimeoutMs(method), undefined, `${method} must not have a client deadline`);
+  assert.deepEqual(changes.filter(method => !Object.hasOwn(CHANGE_NAMES, method)), []);
+  for (const method of ['fetchTableData', 'getCellMetadata', 'fetchSchema', 'executeReadQuery']) assert.equal(getRpcTimeoutMs(method), 60_000);
+});
+
+test('a change that takes long is named in the status line where nothing says so, and answered when it is made', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const line = dom.getElementById('statusText') ?? dom.body.appendChild(Object.assign(dom.createElement('span'), { id: 'statusText' }));
+  const answers: Record<string, (value: unknown) => void> = {};
+  initDesktopApi({ invoke: (method: string) => new Promise(resolve => { answers[method] = resolve; }) } as never);
+  line.textContent = 'Cell updated';
+  const undo = backendApi.triggerUndo();
+  t.mock.timers.tick(9_999);
+  assert.equal(line.textContent, 'Cell updated');
+  t.mock.timers.tick(1);
+  assert.equal(line.textContent, 'Undo is still running...');
+  t.mock.timers.tick(10 * 60_000);
+  answers.triggerUndo({ performed: true });
+  assert.deepEqual(await undo, { performed: true });
+  assert.equal(line.textContent, 'Ready');
+  // Its own words stay, and so does what was said meanwhile.
+  line.textContent = 'Inserting row...';
+  const insert = backendApi.insertRow('t', {});
+  t.mock.timers.tick(60_000);
+  assert.equal(line.textContent, 'Inserting row...');
+  answers.insertRow(4);
+  assert.equal(await insert, 4);
+  line.textContent = 'Ready';
+  const redo = backendApi.triggerRedo();
+  line.textContent = 'Saved a.db';
+  t.mock.timers.tick(60_000);
+  answers.triggerRedo({ performed: true });
+  await redo;
+  assert.equal(line.textContent, 'Saved a.db');
+});
+
+test('a cell edit waits for the read it starts with as long as for itself; the same read alone keeps its deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const answers: Record<string, (value: unknown) => void> = {};
+  initDesktopApi({ invoke: (method: string) => new Promise(resolve => { answers[method] = resolve; }) } as never);
+  const alone = assert.rejects(backendApi.getCellMetadata({ table: 't', rowId: 1, column: 'c' }), /RPC timeout: getCellMetadata/);
+  const edit = backendApi.updateCell('t', 1, 'c', 'new', 'old');
+  t.mock.timers.tick(10 * 60_000);
+  await alone;
+  answers.getCellMetadata({ storageClass: 'text', byteLength: 3 });
+  await flush();
+  answers.updateCell(1);
+  assert.equal(await edit, 1);
+});
+
+test('a row count outlasts the client deadline of other calls: it waits for those it gives way to', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const answers: Record<string, (value: unknown) => void> = {};
+  initDesktopApi({ invoke: (method: string) => new Promise(resolve => { answers[method] = resolve; }) } as never);
+  const count = backendApi.fetchTableCount('t', {});
+  const page = assert.rejects(backendApi.fetchTableData('t', {}), /RPC timeout: fetchTableData/);
+  t.mock.timers.tick(10 * 60_000);
+  await page;
+  answers.fetchTableCount({ count: 3, isExact: true });
+  assert.deepEqual(await count, { count: 3, isExact: true });
 });
 
 test('confirmLargeChanges presents the affected count in-page and honours BOTH answers', async () => {
@@ -655,4 +731,43 @@ test('copyTicket and writeCopy are there only where the shell writes copies, and
   assert.equal(typeof backendApi.writeCopy, 'function');
   await backendApi.writeCopy!(body, 7);
   assert.deepEqual(writing.calls.at(-1), { method: 'writeCopy', args: [body, 7] });
+});
+
+// WebKit may collect an input that left the page, and its answer with it.
+test('a file chooser keeps its input in the page until it has answered, however long that takes', async () => {
+  for (const chosen of [undefined, { name: 'new.bin', size: 2, arrayBuffer: async () => Uint8Array.of(1, 2).buffer }]) {
+    const originalSetTimeout = globalThis.setTimeout;
+    const timers: Array<() => void> = [];
+    (globalThis as any).setTimeout = (callback: () => void) => { timers.push(callback); return 0; };
+    let chooser: any;
+    const createElement = dom.createElement.bind(dom);
+    dom.createElement = ((tag: string) => {
+      const element: any = createElement(tag);
+      if (tag === 'input') {
+        element.style = {};
+        element.click = () => { chooser = element; };
+      }
+      return element;
+    }) as typeof dom.createElement;
+    (dom.body as any).removeChild = (child: FakeElement) => {
+      dom.body.children.splice(dom.body.children.indexOf(child), 1);
+      child.parentNode = null;
+    };
+    let answer: unknown = 'pending';
+    try {
+      void backendApi.selectFile().then((file: unknown) => { answer = file; });
+      assert.ok(chooser, 'the chooser opened');
+      timers.forEach(run => run());
+      assert.notEqual(chooser.parentNode, null, 'the input waits in the page');
+      if (chosen) await chooser.onchange({ target: { files: [chosen] } });
+      else chooser.oncancel();
+    } finally {
+      globalThis.setTimeout = originalSetTimeout;
+      dom.createElement = createElement as typeof dom.createElement;
+      delete (dom.body as any).removeChild;
+    }
+    await flush();
+    assert.deepEqual(answer, chosen && { name: 'new.bin', data: Uint8Array.of(1, 2) });
+    assert.equal(chooser.parentNode, null, 'the input leaves with the answer');
+  }
 });

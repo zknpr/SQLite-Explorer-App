@@ -100,7 +100,14 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Grace period between asking a sidecar to exit (stdin EOF) and SIGKILL.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
-const EXIT_POLL: Duration = Duration::from_millis(25);
+/// The pauses between two looks at a sidecar that was asked to exit: short at first,
+/// since one asked right after its last answer is gone in about a millisecond and a
+/// close is awaited (the next tab is shown after it), then each twice the one before,
+/// up to a pause cheap enough to repeat for all of `SHUTDOWN_WAIT`.
+fn exit_polls() -> impl Iterator<Item = Duration> {
+    const LONGEST: Duration = Duration::from_millis(25);
+    std::iter::successors(Some(Duration::from_millis(1)), |pause| Some((*pause * 2).min(LONGEST)))
+}
 
 /// Spawn env allowlist, VERBATIM from the extension's `buildSpawnEnv`
 /// (src/nativeWorker.ts): the child env is REPLACED, not
@@ -174,7 +181,8 @@ const HANDSHAKE_MESSAGE_ID: &str = "__shell_init_ping";
 /// (`bind_frame`) and opens nothing before it.
 const UNBOUND_ARGUMENT: &str = "--unbound";
 
-/// Shell-side backstop on ONE `native_rpc` await (`rpc_awaited`).
+/// Shell-side backstop on ONE `native_rpc` await (`rpc_awaited`), but a
+/// `runConsole`'s: that one is awaited until the sidecar answers or ends.
 ///
 /// The shell used to rely on a single bound here — "the sidecar's own query
 /// deadline stops runaway SQL" — and that deadline is read out of the
@@ -189,7 +197,18 @@ const UNBOUND_ARGUMENT: &str = "--unbound";
 /// chewing — but it unregisters the pending entry (a late reply then routes
 /// nowhere and is logged) and hands the page a structured error instead of a
 /// promise that never settles.
+///
+/// A console run has no such limit (`has_no_limit`). The sidecar's deadline does
+/// not cover a console write inside the session's transaction (interrupting it
+/// would roll every unsaved edit back), so a healthy one can run past any limit
+/// here; giving it up took the page's Stop away and ended in the page closing a
+/// sidecar that was still at work, unsaved edits included. Its wait ends with the
+/// sidecar (`fail_all`: death, close, window teardown), the page's Stop reaches it
+/// for as long as it runs, and it costs a oneshot and no thread. A page that wants
+/// to keep its own sidecar busy could always send the run again.
 const RPC_TIMEOUT: Duration = Duration::from_secs(600);
+/// The method `RPC_TIMEOUT` does not cover.
+const CONSOLE_METHOD: &str = "runConsole";
 
 /// Ceiling the gate enforces on a webview-supplied `initializeDatabase`
 /// `config.queryTimeout` (milliseconds). The shipped sidecar arms its query
@@ -401,9 +420,13 @@ const KNOWN_METHODS: [&str; 43] = [
     // NO filesystem path, so layer 3 needs no path check beyond DbId resolution.
     "insertRowWithHistory",
     // Added with the desktop CSV/JSON import (2026-09-07):
-    // `importRows(table, rows, options)` — a table name, an array of
-    // `{column: value}` row objects the page mapped from a parsed CSV/JSON
-    // source, and an options object of three budgets (`maxEditValueBytes`,
+    // `importRows(table, rows, options)` — a table name, the rows the page mapped
+    // from a parsed CSV/JSON source, and an options object of three budgets.
+    // The rows are `{columns, kinds, n, rows}` (src/core/import-request.ts):
+    // column names, a flag for each, a count, and `rows`, one JSON text bound as
+    // a value and expanded by SQLite (jsonb_each), never SQL text; or, where
+    // they do not all name the same columns, an array of `{column: value}` row
+    // objects. The budgets are byte counts (`maxEditValueBytes`,
     // `maxUndoSnapshotBytes`, now the undo limit described at insertRowWithHistory,
     // and `maxSnapshotTransportBytes`). It runs every row
     // inside one savepoint and answers the compact post-image set the host
@@ -458,10 +481,11 @@ const KNOWN_METHODS: [&str; 43] = [
     "historyEntriesHeld",
     // `updateCellBatch(table, request, label, maxEditValueBytes,
     // historyReplayToken, answerToken, undoLimit)`: `request` is
-    // `{identity, keyColumns?, columns, edits, n, patch?}` (src/core/history-codec.ts
+    // `{identity, keyColumns?, columns, edits, n, patch?, shown?}` (src/core/history-codec.ts
     // encodeCellEdits): `columns` identifiers the worker validates and quotes,
     // `edits` one JSON text of tagged values bound as a value and expanded by
-    // SQLite (jsonb_each), never SQL text. The seventh argument is the undo limit
+    // SQLite (jsonb_each), never SQL text, and `shown` the tagged value a one-cell
+    // edit replaces, only compared. The seventh argument is the undo limit
     // (see insertRowWithHistory), covering the batch's prior values, which stay in
     // the sidecar's TEMP tables; the answer is the history handle and the rows a
     // key write moved.
@@ -1659,14 +1683,14 @@ fn describe_status(status: std::process::ExitStatus) -> String {
 fn wait_or_kill(child: &Mutex<Child>, grace: Duration, force_now: bool) -> String {
     let mut child = child.lock().unwrap();
     let deadline = Instant::now() + if force_now { Duration::ZERO } else { grace };
-    loop {
+    for pause in exit_polls() {
         match child.try_wait() {
             Ok(Some(status)) => return describe_status(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     break;
                 }
-                std::thread::sleep(EXIT_POLL);
+                std::thread::sleep(pause);
             }
             Err(e) => return format!("wait failed: {e}"),
         }
@@ -4429,15 +4453,36 @@ fn rpc_prepare(
 ///
 /// Hang-freedom still comes primarily from `fail_all` — every sidecar death
 /// resolves every pending request — with `RPC_TIMEOUT` as the shell's own
-/// backstop for a sidecar that neither answers nor dies.
+/// backstop for a sidecar that neither answers nor dies (a console run aside).
 async fn rpc_awaited(
     manager: &NativeSidecar,
     db_id: &str,
     envelope: &str,
 ) -> Result<String, String> {
+    rpc_awaited_within(manager, db_id, envelope, RPC_TIMEOUT).await
+}
+
+/// Whether a request the gate admitted is one `RPC_TIMEOUT` does not cover.
+fn has_no_limit(envelope: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(envelope)
+        .is_ok_and(|e| e.pointer("/content/targetMethod").and_then(|v| v.as_str()) == Some(CONSOLE_METHOD))
+}
+
+/// `rpc_awaited` with its limit a parameter for the tests.
+async fn rpc_awaited_within(
+    manager: &NativeSidecar,
+    db_id: &str,
+    envelope: &str,
+    limit: Duration,
+) -> Result<String, String> {
     let (core, key) = rpc_prepare(manager, db_id, envelope)?;
-    let rx = core.submit_awaited(key.clone(), envelope)?;
-    match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+    let mut rx = core.submit_awaited(key.clone(), envelope)?;
+    let waited = match tokio::time::timeout(limit, &mut rx).await {
+        // Asked once the limit has passed, so no ordinary call pays for the parse.
+        Err(_elapsed) if has_no_limit(envelope) => Ok(rx.await),
+        waited => waited,
+    };
+    match waited {
         // Post-check: a replacement that landed DURING the statement makes the
         // refusal the actionable answer, whatever the sidecar said.
         Ok(Ok(outcome)) => {
@@ -4458,7 +4503,7 @@ async fn rpc_awaited(
             core.cancel(&key);
             Err(format!(
                 "ERR_NATIVE_RPC_TIMEOUT: the sidecar did not answer within {}s; the request was abandoned",
-                RPC_TIMEOUT.as_secs()
+                limit.as_secs()
             ))
         }
     }
@@ -6916,8 +6961,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Monotonic counter for the shell's stop messageIds (`__shell_stop_<n>`).
 static STOP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// The page's name for the console run to stop: the messageId of its
-/// `runConsole` envelope. Held to what the sidecar registers a run under
+/// The page's name for the run to stop: the messageId of its `runConsole`
+/// envelope, or of a row count that gives way (`fetchTableCount`). Held to what the sidecar registers a run under
 /// (native-host.js isWorkerMessageId: a string of 1 to 256 UTF-16 units) and,
 /// like every webview messageId (`gate_envelope`), never in the shell's own
 /// `__shell` namespace, so a stop can only ever name a page's request.
@@ -6964,10 +7009,11 @@ fn parse_stop_result(text: &str) -> Result<String, String> {
 /// `native_rpc` resolves it, so a page can stop only its own window's
 /// statements. The page supplies three values and the envelope is built here
 /// from them, never spliced: the DbId (routing only), the run's messageId
-/// (`check_stop_run`; compared by the sidecar with the console runs it holds,
-/// never executed or opened) and `force`. No path, no SQL, no method name:
-/// a stop can only interrupt a console statement the same page started, which
-/// it could equally end by closing the database.
+/// (`check_stop_run`; compared by the sidecar with the console runs and the
+/// row counts it holds, never executed or opened) and `force`. No path, no
+/// SQL, no method name: a stop can only interrupt a console statement or a
+/// count the same page started, which it could equally end by closing the
+/// database.
 ///
 /// IDEMPOTENT AND LATE-SAFE. A run that has no request pending here has
 /// ended (its answer was routed) or was never sent: nothing is sent and the
@@ -7016,8 +7062,9 @@ async fn stop_console_awaited(
     }
 }
 
-/// Stops the SQL console's run in flight on one database (bridge.js
-/// `nativeStopConsole`; desktop-host.js stopConsoleRun), out of band: a
+/// Stops the SQL console's run, or a row count that gives way, in flight on
+/// one database (bridge.js `nativeStopConsole`; desktop-host.js
+/// stopConsoleRun and stopCount), out of band: a
 /// `native_rpc` would wait behind the very statement it is meant to stop, at
 /// the page (one call per database in flight), and at the sidecar (one frame
 /// at a time). `force` false stops unless the running statement is a write
@@ -8659,6 +8706,41 @@ mod tests {
         assert!(child.lock().unwrap().try_wait().expect("wait").is_some());
     }
 
+    /// The shell looks for a closing sidecar's exit again after a short pause, then ever
+    /// less often: a close waits for the exit, not for a fixed pause. The second half
+    /// closes real children that exit two milliseconds after their stdin ends, so the
+    /// first look finds each alive, until one close took less than 25 ms: a fixed pause of
+    /// 25 ms never allows that, and a busy machine only makes some of them slow.
+    #[cfg(unix)]
+    #[test]
+    fn a_closing_sidecar_is_looked_for_after_short_pauses_first() {
+        let pauses: Vec<u128> = exit_polls().take(8).map(|pause| pause.as_millis()).collect();
+        assert_eq!(pauses, [1, 2, 4, 8, 16, 25, 25, 25]);
+
+        let fixed_pause = Duration::from_millis(25);
+        let mut quickest = Duration::MAX;
+        for _ in 0..100 {
+            if quickest < fixed_pause {
+                break;
+            }
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "cat >/dev/null; sleep 0.002; exit 7"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .expect("spawn a child that exits on EOF");
+            let stdin = child.stdin.take();
+            let child = Mutex::new(child);
+            // Past its start, which takes longer than its exit.
+            std::thread::sleep(Duration::from_millis(20));
+            drop(stdin);
+            let asked = Instant::now();
+            let status = wait_or_kill(&child, SHUTDOWN_WAIT, false);
+            quickest = quickest.min(asked.elapsed());
+            assert!(status.contains("exit code 7"), "reaped with its own status: {status}");
+        }
+        assert!(quickest < fixed_pause, "the quickest close waited {quickest:?}");
+    }
+
     /// The hostile half-close interleave: the child closes ONLY its stdin
     /// read end (`exec 0<&-`) but keeps stdout open and stays alive, so the
     /// next write EPIPEs while the reader never sees an EOF — the reader-side
@@ -9843,6 +9925,48 @@ mod tests {
         close_all_inner(&manager, "test over");
     }
 
+    /// A console write may run longer than any limit: its request stays pending, so the
+    /// page's Stop still reaches it, and it is answered when the run ends. Every other
+    /// call is given up at the limit, and a sidecar's end ends the console's wait too.
+    #[test]
+    fn a_console_run_is_awaited_past_the_limit_of_every_other_call() {
+        let limit = Duration::from_millis(50);
+        let manager = Arc::new(NativeSidecar::default());
+        let (id, core, rx) = fake_entry(&manager, BOUND_A);
+        let waiting = |method: &str| {
+            let (manager, id) = (Arc::clone(&manager), id.clone());
+            let envelope = invoke(method, serde_json::json!(["UPDATE t SET v = 1"]));
+            tauri::async_runtime::spawn(async move { rpc_awaited_within(&manager, &id, &envelope, limit).await })
+        };
+
+        let err = tauri::async_runtime::block_on(waiting("runQuery")).unwrap().unwrap_err();
+        assert!(err.contains("ERR_NATIVE_RPC_TIMEOUT"), "{err}");
+        assert!(core.pending.lock().unwrap().is_empty(), "a call given up is unregistered");
+        rx.recv_timeout(Duration::from_secs(5)).expect("the query was sent");
+
+        let run = waiting("runConsole");
+        let sent = rx.recv_timeout(Duration::from_secs(5)).expect("the run was sent");
+        std::thread::sleep(limit * 6);
+        assert_eq!(core.pending.lock().unwrap().len(), 1, "a Stop finds the run by its pending request");
+        let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+        let answer = serde_json::json!({
+            "channel": "rpc",
+            "content": { "kind": "response", "messageId": sent.pointer("/content/messageId").unwrap(), "success": true, "data": "done" }
+        });
+        route_payload(&core, answer.to_string().into_bytes());
+        let answered = tauri::async_runtime::block_on(run).unwrap().expect("the late answer is the run's");
+        assert!(answered.contains("done"), "{answered}");
+
+        let run = waiting("runConsole");
+        rx.recv_timeout(Duration::from_secs(5)).expect("the run was sent");
+        std::thread::sleep(limit * 3);
+        core.fail_all("ERR_NATIVE_SIDECAR_EXITED: the sidecar died");
+        let err = tauri::async_runtime::block_on(run).unwrap().unwrap_err();
+        assert!(err.contains("ERR_NATIVE_SIDECAR_EXITED"), "{err}");
+
+        close_all_inner(&manager, "test over");
+    }
+
     // -- native_read_page: the packed grid page ------------------------------
 
     /// A packed page as the sidecar writes one (packed-page-frame.js), every
@@ -10718,9 +10842,22 @@ mod tests {
         STAGED_ONLY.with(|staged| staged.set(false));
     }
 
+    /// Does `step`, on Windows for up to 5 s: a program that has a new file open for a moment
+    /// (a virus scanner, the search index) keeps its folder from being renamed or removed.
+    /// A handle the app kept is still there at the end.
+    fn once_let_go(step: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match step() {
+                Err(_) if cfg!(windows) && Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+                done => return done,
+            }
+        }
+    }
+
     /// Removes a test's dest folder and the staging root beside it.
     fn remove_test_dir(dir: &Path) {
-        fs::remove_dir_all(dir).unwrap();
+        once_let_go(|| fs::remove_dir_all(dir)).unwrap();
         let _ = fs::remove_dir_all(staging_root_path(dir));
     }
 
@@ -12797,9 +12934,9 @@ mod tests {
         let (folder, folder_dacl, dest_renamed, folder_renamed) = seen.lock().unwrap().clone().expect("the sidecar wrote");
         let landed = fs::read(&dest).ok();
         let left: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| e.file_name()).collect();
-        let renamed_after = fs::rename(&dir, &moved).is_ok();
+        let renamed_after = once_let_go(|| fs::rename(&dir, &moved)).is_ok();
         if renamed_after {
-            fs::rename(&moved, &dir).unwrap();
+            once_let_go(|| fs::rename(&moved, &dir)).unwrap();
         }
         remove_test_dir(&dir);
         outcome.unwrap();

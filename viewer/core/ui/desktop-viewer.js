@@ -55,7 +55,11 @@ import {
 } from './modules/grid.js';
 import {
     finishCellEdit,
-    initEdit
+    initEdit,
+    leaveCellEdit,
+    leaveDatabaseEdit,
+    releaseCellEdit,
+    releaseCellPreview
 } from './modules/edit.js';
 import {
     initSettings
@@ -64,7 +68,7 @@ import {
     initDragAndDrop
 } from './modules/dnd.js';
 import { initViews } from './modules/views.js';
-import { syncPageSizeNote, setOwnEditsEchoed } from './modules/grid-data.js';
+import { keepPageStart, syncPageSizeNote, setOwnEditsEchoed } from './modules/grid-data.js';
 import {
     applyConnectionResult,
     updateMutationControlCapabilities
@@ -73,8 +77,11 @@ import { setupGlobalShortcuts } from './modules/global-shortcuts.js';
 // Desktop-only. This is the ONLY file allowed to import the console modules:
 // console.js bundles CodeMirror 6, and an import from any shared module would
 // drag it into the VS Code webview and web-demo bundles too. Pinned by
-// tests/unit/console_desktop_wiring.test.ts.
-import { createConsole, sanitizeHistory } from './modules/console.js';
+// tests/unit/console_desktop_wiring.test.ts. console.js itself is imported in
+// openConsole: the bundle holds it either way, but its modules, CodeMirror's
+// among them, are then evaluated at the first open and not in every window's
+// start.
+import { sanitizeHistory } from './modules/console-history.js';
 import { renderConsoleResults } from './modules/console-results.js';
 // The CSV writer dev's SQL workspace uses for its result documents, reused
 // verbatim so a console export and an extension export of the same rows are
@@ -93,6 +100,7 @@ import {
 // Desktop-only: CSV/JSON import needs the shell's file dialog and bounded file
 // read, which only this build has. Pinned by tests/unit/import_data.test.ts.
 import { initImportData, openImportDialog } from './modules/import-data.js';
+import { showChangeNotSaved, syncChangeNotSaved } from './modules/unsaved-notice.js';
 
 // Like the demo, ordinary edits get no host-echoed refreshContent, so
 // optimistic count reuse stays off, and a refresh that began while an edit was
@@ -296,6 +304,9 @@ async function openConsole() {
     if (!panel || !container || !host) return;
 
     await consoleHistoryReady;
+    // Before the check below, with nothing awaited after it: two opens in
+    // flight together build one console.
+    const { createConsole } = await import('./modules/console.js');
     sqlConsole ??= createConsole({
         container: host,
         runSql: runConsoleSql,
@@ -403,6 +414,7 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
         keepTableRowCounts(state.schemaCache.tables.map(table => table.name));
     } else {
         invalidateAllCounts();
+        if (connectionResult?.rowsUnmoved === true) keepPageStart();
     }
     // That answer described the schema before this change; an overlapping
     // refresh must not trust it until the reload below replaces it.
@@ -424,7 +436,14 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
     // is true for a refresh/reload and false for an ordinary edit echo.
     const connectionReplaced = !!connectionResult
         && state.connectionGeneration !== priorConnectionGeneration;
-    closeDatabaseTargetModals({ connectionReplaced });
+    // A text typed in a cell editor is not this refresh's to drop: its editor
+    // stays, unless what it was opened on is gone.
+    const gone = connectionReplaced ? 'the database was read again'
+        : state.reloadRequiredReason || !state.isDbConnected ? 'its database has to be opened again' : null;
+    if (gone) releaseCellPreview(gone);
+    closeDatabaseTargetModals({
+        connectionReplaced, keep: !gone && state.cellPreviewInfo?.dirty ? 'cellPreviewModal' : null
+    });
     clearSelection();
     // Pins name records. An undo/redo names the records it removed or moved
     // (desktop-history-change.js), so pins stay on theirs; any other refresh
@@ -445,8 +464,7 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
         for (const id of [...pins.values(), ...moved]) state.pinnedRowIds.add(id);
         persistState();
     }
-    state.editingCellInfo = null;
-    state.activeCellInput = null;
+    releaseCellEdit(gone);
     updateToolbarButtons();
     // False when the selected table's reload did not complete (superseded or
     // failed): this refresh then must not mark its generation refreshed.
@@ -485,6 +503,7 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
             const tableExists = state.schemaCache.tables.some(t => t.name === state.selectedTable) ||
                                 state.schemaCache.views.some(v => v.name === state.selectedTable);
             if (!tableExists && state.selectedTable) {
+                releaseCellEdit('its table is gone');
                 clearSelection();
                 state.selectedTable = null;
                 state.selectedTableType = null;
@@ -563,8 +582,17 @@ const webviewMethods = {
      */
     async databasesChanged(list) {
         renderDatabaseTabs(list);
+        syncChangeNotSaved(list);
+        // A reload can move a database to the other engine.
+        updateEngineBadge(list.find(database => database.isActive)?.engine);
         return { success: true };
     },
+
+    /** Auto-Commit could not save a change; the change itself is answered as made. */
+    changeNotSaved(notice) { showChangeNotSaved(notice); },
+
+    /** Another database is about to take this one's place: store what is typed in an open cell editor. */
+    leavingDatabase() { leaveCellEdit(); },
 
     /**
      * A database switch replaced every per-database field of `state` (the host
@@ -635,13 +663,49 @@ const webviewMethods = {
         state.cellEditBehavior = value;
         return { success: true };
     },
+
+    /** Another window's Configuration changed the theme. */
+    async updateTheme(value) {
+        applyTheme(value);
+        return { success: true };
+    },
 };
 
 // ============================================================================
 // Main initialization
 // ============================================================================
 
-async function initializeApp() {
+/** Shows the empty database host.start() booted. */
+async function connectFirstDatabase() {
+    updateStatus('Connecting to database...');
+
+    // Initialize connection - the desktop host handles this
+    const result = await backendApi.initialize();
+    if (!applyConnectionResult(result)) {
+        throw new Error(state.reloadRequiredReason || 'Failed to connect to database');
+    }
+    updateEngineBadge(result.engine);
+
+    // Test connection
+    await backendApi.ping();
+
+    // Load schema
+    await refreshSchema();
+    // A no-op on a cold boot (the console is built lazily on first open,
+    // from this same cache); it matters on a re-init, and keeps the schema
+    // feed in one place with the refreshContent hook above.
+    refreshConsoleSchema();
+
+    updateStatus('Ready');
+    showEmptyState();
+}
+
+/**
+ * `launchOpens`: null for a window that started with the empty database, else
+ * what waits for the files the shell held for this launch (host.start left
+ * that database out).
+ */
+async function initializeApp(launchOpens = null) {
     try {
         // BEFORE the modules that consume them. host.start() has already loaded
         // the settings file, so this is a resolved in-page read, not I/O — and
@@ -679,27 +743,13 @@ async function initializeApp() {
         // enables them — the same gate the VS Code entry point applies.
         updateMutationControlCapabilities();
 
-        updateStatus('Connecting to database...');
-
-        // Initialize connection - the desktop host handles this
-        const result = await backendApi.initialize();
-        if (!applyConnectionResult(result)) {
-            throw new Error(state.reloadRequiredReason || 'Failed to connect to database');
+        if (launchOpens) {
+            // The file's own open connects, loads the schema and sets the
+            // status, as it does in a running app.
+            updateStatus('Opening database...');
+        } else {
+            await connectFirstDatabase();
         }
-        updateEngineBadge(result.engine);
-
-        // Test connection
-        await backendApi.ping();
-
-        // Load schema
-        await refreshSchema();
-        // A no-op on a cold boot (the console is built lazily on first open,
-        // from this same cache); it matters on a re-init, and keeps the schema
-        // feed in one place with the refreshContent hook above.
-        refreshConsoleSchema();
-
-        updateStatus('Ready');
-        showEmptyState();
 
         setupGlobalShortcuts();
 
@@ -711,7 +761,11 @@ async function initializeApp() {
         // the whole expression, including this .catch, when viewerReady is
         // absent (older shells); when present, both the dev harness mock and
         // bridge.js's real invoke() always return a genuine Promise.
-        window.__SQLITE_DESKTOP__?.viewerReady?.().catch((err) => {
+        const ready = window.__SQLITE_DESKTOP__?.viewerReady?.();
+        // Before a failed signal is reported: a window none of whose files
+        // opened gets the empty database here, which sets the status too.
+        if (launchOpens) await launchOpens(ready);
+        ready?.catch((err) => {
             console.error(err);
             updateStatus(`Ready signal failed: ${err.message}`);
         });
@@ -752,7 +806,9 @@ if (!bridge) {
         // into the worker (openDatabaseViaDialog/saveToDisk/triggerUndo/...),
         // which doesn't exist until start() has booted it — registering
         // earlier would let an early menu click or Cmd+O land on a null
-        // worker.
+        // worker. A launch that brings files has no database until the first
+        // of them is open: until then a command that needs one is refused by
+        // name (requireActiveEntry), and Open works.
         //
         // No-silent-failures: there is no VS Code host to log a swallowed
         // rejection to here, so menu/file-open failures must reach the user,
@@ -786,7 +842,8 @@ if (!bridge) {
         const saveActiveDatabase = async () => {
             const database = host.activeDatabaseId();
             try {
-                if (await finishCellEdit()) reportSave(await host.saveToDisk(database));
+                if (await finishCellEdit()) reportSave(await host.saveToDisk(database,
+                    () => updateStatus('Saving when the running change or query ends')));
             } catch (error) {
                 surface('Save failed')(error);
             }
@@ -826,6 +883,8 @@ if (!bridge) {
             else if (id === 'save-db') await saveActiveDatabase();
             else if (id === 'export-db') await exportDatabaseCopy().catch(surface('Database export failed'));
             else if (id === 'refresh-db') {
+                const leaving = leaveCellEdit();
+                if (leaving && !await leaving) return;
                 const result = await host.refreshFromDisk().catch(surface('Refresh failed'));
                 if (result?.cancelled) updateStatus('Refresh cancelled');
             }
@@ -852,30 +911,39 @@ if (!bridge) {
         //
         // Every link ends in a `.catch`, so the chain can never settle
         // rejected: a file that fails to open is reported and the next one is
-        // still attempted.
+        // still attempted. An open that succeeds ends in "Ready" on the same
+        // line, so what failed is said again once the last one is through.
         let shellOpenChain = Promise.resolve();
-        bridge.onOpenFile?.((path) => {
+        let shellOpensLeft = 0;
+        let shellOpenFailures = [];
+        const openShellPath = (path) => {
+            shellOpensLeft++;
             shellOpenChain = shellOpenChain
                 .then(() => host.openFromShellPath(path))
-                .catch(surface('Open failed'));
-        });
+                .catch((error) => {
+                    console.error(error);
+                    shellOpenFailures.push(`Could not open ${path.split(/[\\/]/).pop()}: ${error?.message ?? error}`);
+                    updateStatus(shellOpenFailures.join(' '));
+                })
+                .then(() => {
+                    if (--shellOpensLeft > 0 || shellOpenFailures.length === 0) return;
+                    updateStatus(shellOpenFailures.join(' '));
+                    shellOpenFailures = [];
+                });
+        };
+        bridge.onOpenFile?.(openShellPath);
 
         // Files dropped on the window. Tauri handles OS drag-and-drop natively,
         // so this arrives as PATHS from the shell rather than as an HTML5 drop
         // the page could see (dnd.js's cell-upload handlers are registered for
         // the VS Code and web builds and never fire here for that reason).
         //
-        // Sequential, not Promise.all: openFromPath dedupes by canonical path
-        // and each open activates the database it opened, so racing a multi-file
-        // drop would leave the last one to RESOLVE active rather than the last
-        // one dropped, and would boot every engine at once. (The cap itself no
-        // longer depends on this: the host counts in-flight opens, because two
-        // SEPARATE lanes racing each other cannot be serialised from inside
-        // either one.) Every file is attempted even if an earlier one fails.
-        bridge.onDragDropPaths?.(async (paths) => {
-            for (const path of paths ?? []) {
-                await host.openFromShellPath(path).catch(surface(`Could not open ${path}`));
-            }
+        // One after the other, in the line above: openFromPath dedupes by
+        // canonical path and each open activates the database it opened, so
+        // racing a multi-file drop would leave the last one to RESOLVE active
+        // rather than the last one dropped, and would boot every engine at once.
+        bridge.onDragDropPaths?.((paths) => {
+            for (const path of paths ?? []) openShellPath(path);
         });
 
         // VS Code intercepts these outside the webview; the desktop wires them here.
@@ -957,9 +1025,19 @@ if (!bridge) {
         // only holds the boot database once start() has booted it. Both
         // presentations stay hidden at that one database anyway — this is what
         // arms them for the first databasesChanged.
-        initDatabaseTabs({ host, surface });
+        initDatabaseTabs({ host, surface, leaveDatabase: leaveDatabaseEdit });
 
-        return initializeApp();
+        // No database after start(): the shell holds files for this launch.
+        // Their events come before viewer_ready's answer, so each is in the
+        // chain by then; one that came later would only be opened after the
+        // empty database started, as in any window.
+        const launchOpens = async (ready) => {
+            await ready?.catch(() => {}); // reported by initializeApp
+            const ensured = shellOpenChain.then(() => host.ensureDatabase());
+            shellOpenChain = ensured.catch(() => {}); // a later file still opens
+            await ensured;
+        };
+        return initializeApp(host.listDatabases().length === 0 ? launchOpens : null);
     }).catch(err => {
         console.error('Desktop init error:', err);
         showErrorState(err.message);

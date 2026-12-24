@@ -8,7 +8,7 @@ import path from 'node:path';
 import vm from 'node:vm';
 import initSqlJs from '../../vendor/sql.js/sql-wasm.js';
 // @ts-expect-error -- a plain ESM helper shared with the native lane.
-import { TEXT_FIDELITY_SCHEMA, TWINS, runTextFidelity } from './helpers/text-fidelity-cases.mjs';
+import { TEXT_FIDELITY_SCHEMA, runTextFidelity } from './helpers/text-fidelity-cases.mjs';
 
 /**
  * Text keeps every character on its way in and out
@@ -52,8 +52,8 @@ describe('text keeps every character on its way in and out (WebAssembly)', () =>
             checks++;
             const [a, b] = [JSON.stringify(got), JSON.stringify(want)];
             if (a !== b) wrong[name] = { got: a, want: b };
-        }, (text: string) => text.replace(/^\ufeff/, ''), TWINS.filter((name: string) => !name.startsWith('\ufeff')));
+        });
         assert.deepStrictEqual(wrong, {});
-        assert.ok(checks > 35, String(checks));
+        assert.ok(checks > 40, String(checks));
     });
 });

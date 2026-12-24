@@ -47,6 +47,11 @@ class FakeNode {
     get innerHTML() {
         return this.html;
     }
+
+    /** One class selector, which is all ensureExpandButton asks for. */
+    querySelector(selector: string): FakeNode | null {
+        return this.children.map(child => findByClass(child, selector.slice(1))).find(Boolean) ?? null;
+    }
 }
 
 function findByClass(root: FakeNode, className: string): FakeNode | undefined {
@@ -254,7 +259,7 @@ describe('grid header rendering', () => {
 
     it('renders bounded previews with exact metadata and a full-content affordance', async () => {
         const { state } = await import(stateModulePath);
-        const { renderDataGrid } = await import(gridRenderModulePath);
+        const { renderDataGrid, ensureExpandButton } = await import(gridRenderModulePath);
         const elements = new Map<string, FakeNode>([
             ['gridContainer', new FakeNode('div')],
             ['pageIndicator', new FakeNode('span')],
@@ -304,6 +309,7 @@ describe('grid header rendering', () => {
             collectText(oversized[1]),
             /^\[BLOB\] · 20 bytes$/
         );
+        oversized.forEach(cell => ensureExpandButton(cell));
         const expandIcons = findAllByClass(elements.get('gridContainer')!, 'expand-icon');
         assert.strictEqual(expandIcons.length, 2);
         assert.ok(expandIcons.every(icon => icon.title === 'View full content'));
@@ -314,7 +320,7 @@ describe('grid header rendering', () => {
 
     it('does not claim a one-byte contained TEXT value is too large', async () => {
         const { state } = await import(stateModulePath);
-        const { renderDataGrid } = await import(gridRenderModulePath);
+        const { renderDataGrid, ensureExpandButton } = await import(gridRenderModulePath);
         const elements = new Map<string, FakeNode>([
             ['gridContainer', new FakeNode('div')],
             ['pageIndicator', new FakeNode('span')],
@@ -359,6 +365,7 @@ describe('grid header rendering', () => {
             collectText(cell),
             '80 · TEXT · 1 byte · full byte-exact raw value'
         );
+        ensureExpandButton(cell);
         const expand = findByClass(cell, 'expand-icon');
         assert.ok(expand);
         assert.strictEqual(expand.title, 'Inspect raw TEXT bytes');
@@ -367,7 +374,7 @@ describe('grid header rendering', () => {
 
     it('renders semantic controls and one keyboard entry point for grid actions', async () => {
         const { state } = await import(stateModulePath);
-        const { renderDataGrid } = await import(gridRenderModulePath);
+        const { renderDataGrid, ensureExpandButton } = await import(gridRenderModulePath);
         const container = new FakeNode('div');
         (globalThis as any).document = {
             createElement(tagName: string) { return new FakeNode(tagName); },
@@ -394,7 +401,6 @@ describe('grid header rendering', () => {
         assert.strictEqual(findByClass(container, 'select-column-icon')?.tagName, 'BUTTON');
         assert.strictEqual(findAllByClass(container, 'pin-icon').every(node => node.tagName === 'BUTTON'), true);
         assert.strictEqual(findByClass(container, 'row-select-button')?.tagName, 'BUTTON');
-        assert.strictEqual(findByClass(container, 'expand-icon')?.tagName, 'BUTTON');
 
         const resize = findByClass(container, 'resize-handle');
         assert.ok(resize);
@@ -404,6 +410,46 @@ describe('grid header rendering', () => {
         const cells = findAllByClass(container, 'data-cell')
             .filter(cell => !cell.className.split(/\s+/).includes('row-number'));
         assert.deepStrictEqual(cells.map(cell => cell.tabIndex), [0]);
+
+        // The one control a cell has is made when the cell can show it, once.
+        assert.strictEqual(findByClass(container, 'expand-icon'), undefined);
+        ensureExpandButton(cells[0]);
+        ensureExpandButton(cells[0]);
+        const expand = findAllByClass(container, 'expand-icon');
+        assert.deepStrictEqual(
+            expand.map(node => [node.tagName, node.title, node.ariaLabel]),
+            [['BUTTON', 'View full content', 'View full content for body, row 1']]
+        );
+    });
+
+    it('offers no full view of a NULL or of a BLOB the page holds whole', async () => {
+        const { state } = await import(stateModulePath);
+        const { renderDataGrid, ensureExpandButton } = await import(gridRenderModulePath);
+        const container = new FakeNode('div');
+        (globalThis as any).document = {
+            createElement(tagName: string) { return new FakeNode(tagName); },
+            createDocumentFragment() { return new FakeNode('#fragment'); },
+            createTextNode(text: string) {
+                const node = new FakeNode('#text');
+                node.textContent = text;
+                return node;
+            },
+            getElementById(id: string) { return id === 'gridContainer' ? container : null; },
+            querySelectorAll() { return []; },
+            querySelector() { return null; }
+        };
+        state.selectedTableType = 'table';
+        state.tableColumns = ['a', 'b', 'c'].map(name => ({ name, type: 'TEXT', isPrimaryKey: false }));
+        state.gridData = [[7, null, new Uint8Array([1, 2]), '']];
+        state.totalPageCount = 1;
+        state.currentPageIndex = 0;
+
+        renderDataGrid();
+        const cells = findAllByClass(container, 'data-cell')
+            .filter(cell => !cell.className.split(/\s+/).includes('row-number'));
+        cells.forEach(cell => ensureExpandButton(cell));
+
+        assert.deepStrictEqual(cells.map(cell => !!findByClass(cell, 'expand-icon')), [false, false, true]);
     });
 
     it('highlights only cells whose SQLite-comparable value matches the global filter', async () => {

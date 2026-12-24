@@ -89,6 +89,17 @@ describe('viewer connection state', () => {
         assert.strictEqual(controls.btnDeleteRows.disabled, false);
     });
 
+    it('gives the whole message as the status line\'s tooltip, which cuts a long one off', async () => {
+        const line: Record<string, string> = {};
+        (globalThis as any).document = { getElementById: (id: string) => (id === 'statusText' ? line : null) };
+        const uiModulePath = '../../core/ui/modules/ui.js';
+        const { updateStatus } = await import(uiModulePath);
+        for (const message of ['Save failed: ' + 'a long reason, and what to do. '.repeat(10), 'Ready']) {
+            updateStatus(message);
+            assert.deepStrictEqual(line, { textContent: message, title: message });
+        }
+    });
+
     it('does not submit a stale toolbar deletion during a grid reload', async () => {
         const originalDocument = globalThis.document;
         (globalThis as any).document = {

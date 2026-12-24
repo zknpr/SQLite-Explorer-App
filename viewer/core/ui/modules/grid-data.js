@@ -6,11 +6,13 @@ import { updatePagination, renderDataGrid } from './grid-render.js';
 // safe because the binding is a hoisted function declaration only called at
 // runtime — the same shape grid-actions.js already relies on.
 import { clearCellSelection } from './grid-selection.js';
+import { releaseCellEdit } from './edit.js';
 import { resetMatchNav } from './match-nav.js';
 import { getActiveFilterValue } from '../../../src/core/filter-utils.ts';
 import { getErrorMessage } from './utils.js';
 import {
     buildCountIdentity,
+    currentRowOrder,
     getCachedCount,
     normalizeCountResult,
     prepareCountStore
@@ -54,7 +56,8 @@ export async function loadTableColumns() {
             dflt_value: r.defaultExpression,
             isPrimaryKey: r.primaryKeyPosition > 0,
             isGenerated: r.isGenerated === true,
-            isRowidAlias: r.isRowidAlias === true
+            isRowidAlias: r.isRowidAlias === true,
+            isStrictAny: r.isStrictAny === true
         })).sort((a, b) => a.cid - b.cid);
 
         // Sanitize state based on new columns
@@ -108,6 +111,12 @@ export async function loadTableColumns() {
 let activeLoadToken = 0;
 let activeLoadStartedAt = 0;
 
+// The count the grid on screen waits for: its rows were shown before it
+// (settleCount). Null once it is in, or once other rows are committed.
+let awaitedCount = null;
+// How often settleCount looks whether a load, or an edit, under way has ended.
+const COUNT_SETTLE_MS = 100;
+
 /**
  * Identify the request that currently owns the interaction guard. Filter input
  * retries use this to give each superseding load its own wait deadline.
@@ -128,6 +137,11 @@ export function getGridReloadOwner() {
  * and fall back to OFFSET. The engine independently re-validates the anchor's
  * embedded query tag, which also names the page size, so sort/filter
  * staleness needs no tracking here.
+ *
+ * A reload seeks from the page's own first row only while no change is known
+ * after which that row can stand at another place (count-cache.js
+ * currentRowOrder): a full page read from there would show its rows under
+ * wrong numbers. Next and Prev go on from the rows on screen all the same.
  *
  * `recordCount`/`pageCount` are undefined for the speculative data query a
  * cache miss fires in parallel with its count; anchor-based modes never need
@@ -154,10 +168,31 @@ function buildKeysetRequest(nav, pageIndex, pageCount, recordCount, countIsExact
         // same load resolved (cached, or fetched moments ago).
         return { mode: 'last', lastPageRowCount: recordCount - pageIndex * pageSize };
     }
-    if (nav === 'refetch' && usable && anchors.pageIndex === pageIndex && anchors.first) {
+    if (nav === 'refetch' && usable && anchors.pageIndex === pageIndex && anchors.first
+        && anchors.rowOrder === currentRowOrder()) {
         return { mode: 'atOrAfter', anchor: anchors.first };
     }
     return undefined;
+}
+
+/**
+ * After a refresh that dropped the counts (invalidateAllCounts) but moved no
+ * row: the page on screen still starts at its own first row.
+ */
+export function keepPageStart() {
+    if (state.keysetAnchors) state.keysetAnchors = { ...state.keysetAnchors, rowOrder: currentRowOrder() };
+}
+
+/**
+ * Whether an edit of one cell of `table` left every row of the page in its
+ * place: the row kept its key, and neither the sort nor a filter reads the
+ * column, nor a generated column that could.
+ */
+export function editKeepsRowOrder(table, columnName, rowId, newRowId) {
+    if (state.selectedTable !== table || getActiveFilterValue(state.filterQuery) !== undefined) return false;
+    if (newRowId !== undefined && String(newRowId) !== String(rowId)) return false;
+    const isRead = ({ name }) => name === state.sortedColumn || getActiveFilterValue(state.columnFilters[name]) !== undefined;
+    return !state.tableColumns.some(column => isRead(column) && (column.isGenerated || column.name === columnName));
 }
 
 /**
@@ -303,7 +338,90 @@ export async function reloadAfterOwnMutation(contentGenerationBeforeMutation, is
     return loadTableData();
 }
 
-export async function loadTableData(showSpinner = true, saveScrollPosition = true, navIntent) {
+/**
+ * A count under the reload guard. The host answers `superseded` for one it gave
+ * up when a request went to other rows; a load that still wants it asks again.
+ */
+async function fetchCount(table, options, isSuperseded) {
+    let result;
+    do {
+        result = await backendApi.fetchTableCount(table, options);
+    } while (result?.superseded === true && !isSuperseded());
+    return result;
+}
+
+/**
+ * The count of a page shown before it. The page's load has ended and released
+ * the reload guard, so the user goes on meanwhile; a count in flight gives way
+ * to what that asks of the engine (desktop-host.js countRows). So the count
+ * touches the pager and nothing else, and only while the rows it was asked for
+ * are still the ones on screen. Where it shows that the page has to be read
+ * again, a load does that, under the guard.
+ */
+async function settleCount(shown) {
+    const isCurrent = () => awaitedCount === shown && shown.table === state.selectedTable && shown.dbId === state.dbId;
+    // A load under way replaces these rows, or fails and leaves them.
+    const settled = async (isBusy = () => state.isGridReloading) => {
+        while (isCurrent() && isBusy()) await new Promise(resolve => setTimeout(resolve, COUNT_SETTLE_MS));
+        return isCurrent();
+    };
+    // The load that showed the page releases its guard, and the webview paints it.
+    await undefined;
+    if (typeof requestAnimationFrame === 'function' && document.visibilityState !== 'hidden') {
+        await new Promise(resolve => {
+            requestAnimationFrame(() => setTimeout(resolve, 0));
+        });
+    }
+    let count;
+    try {
+        do {
+            if (!await settled()) return;
+            const storeCount = prepareCountStore(shown.identity);
+            const result = await backendApi.fetchTableCount(shown.table, shown.options);
+            if (result?.superseded === true) continue;
+            count = normalizeCountResult(result);
+            // Engine truth for its identity, whatever became of the grid: but the cache is the active database's.
+            if (shown.dbId === state.dbId) storeCount(count);
+        } while (count === undefined);
+    } catch (err) {
+        console.error('Error counting rows:', err);
+        if (!await settled()) return;
+        awaitedCount = null;
+        state.countStatus = 'unavailable';
+        updatePagination();
+        updateStatus(`${shown.rowCount} records loaded; count unavailable: ${getErrorMessage(err)}`);
+        return;
+    }
+    if (!await settled()) return;
+    if (count.isExact ? count.count < shown.offset + shown.rowCount : shown.offset > 0) {
+        // Rows before the page's end are gone, so it is not the page at its
+        // index any more; or the count is only a bound, which numbers no later
+        // page's rows. Not under an open editor.
+        const isBusy = () => state.isGridReloading || state.editingCellInfo || state.isSavingCell || state.isTransitioningEdit;
+        if (!await settled(isBusy) || await loadTableData(false) !== false || !isCurrent()) return;
+        // The rows stay, and so does their unknown place in the table.
+        awaitedCount = null;
+        state.countStatus = 'unavailable';
+        updatePagination();
+        return;
+    }
+    awaitedCount = null;
+    state.countStatus = 'ready';
+    state.totalRecordCount = count.count;
+    state.totalRecordCountIsExact = count.isExact;
+    state.totalPageCount = Math.max(1, Math.ceil(count.count / shown.pageSize));
+    state.currentPageIndex = Math.min(state.currentPageIndex, state.totalPageCount - 1);
+    updatePagination();
+    // What the user did meanwhile may have a status of its own by now.
+    if (document.getElementById('statusText')?.textContent === shown.status) updateStatus(recordCountStatus());
+}
+
+/**
+ * Load the selected table's page. Resolves true once its rows are committed: a
+ * full page whose count is not known then shows before it (settleCount).
+ * columnsReread: this load follows one that asked for a column the table no longer has.
+ */
+export async function loadTableData(showSpinner = true, saveScrollPosition = true, navIntent, columnsReread = false) {
     if (!state.selectedTable) return;
 
     const loadToken = ++activeLoadToken;
@@ -323,6 +441,7 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
     // (and so always equal) in the VS Code webview and the web demo.
     const requestedDbId = state.dbId;
     const requestedColumnFilters = createSafeColumnState(state.columnFilters);
+    const requestedRowOrder = currentRowOrder();
     let keepExistingGridOnError = false;
     state.lastGridLoadError = null;
     // This load is superseded if a newer load has started (token bumped) OR the
@@ -334,10 +453,10 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
     const isSuperseded = () => loadToken !== activeLoadToken
         || requestedTable !== state.selectedTable
         || requestedDbId !== state.dbId;
-    let earlyDataResult;
 
-    // Both the early page and a count-aware retry use the same atomic row commit.
+    // A page shown before its count and one that waited for it use the same atomic row commit.
     const commitRows = (dataResult, currentPageIndex, container, pageSize) => {
+        awaitedCount = null;
         state.gridData = dataResult.rows || [];
         state.pageSize = pageSize;
         syncPageSizeNote();
@@ -361,6 +480,7 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             table: requestedTable,
             pageIndex: currentPageIndex,
             pageSize,
+            rowOrder: requestedRowOrder,
             first: dataResult.keysetAnchors?.first ?? null,
             last: dataResult.keysetAnchors?.last ?? null
         };
@@ -400,23 +520,12 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             state.scrollPosition.top = container.scrollTop;
         }
 
-        // Optimization: If editing, skip render to avoid destroying the active editor
-        if (!showSpinner && state.editingCellInfo) {
-            // We updated gridData, so the data is fresh.
-            // We skip the DOM update to keep the <textarea> alive.
-            // updateCellDom in edit.js handles the visual update of the modified cell.
-        } else {
-            renderDataGrid(state.scrollPosition.top, state.scrollPosition.left);
-            // The on-screen grid now reflects this table; remember it so the next
-            // load can distinguish a same-table refetch from a table switch.
-            state.renderedTable = requestedTable;
-        }
-
-        if (container) {
-            container.scrollLeft = state.scrollPosition.left;
-            container.scrollTop = state.scrollPosition.top;
-        }
-
+        // Always: a click acts on the rows in `state`, so the ones on screen
+        // must be those. An open cell editor goes along (holdCellEditor).
+        renderDataGrid(state.scrollPosition.top, state.scrollPosition.left);
+        // The on-screen grid now reflects this table; remember it so the next
+        // load can distinguish a same-table refetch from a table switch.
+        state.renderedTable = requestedTable;
     };
 
     try {
@@ -555,9 +664,9 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
         };
 
         // Resolve the count: cached when the identity is known, otherwise
-        // fetched after first-page rows or alongside deeper-page reads. A cached
-        // count can drive pagination metadata, but cannot shorten a new data
-        // query because another native connection may have changed the file.
+        // fetched after the page's rows. A cached count can drive pagination
+        // metadata, but cannot shorten a new data query because another native
+        // connection may have changed the file.
         let countResult = getCachedCount(countIdentity);
         let countWasFetchedForLoad = false;
 
@@ -567,11 +676,10 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             // that either its page index or its row phase has changed. Inexact
             // counts use a full reverse page and retain their bounded fast path.
             const storeCount = prepareCountStore(countIdentity);
-            countResult = normalizeCountResult(
-                await backendApi.fetchTableCount(requestedTable, countOptions)
-            );
-            countWasFetchedForLoad = true;
+            const counted = await fetchCount(requestedTable, countOptions, isSuperseded);
             if (isSuperseded()) return; // a newer load started, or the user switched tables
+            countResult = normalizeCountResult(counted);
+            countWasFetchedForLoad = true;
             storeCount(countResult);
         }
 
@@ -618,54 +726,52 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             const storeCount = prepareCountStore(countIdentity);
             const speculativeOptions = buildDataQueryOptions(currentPageIndex, undefined, undefined);
             let countOutcome;
-            let dataOutcome;
-            if (currentPageIndex === 0) {
-                // A native connection serializes these requests. Put the useful
-                // rows ahead of counting, then let the webview paint them first.
-                const firstPage = await backendApi.fetchTableData(requestedTable, speculativeOptions);
-                if (isSuperseded()) return;
-                dataOutcome = { status: 'fulfilled', value: firstPage };
-                const firstPageRowCount = (firstPage.rows || []).length;
-                if (firstPageRowCount < speculativeOptions.limit) {
-                    // Page 0 starts at the identity's first row, and engines
-                    // clip cells rather than drop rows at the page budget, so
-                    // a short first page holds every matching row. Its length
-                    // is the exact count a COUNT(*) scan would return. Page
-                    // sizes stop at the host's 100,000-row limit, so the
-                    // engine applied this request's limit.
-                    countOutcome = { status: 'fulfilled', value: { count: firstPageRowCount, isExact: true } };
-                } else {
-                    state.totalRecordCount = 0;
-                    state.totalRecordCountIsExact = false;
-                    state.totalPageCount = 1;
-                    state.currentPageIndex = 0;
-                    state.countStatus = 'pending';
-                    commitRows(firstPage, 0, container, requestedPageSize);
-                    earlyDataResult = firstPage;
-                    state.isLoadingData = false;
-                    // Keep the existing reload guard until metadata settles so
-                    // queued filters and edits retain their ordering contract.
-                    updatePagination();
-                    updateToolbarButtons();
-                    updateStatus(`${state.gridData.length} records loaded; counting…`);
-                    if (typeof requestAnimationFrame === 'function' && document.visibilityState !== 'hidden') {
-                        await new Promise(resolve => {
-                            requestAnimationFrame(() => setTimeout(resolve, 0));
-                        });
-                    }
-                    if (isSuperseded()) return;
-                    countOutcome = { status: 'fulfilled', value: await backendApi.fetchTableCount(requestedTable, countOptions) };
-                }
+            // An engine answers one request at a time. Put the useful rows ahead
+            // of counting: a full page shows without its count (settleCount).
+            // A later page that fails is judged with the count in hand, which
+            // may show that it is past the end.
+            const [dataOutcome] = await Promise.allSettled([
+                backendApi.fetchTableData(requestedTable, speculativeOptions)
+            ]);
+            if (isSuperseded()) return;
+            if (dataOutcome.status === 'rejected' && currentPageIndex === 0) throw dataOutcome.reason;
+            const page = dataOutcome.value;
+            const pageRowCount = (page?.rows || []).length;
+            if (page && pageRowCount < speculativeOptions.limit
+                && (currentPageIndex === 0 || (pageRowCount > 0 && !speculativeOptions.keyset))) {
+                // Page 0 starts at the identity's first row, and engines
+                // clip cells rather than drop rows at the page budget, so
+                // a short first page holds every matching row. Its length
+                // is the exact count a COUNT(*) scan would return. Page
+                // sizes stop at the host's 100,000-row limit, so the
+                // engine applied this request's limit. A short later page
+                // read by OFFSET follows exactly that many rows; an empty one
+                // may lie past the end, and a seek's anchor may have moved.
+                countOutcome = { count: speculativeOptions.offset + pageRowCount, isExact: true };
             } else {
-                // Observe both outcomes even if one fails while the other is pending.
-                [countOutcome, dataOutcome] = await Promise.allSettled([
-                    backendApi.fetchTableCount(requestedTable, countOptions),
-                    backendApi.fetchTableData(requestedTable, speculativeOptions)
-                ]);
+                if (page && pageRowCount >= speculativeOptions.limit) {
+                    // Row numbers count from the page's index only under an
+                    // exact total. The pager shows neither while it is pending.
+                    state.totalRecordCount = speculativeOptions.offset;
+                    state.totalRecordCountIsExact = currentPageIndex > 0;
+                    state.totalPageCount = currentPageIndex + 1;
+                    state.currentPageIndex = currentPageIndex;
+                    state.countStatus = 'pending';
+                    commitRows(page, currentPageIndex, container, requestedPageSize);
+                    updatePagination();
+                    const status = `${pageRowCount} records loaded; counting…`;
+                    updateStatus(status);
+                    awaitedCount = {
+                        table: requestedTable, dbId: requestedDbId, identity: countIdentity, options: countOptions,
+                        offset: speculativeOptions.offset, rowCount: pageRowCount, pageSize: requestedPageSize, status
+                    };
+                    void settleCount(awaitedCount);
+                    return true;
+                }
+                countOutcome = await fetchCount(requestedTable, countOptions, isSuperseded);
             }
-            if (isSuperseded()) return; // superseded during the parallel fetch
-            if (countOutcome.status === 'rejected') throw countOutcome.reason;
-            countResult = normalizeCountResult(countOutcome.value);
+            if (isSuperseded()) return; // superseded during the count
+            countResult = normalizeCountResult(countOutcome);
             countWasFetchedForLoad = true;
             totalRecordCount = countResult.count;
             totalRecordCountIsExact = countResult.isExact;
@@ -679,8 +785,9 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             totalPageCount = Math.max(1, Math.ceil(totalRecordCount / requestedPageSize));
             if (currentPageIndex >= totalPageCount) {
                 // The speculative query targeted a page past the new end; its
-                // (empty) result never surfaces. Refetch at the clamped index
-                // with the count-aware keyset, as the sequential flow did.
+                // (empty) result never surfaces, and a page a seek filled is
+                // replaced. Refetch at the clamped index with the count-aware
+                // keyset, as the sequential flow did.
                 currentPageIndex = Math.max(0, totalPageCount - 1);
                 queryOptions = buildDataQueryOptions(currentPageIndex, countResult, totalPageCount);
                 dataResult = await backendApi.fetchTableData(requestedTable, queryOptions);
@@ -692,7 +799,7 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             }
             if (!totalRecordCountIsExact && keysetModeCanProveInexactCount(queryOptions.keyset)) {
                 // Reuse the pre-fetch epoch guard: a mutation that raced either
-                // parallel leg must also prevent this row-proved exact store.
+                // request must also prevent this row-proved exact store.
                 exactBoundStore = storeCount;
             }
         }
@@ -738,10 +845,9 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
                 // count lets us clamp an index beyond the new end. It also
                 // keeps containment retries from hiding concurrently added rows.
                 const storeCount = prepareCountStore(countIdentity);
-                countResult = normalizeCountResult(
-                    await backendApi.fetchTableCount(requestedTable, countOptions)
-                );
+                const counted = await fetchCount(requestedTable, countOptions, isSuperseded);
                 if (isSuperseded()) return;
+                countResult = normalizeCountResult(counted);
                 storeCount(countResult);
                 countWasFetchedForLoad = true;
                 totalRecordCount = countResult.count;
@@ -877,7 +983,7 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
         state.totalRecordCountIsExact = totalRecordCountIsExact;
         state.totalPageCount = totalPageCount;
         state.currentPageIndex = currentPageIndex;
-        if (dataResult !== earlyDataResult) commitRows(dataResult, currentPageIndex, container, requestedPageSize);
+        commitRows(dataResult, currentPageIndex, container, requestedPageSize);
 
         updatePagination();
         updateStatus(recordCountStatus());
@@ -888,19 +994,19 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
         // Don't let a superseded load's error replace the current table's view.
         if (!isSuperseded()) {
             const message = getErrorMessage(err);
-            if (earlyDataResult) {
-                // Count/recovery failure does not undo a successful row load or
-                // its filter identity. Keep a usable grid and expose the error.
-                state.countStatus = 'unavailable';
-                updatePagination();
-                updateStatus(`${state.gridData.length} records loaded; count unavailable: ${message}`);
-                return true;
+            // Another program renamed or dropped a column: read the page with the columns the table has now.
+            // Not under an open editor, whose cell is one of the columns shown.
+            if (!columnsReread && !state.editingCellInfo && message.includes('no such column')
+                && await loadTableColumns() && !isSuperseded()) {
+                return await loadTableData(showSpinner, saveScrollPosition, undefined, true);
             }
+            if (isSuperseded()) return;
             state.lastGridLoadError = message;
             updateStatus(`Error: ${message}`);
             // Background filters retain the last successful grid so the UI can
             // roll back atomically instead of replacing it with an error panel.
             if (!keepExistingGridOnError) {
+                releaseCellEdit('its rows could not be read');
                 showErrorState(message);
                 syncPageSizeNote(false);
             }

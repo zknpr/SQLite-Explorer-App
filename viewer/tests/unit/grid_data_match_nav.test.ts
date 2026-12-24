@@ -79,6 +79,7 @@ describe('grid data match cache', () => {
 
         try {
             assert.strictEqual(await loadTableData(false, false), true);
+            await new Promise(resolve => setImmediate(resolve));
             assert.strictEqual(calls.length, 2);
             for (const options of calls) {
                 assert.deepStrictEqual(options.filters, [

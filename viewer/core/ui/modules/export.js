@@ -4,11 +4,10 @@
 import { state } from './state.js';
 import { backendApi } from './api.js';
 import { updateStatus } from './ui.js';
-import { openModal, closeModal, registerModalCloseHandler, showModalError } from './modals.js';
+import { openModal, closeModal, registerModalCloseHandler, showModalError, showNotice } from './modals.js';
 import { escapeHtml, getErrorMessage } from './utils.js';
 import { getSelectedRowActionEligibility } from './data-utils.js';
 
-let nextExportSessionId = 0;
 let exportSession = null;
 let isSubmittingExport = false;
 
@@ -19,9 +18,10 @@ registerModalCloseHandler('exportModal', () => {
 function snapshotExportSession() {
     const eligibility = getSelectedRowActionEligibility();
     return {
-        id: ++nextExportSessionId,
         table: state.selectedTable,
         tableType: state.selectedTableType,
+        dbId: state.dbId,
+        databaseName: backendApi.databaseName?.(state.dbId) ?? '',
         connectionGeneration: state.connectionGeneration,
         contentGeneration: state.contentGeneration,
         columns: state.tableColumns.map(column => column.name),
@@ -30,6 +30,10 @@ function snapshotExportSession() {
         readOnlyCount: state.selectedTableType === 'table' ? eligibility.readOnlyCount : 0,
         readOnlyReason: eligibility.readOnlyReason
     };
+}
+
+function selectedRowsLabel(count) {
+    return `${count} selected row${count === 1 ? '' : 's'}`;
 }
 
 export function initExport() {
@@ -141,7 +145,7 @@ export function onExportFormatChange() {
     const hasSelectedRows = eligibility.hadSelectedRows;
     const selectedExportBlocked = hasSelectedRows
         && eligibility.rowIds.length === 0;
-    if (hasSelectedRows && eligibility.readOnlyCount > 0) {
+    const addNotice = (text) => {
         const notice = document.createElement('div');
         notice.className = 'selection-notice';
         Object.assign(notice.style, {
@@ -149,10 +153,17 @@ export function onExportFormatChange() {
             color: 'var(--text-secondary)',
             fontSize: '12px'
         });
-        notice.textContent = selectedExportBlocked
-            ? `Selected-row export unavailable: ${eligibility.readOnlyReason} Deselect the row to export the full table.`
-            : `${eligibility.readOnlyCount} read-only selected row${eligibility.readOnlyCount === 1 ? '' : 's'} will be skipped: ${eligibility.readOnlyReason}`;
+        notice.textContent = text;
         optionsContainer.appendChild(notice);
+    };
+    // The selection outlives scrolling and filtering, so its rows may be out of sight.
+    if (eligibility.rowIds.length > 0) {
+        addNotice(`Only the ${selectedRowsLabel(eligibility.rowIds.length)} will be exported.`);
+    }
+    if (hasSelectedRows && eligibility.readOnlyCount > 0) {
+        addNotice(selectedExportBlocked
+            ? `Selected-row export unavailable: ${eligibility.readOnlyReason} Deselect the row to export the full table.`
+            : `${eligibility.readOnlyCount} read-only selected row${eligibility.readOnlyCount === 1 ? '' : 's'} will be skipped: ${eligibility.readOnlyReason}`);
     }
     const submitButton = document.getElementById('btnSubmitExport');
     if (submitButton) {
@@ -168,29 +179,46 @@ export async function submitExport() {
     // A second click from the same double-click must therefore be guarded across
     // all sessions, not reclassified as an unrelated direct submission.
     if (isSubmittingExport) return;
-    const ownedSession = exportSession;
-    const session = ownedSession ?? snapshotExportSession();
+    const session = exportSession ?? snapshotExportSession();
     isSubmittingExport = true;
     try {
-        return await submitExportOnce(session, ownedSession);
+        return await submitExportOnce(session);
     } finally {
         isSubmittingExport = false;
     }
 }
 
-async function submitExportOnce(session, ownedSession) {
-    const isCurrentSession = () => (
-        session.connectionGeneration === state.connectionGeneration
-        && session.contentGeneration === state.contentGeneration
-        && (ownedSession === null
-            ? exportSession === null
-            : exportSession === session
-              || (exportSession === null && nextExportSessionId === session.id))
-    );
+/**
+ * Write how an export ended into the status line, whatever is on screen by now.
+ * A grid load that ends later writes its own words there.
+ *
+ * @param {ReturnType<typeof snapshotExportSession>} session
+ * @param {(database: string) => string} describe the status, given the name of
+ *   the exported database, or '' while that database is the one on screen
+ */
+function reportOutcome(session, describe) {
+    updateStatus(describe(state.dbId === session.dbId ? '' : session.databaseName));
+}
+
+/** A failure is also a message that stays: the export may have run for minutes. */
+function reportFailure(session, reason) {
+    reportOutcome(session, database =>
+        `Export${database && ` from ${database}`} failed${reason && `: ${reason}`}`);
+    showNotice({
+        title: 'Export failed',
+        message: [
+            ['The export of ', { name: session.table },
+                ...(session.databaseName ? [' from ', { name: session.databaseName }] : []), ' failed.'],
+            ...(reason ? [[{ name: reason }]] : [])
+        ]
+    }).catch(err => console.error('The export failure could not be shown:', err));
+}
+
+async function submitExportOnce(session) {
     if (!session.table) return;
     if (session.connectionGeneration !== state.connectionGeneration
         || session.contentGeneration !== state.contentGeneration) {
-        if (isCurrentSession()) updateStatus('Export cancelled because the database content changed');
+        updateStatus('Export cancelled because the database content changed');
         return;
     }
     const format = document.getElementById('exportFormat').value;
@@ -239,11 +267,9 @@ async function submitExportOnce(session, ownedSession) {
             { format, ...options } // exportOptions
         );
 
-        if (!isCurrentSession()) return;
         if (result?.success === false) {
-            updateStatus(result.cancelled
-                ? 'Export cancelled'
-                : `Export failed${result.message ? `: ${result.message}` : ''}`);
+            if (result.cancelled) updateStatus('Export cancelled');
+            else reportFailure(session, result.message ?? '');
             return;
         }
 
@@ -251,16 +277,18 @@ async function submitExportOnce(session, ownedSession) {
         // streamed, the desktop host names the file its dialog wrote (savedAs),
         // and the web demo resolves with neither — its download finishes out
         // of band, so "initiated" is the honest word there.
+        const selected = options.rowIds ? selectedRowsLabel(options.rowIds.length) : '';
         const completed = result?.success === true && Number.isSafeInteger(result.rowCount)
-            ? `Exported ${result.rowCount} row${result.rowCount === 1 ? '' : 's'}`
+            ? `Exported ${result.rowCount}${selected && ' selected'} row${result.rowCount === 1 ? '' : 's'}`
             : result?.savedAs
-                ? `Exported to ${result.savedAs}`
-                : 'Export initiated';
-        updateStatus(skippedReadOnlyRows > 0
-            ? `${completed}; skipped ${skippedReadOnlyRows} read-only selected row${skippedReadOnlyRows === 1 ? '' : 's'}`
-            : completed);
+                ? `Exported ${selected && `${selected} `}to ${result.savedAs}`
+                : `Export${selected && ` of ${selected}`} initiated`;
+        const skipped = skippedReadOnlyRows > 0
+            ? `; skipped ${skippedReadOnlyRows} read-only selected row${skippedReadOnlyRows === 1 ? '' : 's'}`
+            : '';
+        reportOutcome(session, database => `${completed}${database && ` from ${database}`}${skipped}`);
     } catch (err) {
         console.error('Export failed:', err);
-        if (isCurrentSession()) updateStatus(`Export failed: ${getErrorMessage(err)}`);
+        reportFailure(session, getErrorMessage(err));
     }
 }

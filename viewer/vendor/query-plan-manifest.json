@@ -6,7 +6,7 @@
   "zigClang": "clang version 21.1.0",
   "inputs": {
     "src/runtime/query-plan.c": "022e37403bdcb19f40bad9945dd7f96e5b53c783abd5a0ce1ab6806613f50f7c",
-    "scripts/build-query-plan.mjs": "397b0aa686c45add9fbba1871a90606fb052227994755fa10960012b1ac496cd",
+    "scripts/build-query-plan.mjs": "815f045482caecfd9e545a81cbd3fe3f3011787d2af16e60291c7c01a2dc0ffa",
     "scripts/lib/sqlite-math-patch.mjs": "3ccde13595cc830f3641fa1a85c8ea4dca76348fd4b047417cb269cf7a0d504a"
   },
   "outputs": {
@@ -15,7 +15,7 @@
     "natives/x86_64-linux-gnu/query-plan.so": "8867e1e62f95242d94657fc4451b836590e04c178f53fa3ad4ffac73a0368ada",
     "natives/aarch64-linux-gnu/query-plan.so": "5d952d819299daeb447b004c7893ad5e3cde8aefbf8c9010dea70afc81ad72ea",
     "natives/x86_64-windows/query-plan.dll": "89c051f170410d5014be9812dedda00abaad949e9934d137e826194463b83e67",
-    "vendor/sql.js/sql-wasm.js": "19d909678ee429f9e564d0c601bf4b21dab82d1be4f28bcb24cbd0c30fa07241",
+    "vendor/sql.js/sql-wasm.js": "fe4ff00858f49f7da210df3eac10ec6da601ab5a57cb5ebd95f0f818fbc73ba3",
     "vendor/sql.js/sql-wasm.wasm": "7547a5a6add4bad61bbcaa542bb0b0fc37bbe3b32adcdce953f8afd2c90dcd3c"
   }
 }

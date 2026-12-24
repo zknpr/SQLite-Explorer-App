@@ -266,6 +266,34 @@ test('multiple result sets get a tab strip that switches the visible table', () 
     assert.deepEqual(panes.map(pane => pane.hidden), [false, true]);
 });
 
+test('a result set is built when its tab is first chosen, and once', () => {
+    installDocument();
+    const container = new FakeNode('div');
+    const set = (name: string) => ({ headers: [name], rows: [[name + '1'], [name + '2']], truncated: false });
+
+    renderConsoleResults(container as unknown as HTMLElement, {
+        results: [set('a'), set('b'), set('c')],
+        mutated: false,
+        changes: 0,
+        durationMs: 9
+    });
+
+    const panes = findAllByClass(container, 'sql-console-results-pane');
+    const tabs = findAllByClass(container, 'sql-console-results-tab');
+    const built = () => panes.map(pane => findAllByTag(pane, 'table').map(tableText));
+    const a = [['a'], ['a1'], ['a2']];
+    const c = [['c'], ['c1'], ['c2']];
+    assert.deepEqual(built(), [[a], [], []]);
+
+    tabs[2].click();
+    assert.deepEqual(built(), [[a], [], [c]]);
+    const table = findAllByTag(panes[2], 'table')[0];
+    tabs[0].click();
+    tabs[2].click();
+    assert.deepEqual(built(), [[a], [], [c]]);
+    assert.equal(findAllByTag(panes[2], 'table')[0], table, 'chosen again, it is the same table');
+});
+
 test('error payloads render the message, with the applied-statements note only when multi-statement', () => {
     installDocument();
     const container = new FakeNode('div');

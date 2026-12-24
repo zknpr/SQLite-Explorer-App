@@ -45,6 +45,7 @@ import {
   assertOpenedAtItsName,
   folderByIdentity,
   isPinnedFolder,
+  namesPinnedFile,
   openNamedFile,
   parseFolderArgument,
   parseIdentityArgument,
@@ -86,6 +87,13 @@ export const UNBOUND_ARGUMENT = '--unbound';
 /** Mirrors DEFAULT_QUERY_TIMEOUT_MS in worker.js (which the seam cannot export). */
 const DEFAULT_QUERY_TIMEOUT_MS = 30000;
 const PPID_WATCHDOG_INTERVAL_MS = 1000;
+/**
+ * The longest an exit waits for the statement it has just interrupted to let go
+ * of the connection (closeDatabaseForExit). Within the two seconds the shell
+ * waits before it kills the sidecar (native.rs SHUTDOWN_WAIT), with room for the
+ * rollback after it.
+ */
+const EXIT_INTERRUPT_WAIT_MS = 1000;
 
 /**
  * busy_timeout for the sidecar's connection, in milliseconds. With SQLite's
@@ -676,6 +684,20 @@ async function walIsAbsent(ioPath) {
 }
 
 /**
+ * True unless another file, or none, is at the name the active database was
+ * opened by. Windows is not asked: SQLite's own handle there keeps the file from
+ * being renamed or deleted while it is open.
+ */
+async function boundNameHoldsOpenedFile() {
+  if (!checksOpenedFile) return true;
+  try {
+    return namesPinnedFile(await tjs.lstat(activeIoPath), pinnedIdentity);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Called before every deliberate exit (stdin EOF, a fatal transport error,
  * the orphan watchdog). It closes the database only when doing so restores
  * the folder this session found.
@@ -688,10 +710,18 @@ async function walIsAbsent(ioPath) {
  * -- a -wal some other program left behind, or one that now holds this
  * session's committed edits -- closing would rewrite the main file, so the
  * connection is left for the process exit to drop and all files stay
- * untouched, which is what every exit did before. A rollback-journal database
- * has no -wal and is never closed here. An empty -wal closes in a millisecond
- * or two, far inside the two seconds the shell waits before it kills the
- * sidecar.
+ * untouched, which is what every exit did before. An empty -wal closes in a
+ * millisecond or two, far inside the two seconds the shell waits before it
+ * kills the sidecar.
+ *
+ * A rollback-journal database has no -wal, and is closed when a transaction is
+ * open: the close rolls it back. Once a change outgrows the page cache part of
+ * it is in the main file, and only the -journal beside it takes it back; left
+ * so, a copy of the file alone is damaged, and another file put at its name is
+ * overwritten from that journal. Not when another file is at the name by now:
+ * SQLite removes the -journal by name, and it may be the other file's. A
+ * rollback the shell's kill ends leaves the -journal, as a crash does, and the
+ * next program that opens the file finishes it.
  *
  * Never throws: the exit that follows must happen regardless.
  */
@@ -700,6 +730,12 @@ export async function closeDatabaseForExit() {
   // (every synchronous call, close included, is refused as busy until it
   // ends): interrupt it. The exit that follows happens either way.
   for (const run of consoleRuns.values()) stopConsoleRun(run);
+  if (consoleRuns.size > 0) {
+    let timer;
+    const waited = new Promise((resolve) => { timer = setTimeout(resolve, EXIT_INTERRUPT_WAIT_MS); });
+    await Promise.race([frameChain, waited]);
+    clearTimeout(timer);
+  }
   // The same for a key-order read between requests (worker.js
   // holdKeyOrderBackground); none starts after this.
   try {
@@ -709,16 +745,16 @@ export async function closeDatabaseForExit() {
   }
   const db = activeDb;
   if (db === null || !activeOpenFoundNoWal) return;
-  let walBytes;
+  let walBytes = null;
   try {
     walBytes = (await tjs.stat(`${activeIoPath}-wal`)).size;
   } catch (error) {
     if (error?.code !== 'ENOENT') {
       console.error(`[native-worker] leaving the database open at exit: ${error?.message ?? error}`);
+      return;
     }
-    return;
   }
-  if (walBytes !== 0) return;
+  if (walBytes === null ? !db.inTransaction || !(await boundNameHoldsOpenedFile()) : walBytes !== 0) return;
   try {
     db.close();
   } catch (error) {
@@ -765,6 +801,30 @@ export function nameEngineFailure(error) {
   return named;
 }
 
+/**
+ * Whether a refusal of the frame being served says if the session transaction
+ * is still open (dispatchFrame): a change run in it, and a Save's COMMIT.
+ * SQLite ends the whole transaction with some failures. A change queued behind
+ * such a frame opens the next one, so the host's question after it came too
+ * late and was answered for that one (desktop-host.js endSessionTxn,
+ * reconcileTxnAfterMutationFailure).
+ */
+let refusalNamesSession = false;
+/** Whether the frame being served is a change run in the session transaction (dispatchFrame). */
+let servesSessionChange = false;
+/**
+ * A refusal with that word. A refused change in a transaction that holds nothing
+ * leaves none open (worker.js endEmptyTransaction), and `heldNothing` tells the
+ * host that SQLite rolled no work back.
+ */
+const withSessionState = (message) => {
+  if (!refusalNamesSession || message?.channel !== 'rpc'
+    || message.content?.kind !== 'response' || message.content.success !== false) return message;
+  const heldNothing = servesSessionChange && globalThis.__sqliteExplorerEndEmptyTransaction?.() === true;
+  const nativeSession = { open: activeDb?.inTransaction === true, ...(heldNothing ? { heldNothing } : {}) };
+  return { ...message, content: { ...message.content, nativeSession } };
+};
+
 /** The key of worker.js's offer to contain a page answer again (offerFrameContainment). */
 const CONTAIN_AGAIN = Symbol.for('sqlite-explorer.contain-again');
 /** Each round measures the last; a page past this still fails with the frame's error. */
@@ -786,7 +846,7 @@ const messageIdOf = (message) => {
  * back into worker.js.
  */
 const sendGuarded = (message) => {
-  let reply = message;
+  let reply = withSessionState(message);
   for (let round = 0; ; round++) {
     let failure;
     try {
@@ -844,8 +904,25 @@ globalThis.postMessage = (message, _transferList) => {
     sendPackedPage(messageIdOf(message), packed);
     return;
   }
+  const json = message?.channel === 'rpc' ? message.content?.data?.[NATIVE_JSON_ANSWER] : undefined;
+  if (json !== undefined) {
+    sendJsonAnswer(messageIdOf(message), json);
+    return;
+  }
   sendGuarded(message);
 };
+
+/** The key of an answer worker.js has as its frame's JSON text already (fetchSchema). */
+const NATIVE_JSON_ANSWER = Symbol.for('sqlite-explorer.native-json-answer');
+
+/** Such an answer, written into its frame as it is; one over the cap is answered as sendGuarded answers it. */
+function sendJsonAnswer(messageId, json) {
+  try {
+    transport.postFrame(encodeResponseFrame(messageId, json));
+  } catch (error) {
+    sendGuarded(frameErrorResponse(nameEngineFailure(error), messageId));
+  }
+}
 
 /** The key of worker.js's native packed page answer (fetchTableData, pageTransport 'packed'). */
 const NATIVE_PACKED_PAGE = Symbol.for('sqlite-explorer.native-packed-page');
@@ -1686,6 +1763,7 @@ const isPlainOptions = (value) => value !== null && typeof value === 'object' &&
 // transport.start().
 async function dispatchFrame(event) {
   const envelope = event?.data;
+  refusalNamesSession = servesSessionChange = false;
   try {
     // A sidecar started unbound reads the shell's bind first, and once: any
     // other first frame, or a second bind, is a shell bug and ends the process
@@ -1743,6 +1821,9 @@ async function dispatchFrame(event) {
     if (content?.kind === 'invoke' && content.targetMethod === 'startKeyOrderRead' && content.inSession !== undefined) {
       throw new Error('startKeyOrderRead never runs in the session transaction');
     }
+    servesSessionChange = activeDb !== null && content?.kind === 'invoke' && content.inSession === true;
+    refusalNamesSession = servesSessionChange || (activeDb !== null && content?.kind === 'invoke'
+      && content.targetMethod === 'runQuery' && content.payload?.[0] === 'COMMIT');
     // A change the page runs inside its session transaction (desktop-host.js
     // callMutationGuarded) opens one when none is open, here in its own frame:
     // a console run or a Save the page queued before it may have ended the
@@ -1766,6 +1847,16 @@ async function dispatchFrame(event) {
       await runConsoleInFrame(content);
       return;
     }
+    if (yieldsToAStop(content)) {
+      // The count's stop channel for the worker (consoleStop), for exactly as long as it runs.
+      activeConsoleRun = consoleRuns.get(content.messageId) ?? null;
+      try {
+        await globalThis.onmessage?.(event);
+      } finally {
+        activeConsoleRun = null;
+      }
+      return;
+    }
     await globalThis.onmessage?.(event);
   } catch (error) {
     sendGuarded(frameErrorResponse(nameEngineFailure(error), messageIdOf(envelope)));
@@ -1777,7 +1868,8 @@ async function dispatchFrame(event) {
 // ---------------------------------------------------------------------------
 
 /**
- * The console runs this sidecar has received and not yet finished, by
+ * The console runs, and the row counts that give way to a stop
+ * (yieldsToAStop), this sidecar has received and not yet finished, by
  * messageId: registered as each frame arrives (transport.onmessage), before it
  * waits for its turn, so a stop also finds a run that has not started, and
  * forgotten when its dispatch ends. A stop naming any other id finds nothing
@@ -1786,7 +1878,7 @@ async function dispatchFrame(event) {
  * @type {Map<string, { controller: AbortController, statement: number, stopped: boolean }>}
  */
 const consoleRuns = new Map();
-/** The run whose runConsole the worker is executing (runConsoleInFrame). */
+/** The run whose runConsole the worker is executing (runConsoleInFrame), or the count it reads (dispatchFrame). */
 let activeConsoleRun = null;
 
 /** worker.js consoleStopControl's native channel: the run in the frame now, or null. */
@@ -1838,10 +1930,21 @@ function answerConsoleStop(envelope) {
   return true;
 }
 
-/** Registers an arriving runConsole frame (consoleRuns); its messageId, or null for any other frame. */
+/**
+ * A row count the page asked for with `yields` (worker.js fetchTableCount): it
+ * runs on the thread pool as a console statement does, and a stop that names
+ * it ends it for the request that waits behind it at the page (desktop-host.js
+ * countGivesWay). It only reads, so a stop is never held to an answer.
+ */
+function yieldsToAStop(content) {
+  return content?.kind === 'invoke' && content.targetMethod === 'fetchTableCount'
+    && Array.isArray(content.payload) && content.payload[1]?.yields === true;
+}
+
+/** Registers an arriving runConsole frame, or a count's that yields (consoleRuns); its messageId, or null for any other frame. */
 function noteConsoleRun(envelope) {
   const content = envelope?.channel === 'rpc' ? envelope.content : undefined;
-  if (content?.kind !== 'invoke' || content.targetMethod !== 'runConsole' || !isWorkerMessageId(content.messageId)
+  if (content?.kind !== 'invoke' || (content.targetMethod !== 'runConsole' && !yieldsToAStop(content)) || !isWorkerMessageId(content.messageId)
     || consoleRuns.has(content.messageId)) return null;
   consoleRuns.set(content.messageId, { controller: new AbortController(), statement: STATEMENT_NONE, stopped: false });
   return content.messageId;

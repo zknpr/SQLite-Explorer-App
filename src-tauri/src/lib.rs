@@ -7,12 +7,25 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
+
+/// `eprintln!` for the whole shell. The standard one panics when the line cannot be written,
+/// which is so once the terminal the app was started from has been closed, and on the main
+/// thread that ends the app with every unsaved edit. Here such a line is lost and nothing
+/// else. Defined before every `mod`, so it takes the standard macro's place in all of them;
+/// the tests keep the standard one, whose output their harness captures.
+#[cfg(not(test))]
+macro_rules! eprintln {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)*);
+    }};
+}
 
 #[cfg(unix)]
 mod folder;
@@ -29,6 +42,9 @@ mod update_root;
 // How build.rs reads the update key it hands the helper; compiled here for its tests.
 #[cfg(test)]
 mod update_key;
+/// The writer of the shell's own small files, off the main thread.
+mod state_writer;
+use state_writer::StateWriter;
 #[cfg(target_os = "linux")]
 mod linux_session;
 #[cfg(windows)]
@@ -454,6 +470,22 @@ fn navigation_pin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .build()
 }
 
+/// macOS ended the process that runs a window's page (memory pressure, a crash):
+/// loads the page again, as tauri does by itself where nothing is unsaved. With
+/// unsaved work the pin refused that load, on the last report of a page that no
+/// longer exists, and the window stayed empty. The work went with the page: nothing
+/// is left to protect, so its report is dropped first and the user is told.
+#[cfg(target_os = "macos")]
+fn page_process_ended<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> UnsavedState {
+    let label = webview.window().label().to_string();
+    let lost = take_unsaved(&webview.state::<Windows>(), &label);
+    eprintln!("the page process of window {label} ended; loading the page again");
+    if let Err(e) = webview.reload() {
+        eprintln!("could not load the page of window {label} again: {e}");
+    }
+    lost
+}
+
 /// A webview without the request pin still has the navigation pin, so a failure
 /// here is reported, not fatal: closing the window would leave the app unusable
 /// on a WebView2 that lacks an API this needs.
@@ -500,9 +532,8 @@ fn settings_path(app: &AppHandle) -> Result<PathBuf, String> {
 
 /// Mirrors `settings_path`, but for state the shell owns exclusively.
 ///
-/// Zoom deliberately does *not* live in `settings.json`: that file is written wholesale
-/// by the webview through `save_settings`, so a shell write and a webview write racing
-/// on one file would silently drop whichever landed first.
+/// Zoom deliberately does *not* live in `settings.json`: that file holds what the pages
+/// may change (`save_settings`), and nothing in it is the shell's own state.
 fn window_state_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -529,8 +560,11 @@ fn change_zoom(app: &AppHandle, label: &str, direction: i8) -> Result<(), String
     window.set_zoom(zoom).map_err(|e| e.to_string())?;
     *state.zoom.lock().unwrap() = zoom;
     // The last adjusted window determines the initial zoom for future windows.
-    // This small shell-owned preference uses the same path as the native menu.
-    save_window_state_to(&window_state_path(app)?, zoom)
+    // This small shell-owned preference uses the same path as the native menu. A held
+    // zoom key brings steps faster than a disk flushes, so the writer saves it, and the
+    // last step is the one the file ends with.
+    app.state::<StateWriter>().queue("zoom", window_state_path(app)?, window_state_content(zoom)?);
+    Ok(())
 }
 
 /// Bounded UI operation, scoped to Tauri's caller identity. The page cannot name
@@ -553,11 +587,9 @@ fn load_window_state_from(path: &Path) -> f64 {
         .unwrap_or(ZOOM_DEFAULT)
 }
 
-/// Unlike loading, a failed save is surfaced: see `save_settings`.
-fn save_window_state_to(path: &Path, zoom: f64) -> Result<(), String> {
-    let content = serde_json::to_string_pretty(&serde_json::json!({ "zoomFactor": zoom }))
-        .map_err(|e| e.to_string())?;
-    write_atomically(path, content.as_bytes())
+/// What `window-state.json` holds for this zoom; `load_window_state_from` reads it back.
+fn window_state_content(zoom: f64) -> Result<Vec<u8>, String> {
+    serde_json::to_vec_pretty(&serde_json::json!({ "zoomFactor": zoom })).map_err(|e| e.to_string())
 }
 
 // The allowlist matches on the exact path string captured at pick time. What that path
@@ -666,13 +698,14 @@ pub fn write_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
     write_published(target, bytes).map(|_| ())
 }
 
-/// The file an atomic write put in place, by device and inode, where the platform's write
-/// says (Unix): its folder can be moved while it writes, and the path then names another.
-type Published = Option<(u64, u128)>;
+/// The file an atomic write put in place, as it was right before the rename (`None`: it could
+/// not be looked at). From then on another program can write it, and its folder can have been
+/// moved while it was written, so that the path names another file.
+type Published = Option<WasmGeneration>;
 
-/// `write_atomically`, answering which file it put in place (`record_written`).
+/// `write_atomically`, answering what it put in place (`record_written`).
 fn write_published(target: &Path, bytes: &[u8]) -> Result<Published, String> {
-    write_atomically_to(target, &temp_path_for(target), bytes)
+    write_atomically_to(target, &temp_path_for(target), bytes, &|| Ok(()))
 }
 
 /// Where a test may act inside an atomic write, playing someone who can rename entries
@@ -718,8 +751,15 @@ pub(crate) fn with_write_hook<R>(hook: impl FnMut(WriteStep, &Path) + 'static, b
 /// The folder is opened once, and the temp file is made, given its mode and renamed
 /// relative to that descriptor (`folder.rs`): someone who can rename the folder, or an
 /// entry in it, cannot send a later step through a link swapped in after the open.
+/// `ready` is asked right before the rename, with the bytes flushed: its refusal is the
+/// write's, and leaves the target as it was.
 #[cfg(unix)]
-fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<Published, String> {
+fn write_atomically_to(
+    target: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+    ready: &dyn Fn() -> Result<(), String>,
+) -> Result<Published, String> {
     let dir = target.parent().ok_or("target has no parent directory")?;
     let name = target.file_name().ok_or("target has no file name")?;
     let tmp_name = tmp
@@ -779,17 +819,23 @@ fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<Publis
     }
     let made = folder::identity(&file)
         .map_err(|e| cleanup(&file, format!("could not examine temp file {}: {e}", tmp.display())))?;
+    let written = file.metadata().ok().and_then(|meta| WasmGeneration::of_file(&file, &meta).ok());
+    ready().map_err(|e| cleanup(&file, e))?;
     folder.rename(tmp_name, made, &folder, name).map_err(|e| cleanup(&file, e.to_string()))?;
     // Best effort: flush the folder so the rename itself survives a crash.
     let _ = folder.sync();
-    #[allow(clippy::unnecessary_cast)] // the fields' widths differ by system
-    Ok(Some((made.0 as u64, made.1 as u128)))
+    Ok(written)
 }
 
 /// The atomic write itself, with the temp path injected so tests can plant a file
-/// at the exact path we are about to use.
+/// at the exact path we are about to use. `ready` is asked right before the rename.
 #[cfg(not(unix))]
-fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<Published, String> {
+fn write_atomically_to(
+    target: &Path,
+    tmp: &Path,
+    bytes: &[u8],
+    ready: &dyn Fn() -> Result<(), String>,
+) -> Result<Published, String> {
     let dir = target.parent().ok_or("target has no parent directory")?;
     #[cfg(test)]
     write_hook(WriteStep::Resolved, tmp);
@@ -821,6 +867,10 @@ fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<Publis
         let _ = file.set_permissions(meta.permissions());
     }
     drop(file);
+    // Opened again for it: Windows settles a file's write time when the handle that wrote it
+    // is closed.
+    let written = WasmGeneration::of_path(tmp).ok();
+    ready().map_err(cleanup)?;
     fs::rename(tmp, target).map_err(|e| cleanup(e.to_string()))?;
     // Best effort: fsync the directory so the rename itself survives a crash. Not
     // every platform or filesystem allows opening a directory for this, and a failure
@@ -828,7 +878,7 @@ fn write_atomically_to(target: &Path, tmp: &Path, bytes: &[u8]) -> Result<Publis
     if let Ok(dir_handle) = File::open(dir) {
         let _ = dir_handle.sync_all();
     }
-    Ok(None)
+    Ok(written)
 }
 
 /// Windows: makes the temp file of a write, exclusively, and says whether it is this
@@ -1318,8 +1368,8 @@ pub(crate) struct GenerationRecord {
     read_as: Option<String>,
     digest: Option<ContentDigest>,
     /// Whether another write could still be given this generation's write time when it was
-    /// taken (`WasmGeneration::tick_open_at`), or the file at the path was not the one the
-    /// save published (`record_written`): an equal generation is then no proof.
+    /// taken (`WasmGeneration::tick_open_at`), or the file at the path was not known to be as
+    /// the save published it (`record_written`): an equal generation is then no proof.
     tick_open: bool,
 }
 
@@ -1373,6 +1423,12 @@ impl WasmGeneration {
     /// The same file at the same size, whatever its times.
     fn same_but_times(&self, other: &Self) -> bool {
         (self.dev, self.ino, self.len) == (other.dev, other.ino, other.len)
+    }
+
+    /// The same file at the same size and write time, so not written since, whatever its
+    /// change time: a rename and a change to the metadata alone move that one too.
+    fn same_but_change_time(&self, other: &Self) -> bool {
+        self.same_but_times(other) && self.mtime == other.mtime
     }
 
     /// Whether a write after `taken`, the moment before this generation was read, could be
@@ -1573,6 +1629,29 @@ fn bounded_descriptor(path: &Path, file: File, max_bytes: Option<u64>) -> Result
     assert_within_size_limit(meta.len(), max_bytes)?;
     let generation = WasmGeneration::of_file(&file, &meta)?;
     Ok((file, generation))
+}
+
+/// Where a test may act inside a database read, playing a program that writes the file:
+/// `Read` once the bytes are in and before the file is looked at again, `Again` before each
+/// further look at the file.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ReadStep {
+    Read,
+    Again,
+}
+
+#[cfg(test)]
+type ReadHook = Box<dyn FnMut(ReadStep)>;
+
+#[cfg(test)]
+thread_local! {
+    static READ_HOOK: std::cell::RefCell<Option<ReadHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn read_hook(step: ReadStep) {
+    READ_HOOK.with(|hook| hook.borrow_mut().iter_mut().for_each(|hook| hook(step)));
 }
 
 /// The bytes of a file `open_database_bounded` opened, still bounded by `max_bytes`.
@@ -1864,16 +1943,17 @@ fn record_generation(state: &WindowState, path: &Path, generation: Option<WasmGe
 /// it): the generation there now, with no spelling, and the digest of the bytes it wrote.
 /// Keyed by the canonical path, like every other per-file registry here; a file the stat
 /// cannot describe, or a path that cannot be resolved any more (raced by a delete),
-/// drops the record, and the next in-place save then fails closed. A file other than the
-/// one the write `published` (the folder moved while it wrote, and another took its path;
-/// or a volume that gives a file a new number) counts only while it holds those bytes.
+/// drops the record, and the next in-place save then fails closed. A file that is not as the
+/// write `published` it (another program wrote it since the rename; the folder moved while
+/// it was written, and another file took its path; a volume that gives a file a new number
+/// or moves its times) counts only while it holds those bytes.
 fn record_written(state: &WindowState, path: &Path, written: &[u8], published: Published) {
     let taken = SystemTime::now();
     let entry = WasmGeneration::of_path(path).ok().map(|generation| GenerationRecord {
         generation,
         read_as: None,
         digest: (generation.len == written.len() as u64).then(|| content_digest(written)),
-        tick_open: generation.tick_open_at(taken) || published.is_some_and(|file| file != (generation.dev, generation.ino)),
+        tick_open: generation.tick_open_at(taken) || !published.is_some_and(|file| file.same_but_change_time(&generation)),
     });
     record(state, path, entry);
 }
@@ -2108,14 +2188,15 @@ async fn pick_database(app: AppHandle, window: tauri::Window) -> Result<Option<P
             .unwrap_or("database.db")
             .to_string();
         app.state::<SessionAllowlist>().add_picked(path.clone());
-        add_recent(&app, path.clone());
-        // set_menu is main-thread-only on macOS, and this body runs on the blocking
-        // pool — hop over rather than call it here. `add_recent` itself is just a
-        // mutex update and a file write, neither of which needs the main thread, so
-        // only the rebuild is deferred.
-        let app_for_menu = app.clone();
-        if let Err(e) = app.run_on_main_thread(move || rebuild_menu(&app_for_menu)) {
-            eprintln!("could not schedule an Open Recent menu rebuild: {e}");
+        if add_recents(&app, std::slice::from_ref(&path)) {
+            // set_menu is main-thread-only on macOS, and this body runs on the blocking
+            // pool — hop over rather than call it here. `add_recents` itself is just a
+            // mutex update and a hand-over to the writer, neither of which needs the
+            // main thread, so only the rebuild is deferred.
+            let app_for_menu = app.clone();
+            if let Err(e) = app.run_on_main_thread(move || rebuild_menu(&app_for_menu)) {
+                eprintln!("could not schedule an Open Recent menu rebuild: {e}");
+            }
         }
         Ok(Some(PickedFile {
             path: path.to_string_lossy().into_owned(),
@@ -2392,7 +2473,8 @@ fn log_beside_at(file: &Path, main_file: MainFile) -> Result<Option<LogBeside>, 
     // -shm lock to see, and its -wal can be empty, or not yet created. It holds SQLite's
     // EXCLUSIVE lock on the file for as long as it is open, which a rollback-mode
     // connection in EXCLUSIVE mode holds too; the header tells them apart, and that
-    // one's file is whole between its transactions.
+    // one's file is whole between its transactions, so it can be read. A save asks more
+    // (`write_lock_refusal`).
     let main = match main_file {
         MainFile::Follow => at_name(file, regular_read_options().open(file)),
         MainFile::NoFollow => {
@@ -2559,7 +2641,12 @@ fn wal_connection_holds(shm: &File) -> bool {
 /// SQLite's lock bytes in a database file, the same in its Unix and Windows VFS: after
 /// PENDING_BYTE (1 GiB) and RESERVED_BYTE, the SHARED_SIZE bytes from SHARED_FIRST. A
 /// reader holds a shared lock over that range; the EXCLUSIVE lock is an exclusive one
-/// over it.
+/// over it. A connection locks RESERVED_BYTE exclusively from a transaction's first write
+/// to its end.
+#[cfg(unix)]
+const PENDING_BYTE: u64 = 0x4000_0000;
+#[cfg(windows)]
+const RESERVED_BYTE: u64 = 0x4000_0001;
 const SHARED_FIRST: u64 = 0x4000_0002;
 const SHARED_SIZE: u64 = 510;
 
@@ -2568,13 +2655,26 @@ const SHARED_SIZE: u64 = 510;
 /// conflicts with, so readers' shared locks never answer; it takes no lock.
 #[cfg(unix)]
 fn exclusive_lock_held(main: &File) -> bool {
+    write_locked(main, SHARED_FIRST, SHARED_SIZE)
+}
+
+/// Whether a connection in another process is writing the database, or keeps it locked
+/// to write: any write lock on SQLite's lock bytes (RESERVED from a transaction's first
+/// write, PENDING, EXCLUSIVE). Readers lock those bytes for reading alone.
+#[cfg(unix)]
+fn write_lock_held(main: &File) -> bool {
+    write_locked(main, PENDING_BYTE, SHARED_FIRST + SHARED_SIZE - PENDING_BYTE)
+}
+
+#[cfg(unix)]
+fn write_locked(main: &File, first: u64, len: u64) -> bool {
     use std::os::unix::io::AsRawFd;
     // SAFETY: `flock` is plain data, and F_GETLK only fills it in; it takes no lock.
     let mut probe: libc::flock = unsafe { std::mem::zeroed() };
     probe.l_type = libc::F_RDLCK as _;
     probe.l_whence = libc::SEEK_SET as _;
-    probe.l_start = SHARED_FIRST as _;
-    probe.l_len = SHARED_SIZE as _;
+    probe.l_start = first as _;
+    probe.l_len = len as _;
     // SAFETY: a valid descriptor and a valid flock for the call's duration.
     let rc = unsafe { libc::fcntl(main.as_raw_fd(), libc::F_GETLK, &mut probe) };
     rc == 0 && probe.l_type != libc::F_UNLCK as libc::c_short
@@ -2588,21 +2688,34 @@ fn exclusive_lock_held(main: &File) -> bool {
 /// transient reader, and its EXCLUSIVE try then fails once and its busy handler retries.
 #[cfg(windows)]
 fn exclusive_lock_held(main: &File) -> bool {
+    shared_lock_refused(main, SHARED_FIRST, SHARED_SIZE, "a database's shared lock range")
+}
+
+/// Whether a connection in another process is writing the database, or keeps it locked to
+/// write. The PENDING byte is left out: a reader takes it exclusively here for a moment
+/// as it starts, and a writer that holds it holds RESERVED or the shared range as well.
+#[cfg(windows)]
+fn write_lock_held(main: &File) -> bool {
+    shared_lock_refused(main, RESERVED_BYTE, 1, "a database's RESERVED byte") || exclusive_lock_held(main)
+}
+
+#[cfg(windows)]
+fn shared_lock_refused(main: &File, first: u64, len: u64, what: &str) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{LockFileEx, UnlockFileEx, LOCKFILE_FAIL_IMMEDIATELY};
     use windows_sys::Win32::System::IO::OVERLAPPED;
     let handle = main.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
     // SAFETY: OVERLAPPED is plain data; only its offset is set.
     let mut at: OVERLAPPED = unsafe { std::mem::zeroed() };
-    at.Anonymous.Anonymous.Offset = SHARED_FIRST as u32;
-    at.Anonymous.Anonymous.OffsetHigh = (SHARED_FIRST >> 32) as u32;
+    at.Anonymous.Anonymous.Offset = first as u32;
+    at.Anonymous.Anonymous.OffsetHigh = (first >> 32) as u32;
     // SAFETY: a valid handle and OVERLAPPED for the calls' duration.
     unsafe {
-        if LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY, 0, SHARED_SIZE as u32, 0, &mut at) != 0 {
-            UnlockFileEx(handle, 0, SHARED_SIZE as u32, 0, &mut at);
+        if LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY, 0, len as u32, 0, &mut at) != 0 {
+            UnlockFileEx(handle, 0, len as u32, 0, &mut at);
             false
         } else {
-            failed_lock_try_is_held("a database's shared lock range")
+            failed_lock_try_is_held(what)
         }
     }
 }
@@ -2656,6 +2769,65 @@ pub(crate) fn snapshot_refusal(path: &Path) -> Option<String> {
     })
 }
 
+/// Why an in-place WebAssembly save must not replace the file at `path` now: another
+/// program is in a transaction that writes it, or keeps it locked to write
+/// (`PRAGMA locking_mode=EXCLUSIVE`). The save puts a new file at the name, and what such
+/// a program wrote and goes on to write is in the file that was there: its COMMIT succeeds
+/// and nobody finds the rows. A volume that answers no lock query cannot run such a
+/// connection (`wal_connection_holds`).
+fn write_lock_refusal(path: &Path) -> Option<String> {
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let kept = "Your unsaved changes remain available";
+    match regular_read_options().open(path) {
+        Ok(main) => write_lock_held(&main).then(|| {
+            format!(
+                "ERR_DATABASE_LOCKED: Another program is writing \"{name}\" or keeps it locked, so it was not saved: \
+                 what that program writes would be lost. {kept}: save again once it has finished, or use \
+                 File > Export Database to save them to a different file."
+            )
+        }),
+        Err(e) => Some(format!(
+            "ERR_DATABASE_LOCKED: SQLite Explorer could not check whether another program is writing \"{name}\" \
+             ({e}), so it was not saved. {kept}: save again, or use File > Export Database to save them to a \
+             different file."
+        )),
+    }
+}
+
+/// The write of an in-place WebAssembly save. The last look at what other programs do with
+/// the file is right before the rename, not only before the image is written and flushed,
+/// which can take seconds. First the log beside the file: a program that opened a WAL-mode
+/// database meanwhile keeps its rows there, holds no lock on the file itself and leaves the
+/// file as it was. Then the lock of a program that is writing, then the generation again,
+/// for one that wrote to the file and committed.
+fn write_over_database(state: &WindowState, path: &Path, bytes: &[u8]) -> Result<Published, String> {
+    write_atomically_to(path, &temp_path_for(path), bytes, &|| {
+        match snapshot_refusal(path).or_else(|| write_lock_refusal(path)) {
+            Some(refusal) => Err(refusal),
+            None => assert_generation_current(state, path),
+        }
+    })
+    .map_err(|error| in_place_write_error(path, error))
+}
+
+/// What a failed in-place write is reported as: a refusal in words as it is, and on Windows
+/// the bare "Access is denied" of a rename over a file another program has open, even only
+/// to read it, as the reason and the way out.
+fn in_place_write_error(path: &Path, error: String) -> String {
+    #[cfg(windows)]
+    if !error.starts_with("ERR_") && windows_security::held_open(path) {
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        return format!(
+            "ERR_DATABASE_LOCKED: Another program has \"{name}\" open, and Windows does not let an open file be \
+             replaced, so it was not saved. Your unsaved changes remain available: save again once that program \
+             has closed it, or use File > Export Database to save them to a different file."
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    error
+}
+
 /// The WASM lane's open/refresh read. `max_bytes` is the page's configured maxFileSize
 /// (0/absent = unlimited), refused on the open descriptor BEFORE any allocation — the
 /// same bound `native_open` applies before spawning. The generation of the descriptor
@@ -2683,7 +2855,8 @@ async fn read_database_bytes(
 /// The WASM lane's in-place save. Besides the allowlist, the write is refused
 /// (`ERR_FILE_CHANGED`) unless the file is still the generation this window last read or
 /// wrote there, or differs from it in its times alone with the same bytes — see
-/// `WasmGeneration`. The native lane never comes here: its saves are the
+/// `WasmGeneration`; and while another program is writing the file
+/// (`write_over_database`). The native lane never comes here: its saves are the
 /// sidecar's own COMMIT, guarded by the identity pin in native.rs.
 #[tauri::command]
 async fn save_database(
@@ -2720,8 +2893,8 @@ async fn save_database(
         if let Some(refusal) = read_only_refusal(&path) {
             return Err(refusal);
         }
-        let published = write_published(&path, &bytes)?;
-        // The rename made a new inode at the path: what is there NOW is what this
+        let published = write_over_database(&state, &path, &bytes)?;
+        // The rename made a new inode at the path: that file, as it was then, is what this
         // window's image describes. An unverifiable post-write stat drops the record, so
         // the next save fails closed rather than trusting a stale one.
         record_written(&state, &path, &bytes, published);
@@ -2885,8 +3058,22 @@ fn admit_database_read(
     }
 }
 
+/// How often one read looks at a file another program writes, the pause before each further
+/// look, in which a transaction can end, and how long after the first look the last may
+/// begin: a large file on a slow volume is refused after fewer.
+const DATABASE_READS: usize = 4;
+const DATABASE_READ_PAUSE: Duration = Duration::from_millis(50);
+const DATABASE_READS_WITHIN: Duration = Duration::from_secs(5);
+
+fn reads_again(reads: usize, spent: Duration) -> bool {
+    reads < DATABASE_READS && spent < DATABASE_READS_WITHIN
+}
+
 /// `read_database_bytes`'s body: the gate, the bounded read, and the record of what
-/// it read under the spelling the page asked for.
+/// it read under the spelling the page asked for. SQLite's locks are not taken, so another
+/// program can write the file while it is read, and the bytes then hold one part from before
+/// its transaction and one from after: they are dropped and the file is read again, then
+/// refused, and the record stays the one of the last read the page was handed.
 fn read_database(
     allowlist: &SessionAllowlist,
     files: &OpenFiles,
@@ -2896,13 +3083,57 @@ fn read_database(
     max_bytes: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     let path = PathBuf::from(requested);
-    let taken = SystemTime::now();
-    let (file, generation) = admit_database_read(allowlist, files, window, &path, max_bytes)?;
-    let bytes = read_opened_bounded(&file, &generation, max_bytes)?;
-    // A generation that moved during the read is not the file's any more, so the next check
-    // compares the file with these bytes, whatever of a write they hold.
-    record_read(state, &path, requested, generation, taken, &bytes);
-    Ok(bytes)
+    let started = Instant::now();
+    let mut reads = 0;
+    loop {
+        let taken = SystemTime::now();
+        let refusal = match admit_database_read(allowlist, files, window, &path, max_bytes) {
+            Ok((file, generation)) => {
+                let bytes = read_opened_bounded(&file, &generation, max_bytes)?;
+                #[cfg(test)]
+                read_hook(ReadStep::Read);
+                match written_while_read(&path, &file, &generation) {
+                    Some(refusal) => refusal,
+                    None => {
+                        // A change time that moved during the read is not the file's any more,
+                        // so the next check compares the file with these bytes.
+                        record_read(state, &path, requested, generation, taken, &bytes);
+                        return Ok(bytes);
+                    }
+                }
+            }
+            // The transaction that spoiled the last read can still have its journal there.
+            Err(refusal) if reads > 0 => refusal,
+            Err(refusal) => return Err(refusal),
+        };
+        reads += 1;
+        if !reads_again(reads, started.elapsed()) {
+            return Err(refusal);
+        }
+        std::thread::sleep(DATABASE_READ_PAUSE);
+        #[cfg(test)]
+        read_hook(ReadStep::Again);
+    }
+}
+
+/// Why the bytes just read from `file`, whose generation was `before` then, may hold part
+/// of another program's write: a log is beside the file now, or its size or write time
+/// moved. In this order: a transaction keeps its journal until its last page is in the file,
+/// so one whose journal is gone by the first look has moved the write time by the second. A
+/// change time alone is no write (LaunchServices sets an attribute on each open it delivers).
+fn written_while_read(path: &Path, file: &File, before: &WasmGeneration) -> Option<String> {
+    if let Some(refusal) = snapshot_refusal(path) {
+        return Some(refusal);
+    }
+    match file.metadata().map_err(|e| e.to_string()).and_then(|meta| WasmGeneration::of_file(file, &meta)) {
+        Ok(now) if now.same_but_change_time(before) => None,
+        Ok(_) => Some(format!(
+            "ERR_DATABASE_LOCKED: Another program is writing \"{}\": the file changed while it was being read, so it \
+             was not loaded. Try again once that program has finished.",
+            path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+        )),
+        Err(e) => Some(e),
+    }
 }
 
 /// `database_unchanged`'s body: the read's gate, then whether this window's record of
@@ -2968,12 +3199,26 @@ fn cannot_be_written(location: &Path) -> bool {
     open_unlinked(location, true).is_err_and(|e| matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem))
 }
 
+/// The file `path` names when its last part is a link to it, as a person reads it. A save
+/// puts a new file at the name (`write_atomically` never writes through a link), so one
+/// made there would replace the link and leave the database as it was.
+fn linked_file(path: &Path) -> Option<String> {
+    is_link(path).is_ok_and(|link| link).then(|| fs::canonicalize(path).ok())?.map(|file| path_for_people(&file))
+}
+
 /// Why an in-place WebAssembly save must not replace the file at `path`: this process may
-/// not write it. The page opens such a file read-only (`database_writable`), so this
-/// answers for one that became read-only while it was open.
+/// not write it, or it is a link. The page opens such a file read-only
+/// (`database_writable`), so this answers for one that became so while it was open.
 fn read_only_refusal(path: &Path) -> Option<String> {
     let location = fs::canonicalize(path).ok()?;
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    if let Some(file) = linked_file(path) {
+        return Some(format!(
+            "ERR_FILE_READ_ONLY: \"{name}\" is a link to {file}, so it was not saved: a save would replace the link \
+             and leave that file as it is. Your unsaved changes remain available: use File > Export Database to \
+             save them to a different file."
+        ));
+    }
     cannot_be_written(&location).then(|| {
         format!(
             "ERR_FILE_READ_ONLY: \"{name}\" is read-only now, so it was not saved. Your unsaved changes remain \
@@ -2983,21 +3228,35 @@ fn read_only_refusal(path: &Path) -> Option<String> {
     })
 }
 
+/// What `database_writable` answers: whether a save may write the file at the path, or,
+/// where the path is a link, the file to open instead.
+#[derive(Debug, PartialEq, serde::Serialize)]
+#[serde(untagged)]
+enum Writable {
+    File(bool),
+    LinkTo(String),
+}
+
 /// `database_writable`'s body: the allowlist, then the file where the read opens it
 /// (`picked_location`).
-fn database_is_writable(allowlist: &SessionAllowlist, requested: &str) -> Result<bool, String> {
+fn database_is_writable(allowlist: &SessionAllowlist, requested: &str) -> Result<Writable, String> {
     let path = PathBuf::from(requested);
     assert_allowlisted(allowlist, &path)?;
+    if let Some(file) = linked_file(&path) {
+        return Ok(Writable::LinkTo(file));
+    }
     let location = picked_location(allowlist, &path)?.unwrap_or(path);
-    Ok(!cannot_be_written(&location))
+    Ok(Writable::File(!cannot_be_written(&location)))
 }
 
 /// Whether this process may write the database file at `path`. The page asks beside every
 /// read of a file for the WebAssembly engine, and opens one it may not write read-only, as
-/// the native engine does by itself. One bit about a file the session already opened: a
-/// save there would tell the page the same.
+/// the native engine does by itself; likewise one reached by a link, which the native engine
+/// does not open. One bit about a file the session already opened, which a save there would
+/// tell the page as well, and for a link the name of the file it leads to: words for the
+/// user, which open nothing (the allowlist holds the path that was picked).
 #[tauri::command]
-async fn database_writable(app: AppHandle, path: String) -> Result<bool, String> {
+async fn database_writable(app: AppHandle, path: String) -> Result<Writable, String> {
     crate::blocking(move || database_is_writable(&app.state::<SessionAllowlist>(), &path)).await
 }
 
@@ -3012,11 +3271,85 @@ async fn database_writable(app: AppHandle, path: String) -> Result<bool, String>
 /// `load_settings` returns a value, not a `Result`, so the IPC promise can only ever
 /// resolve.
 fn parse_settings(bytes: &[u8]) -> serde_json::Value {
-    let text = String::from_utf8_lossy(bytes);
-    match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(value) if value.is_object() => value,
-        _ => serde_json::json!({}),
+    settings_object(bytes).unwrap_or_default().into()
+}
+
+/// The settings a file's bytes hold, or None for bytes that are no JSON object.
+fn settings_object(bytes: &[u8]) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match serde_json::from_str(&String::from_utf8_lossy(bytes)) {
+        Ok(serde_json::Value::Object(settings)) => Some(settings),
+        _ => None,
     }
+}
+
+/// The settings a page may change: the keys of `DEFAULT_SETTINGS` in desktop-host.js
+/// (`the_shell_takes_the_settings_the_page_has`).
+const SETTINGS_KEYS: [&str; 11] = [
+    "maxFileSize",
+    "defaultPageSize",
+    "instantCommit",
+    "doubleClickBehavior",
+    "fileOperations",
+    "queryTimeout",
+    "maxInlineCellBytes",
+    "sidebarWidth",
+    "maxUndoMemory",
+    "theme",
+    "consoleHistory",
+];
+
+/// Puts what a page changed into the settings file, null taking a key out, and answers
+/// the settings the file then holds and whether that changed them. Everything else in the
+/// file stays: what another window saved, and what the user wrote there by hand.
+fn merge_settings(
+    path: &Path,
+    changes: serde_json::Map<String, serde_json::Value>,
+) -> Result<(serde_json::Value, bool), String> {
+    if let Some(key) = changes.keys().find(|key| !SETTINGS_KEYS.contains(&key.as_str())) {
+        return Err(format!("ERR_SETTING_UNKNOWN: {key:?} is not a setting of SQLite Explorer"));
+    }
+    let held = match fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        // Any other failure refuses the change: the file may hold settings that a new one
+        // would take away.
+        _ => Some(read_regular_file(path).map_err(|e| format!("Could not read {}: {e}", path.display()))?),
+    };
+    let parsed = held.as_deref().map(settings_object);
+    let before = parsed.clone().flatten().unwrap_or_default();
+    let mut settings = before.clone();
+    for (key, value) in changes {
+        if value.is_null() {
+            settings.remove(&key);
+        } else {
+            settings.insert(key, value);
+        }
+    }
+    if settings == before {
+        return Ok((settings.into(), false));
+    }
+    if parsed == Some(None) {
+        set_settings_aside(path)?;
+    }
+    let settings = settings.into();
+    let content = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    // Atomic, because a crash partway through a plain write is precisely what produces
+    // a file that `parse_settings` then has to silently discard. Unlike loading, a failed
+    // save is surfaced: losing a setting silently is worse than an error.
+    write_atomically(path, content.as_bytes())?;
+    Ok((settings, true))
+}
+
+/// Renames a settings file that does not parse, most likely edited by hand with a slip
+/// in it, before a new one takes its place: beside it, and never over an earlier one.
+fn set_settings_aside(path: &Path) -> Result<(), String> {
+    let aside = (1..)
+        .map(|n| path.with_file_name(format!("settings-unreadable-{n}.json")))
+        .find(|aside| fs::symlink_metadata(aside).is_err())
+        .ok_or("no name is free")?;
+    fs::rename(path, &aside)
+        .map_err(|e| format!("Could not rename {} to {}: {e}", path.display(), aside.display()))?;
+    eprintln!("{} is not valid JSON; it is now {}", path.display(), aside.display());
+    Ok(())
 }
 
 #[tauri::command]
@@ -3036,19 +3369,32 @@ fn load_settings(app: AppHandle) -> serde_json::Value {
     }
 }
 
+/// Sync, so the file is read, changed and flushed on the main thread, one save after the
+/// other, where the saves of a page arrive in the order it sent them. An `async fn`, which
+/// tauri runs as a task of its own, could leave the older of two quick saves in the file, or
+/// write back what another window's save had just changed; and the page takes a setting back
+/// when its save is refused, so the answer has to wait for the write (`StateWriter` answers
+/// nobody).
 #[tauri::command]
-fn save_settings(app: AppHandle, settings: serde_json::Value) -> Result<(), String> {
-    let path = settings_path(&app)?;
-    let content = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
-    // Atomic, because a crash partway through a plain write is precisely what produces
-    // the corrupt file that `parse_settings` then has to silently discard. Unlike
-    // loading, a failed save is surfaced: losing a setting silently is worse than an error.
-    write_atomically(&path, content.as_bytes())?;
+fn save_settings(
+    app: AppHandle,
+    window: tauri::Window,
+    changes: serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let (settings, changed) = merge_settings(&settings_path(&app)?, changes)?;
     // The theme can also be changed from the viewer's settings modal, which never routes
-    // through the menu. This write replaces settings.json wholesale, so the theme the
-    // menu should now show is exactly the one in the payload we just persisted — including
-    // the case where the key is absent and the effective theme falls back to "system".
+    // through the menu. The theme the menu should now show is the one the file holds, not
+    // the one in `changes`, which most saves do not name.
     sync_theme_checkmarks(&app, theme_id_of(&settings));
+    if changed {
+        // The other windows read the file again. The event carries nothing: an answer to
+        // `load_settings` is the state after every save so far, whatever arrives first.
+        for label in app.webview_windows().into_keys().filter(|label| label != window.label()) {
+            if let Err(e) = app.emit_to(&label, "desktop-settings", ()) {
+                eprintln!("could not tell {label} about a changed setting: {e}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3126,6 +3472,28 @@ fn set_unsaved_state(
         }
         Err(e) => eprintln!("open-file push from {} ignored: {e}", window.label()),
     }
+}
+
+/// Takes what window `label`'s page last reported, leaving "nothing unsaved": for a
+/// page that is gone and cannot take its report back.
+#[cfg(any(target_os = "macos", test))]
+fn take_unsaved(windows: &Windows, label: &str) -> UnsavedState {
+    // The map's lock is released before the state's is taken.
+    let state = windows.states.lock().unwrap().get(label).cloned();
+    state.map_or_else(UnsavedState::default, |state| std::mem::take(&mut *state.unsaved.lock().unwrap()))
+}
+
+/// What the user reads after `page_process_ended`; `None` when nothing was unsaved.
+#[cfg(any(target_os = "macos", test))]
+fn lost_with_the_page(lost: UnsavedState) -> Option<String> {
+    let what = match lost.databases {
+        0 => return None,
+        1 => "the unsaved changes of 1 database are lost. Its file is as last saved: open it".to_string(),
+        databases => {
+            format!("the unsaved changes of {databases} databases are lost. Their files are as last saved: open them")
+        }
+    };
+    Some(format!("macOS ended the process that shows this window, and {what} again from File > Open Recent."))
 }
 
 /// Narrows a page-reported open-path list to paths the user actually picked
@@ -3492,8 +3860,9 @@ enum CloseDecision {
 /// Fails CLOSED by construction: the only value that yields `Proceed` is a
 /// reported zero. A window whose page never pushed anything reads as the
 /// `Default` — zero — which is correct, because a page that has not pushed has
-/// not edited anything either; the first edit pushes before the user can reach
-/// ⌘W.
+/// not edited anything either: it pushes a change as it is made, and one that is
+/// not answered yet once that takes 200 ms (desktop-host.js
+/// `watchChangesOnTheirWay`).
 fn close_decision(unsaved: UnsavedState) -> CloseDecision {
     if unsaved.databases == 0 {
         CloseDecision::Proceed
@@ -3684,10 +4053,20 @@ fn close_all_sidecars(app: &AppHandle) {
     join_reapers(&windows);
 }
 
+/// Waits for the shell's own small files that are still to be written: the process ends
+/// next, and their thread with it. After `close_all_sidecars`, so that a slow disk keeps
+/// no engine from being stopped; the write goes on meanwhile, so there is mostly nothing
+/// left to wait for. Also before the Windows updater's installer starts (`updater`), and
+/// before a new window reads the zoom.
+fn finish_state_writes(app: &AppHandle) {
+    app.state::<StateWriter>().wait_until_written();
+}
+
 fn finish_app_exit(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     clipboard::remove_input_monitor();
     close_all_sidecars(app);
+    finish_state_writes(app);
 
     #[cfg(windows)]
     {
@@ -3773,7 +4152,9 @@ fn open_new_window(app: &AppHandle) {
     let label = next_window_label();
     // New windows inherit the persisted zoom as their starting point — the same
     // value the main window restores at boot — rather than starting at 1.0 and
-    // ignoring a preference the user already expressed.
+    // ignoring a preference the user already expressed. Read once a zoom step made just
+    // before is saved.
+    finish_state_writes(app);
     let zoom = match window_state_path(app) {
         Ok(path) => load_window_state_from(&path),
         Err(_) => ZOOM_DEFAULT,
@@ -3903,15 +4284,13 @@ fn load_recents_from(path: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Unlike loading, a failed save is surfaced by the caller — see `persist_recents`.
-fn save_recents_to(path: &Path, recents: &[PathBuf]) -> Result<(), String> {
+/// What `recents.json` holds for this list; `load_recents_from` reads it back.
+fn recents_content(recents: &[PathBuf]) -> Result<Vec<u8>, String> {
     let files: Vec<String> = recents
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
-    let content = serde_json::to_string_pretty(&serde_json::json!({ "files": files }))
-        .map_err(|e| e.to_string())?;
-    write_atomically(path, content.as_bytes())
+    serde_json::to_vec_pretty(&serde_json::json!({ "files": files })).map_err(|e| e.to_string())
 }
 
 /// Moves `path` to the front, first removing any earlier occurrence so re-opening a
@@ -3953,49 +4332,49 @@ fn recent_labels(items: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// Best-effort persistence with the same "log, never block" discipline as the zoom
-/// handler's `window_state_path` save: a failed recents write must not stop the menu
-/// from reflecting the in-memory list, but per the no-silent-failures rule it must not be
-/// silent either.
-fn persist_recents(app: &AppHandle, recents: &[PathBuf]) {
-    match recents_path(app) {
-        Ok(path) => {
-            if let Err(e) = save_recents_to(&path, recents) {
-                eprintln!("recents save failed: {e}");
-            }
-        }
+/// Changes the Open Recent list and has the writer save it, and answers whether the list
+/// is another one now: whether the menu, which shows it, has to be rebuilt. Every change
+/// of the list comes through here. Deliberately does *not* rebuild the menu — callers do
+/// that themselves: `pick_database` runs on the async runtime and has to defer the
+/// rebuild to the main thread, while this part can run wherever it is called from.
+/// `RecentsStore`'s lock is never held across a file write or a caller's later `set_menu`.
+fn change_recents(app: &AppHandle, change: impl FnOnce(&mut Vec<PathBuf>)) -> bool {
+    change_recents_in(&app.state::<RecentsStore>(), &app.state::<StateWriter>(), recents_path(app), change)
+}
+
+/// `change_recents` without the app. Best-effort persistence with the same "log, never
+/// block" discipline as the zoom's: a list that could not be saved must not stop the menu
+/// from showing it, but it must not be silent either.
+fn change_recents_in(
+    store: &RecentsStore,
+    writer: &StateWriter,
+    path: Result<PathBuf, String>,
+    change: impl FnOnce(&mut Vec<PathBuf>),
+) -> bool {
+    let mut recents = store.0.lock().unwrap();
+    let before = recents.clone();
+    change(&mut recents);
+    // Queued under the list's lock, so that of two changes at once (a dialog pick is on
+    // the blocking pool) the later one's list is queued last, and a cleared entry cannot
+    // come back with an older list. An unchanged list is queued as well: the writer
+    // leaves a file that holds it alone, and saves it if an earlier save failed.
+    match path.and_then(|path| Ok((path, recents_content(&recents)?))) {
+        Ok((path, content)) => writer.queue("recents", path, content),
         Err(e) => eprintln!("recents save failed: {e}"),
     }
+    *recents != before
 }
 
-/// Records `path` as the most recent database and persists it. Deliberately does *not*
-/// rebuild the menu — callers do that themselves: `pick_database` runs on the async
-/// runtime and has to defer the menu rebuild to the main thread, while this part (a mutex
-/// update and a file write, neither UI) can run immediately wherever it is called from.
-/// Locks `RecentsStore` only long enough to mutate and clone it back out, so no store
-/// lock is ever held across the file write below or across a caller's later `set_menu`.
-fn add_recent(app: &AppHandle, path: PathBuf) {
-    add_recents(app, &[path]);
-}
-
-/// Batch form of `add_recent`, for the callers that open several files at once: a
-/// multi-file drag-drop, and the flush of a parked cold-start multi-selection. One
-/// store lock and ONE `recents.json` write for the whole batch rather than one of each
-/// per file — these run on the main thread, and `persist_recents` fsyncs. Applied in
-/// order, so the LAST path of the batch ends up nearest the top of the MRU.
-fn add_recents(app: &AppHandle, paths: &[PathBuf]) {
-    if paths.is_empty() {
-        return;
-    }
-    let snapshot: Vec<PathBuf> = {
-        let recents = app.state::<RecentsStore>();
-        let mut r = recents.0.lock().unwrap();
+/// Records `paths` as the most recent databases, in order, so the LAST of a batch (a
+/// multi-file drag-drop, the flush of a parked cold-start multi-selection) ends up at the
+/// top of the MRU. Answers whether the list changed: opening the newest database again
+/// leaves it, its file and the menu as they are.
+fn add_recents(app: &AppHandle, paths: &[PathBuf]) -> bool {
+    change_recents(app, |recents| {
         for path in paths {
-            recents_add(&mut r, path.clone());
+            recents_add(recents, path.clone());
         }
-        r.clone()
-    };
-    persist_recents(app, &snapshot);
+    })
 }
 
 /// Menu-id namespace for the Open Recent entries. Each id is
@@ -4335,7 +4714,7 @@ fn rebuild_menu(app: &AppHandle) {
 /// Reused by every source of "open this path" that has already resolved to a real,
 /// user-sanctioned file — the Open Recent menu here, and Finder file
 /// associations and cold-start argv. `pick_database`'s own dialog-pick path calls
-/// `add_recent` plus a main-thread-deferred `rebuild_menu` directly instead of this
+/// `add_recents` plus a main-thread-deferred `rebuild_menu` directly instead of this
 /// function: it already does its own allowlist insert and already returns the file to the
 /// webview as the command's result, so it does not need the `desktop-open-file` event.
 ///
@@ -4352,13 +4731,14 @@ fn deliver_open(app: &AppHandle, target: &str, path: PathBuf) {
 /// The page sees exactly what it sees when the same multi-selection arrives while the app
 /// is already running: one `desktop-open-file` per path, in order — so the LAST file
 /// requested is the last one opened, and the one left active. What is batched is the
-/// SHELL-side work: one allowlist lock, one `recents.json` write (which fsyncs) and one
+/// SHELL-side work: one allowlist lock, one change of the recents and at most one
 /// `set_menu` for the group rather than one of each per file. That matters because the
 /// caller with more than one path is `viewer_ready`, which runs on the main thread.
 ///
 /// No lock is held across `rebuild_menu` or `emit` — `SessionAllowlist`'s guard is scoped
 /// to the insert loop, and `add_recents` releases `RecentsStore`'s lock internally before
-/// this function ever calls `rebuild_menu`.
+/// this function ever calls `rebuild_menu`. Nor does anything here wait for the disk: the
+/// page's own open comes back through this thread, so it would wait as well.
 fn deliver_opens(app: &AppHandle, target: &str, paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
@@ -4369,8 +4749,9 @@ fn deliver_opens(app: &AppHandle, target: &str, paths: &[PathBuf]) {
             allowlist.add_delivered(path.clone());
         }
     }
-    add_recents(app, paths);
-    rebuild_menu(app);
+    if add_recents(app, paths) {
+        rebuild_menu(app);
+    }
     // `to_string_lossy` rather than handing `path` straight to `json!`: serde's `Path`
     // impl serializes via `to_str()` and errors (which `json!` then unwraps) on non-UTF-8
     // paths. Matches the `PickedFile.path` convention below rather than trusting every
@@ -4523,7 +4904,7 @@ fn droppable_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
         }
         // Follows symlinks on purpose — a symlink to a database is a database, and
         // Finder's own open does the same. Bounded work on the main thread: at most
-        // `paths.len()` stats, in the same handler that already writes recents.json.
+        // `paths.len()` stats.
         match fs::metadata(path) {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => {
@@ -4577,8 +4958,9 @@ fn deliver_drop(app: &AppHandle, target: &str, paths: Vec<PathBuf>) {
             allowlist.add_delivered(path.clone());
         }
     }
-    add_recents(app, &paths);
-    rebuild_menu(app);
+    if add_recents(app, &paths) {
+        rebuild_menu(app);
+    }
     // `to_string_lossy` for the same reason `deliver_open` uses it: serde's `Path`
     // impl panics through `json!` on a non-UTF-8 path.
     let payload: Vec<String> = paths
@@ -4756,6 +5138,22 @@ fn mark_not_ready(state: &mut PendingOpenState) {
     state.ready = false;
 }
 
+/// Whether a parked open waits for this window's page, asked by the page as it starts
+/// (`desktop-host.js` `start`): the open then brings the window's first database, so the
+/// page does not start an empty one only to throw it away. Read only, for the calling
+/// window, and no path: the page learns nothing that the same open's event would not tell
+/// it a moment later. A yes holds until that window's `viewer_ready`, the one thing that
+/// takes an open out of the park; a no may be out of date by then, and the page opens
+/// what arrives as it opens any file. A parked drop is not counted.
+#[tauri::command]
+fn opens_waiting(window: tauri::Window, windows: State<Windows>) -> bool {
+    has_waiting_open(&window_state(&windows, window.label()).pending_open.lock().unwrap())
+}
+
+fn has_waiting_open(state: &PendingOpenState) -> bool {
+    !state.open.is_empty()
+}
+
 /// Reports that the webview's `onOpenFile` listener is live, flushing EVERY Finder/
 /// cold-start open that arrived before it could have been heard — a multi-selection
 /// parks as many paths as it names. Deliberately **not** `(async)` like
@@ -4799,6 +5197,7 @@ fn app_commands() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static
         set_title,
         adjust_zoom,
         set_unsaved_state,
+        opens_waiting,
         viewer_ready,
         native::native_available,
         native::native_open,
@@ -4887,6 +5286,12 @@ pub fn run() {
         Err(error) => panic!("Invalid QA WebDriver port: {error}"),
     };
     let builder = builder.plugin(navigation_pin());
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_web_content_process_terminate(|webview| {
+        if let Some(sentence) = lost_with_the_page(page_process_ended(webview)) {
+            tell_user(webview.app_handle(), Some(webview.window().label()), "Unsaved Changes Lost", &[sentence]);
+        }
+    });
     // Ctrl+Q and Ctrl+Shift+N while a Windows webview has the keyboard; see
     // `shell_keys`. After the pin, so a webview gets its request pin first.
     #[cfg(windows)]
@@ -4904,6 +5309,7 @@ pub fn run() {
         .manage(ImportSourceAllowlist::default())
         .manage(ThemeMenu::default())
         .manage(RecentsStore::default())
+        .manage(StateWriter::default())
         .manage(RecentMenu::default())
         .manage(updater::UpdaterMenu::default())
         .manage(Windows::default())
@@ -5197,19 +5603,12 @@ pub fn run() {
                                 format!("{} no longer exists.", path_for_people(&path)),
                                 tauri_plugin_dialog::MessageDialogKind::Info,
                             );
-                            let remaining: Vec<PathBuf> = {
-                                let recents = app.state::<RecentsStore>();
-                                let mut r = recents.0.lock().unwrap();
-                                r.retain(|p| p != &path);
-                                r.clone()
-                            };
-                            persist_recents(app, &remaining);
+                            change_recents(app, |recents| recents.retain(|p| p != &path));
                             rebuild_menu(app);
                         }
                     }
                     "clear-recents" => {
-                        app.state::<RecentsStore>().0.lock().unwrap().clear();
-                        persist_recents(app, &[]);
+                        change_recents(app, Vec::clear);
                         rebuild_menu(app);
                     }
                     // Everything the viewer owns — Open, Save, Refresh, SQL Console —
@@ -5304,7 +5703,7 @@ mod tests {
 
     /// Per-test scratch directory. Tests run in parallel in one process, so sharing a
     /// pid-only name would let them clobber each other.
-    fn scratch_dir(tag: &str) -> PathBuf {
+    pub(crate) fn scratch_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "sqx-test-{}-{}-{}",
             std::process::id(),
@@ -5794,6 +6193,140 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// An in-place save puts a new file at the name, so rows another program has written
+    /// and not committed, or writes later under a lock it keeps, would go to a file nobody
+    /// opens again. It is refused while such a program holds a write lock, at the last
+    /// moment before the rename, and so is one over rows committed while the image was
+    /// being written.
+    #[test]
+    fn a_save_is_refused_while_another_program_writes_the_file() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::process::{Child, Command, Stdio};
+        // The arms need real SQLite connections in another process.
+        if !sqlite3_available("save beside a writer test") {
+            return;
+        }
+        let run = |db: &Path, sql: &str| {
+            let out = Command::new("sqlite3").arg(db).arg(sql).output().unwrap();
+            assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // A connection left open once it has run `sql`.
+        let hold = |db: &Path, sql: &str| -> Child {
+            let mut child = Command::new("sqlite3").arg(db).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            writeln!(child.stdin.as_mut().unwrap(), "{sql} SELECT 'READY';").unwrap();
+            child.stdin.as_mut().unwrap().flush().unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            assert!(lines.any(|l| l.is_ok_and(|l| l == "READY")), "the holder did not get through {sql:?}");
+            child
+        };
+        let finish = |mut child: Child, sql: &str| {
+            writeln!(child.stdin.as_mut().unwrap(), "{sql}").unwrap();
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        };
+        let dir = scratch_dir("save-beside-a-writer");
+        // What the page would save: the same database with its own row in it.
+        let image = {
+            let mine = dir.join("mine.db");
+            run(&mine, "CREATE TABLE t(v); INSERT INTO t VALUES ('one'), ('mine');");
+            fs::read(&mine).unwrap()
+        };
+        let opened = |name: &str| {
+            let db = dir.join(name);
+            run(&db, "CREATE TABLE t(v); INSERT INTO t VALUES ('one');");
+            let state = WindowState::default();
+            let (_bytes, generation) = read_regular_file_bounded(&db, None).unwrap();
+            record_generation(&state, &db, Some(generation));
+            (db, state)
+        };
+        let rows = |db: &Path| run(db, "SELECT group_concat(v) FROM t;");
+
+        // Refused, with the other program's rows in the file it finds at the name afterwards.
+        for (name, held, then, want) in [
+            ("writing.db", "BEGIN; INSERT INTO t VALUES ('theirs');", "COMMIT;", "one,theirs"),
+            ("about-to.db", "BEGIN IMMEDIATE;", "INSERT INTO t VALUES ('theirs'); COMMIT;", "one,theirs"),
+            ("exclusive.db", "PRAGMA locking_mode=EXCLUSIVE; INSERT INTO t VALUES ('theirs');", "INSERT INTO t VALUES ('later');", "one,theirs,later"),
+        ] {
+            let (db, state) = opened(name);
+            let holder = hold(&db, held);
+            // In the EXCLUSIVE arm the holder has committed since the page's read: a save
+            // is refused for that already, so the read is taken again.
+            let (_bytes, generation) = read_regular_file_bounded(&db, None).unwrap();
+            record_generation(&state, &db, Some(generation));
+            let refused = write_over_database(&state, &db, &image).expect_err(name);
+            assert!(refused.starts_with(&format!("ERR_DATABASE_LOCKED: Another program is writing \"{name}\"")), "{refused}");
+            assert!(refused.contains("Your unsaved changes remain available") && refused.contains("Export Database"), "{refused}");
+            finish(holder, then);
+            assert_eq!(rows(&db), want, "{name}");
+        }
+
+        // A program that commits while the image is being written: refused as changed.
+        let (db, state) = opened("meanwhile.db");
+        let committed = db.clone();
+        let refused = with_write_hook(
+            move |step, _tmp| {
+                if step == WriteStep::Written {
+                    let out = Command::new("sqlite3").arg(&committed).arg("INSERT INTO t VALUES ('theirs');").output().unwrap();
+                    assert!(out.status.success());
+                }
+            },
+            || write_over_database(&state, &db, &image),
+        )
+        .expect_err("a commit during the write");
+        assert!(refused.starts_with("ERR_FILE_CHANGED: "), "{refused}");
+        assert_eq!(rows(&db), "one,theirs");
+
+        // A database in WAL mode that nobody had open, opened by another program while the
+        // image is being written: what it commits is in its log, not in the file.
+        for (name, held, want) in [
+            ("wal-commit.db", "INSERT INTO t VALUES ('theirs');", "one,theirs"),
+            ("wal-read.db", "SELECT count(*) FROM t;", "one"),
+        ] {
+            let (db, state) = opened(name);
+            run(&db, "PRAGMA journal_mode=WAL;");
+            let (before, generation) = read_regular_file_bounded(&db, None).unwrap();
+            record_generation(&state, &db, Some(generation));
+            assert_eq!(snapshot_refusal(&db), None, "{name}: nobody has it open when the save starts");
+            let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let (opens, other) = (holder.clone(), db.clone());
+            let refused = with_write_hook(
+                move |step, _tmp| {
+                    if step == WriteStep::Written {
+                        *opens.borrow_mut() = Some(hold(&other, held));
+                    }
+                },
+                || write_over_database(&state, &db, &image),
+            )
+            .expect_err(name);
+            assert!(refused.starts_with("ERR_DATABASE_HAS_WAL: "), "{name}: {refused}");
+            assert_eq!(fs::read(&db).unwrap(), before, "{name}: the file is as it was");
+            finish(holder.take().unwrap(), "");
+            assert_eq!(rows(&db), want, "{name}");
+        }
+
+        // Controls: a program that only reads, or has the file open, does not stop a save,
+        // except on Windows, which replaces no open file: refused in words until it is closed.
+        for (name, held) in [("reading.db", "BEGIN; SELECT count(*) FROM t;"), ("open.db", "SELECT count(*) FROM t;")] {
+            let (db, state) = opened(name);
+            let holder = hold(&db, held);
+            let mut saved = write_over_database(&state, &db, &image);
+            finish(holder, "");
+            if cfg!(windows) {
+                let refused = saved.expect_err(name);
+                assert!(refused.starts_with(&format!("ERR_DATABASE_LOCKED: Another program has \"{name}\" open")), "{refused}");
+                assert!(refused.contains("Your unsaved changes remain available") && refused.contains("Export Database"), "{refused}");
+                assert_eq!(rows(&db), "one", "{name}: the file is as it was");
+                saved = write_over_database(&state, &db, &image);
+            }
+            saved.expect(name);
+            assert_eq!(rows(&db), "one,mine", "{name}");
+        }
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().contains(".tmp-")).collect();
+        assert!(left.is_empty(), "a refused save leaves no temp file: {left:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// EXCLUSIVE locking mode set before WAL keeps the wal-index in the
     /// connection's own memory: no -shm, so no lock on one to see, and after a
     /// TRUNCATE checkpoint an empty -wal, or none yet if nothing was read since
@@ -6048,7 +6581,7 @@ mod tests {
         let save = &save[..save.find("async fn save_file_as").expect("save_file_as follows")];
         let guard = save.find("assert_generation_current").expect("the stale-image guard");
         let checked = save.find("snapshot_refusal").expect("the save checks for a log");
-        let write = save.find("write_published(").expect("the write");
+        let write = save.find("write_over_database(").expect("the write");
         assert!(guard < checked && checked < write, "order: generation, log, write");
     }
 
@@ -6243,7 +6776,7 @@ mod tests {
         let tmp = temp_path_for(&target);
         symlink(&victim, &tmp).unwrap();
 
-        let err = write_atomically_to(&target, &tmp, b"attacker payload").unwrap_err();
+        let err = write_atomically_to(&target, &tmp, b"attacker payload", &|| Ok(())).unwrap_err();
         assert!(
             err.contains("could not create temp file"),
             "expected the exclusive create to fail, got: {err}"
@@ -6686,7 +7219,7 @@ mod tests {
                     symlink(&link_to, tmp).unwrap();
                 }
             },
-            || write_atomically_to(&target, &tmp, b"new"),
+            || write_atomically_to(&target, &tmp, b"new", &|| Ok(())),
         );
         let mode = mode_of(&victim);
         let content = fs::read(&victim).unwrap();
@@ -7044,7 +7577,7 @@ mod tests {
     fn window_state_round_trips() {
         let dir = scratch_dir("window-state");
         let path = dir.join("window-state.json");
-        save_window_state_to(&path, 1.3).unwrap();
+        write_atomically(&path, &window_state_content(1.3).unwrap()).unwrap();
         assert!((load_window_state_from(&path) - 1.3).abs() < 1e-9);
         // A missing file is the first-run case, not an error.
         assert_eq!(load_window_state_from(&dir.join("missing.json")), 1.0);
@@ -7084,6 +7617,100 @@ mod tests {
         assert_eq!(load_window_state_from(&path), 0.25);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A window saves only what it changed, so what another window saved, and what the
+    /// user wrote into the file by hand, is still there afterwards.
+    #[test]
+    fn a_saved_setting_leaves_the_other_ones_in_the_file() {
+        let dir = scratch_dir("settings-merge");
+        let path = dir.join("settings.json");
+        let changes = |value: serde_json::Value| value.as_object().unwrap().clone();
+        let save = |value| merge_settings(&path, changes(value));
+        let held = || parse_settings(&fs::read(&path).unwrap());
+
+        // No file yet: a setting back at its default makes none.
+        assert_eq!(save(serde_json::json!({"instantCommit": null})).unwrap(), (serde_json::json!({}), false));
+        assert!(!path.exists());
+
+        // One window turns auto-commit on and another one off, a hand edit between them.
+        assert!(save(serde_json::json!({"instantCommit": "always"})).unwrap().1);
+        fs::write(&path, br#"{ "instantCommit": "always", "maxFileSize": 0, "note": "mine", "theme": "nord" }"#).unwrap();
+        let (merged, changed) = save(serde_json::json!({"instantCommit": null})).unwrap();
+        assert!(changed);
+        assert_eq!(merged, serde_json::json!({"maxFileSize": 0, "note": "mine", "theme": "nord"}));
+        assert_eq!(held(), merged);
+        // The menu goes by what the file holds, also when the save was about something else.
+        let (merged, _) = save(serde_json::json!({"sidebarWidth": 330})).unwrap();
+        assert_eq!(theme_id_of(&merged), "nord");
+
+        // The same again is no change: nothing is written and no window told.
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(!save(serde_json::json!({"sidebarWidth": 330})).unwrap().1);
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), before);
+
+        // A key the page does not have refuses the whole save.
+        let refused = save(serde_json::json!({"theme": "dark", "note": "theirs"})).unwrap_err();
+        assert!(refused.contains("\"note\" is not a setting"), "{refused}");
+        assert_eq!(theme_id_of(&held()), "nord");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing beside the file");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A settings file that does not parse is kept under another name when the first
+    /// change replaces it.
+    #[test]
+    fn a_settings_file_that_does_not_parse_is_kept_beside_the_new_one() {
+        let dir = scratch_dir("settings-aside");
+        let path = dir.join("settings.json");
+        let theme = |id: &str| serde_json::json!({ "theme": id }).as_object().unwrap().clone();
+        for (n, slip) in [&br#"{"theme": "dark", "maxFileSize": 0,}"#[..], b"[1]"].into_iter().enumerate() {
+            fs::write(&path, slip).unwrap();
+            // Nothing to put into it: it stays where it is.
+            assert!(!merge_settings(&path, serde_json::json!({"theme": null}).as_object().unwrap().clone()).unwrap().1);
+            assert_eq!(fs::read(&path).unwrap(), slip);
+            assert!(merge_settings(&path, theme("nord")).unwrap().1);
+            assert_eq!(parse_settings(&fs::read(&path).unwrap()), serde_json::json!({"theme": "nord"}));
+            let aside = dir.join(format!("settings-unreadable-{}.json", n + 1));
+            assert_eq!(fs::read(&aside).unwrap(), slip, "each one is kept");
+        }
+        // What cannot be read at all is not replaced.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let refused = merge_settings(&path, theme("dark")).unwrap_err();
+        assert!(refused.starts_with("Could not read "), "{refused}");
+        assert!(path.is_dir());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+
+        // A link goes aside itself; the file it names stays as it is.
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&path).unwrap();
+            let linked = dir.join("linked.json");
+            fs::write(&linked, b"{slip").unwrap();
+            std::os::unix::fs::symlink(&linked, &path).unwrap();
+            assert!(merge_settings(&path, theme("light")).unwrap().1);
+            assert_eq!(fs::read(&linked).unwrap(), b"{slip");
+            assert_eq!(fs::read_link(dir.join("settings-unreadable-3.json")).unwrap(), linked);
+            assert!(!fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `SETTINGS_KEYS` against the page's own list, in the source it is built from: a
+    /// setting missing here could not be saved.
+    #[test]
+    fn the_shell_takes_the_settings_the_page_has() {
+        let host = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../viewer/core/ui/modules/desktop-host.js")).unwrap();
+        let defaults = host.split("const DEFAULT_SETTINGS = Object.freeze({").nth(1).expect("the page's defaults");
+        let defaults = &defaults[..defaults.find("\n});").expect("their end")];
+        let keys: Vec<&str> = defaults
+            .lines()
+            .filter_map(|line| line.strip_prefix("    ")?.split_once(':'))
+            .map(|(key, _)| key)
+            .filter(|key| key.chars().all(|c| c.is_ascii_alphabetic()))
+            .collect();
+        assert_eq!(keys, SETTINGS_KEYS);
     }
 
     #[test]
@@ -7141,10 +7768,136 @@ mod tests {
                 .count(),
             1
         );
-        save_recents_to(&path, &r).unwrap();
+        write_atomically(&path, &recents_content(&r).unwrap()).unwrap();
         assert_eq!(load_recents_from(&path), r);
         assert_eq!(load_recents_from(&dir.join("nope.json")).len(), 0);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Whatever thread changes the list, the last content written is the list the app
+    /// holds: a change queued late cannot bring back an older list. Written to memory, so
+    /// that enough rounds fit for two changes to cross.
+    #[test]
+    fn the_last_list_written_is_the_one_the_app_holds() {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&written);
+        let writer = StateWriter::with(move |_, content| {
+            *record.lock().unwrap() = content.to_vec();
+            Ok(())
+        });
+        let store = RecentsStore::default();
+        for round in 0..2000 {
+            let together = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for opener in 0..4 {
+                    let (store, writer, together) = (&store, &writer, &together);
+                    scope.spawn(move || {
+                        let opened = PathBuf::from(format!("/db/{round}-{opener}.db"));
+                        together.wait();
+                        change_recents_in(store, writer, Ok("recents.json".into()), |r| recents_add(r, opened))
+                    });
+                }
+            });
+            writer.wait_until_written();
+            assert_eq!(*written.lock().unwrap(), recents_content(&store.0.lock().unwrap()).unwrap(), "round {round}");
+        }
+    }
+
+    /// Clear Menu right after an open, whose own write may still be under way: the file
+    /// ends empty.
+    #[test]
+    fn a_cleared_recents_list_stays_cleared() {
+        let dir = scratch_dir("recents-cleared");
+        let path = dir.join("recents.json");
+        let (store, writer) = (RecentsStore::default(), StateWriter::default());
+        for _ in 0..5 {
+            assert!(change_recents_in(&store, &writer, Ok(path.clone()), |r| recents_add(r, PathBuf::from("/db/a.db"))));
+            assert!(change_recents_in(&store, &writer, Ok(path.clone()), Vec::clear));
+            writer.wait_until_written();
+            assert!(path.is_file());
+            assert!(load_recents_from(&path).is_empty());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Opening the newest database again changes nothing, so the menu is not rebuilt; its
+    /// list is still saved when the save before it failed.
+    #[test]
+    fn opening_the_newest_database_again_changes_no_list_but_makes_up_a_failed_save() {
+        let dir = scratch_dir("recents-unchanged");
+        let path = dir.join("recents.json");
+        let (store, writer) = (RecentsStore::default(), StateWriter::default());
+        let open = |file: &str| {
+            let changed = change_recents_in(&store, &writer, Ok(path.clone()), |r| recents_add(r, PathBuf::from(file)));
+            writer.wait_until_written();
+            changed
+        };
+        assert!(open("/db/a.db"));
+        assert!(!open("/db/a.db"), "already the newest");
+        assert!(open("/db/b.db"));
+        assert!(open("/db/a.db"), "an older one comes to the top");
+        assert_eq!(load_recents_from(&path), [PathBuf::from("/db/a.db"), PathBuf::from("/db/b.db")]);
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(open("/db/c.db"), "the menu shows a list that could not be saved");
+        assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+        assert!(!open("/db/c.db"));
+        assert_eq!(load_recents_from(&path)[0], PathBuf::from("/db/c.db"), "saved after all");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A held zoom key: every step is applied, none waits for the disk, and the file ends
+    /// with the last. A new window waits for that save before it reads its zoom.
+    #[test]
+    fn a_zoom_step_is_queued_and_a_new_window_reads_the_last() {
+        let dir = scratch_dir("zoom-steps");
+        let path = dir.join("window-state.json");
+        let writer = StateWriter::default();
+        let mut zoom = ZOOM_DEFAULT;
+        for _ in 0..30 {
+            zoom = next_zoom(zoom, 1);
+            writer.queue("zoom", path.clone(), window_state_content(zoom).unwrap());
+        }
+        writer.wait_until_written();
+        assert_eq!(load_window_state_from(&path), ZOOM_MAX);
+        fs::remove_dir_all(&dir).unwrap();
+
+        let source = include_str!("lib.rs");
+        let body = |start: &str| {
+            let rest = source.split(start).nth(1).unwrap_or_else(|| panic!("{start}"));
+            rest[..rest.find("\n}\n").expect("its end")].to_string()
+        };
+        let step = body("fn change_zoom(app: &AppHandle");
+        assert!(step.contains(".queue(\"zoom\", window_state_path(app)?"));
+        assert!(!step.contains("write_atomically"), "a step does not wait for the disk");
+        let window = body("fn open_new_window(app: &AppHandle) {");
+        let saved = window.find("finish_state_writes(app);").expect("waits for the save");
+        assert!(saved < window.find("load_window_state_from(").expect("reads the zoom"));
+    }
+
+    /// The list has one way to its file, and the process does not end before what is
+    /// queued is written: not at the app's exit, and not where the Windows updater ends
+    /// it. Read from the code, since no unit test has an app to exit.
+    #[test]
+    fn every_change_of_the_recents_is_queued_and_written_before_the_process_ends() {
+        let source = include_str!("lib.rs");
+        let live = &source[..source.find("#[cfg(test)]\nmod tests").expect("tests module")];
+        assert_eq!(live.matches("writer.queue(\"recents\"").count(), 1);
+        // The store is changed there, filled at the start, and else only read.
+        assert_eq!(live.matches("RecentsStore>().0.lock().unwrap() = recents;").count(), 1);
+        assert_eq!(live.matches("RecentsStore>().0.lock().unwrap().clone()").count(), 1);
+        assert_eq!(live.matches("RecentsStore>()").count(), 3);
+        let exit = live.split("fn finish_app_exit(app: &AppHandle) {").nth(1).expect("finish_app_exit");
+        let exit = &exit[..exit.find("\n}\n").expect("its end")];
+        let at = |step: &str| exit.find(step).unwrap_or_else(|| panic!("{step}"));
+        assert!(at("close_all_sidecars(app);") < at("finish_state_writes(app);"));
+        assert!(at("finish_state_writes(app);") < at("tauri::process::restart("));
+        assert!(at("finish_state_writes(app);") < at("std::process::exit(0)"));
+        let hook = include_str!("updater.rs").split("builder.on_before_exit(move || {").nth(1).expect("the updater's hook");
+        let hook = &hook[..hook.find("})").expect("its end")];
+        assert!(hook.contains("crate::finish_state_writes(&app);"));
     }
 
     /// The Open Recent ids used to be INDICES into `RecentsStore`, and
@@ -7296,6 +8049,29 @@ mod tests {
             admit_open(&mut s, PathBuf::from("/c")),
             OpenAdmission::Deliver(PathBuf::from("/c"))
         ); // live
+    }
+
+    /// The page's question as it starts (`opens_waiting`). A yes makes it wait for the
+    /// file's open instead of starting an empty database, so it has to hold until the
+    /// `viewer_ready` that releases the file, and be no once nothing is left to come.
+    #[test]
+    fn a_waiting_open_is_told_until_it_is_released() {
+        let mut s = PendingOpenState::default();
+        assert!(!has_waiting_open(&s), "nothing asked for");
+        admit_drop(&mut s, vec![PathBuf::from("/dropped")]);
+        assert!(!has_waiting_open(&s), "a drop is not a launch's file");
+        admit_open(&mut s, PathBuf::from("/a"));
+        assert!(has_waiting_open(&s));
+        assert!(has_waiting_open(&s), "asking releases nothing");
+        assert_eq!(mark_ready(&mut s).open, vec![PathBuf::from("/a")]);
+        assert!(!has_waiting_open(&s), "released");
+        admit_open(&mut s, PathBuf::from("/b"));
+        assert!(!has_waiting_open(&s), "delivered live, never parked");
+        // A reload: the next page asks for itself.
+        mark_not_ready(&mut s);
+        assert!(!has_waiting_open(&s));
+        admit_open(&mut s, PathBuf::from("/c"));
+        assert!(has_waiting_open(&s));
     }
 
     /// The cold-start multi-selection bug: Finder hands over N files, every one of them
@@ -7698,6 +8474,19 @@ mod tests {
         );
     }
 
+    /// The shell's own `eprintln!`, which does not panic when stderr is gone, reaches the
+    /// modules declared after it and no other. On the source: the tests are built with the
+    /// standard one.
+    #[test]
+    fn every_module_writes_its_log_lines_with_the_macro_that_cannot_panic() {
+        let source = include_str!("lib.rs");
+        let defined = source.find("\n#[cfg(not(test))]\nmacro_rules! eprintln {").expect("the shell's eprintln");
+        let first = source.find("\nmod ").expect("a module");
+        assert!(defined < first, "a module declared before the macro uses the standard one");
+        let body = &source[defined..first];
+        assert!(body.contains("let _ = writeln!(std::io::stderr()"), "{body}");
+    }
+
     /// Every window-scoped delivery must name its window. The theme is the ONE
     /// legitimate app-global broadcast (it lives in the shared settings.json, so
     /// every window repaints); anything else broadcast would mean a single ⌘S or
@@ -7745,7 +8534,7 @@ mod tests {
         // to "Desktop bridge missing" until a real launch caught it. The parentheses
         // are therefore part of what this gate pins: a future edit that hoists the
         // call back out of the accessor reintroduces a dead app.
-        for event in ["desktop-menu", "desktop-open-file", "desktop-drag-drop"] {
+        for event in ["desktop-menu", "desktop-open-file", "desktop-drag-drop", "desktop-settings"] {
             assert!(
                 bridge.contains(&format!("listenBeforeReady('{event}'")),
                 "{event} must be listened for on this window, not globally"
@@ -8003,6 +8792,7 @@ mod tests {
             ("windows_security.rs", live(include_str!("windows_security.rs"))),
             ("qa_ipc_bench.rs", live(include_str!("qa_ipc_bench.rs"))),
             ("folder.rs", live(include_str!("folder.rs"))),
+            ("state_writer.rs", live(include_str!("state_writer.rs"))),
         ] {
             scanned.push(name);
             for (at, _) in code.match_indices("Command::new(") {
@@ -8223,6 +9013,34 @@ mod tests {
         let pin = &pin[..pin.find("\n}\n").expect("end of navigation_pin")];
         assert!(pin.contains("reported_unsaved(&windows, &label)"), "{pin}");
         assert!(pin.contains("navigation_refusal(url, &allowed, unsaved)"), "{pin}");
+    }
+
+    /// A page whose process macOS ended cannot take its report of unsaved work back, and
+    /// the pin refused the load that brings the window back: it stayed empty (seen in the
+    /// app with one unsaved edit). The report goes before the load, for that window alone,
+    /// and the user is told when it named unsaved work.
+    #[test]
+    fn a_page_whose_process_ended_loads_again_and_its_lost_work_is_told() {
+        let windows = Windows::default();
+        *window_state(&windows, "main").unsaved.lock().unwrap() = normalise_unsaved(true, 2);
+        *window_state(&windows, "db-1").unsaved.lock().unwrap() = normalise_unsaved(true, 1);
+        let page = served_origin().join("viewer.html").unwrap();
+        let refusal = |label| navigation_refusal(&page, &[served_origin()], reported_unsaved(&windows, label));
+        assert_eq!(refusal("main"), Some(NavigationRefusal::UnsavedChanges));
+        let lost = take_unsaved(&windows, "main");
+        assert_eq!(refusal("main"), None);
+        assert_eq!(refusal("db-1"), Some(NavigationRefusal::UnsavedChanges), "another window keeps its own");
+        assert!(lost_with_the_page(lost).unwrap().contains("the unsaved changes of 2 databases are lost. Their files are as last saved"));
+        assert!(lost_with_the_page(normalise_unsaved(true, 1)).unwrap().contains("the unsaved changes of 1 database are lost. Its file is as last saved"));
+        assert_eq!(lost_with_the_page(take_unsaved(&windows, "main")), None);
+        assert_eq!(take_unsaved(&windows, "never seen"), UnsavedState::default());
+
+        let source = include_str!("lib.rs");
+        let live = &source[..source.find("#[cfg(test)]\nmod tests").expect("tests module")];
+        let ended = live.split("fn page_process_ended<").nth(1).expect("page_process_ended");
+        let ended = &ended[..ended.find("\n}\n").expect("end of page_process_ended")];
+        assert!(ended.find("take_unsaved(").unwrap() < ended.find("webview.reload()").unwrap(), "{ended}");
+        assert!(live.contains("on_web_content_process_terminate(|webview|"));
     }
 
     /// Windows paths come back from `canonicalize` in the verbatim form, and the
@@ -8939,14 +9757,18 @@ mod tests {
 
         let recents = dir.join("recents.json");
         symlink(&victim, &recents).unwrap();
-        save_recents_to(&recents, &[PathBuf::from("/tmp/a.db")]).unwrap();
+        let writer = StateWriter::default();
+        let list = recents_content(&[PathBuf::from("/tmp/a.db")]).unwrap();
+        writer.queue("recents", recents.clone(), list);
+        writer.wait_until_written();
         assert_eq!(fs::read(&victim).unwrap(), b"victim contents");
         assert!(fs::symlink_metadata(&recents).unwrap().file_type().is_file());
         assert_eq!(load_recents_from(&recents), vec![PathBuf::from("/tmp/a.db")]);
 
         let state = dir.join("window-state.json");
         symlink(&victim, &state).unwrap();
-        save_window_state_to(&state, 1.5).unwrap();
+        writer.queue("zoom", state.clone(), window_state_content(1.5).unwrap());
+        writer.wait_until_written();
         assert_eq!(fs::read(&victim).unwrap(), b"victim contents");
         assert!(fs::symlink_metadata(&state).unwrap().file_type().is_file());
         assert!((load_window_state_from(&state) - 1.5).abs() < 1e-9);
@@ -8973,12 +9795,12 @@ mod tests {
 
         let recents = dir.join("recents.json");
         fs::create_dir(&recents).unwrap();
-        assert!(save_recents_to(&recents, &[PathBuf::from("/tmp/a.db")]).is_err());
+        assert!(state_writer::write_if_changed(&recents, &recents_content(&[PathBuf::from("/tmp/a.db")]).unwrap()).is_err());
         assert!(load_recents_from(&recents).is_empty());
 
         let state = dir.join("window-state.json");
         fs::create_dir(&state).unwrap();
-        assert!(save_window_state_to(&state, 2.0).is_err());
+        assert!(state_writer::write_if_changed(&state, &window_state_content(2.0).unwrap()).is_err());
         assert_eq!(load_window_state_from(&state), ZOOM_DEFAULT);
 
         let settings = dir.join("settings.json");
@@ -9106,15 +9928,17 @@ mod tests {
             );
         }
 
-        // The commands that MAY stay sync: each one is a bounded, non-blocking
-        // state update, and `viewer_ready` must stay on the main thread
-        // because it reaches `set_menu`. Everything else must be `async fn`.
+        // The commands that MAY stay sync: each one is a bounded state update, and
+        // `viewer_ready` must stay on the main thread because it reaches `set_menu`.
+        // `save_settings` alone writes a file there (see its comment). Everything
+        // else must be `async fn`.
         let allowed_sync = [
             "fn load_settings",
             "fn save_settings",
             "fn set_title",
             "fn adjust_zoom",
             "fn set_unsaved_state",
+            "fn opens_waiting",
             "fn viewer_ready",
         ];
         // Assembled and matched as a whole LINE, for the same reason as the
@@ -9158,7 +9982,7 @@ mod tests {
         }
         // Every command in `generate_handler!` is accounted for; a new one
         // added without an annotation would drop this count.
-        assert_eq!(seen, 24, "the command surface changed size");
+        assert_eq!(seen, 25, "the command surface changed size");
         assert_eq!(bench, 3, "the bench build's command surface changed size");
 
         // …and the file-I/O commands, the import read included.
@@ -9923,6 +10747,52 @@ mod tests {
         }
     }
 
+    /// Another program sees the file a save has just put in place and writes it before the
+    /// save has recorded it: the next save finds that, whatever the size, after a Save and
+    /// after a Save As that adopts its file. An attribute alone changed, or nothing, keeps
+    /// the next save.
+    #[test]
+    fn a_write_between_the_rename_and_the_record_of_a_save_is_found_by_the_next() {
+        const MINE: &[u8] = b"SQLite format 3\0mine";
+        let writes = |db: &Path, theirs: &[u8]| {
+            fs::OpenOptions::new().write(true).open(db).unwrap().write_all(theirs).unwrap();
+            // As a later write would, however coarse this volume's clock.
+            move_write_time(db);
+        };
+        type Meanwhile<'a> = &'a dyn Fn(&Path);
+        let cases: [(&str, Meanwhile, bool); 4] = [
+            ("written at the same size", &|db| writes(db, b"SQLite format 3\0your"), false),
+            ("written longer", &|db| writes(db, b"SQLite format 3\0theirs, longer"), false),
+            ("an attribute changed", &|db| assert!(move_change_time_only(db)), true),
+            ("untouched", &|_| (), true),
+        ];
+        type Write<'a> = &'a dyn Fn(&WindowState, &Path) -> Result<Published, String>;
+        let saves: [(&str, Write); 2] = [
+            ("Save", &|state, db| write_over_database(state, db, MINE)),
+            ("Save As", &|_, db| write_published(db, MINE)),
+        ];
+        let dir = scratch_dir("written-before-the-record");
+        let mut wrong = Vec::new();
+        for (save, write) in saves {
+            for (case, meanwhile, passes) in cases {
+                let db = dir.join("x.db");
+                fs::write(&db, b"SQLite format 3\0read").unwrap();
+                let state = WindowState::default();
+                let (_bytes, generation) = read_regular_file_bounded(&db, None).unwrap();
+                record_generation(&state, &db, Some(generation));
+                let published = write(&state, &db).unwrap();
+                meanwhile(&db);
+                record_written(&state, &db, MINE, published);
+                let next = assert_generation_current(&state, &db);
+                if next.is_ok() != passes || next.as_ref().is_err_and(|e| !e.starts_with("ERR_FILE_CHANGED: ")) {
+                    wrong.push(format!("{save}, {case}: {next:?}"));
+                }
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// Both times can move after this window's save with nothing written: a CIFS client
     /// closes the saved file up to a second later. The next save and the reopen go through
     /// and take the times the file has now; a rewrite of the same size is still refused.
@@ -10033,20 +10903,21 @@ mod tests {
             FILES_DIGESTED.with(|files| files.get()) - before
         };
         // Written until its time has a part below a second, which any one write can lack.
-        let finely = |write: &dyn Fn()| loop {
+        let finely = |write: &mut dyn FnMut()| loop {
             write();
             if WasmGeneration::of_path(&db).unwrap().tick_open_at(UNIX_EPOCH) {
                 continue;
             }
             break;
         };
-        finely(&|| fs::write(&db, bytes).unwrap());
+        finely(&mut || fs::write(&db, bytes).unwrap());
         read();
         let quick = reads_for(&|| {
             for _ in 0..3 {
                 assert_generation_current(&state, &db).unwrap();
-                finely(&|| write_atomically(&db, bytes).unwrap());
-                record_written(&state, &db, bytes, None);
+                let mut published = None;
+                finely(&mut || published = write_published(&db, bytes).unwrap());
+                record_written(&state, &db, bytes, published);
             }
             read();
             assert!(database_still_read(&allowlist, &files, &state, "main", &spelled, None).unwrap());
@@ -10237,7 +11108,7 @@ mod tests {
         let save = &save[..save.find("async fn save_file_as").expect("save_file_as follows")];
         let allowlisted = save.find("assert_allowlisted").expect("layer 1");
         let guard = save.find("assert_generation_current").expect("the stale-image guard");
-        let write = save.find("write_published(").expect("the write");
+        let write = save.find("write_over_database(").expect("the write");
         let rerecord = save.find("record_written").expect("re-record after the rename");
         assert!(allowlisted < guard && guard < write && write < rerecord, "order: allowlist, guard, write, re-record");
         assert!(save.contains("crate::blocking("), "the guard and the write share one blocking body");
@@ -10305,9 +11176,9 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
 
         assert!(unpicked.unwrap_err().starts_with("path not allowlisted: "));
-        assert_eq!(answers, (Ok(false), Ok(true), Ok(true)));
+        assert_eq!(answers, (Ok(Writable::File(false)), Ok(Writable::File(true)), Ok(Writable::File(true))));
         #[cfg(windows)]
-        assert_eq!(busy, Ok(true));
+        assert_eq!(busy, Ok(Writable::File(true)));
         let refused = save.0.expect("an in-place save is refused");
         assert!(refused.starts_with("ERR_FILE_READ_ONLY: \"locked.db\" is read-only"), "{refused}");
         assert!(refused.contains("Your unsaved changes remain available") && refused.contains("Export Database"), "{refused}");
@@ -10315,9 +11186,9 @@ mod tests {
         assert!(adopt.0.is_some_and(|e| e.starts_with("ERR_FILE_READ_ONLY: \"locked.db\" is read-only")));
         assert_eq!((adopt.1, adopt.2), (None, None));
         #[cfg(unix)]
-        assert_eq!(through_a_link, (Ok(false), true, None));
+        assert_eq!((through_a_link.0.is_ok_and(|a| a != Writable::File(true)), through_a_link.1, through_a_link.2), (true, true, None));
         assert_eq!((locked_after, open_after), (locked_before, open_before), "asking changed a file");
-        assert_eq!(writable_again, Ok(true));
+        assert_eq!(writable_again, Ok(Writable::File(true)));
 
         // Wired in, on the source: the save asks after the checks that name a change to
         // the file, and before the write.
@@ -10326,7 +11197,41 @@ mod tests {
         let save = &save[..save.find("async fn save_file_as").expect("save_file_as follows")];
         let log = save.find("snapshot_refusal(").expect("the log check");
         let asked = save.find("read_only_refusal(").expect("the read-only check");
-        assert!(log < asked && asked < save.find("write_published(").expect("the write"));
+        assert!(log < asked && asked < save.find("write_over_database(").expect("the write"));
+    }
+
+    /// A database picked by a link to it opens read-only, with the file it leads to named,
+    /// and an in-place save there is refused: it would put a new file in place of the link,
+    /// and the database would stay as it was. A link further up the path changes nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_database_reached_by_a_link_to_it_is_not_saved_over_the_link() {
+        let dir = fs::canonicalize(scratch_dir("save-by-link")).unwrap();
+        let (real, link) = (dir.join("real.db"), dir.join("shortcut.db"));
+        fs::write(&real, b"SQLite format 3\0").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let folder = dir.with_extension("folder-link");
+        std::os::unix::fs::symlink(&dir, &folder).unwrap();
+        let through_folder = folder.join("real.db");
+
+        let allowlist = SessionAllowlist::default();
+        for path in [&real, &link, &through_folder] {
+            allowlist.add_picked(path.clone());
+        }
+        let ask = |path: &Path| database_is_writable(&allowlist, path.to_str().unwrap());
+        assert!(native::resolve_bound_path(&allowlist, &link).unwrap_err().contains("is a symlink"));
+        assert_eq!(ask(&link), Ok(Writable::LinkTo(real.display().to_string())));
+        assert_eq!(serde_json::to_value(ask(&link).unwrap()).unwrap(), serde_json::json!(real));
+        let refused = read_only_refusal(&link).expect("a save over the link");
+        assert!(refused.starts_with(&format!("ERR_FILE_READ_ONLY: \"shortcut.db\" is a link to {}", real.display())), "{refused}");
+        assert!(refused.contains("Your unsaved changes remain available") && refused.contains("Export Database"), "{refused}");
+        for path in [&real, &through_folder] {
+            assert_eq!(ask(path), Ok(Writable::File(true)));
+            assert_eq!(serde_json::to_value(ask(path).unwrap()).unwrap(), serde_json::json!(true));
+            assert_eq!(read_only_refusal(path), None);
+        }
+        fs::remove_file(&folder).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `database_unchanged` (its body, `database_still_read`) refuses every file the
@@ -10402,6 +11307,144 @@ mod tests {
         }
         fs::remove_dir_all(&dir).unwrap();
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A database read with a program that writes the file played by `other`, which is called
+    /// at each `ReadStep` with how often that step came: what the page is handed, and how
+    /// often the file was read.
+    fn read_beside(state: &WindowState, db: &Path, mut other: impl FnMut(ReadStep, usize) + 'static) -> (Result<Vec<u8>, String>, usize) {
+        let allowlist = SessionAllowlist::default();
+        allowlist.add_picked(db.to_path_buf());
+        let files = native::OpenFiles::default();
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (counted, mut again) = (reads.clone(), 0);
+        let hook = move |step| {
+            let nth = match step {
+                ReadStep::Read => counted.replace(counted.get() + 1) + 1,
+                ReadStep::Again => {
+                    again += 1;
+                    again
+                }
+            };
+            other(step, nth)
+        };
+        READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        let read = read_database(&allowlist, &files, state, "main", db.to_str().unwrap(), None);
+        READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+        (read, reads.get())
+    }
+
+    /// The journal of a transaction under way beside `db`.
+    fn put_journal(db: &Path) {
+        let mut hot = JOURNAL_MAGIC.to_vec();
+        hot.resize(512, 0);
+        fs::write(db.with_extension("db-journal"), &hot).unwrap();
+    }
+
+    /// Another program writes the file while it is read for the WebAssembly engine: the page
+    /// is handed the file as it is after that write, never the bytes read meanwhile. A file
+    /// nobody writes, or whose attributes alone change, is read once and not hashed again.
+    #[test]
+    fn a_database_written_while_it_is_read_is_read_again() {
+        use ReadStep::{Again, Read};
+        const BEFORE: &[u8] = b"SQLite format 3\0before";
+        const AFTER: &[u8] = b"SQLite format 3\0after.";
+        const LONGER: &[u8] = b"SQLite format 3\0after, and longer";
+        let dir = scratch_dir("written-while-read");
+        let db = dir.join("x.db");
+        let write = |bytes: &'static [u8]| {
+            let db = db.clone();
+            move || fs::OpenOptions::new().write(true).open(&db).unwrap().write_all(bytes).unwrap()
+        };
+        type Other = Box<dyn FnMut(ReadStep, usize)>;
+        let (same_size, longer) = (write(AFTER), write(LONGER));
+        let cases: [(&str, Other, &[u8], usize); 5] = [
+            ("nobody writes", Box::new(|_, _| ()), BEFORE, 1),
+            ("an attribute changes", {
+                let db = db.clone();
+                Box::new(move |_, _| assert!(move_change_time_only(&db)))
+            }, BEFORE, 1),
+            ("written at the same size", {
+                let db = db.clone();
+                Box::new(move |step, nth| if (step, nth) == (Read, 1) {
+                    same_size();
+                    move_write_time(&db);
+                })
+            }, AFTER, 2),
+            ("written longer, its write time put back", {
+                let db = db.clone();
+                Box::new(move |step, nth| if (step, nth) == (Read, 1) {
+                    let modified = fs::metadata(&db).unwrap().modified().unwrap();
+                    longer();
+                    fs::OpenOptions::new().write(true).open(&db).unwrap().set_modified(modified).unwrap();
+                })
+            }, LONGER, 2),
+            // Nothing of the transaction is in the file yet; its journal is still there at the
+            // second look, and gone at the third.
+            ("a transaction begins and ends", {
+                let db = db.clone();
+                Box::new(move |step, nth| match (step, nth) {
+                    (Read, 1) => put_journal(&db),
+                    (Again, 2) => fs::remove_file(db.with_extension("db-journal")).unwrap(),
+                    _ => (),
+                })
+            }, BEFORE, 2),
+        ];
+        let mut wrong = Vec::new();
+        for (case, other, want, times) in cases {
+            fs::write(&db, BEFORE).unwrap();
+            let state = WindowState::default();
+            let digested = FILES_DIGESTED.with(|files| files.get());
+            let (read, reads) = read_beside(&state, &db, other);
+            let digested = FILES_DIGESTED.with(|files| files.get()) - digested;
+            let _ = fs::remove_file(db.with_extension("db-journal"));
+            // What was handed over is what the record is of.
+            let saved = assert_generation_current(&state, &db);
+            if read.as_deref() != Ok(want) || (reads, digested) != (times, 0) || saved.is_err() {
+                let read = read.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                wrong.push(format!("{case}: {read:?}, {reads} reads, {digested} hashed again, the next save {saved:?}"));
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A program that writes the file all the time, or whose transaction does not end: the
+    /// read ends in a sentence, soon (none begins once the ones before it took long), and what
+    /// this window read before stays what its next save is checked against.
+    #[test]
+    fn a_database_that_is_written_all_the_time_is_refused_in_words() {
+        let dir = scratch_dir("written-all-the-time");
+        let db = dir.join("x.db");
+        let mut wrong = Vec::new();
+        for (case, code, times, saves) in [
+            ("written at every read", "ERR_DATABASE_LOCKED: Another program is writing \"x.db\"", 4, false),
+            ("a journal that stays", "ERR_DATABASE_HAS_JOURNAL: \"x.db\"", 1, true),
+        ] {
+            fs::write(&db, b"SQLite format 3\0before").unwrap();
+            let state = WindowState::default();
+            read_beside(&state, &db, |_, _| ()).0.unwrap();
+            let theirs = db.clone();
+            let (read, reads) = read_beside(&state, &db, move |step, _| {
+                if step == ReadStep::Read {
+                    if saves {
+                        put_journal(&theirs);
+                    } else {
+                        fs::OpenOptions::new().write(true).open(&theirs).unwrap().write_all(b"SQLite format 3\0theirs").unwrap();
+                        move_write_time(&theirs);
+                    }
+                }
+            });
+            let _ = fs::remove_file(db.with_extension("db-journal"));
+            let saved = assert_generation_current(&state, &db);
+            if !read.as_ref().is_err_and(|e| e.starts_with(code)) || reads != times || saved.is_ok() != saves {
+                wrong.push(format!("{case}: {read:?}, {reads} reads, the next save {saved:?}"));
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(reads_again(1, Duration::ZERO) && !reads_again(DATABASE_READS, Duration::ZERO));
+        assert!(!reads_again(1, DATABASE_READS_WITHIN));
     }
 
     /// `database_unchanged`'s answer: true only while this window's record of the file

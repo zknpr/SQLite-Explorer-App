@@ -30,8 +30,10 @@ import { encodeCellEdits, encodeRowIds } from '../../src/core/history-codec';
 import {
     encodePrimaryKeyRecordId,
     isPrimaryKeyRecordId,
-    isReadOnlyPrimaryKeyRecordId
+    isReadOnlyPrimaryKeyRecordId,
+    schemaAnswerJsonSql
 } from '../../src/core/row-identity';
+import { encodeFrameValue } from '../../core/native/frame-codec.js';
 import { validateRowId } from '../../src/core/sql-utils';
 import type { CellUpdate, CellValue, PrimaryKeyColumn, RecordId } from '../../src/core/types';
 
@@ -1159,6 +1161,8 @@ describe('WASM worker views', () => {
             ),
             (error: Error) => {
                 assert.match(error.message, /1024 bytes/);
+                assert.match(error.message, /Choose fewer columns, or export a view/);
+                assert.doesNotMatch(error.message, /native engine/i);
                 assert.doesNotMatch(error.message, /web demo/i);
                 assert.doesNotMatch(error.message, /desktop extension/i);
                 return true;
@@ -3883,6 +3887,47 @@ describe('WASM worker views', () => {
         await worker.invoke('closeCellReadSession', textSession.sessionId);
     });
 
+    it('answers every chunk of a large value with its own bytes, in sequence and out of it', async () => {
+        const worker = await createWorkerHarness();
+        const mebibyte = 1024 * 1024;
+        const value = Uint8Array.from({ length: 11 * mebibyte + 4321 }, (_, index) => (index * 31 + (index >>> 11)) & 255);
+        await worker.invoke('runQuery', 'CREATE TABLE long_cells (value BLOB)');
+        await worker.invoke('insertRow', 'long_cells', { value });
+        const target = { table: 'long_cells', rowId: 1, column: 'value' };
+        const readAt = async (sessionId: string, bytes: Uint8Array, offset: number, maxBytes: number) => {
+            const chunk = await worker.invoke('readCellChunk', sessionId, offset, maxBytes);
+            const expected = bytes.slice(offset, offset + maxBytes);
+            const label = `${offset}+${maxBytes}`;
+            assert.strictEqual(chunk.byteOffset, offset, label);
+            assert.strictEqual(chunk.bytes.byteLength, expected.byteLength, label);
+            assert.strictEqual(chunk.bytes.buffer.byteLength, expected.byteLength, `${label} carries no other bytes`);
+            assert.ok(Buffer.from(chunk.bytes).equals(Buffer.from(expected)), label);
+            assert.strictEqual(chunk.done, offset + expected.byteLength >= bytes.byteLength, label);
+            return offset + expected.byteLength;
+        };
+
+        const session = await worker.invoke('openCellReadSession', target);
+        for (const size of [mebibyte, 700_001]) {
+            for (let offset = 0; offset < value.length;) offset = await readAt(session.sessionId, value, offset, size);
+        }
+        // Back, ahead, across where a sequence began or ended, and past the end.
+        for (const [offset, size] of [
+            [5, 10], [15, 10], [25, mebibyte], [20, 10], [24, 2], [8 * mebibyte + 20, 10], [8 * mebibyte + 30, mebibyte],
+            [9 * mebibyte + 30, mebibyte], [10 * mebibyte + 30, mebibyte], [11 * mebibyte + 30, mebibyte], [value.length - 1, 9], [value.length, 9], [value.length, 9],
+            [value.length + 5, 9], [0, 1], [1, 1], [1, mebibyte]
+        ]) await readAt(session.sessionId, value, offset, size);
+        await worker.invoke('closeCellReadSession', session.sessionId);
+
+        // Another session reads what the cell holds then, not what the last one kept.
+        const replaced = value.slice().reverse();
+        await worker.invoke('runQuery', 'DELETE FROM long_cells');
+        await worker.invoke('insertRow', 'long_cells', { value: replaced });
+        const later = await worker.invoke('openCellReadSession', target);
+        await readAt(later.sessionId, replaced, mebibyte, mebibyte);
+        for (let offset = 0; offset < replaced.length;) offset = await readAt(later.sessionId, replaced, offset, mebibyte);
+        await worker.invoke('closeCellReadSession', later.sessionId);
+    });
+
     it('answers getCellMetadata exactly, and refuses a target it cannot resolve', async () => {
         // Coverage gap closure: getCellMetadata had NO test on either engine,
         // despite being the gate desktop-api.js consults before every single
@@ -4556,6 +4601,38 @@ describe('WASM worker views', () => {
         assert.ok(scansTo(resized.sql, 18), `old page size: did not fall back:\n${resized.sql}`);
     });
 
+    it('walks a sort back over ranges of the index that orders it, and an unindexed one in one scan', async () => {
+        const observed: string[] = [];
+        const worker = await createWorkerHarness({ onSql: (_kind, sql) => observed.push(sql) });
+        await worker.invoke(
+            'runQuery',
+            'CREATE TABLE demo_back (id INTEGER PRIMARY KEY, s TEXT, u TEXT, k TEXT NOT NULL); ' +
+            'WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 40) ' +
+            "INSERT INTO demo_back SELECT n, nullif('v' || (n % 7), 'v3'), nullif('v' || (n % 7), 'v3'), 'k' || (n % 7) FROM seq; " +
+            'CREATE INDEX demo_back_s ON demo_back(s); CREATE INDEX demo_back_k ON demo_back(k)'
+        );
+        // A page near the start is read by OFFSET, so the seeks are asked for far from it.
+        const page = async (orderBy: string, pageIndex: number, keyset?: object, offset = pageIndex * 8) => {
+            observed.length = 0;
+            const answer = await worker.invoke('fetchTableData', 'demo_back', {
+                columns: ['rowid', 'id', 's', 'u', 'k'], globalFilterColumns: ['id', 's', 'u', 'k'],
+                orderBy, orderDir: 'ASC', limit: 8, pageSize: 8, offset, ...(keyset ? { keyset } : {})
+            });
+            return { rows: JSON.stringify(answer.rows), anchors: answer.keysetAnchors, sql: observed.find(sql => /"page_row"/.test(sql))! };
+        };
+        for (const [orderBy, ranges, one] of [['s', true, false], ['k', false, false], ['u', false, true]] as const) {
+            const third = await page(orderBy, 2);
+            const keyset = { mode: 'before', anchor: third.anchors.first };
+            const back = await page(orderBy, 1, keyset, 1_000_000);
+            const near = await page(orderBy, 1, keyset);
+            assert.strictEqual(back.rows, (await page(orderBy, 1)).rows, orderBy);
+            assert.strictEqual(near.rows, back.rows, orderBy);
+            assert.strictEqual(/ OFFSET 8\)/.test(near.sql), !one, `${orderBy}: ${near.sql}`);
+            assert.strictEqual(/"page_near"/.test(back.sql), ranges, `${orderBy}: ${back.sql}`);
+            assert.strictEqual(/ OR "\w" IS NULL/.test(back.sql), one, `${orderBy}: ${back.sql}`);
+        }
+    });
+
     it('seeks int64 anchors beyond 2^53 exactly on NONE-affinity sort columns', async () => {
         const worker = await createWorkerHarness();
         await worker.invoke(
@@ -4661,7 +4738,7 @@ describe('WASM worker views', () => {
         assert.strictEqual(shadow.keysetAnchors, undefined);
         assert.ok(
             observed.some(sql =>
-                sql === 'SELECT "rowid", "rowid" FROM main."demo_shadow_order" LIMIT 10 OFFSET 0'
+                sql === 'SELECT `rowid`, `rowid` FROM main."demo_shadow_order" LIMIT 10 OFFSET 0'
             ),
             `expected the unchanged shadowed-table SQL, saw:\n${observed.join('\n')}`
         );
@@ -5287,6 +5364,41 @@ describe('WASM worker views', () => {
             0,
             'schema identity must use one set-based metadata query'
         );
+    });
+
+    it('has its schema answer written by SQLite as the native frame writes it, or not at all', async () => {
+        const quoted = (name: string) => '"' + name.replace(/"/g, '""') + '"';
+        const written = async (statements: string[]) => {
+            const worker = await createWorkerHarness();
+            if (statements.length > 0) await worker.invoke('runQuery', statements.join(';\n'));
+            const answer = JSON.parse(JSON.stringify(await worker.invoke('fetchSchema')));
+            return { text: await workerScalar(worker, schemaAnswerJsonSql()), frame: JSON.stringify(encodeFrameValue(answer)), answer };
+        };
+        const names = ['plain', 'Üñí', '日本', '😀 smile', 'a"b', "it's", 'back`tick', 'back\\slash', 'tab\there', 'nl\nline', 'cr\rx',
+            'bs\bff\f', 'ctl\x01\x1f\x7f', 'ls\u2028ps\u2029', '', '  ', 'sqliteXname', '{"kind":1}', 'null', '__proto__',
+            'a.b', '</script>', 'pragma_table_list', 'pragma_table_info', 'pragma_index_list', 'pragma_index_xinfo', 'json_quote', 'listed'];
+        const all = await written(names.flatMap(name => [
+            `CREATE TABLE ${quoted(name)} (id INTEGER PRIMARY KEY, value)`,
+            `CREATE INDEX ${quoted('i ' + name)} ON ${quoted(name)} (value)`,
+            `CREATE VIEW ${quoted('v ' + name)} AS SELECT 1 AS a`,
+            // A key of three columns out of their order, one descending, two with a collation, one of a type to escape.
+            `CREATE TABLE ${quoted('w ' + name)} (a, ${quoted(name || 'x')} TEXT COLLATE NOCASE, c "ty""pe", d "IN""T", e BLOB COLLATE RTRIM, ` +
+                `g AS (a || 1), PRIMARY KEY (d, ${quoted(name || 'x')} DESC, e)) WITHOUT ROWID`
+        ]).concat('CREATE VIRTUAL TABLE docs USING fts4(body)'));
+        assert.strictEqual(all.answer.tables.length, 2 * names.length + 6);
+        assert.strictEqual(all.answer.tables.filter((table: any) => table.identity.kind === 'primaryKey').length, names.length);
+        assert.strictEqual(all.text, all.frame);
+        assert.strictEqual((await written([])).text, '{"tables":[],"views":[],"indexes":[]}');
+
+        // What the frame escapes, or json_quote refuses, is left to the rows.
+        for (const statements of [
+            ['CREATE TABLE "~t" (a)'], ['CREATE VIEW "~v" AS SELECT 1'], ['CREATE TABLE t (a)', 'CREATE INDEX "~i" ON t (a)'],
+            ['CREATE TABLE t ("~k" PRIMARY KEY) WITHOUT ROWID'], ['CREATE TABLE t (k "~INT" PRIMARY KEY) WITHOUT ROWID']
+        ]) {
+            const { text, frame } = await written(['CREATE TABLE other (a)', ...statements]);
+            assert.strictEqual(text, null, statements.join());
+            assert.ok(frame.includes('"~~'), frame);
+        }
     });
 
     it('enumerates and loads demo tables that shadow PRAGMA virtual-table names', async () => {
@@ -5944,6 +6056,24 @@ describe('WASM worker views', () => {
         assert.deepStrictEqual(
             { ...await worker.invoke('setPragma', 'auto_vacuum', 1) },
             { previous: 0, value: 0 }
+        );
+    });
+
+    it('refuses journal_mode OFF, in every spelling SQLite takes, and leaves it to the console', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE t (id INTEGER PRIMARY KEY)');
+        for (const value of ['OFF', 'off', 'Of', 'o', false]) {
+            await assert.rejects(
+                worker.invoke('setPragma', 'journal_mode', value),
+                /Journal Mode cannot be OFF here: Save, undo and discard need a journal/
+            );
+        }
+        assert.strictEqual((await worker.invoke('getPragmas')).journal_mode, 'delete');
+        await worker.invoke('runConsole', 'PRAGMA journal_mode = OFF');
+        assert.strictEqual((await worker.invoke('getPragmas')).journal_mode, 'off');
+        assert.deepStrictEqual(
+            { ...await worker.invoke('setPragma', 'journal_mode', 'MEMORY') },
+            { previous: 'off', value: 'memory' }
         );
     });
 
@@ -7721,6 +7851,20 @@ describe('web demo worker engine defects', () => {
             await workerScalar(worker, 'SELECT seen_id FROM demo_reverse_trigger_log'),
             29
         );
+    });
+
+    it('rejects a schema change that breaks a trigger on a table named begin', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery',
+            'CREATE TABLE rows_of (id INTEGER); CREATE TABLE log (id INTEGER); CREATE TABLE begin (event_id INTEGER); ' +
+            'CREATE VIEW one AS SELECT id FROM rows_of; CREATE VIEW two AS SELECT id FROM rows_of; ' +
+            'CREATE TRIGGER on_bare AFTER INSERT ON begin BEGIN INSERT INTO log SELECT id FROM one; END; ' +
+            'CREATE TRIGGER on_qualified AFTER DELETE ON main.begin BEGIN INSERT INTO log SELECT id FROM two; END');
+        await assert.rejects(worker.invoke('dropView', 'one'), /would break existing trigger.*on_bare/is);
+        await assert.rejects(worker.invoke('dropView', 'two'), /would break existing trigger.*on_qualified/is);
+        // The control: with its trigger gone the same drop goes through.
+        await worker.invoke('runQuery', 'DROP TRIGGER on_bare');
+        await worker.invoke('dropView', 'one');
     });
 
     it('rejects demo column additions that activate broken UPDATE OF triggers', async () => {
@@ -11502,11 +11646,27 @@ describe('web demo worker packed grid pages', () => {
             "CREATE TABLE nul (v TEXT); INSERT INTO nul VALUES ('a' || char(0) || 'b'); " +
             "CREATE TABLE bom (v TEXT); INSERT INTO bom VALUES (char(65279) || 'x'); " +
             "CREATE TABLE shadow (rowid TEXT, v); INSERT INTO shadow VALUES ('r1', 1), ('r2', 2); " +
-            "CREATE TABLE empty (a INTEGER, b TEXT);");
+            "CREATE TABLE empty (a INTEGER, b TEXT); " +
+            "CREATE TABLE blobs (id INTEGER PRIMARY KEY, v, w); " +
+            "INSERT INTO blobs VALUES (1, x'', 'a'), (2, x'00', 9007199254740993), (3, zeroblob(300), 'b'), (4, x'00ff10', printf('%.*c', 300, 'x')); " +
+            "CREATE TABLE flakes (id INTEGER PRIMARY KEY, v); " +
+            "INSERT INTO flakes VALUES (-9007199254740993, 'min'), (5, 'small'), (9007199254740992, 'past'), (9223372036854775807, x'01'); " +
+            "CREATE VIEW flake_view AS SELECT id AS rowid, v FROM flakes; " +
+            "CREATE TABLE aliased (rowid INTEGER PRIMARY KEY, v); INSERT INTO aliased SELECT id, v FROM flakes;");
         for (const [table, options, plain] of [
-            // BLOBs, NUL and BOM-leading TEXT, malformed UTF-8, INTEGERs past 2^53.
+            // NUL and BOM-leading TEXT, malformed UTF-8.
             ['edge', { limit: 50, offset: 0 }, false],
-            ['unsafe', { limit: 50, offset: 0 }, false],
+            // INTEGERs past 2^53 and BLOBs, whole and clipped.
+            ['unsafe', { limit: 50, offset: 0 }, true],
+            ['blobs', { limit: 50, offset: 0 }, true],
+            ['blobs', { limit: 50, offset: 0, maxInlineCellBytes: 64 }, true],
+            ['blobs', { limit: 3, offset: 0, columns: ['rowid', 'id', 'v', 'w'], orderBy: 'v', orderDir: 'DESC', keyset: { mode: 'first' }, pageSize: 3 }, true],
+            // A rowid past 2^53 is its exact text; a column only named so is a value, which the rows route settles.
+            ['flakes', { limit: 50, offset: 0, columns: ['rowid', 'id', 'v'], keyset: { mode: 'first' }, pageSize: 50 }, true],
+            ['flakes', { limit: 50, offset: 0 }, true],
+            ['flake_view', { limit: 50, offset: 0 }, false],
+            ['aliased', { limit: 50, offset: 0 }, false],
+            ['aliased', { limit: 50, offset: 0, columns: ['rowid', 'v'], keyset: { mode: 'first' }, pageSize: 50 }, true],
             // A primary key's record ids are the identity steps' to write.
             ['keyed', { limit: 50, offset: 0, columns: ['rowid', 'k', 'v'] }, false],
             // A rowid table keyed by TEXT is addressed by its rowid.
@@ -11515,7 +11675,7 @@ describe('web demo worker packed grid pages', () => {
             ['bom', { limit: 50, offset: 0 }, false],
             // A declared rowid column shadows the rowid: the identity steps remap the page.
             ['shadow', { limit: 50, offset: 0, columns: ['rowid', 'v'], keyset: { mode: 'first' }, pageSize: 50 }, false],
-            // An empty page: no cells, three empty buffers.
+            // An empty page: no cells, six empty buffers.
             ['empty', { limit: 50, offset: 0 }, true],
             ['empty', { limit: 50, offset: 0, columns: ['rowid', 'a', 'b'], keyset: { mode: 'first' }, pageSize: 50 }, true]
         ] as const) {
@@ -12079,6 +12239,8 @@ describe('engine history under the review of its first full build', () => {
         // The prior is NULL; the new value is a MiB of TEXT the engine keeps.
         assert.ok(edit.history.bytes >= MiB, String(edit.history.bytes));
         assert.equal(await workerScalar(worker, "SELECT json_extract(meta, '$.bytes') FROM temp.__sqlx_history WHERE id = " + edit.history.id), edit.history.bytes);
+        // What the engine's own limit sums (admitEntry).
+        assert.equal(await workerScalar(worker, 'SELECT bytes FROM temp.__sqlx_history WHERE id = ' + edit.history.id), edit.history.bytes);
     });
 
     it('refuses an entry whose catalog row was changed, running nothing it names', async () => {
@@ -12107,6 +12269,148 @@ describe('engine history under the review of its first full build', () => {
         await worker.invoke('runConsole', 'CREATE TEMP TRIGGER watch AFTER INSERT ON temp.__sqlx_history BEGIN UPDATE main.t SET r = 99; END', {});
         await assert.rejects(editCells(worker, 't', [{ rowId: 1, column: 'r', value: 2.5 }]), /TEMP objects were changed outside SQLite Explorer/);
         assert.equal(await workerScalar(worker, 'SELECT r FROM t'), 9);
+    });
+});
+
+/**
+ * What one operation builds and the next may use again: the SQL texts of an
+ * edit and of a row's image (engine-history.js editTexts, rowTexts) and the
+ * prepared statements (worker.js keptHistoryStatements).
+ */
+describe('engine history keeps its texts to the table and schema they were made for', () => {
+    const dump = async (worker: WorkerHarness, table: string) =>
+        JSON.stringify((await worker.invoke('runQuery', `SELECT * FROM ${table} ORDER BY id`))[0]?.rows ?? []);
+
+    it('keeps every column of a row added or deleted after its table changed', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT); CREATE TABLE b (id INTEGER PRIMARY KEY, v TEXT)');
+        await insertWithHistory(worker, 'a', { id: 1, v: 'a1' });
+        await insertWithHistory(worker, 'b', { id: 1, v: 'b1' });
+        await insertWithHistory(worker, 'a', { id: 2, v: 'a2' });
+        for (const change of [
+            'ALTER TABLE a ADD COLUMN extra TEXT',
+            'ALTER TABLE a RENAME COLUMN v TO extra2',
+            'DROP TABLE a; CREATE TABLE a (extra TEXT, id INTEGER PRIMARY KEY, more TEXT); INSERT INTO a VALUES (\'x\', 1, \'y\'), (\'x\', 2, \'y\')'
+        ]) {
+            await worker.invoke('runConsole', change, {});
+            const before = await dump(worker, 'a');
+            const added = await insertWithHistory(worker, 'a', { id: 3, extra: 'kept' });
+            const after = await dump(worker, 'a');
+            const removed = await deleteRowsWithHistory(worker, 'a', [3, 1]);
+            await undoEdit(worker, removed);
+            assert.equal(await dump(worker, 'a'), after, change);
+            await undoEdit(worker, added);
+            assert.equal(await dump(worker, 'a'), before, change);
+            await redoEdit(worker, added);
+            assert.equal(await dump(worker, 'a'), after, change);
+            await undoEdit(worker, added);
+        }
+    });
+
+    it('writes and undoes each cell where it was asked for, across tables, columns, limits and a changed key', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT, w INTEGER); INSERT INTO a VALUES (1, 'a', 1), (2, 'b', 2); " +
+            "CREATE TABLE b (id INTEGER PRIMARY KEY, v TEXT, w INTEGER); INSERT INTO b VALUES (1, 'a', 1), (2, 'b', 2)");
+        const start = [await dump(worker, 'a'), await dump(worker, 'b')];
+        const edits: CellEditAnswer[] = [];
+        for (const [table, updates, options] of [
+            ['a', [{ rowId: 1, column: 'v', value: 'x' }], {}],
+            ['b', [{ rowId: 1, column: 'v', value: 'y' }], {}],
+            ['b', [{ rowId: 1, column: 'w', value: '7' }], {}],
+            ['b', [{ rowId: 2, column: 'w', value: '8' }], { maxEditValueBytes: 64 }],
+            ['b', [{ rowId: 2, column: 'v', value: 'z' }, { rowId: 2, column: 'w', value: 9 }], {}],
+            ['b', [{ rowId: 2, column: 'w', value: 10 }, { rowId: 2, column: 'v', value: 'zz' }], {}],
+            ['b', [{ rowId: 2, column: 'w', value: 11 }], {}]
+        ] as Array<[string, CellUpdate[], CellEditOptions]>) edits.push(await editCells(worker, table, updates, options));
+        assert.equal(await dump(worker, 'a'), '[[1,"x",1],[2,"b",2]]');
+        assert.equal(await dump(worker, 'b'), '[[1,"y",7],[2,"zz",11]]');
+        // The same names with another key and other types: w is text now, and v
+        // the key. The last edit before and the first after are of the same column.
+        await worker.invoke('runConsole', "CREATE TABLE c (id INTEGER, v TEXT PRIMARY KEY, w TEXT) WITHOUT ROWID; INSERT INTO c SELECT * FROM b", {});
+        for (const edit of edits.reverse()) await undoEdit(worker, edit);
+        assert.deepStrictEqual([await dump(worker, 'a'), await dump(worker, 'b')], start);
+        await worker.invoke('runConsole', 'DROP TABLE b; ALTER TABLE c RENAME TO b', {});
+        const rowId = encodePrimaryKeyRecordId([{ identifier: 'v', declaredType: 'TEXT', position: 1 }], ['y']);
+        const before = await dump(worker, 'b');
+        const edit = await editCells(worker, 'b', [{ rowId, column: 'w', value: 5 }]);
+        assert.equal(await workerScalar(worker, "SELECT count(*) FROM b WHERE typeof(w) = 'text' AND w = '5'"), 1);
+        await undoEdit(worker, edit);
+        assert.equal(await dump(worker, 'b'), before);
+    });
+
+    it('names the cell that changed when it refuses to undo a small edit of several columns', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE a (id INTEGER PRIMARY KEY, v TEXT, w TEXT); INSERT INTO a VALUES (1, 'a', 'b')");
+        const edit = await editCells(worker, 'a', [{ rowId: 1, column: 'v', value: 'x' }, { rowId: 1, column: 'w', value: 'y' }]);
+        await worker.invoke('runConsole', "UPDATE a SET w = 'other'", {});
+        await assert.rejects(undoEdit(worker, edit), { message: 'a.w: Cell changed outside SQLite Explorer history; undo/redo was not applied.' });
+        assert.equal(await dump(worker, 'a'), '[[1,"x","other"]]');
+    });
+
+    it('undoes edits whose statements are more than a connection keeps', async () => {
+        const columns = Array.from({ length: 90 }, (_, index) => 'c' + index);
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', `CREATE TABLE a (id INTEGER PRIMARY KEY, ${columns.join(', ')}); INSERT INTO a (id) VALUES (1)`);
+        const start = await dump(worker, 'a');
+        const edits: CellEditAnswer[] = [];
+        for (const round of [1, 2]) {
+            for (const column of columns) edits.push(await editCells(worker, 'a', [{ rowId: 1, column, value: column + round }]));
+        }
+        assert.equal(await dump(worker, 'a'), JSON.stringify([[1, ...columns.map(column => column + 2)]]));
+        for (const edit of edits.reverse()) await undoEdit(worker, edit);
+        assert.equal(await dump(worker, 'a'), start);
+    });
+});
+
+/**
+ * runConsole reads its change counters before the first statement that may
+ * write, and none for a run that only reads (worker.js COUNTERS_NOT_READ).
+ */
+describe('console runs count what they change, whatever reads come first', () => {
+    const seeded = async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'one')");
+        return worker;
+    };
+    const outcome = async (worker: WorkerHarness, sql: string) => {
+        const run = await worker.invoke('runConsole', sql, {});
+        return [run.mutated, run.changes, run.error === undefined, run.pendingAtEnd];
+    };
+
+    it('reports a run of reads as changing nothing, one that fails included', async () => {
+        const worker = await seeded();
+        assert.deepStrictEqual(await outcome(worker, 'SELECT * FROM t; VALUES (1)'), [false, 0, true, false]);
+        assert.deepStrictEqual(await outcome(worker, 'SELECT * FROM missing'), [false, 0, false, false]);
+        assert.deepStrictEqual(await outcome(worker, 'SELECT 1; SELECT abs(-9223372036854775808)'), [false, 0, false, false]);
+        await worker.invoke('runConsole', "BEGIN; INSERT INTO t VALUES (2, 'two')", {});
+        assert.deepStrictEqual(await outcome(worker, 'SELECT * FROM t'), [false, 0, true, false]);
+        assert.deepStrictEqual(await outcome(worker, 'SELECT 1; SELECT abs(-9223372036854775808)'), [false, 0, false, false]);
+    });
+
+    it('counts a write that follows reads, and only its own changes', async () => {
+        const worker = await seeded();
+        assert.deepStrictEqual(await outcome(worker, "SELECT 1; INSERT INTO t VALUES (2, 'two'), (3, 'three'); SELECT * FROM t"), [true, 2, true, false]);
+        assert.deepStrictEqual(await outcome(worker, "SELECT 1; WITH n(x) AS (SELECT 4) INSERT INTO t SELECT x, 'n' FROM n"), [true, 1, true, false]);
+        assert.deepStrictEqual(await outcome(worker, "SELECT 1; INSERT INTO t VALUES (5, 'five'); SELECT * FROM missing"), [true, 1, false, false]);
+        assert.deepStrictEqual(await outcome(worker, 'SELECT 1; CREATE TABLE u (x)'), [true, 0, true, false]);
+        assert.deepStrictEqual(await outcome(worker, 'SELECT 1; PRAGMA main.user_version = 3'), [true, 0, true, false]);
+        assert.deepStrictEqual(await outcome(worker, "SELECT 1; BEGIN; INSERT INTO t VALUES (6, 'six')"), [true, 1, true, true]);
+        assert.deepStrictEqual(await outcome(worker, 'SELECT 1; WITH n(x) AS (SELECT 1) SELECT x FROM n'), [false, 0, true, false]);
+        const back = await worker.invoke('runConsole', 'SELECT 1; ROLLBACK', {});
+        assert.deepStrictEqual([back.rolledBack, back.rolledBackTo, back.mutated], [true, 'transaction', false]);
+    });
+
+    it('stops at the statement whose counters cannot be read, before it runs', async () => {
+        const worker = await seeded();
+        await worker.invoke('runConsole', "ATTACH ':memory:' AS pragma");
+        await worker.invoke('runConsole', "CREATE VIEW pragma.pragma_user_version (user_version) AS SELECT '1,2'");
+        // Setting a flag has SQLite compile the kept counters again, now against the view.
+        await worker.invoke('runConsole', 'PRAGMA foreign_keys = 1');
+        assert.deepStrictEqual(await outcome(worker, 'SELECT * FROM t'), [false, 0, true, false], 'a read needs none');
+        const run = await worker.invoke('runConsole', 'SELECT 1; DELETE FROM t');
+        assert.match(run.error, /^statement 2: .*mutation counters read as/);
+        assert.equal(run.mutated, false);
+        assert.equal(await workerScalar(worker, 'SELECT count(*) FROM t'), 1);
     });
 });
 
@@ -12270,6 +12574,27 @@ describe('engine-side history: the schema facts it keeps between operations', ()
         await worker.invoke('fetchTableCount', 't', {});
         await worker.invoke('getTableInfo', 't');
         assert.deepEqual(await factReads(() => round(worker, 1)), []);
+    });
+
+    it('reads them once across the BEGIN and the COMMIT of a session, and again after a ROLLBACK or a COMMIT that failed', async () => {
+        const { worker, factReads } = await watchedWorker();
+        const edit = (value: string) => editCells(worker, 't', [{ rowId: 1, column: 'v', value }]);
+        await worker.invoke('runQuery', 'PRAGMA foreign_keys = ON');
+        await worker.invoke('runQuery', 'CREATE TABLE child (p REFERENCES t (id) DEFERRABLE INITIALLY DEFERRED)');
+        await worker.invoke('runQuery', 'BEGIN');
+        await edit('first');
+        assert.deepEqual(await factReads(async () => {
+            await worker.invoke('runQuery', 'COMMIT');
+            await worker.invoke('runQuery', 'BEGIN');
+            await edit('after a Save');
+        }), []);
+        await worker.invoke('runQuery', 'ROLLBACK');
+        assert.ok((await factReads(() => edit('after a rollback'))).length > 0);
+        await worker.invoke('runQuery', 'BEGIN');
+        await worker.invoke('runQuery', 'INSERT INTO child VALUES (99)');
+        await edit('before the failure');
+        await assert.rejects(worker.invoke('runQuery', 'COMMIT'), /FOREIGN KEY constraint failed/);
+        assert.ok((await factReads(() => edit('after the failure'))).length > 0);
     });
 
     it('reads them again after any other message', async () => {
@@ -12678,7 +13003,8 @@ describe('web demo worker reads SQLite\'s pragmas and catalog, never the file\'s
     it('reads the console counters under the query deadline', async () => {
         // Qualified, the counters can only be shadowed by a schema the user
         // attached under the name pragma (the native engine refuses ATTACH):
-        // the run's first read of them is under the deadline as well.
+        // a run's first read of them, before a statement that may write, is
+        // under the deadline as well.
         const worker = await createWorkerHarness({ queryTimeout: 200 });
         await worker.invoke('runConsole', "ATTACH ':memory:' AS pragma");
         await worker.invoke('runConsole', `CREATE VIEW pragma.pragma_schema_version (schema_version) AS ${endless(30000000)}`);
@@ -12686,8 +13012,9 @@ describe('web demo worker reads SQLite\'s pragmas and catalog, never the file\'s
         // read sets query_only, which has SQLite compile every kept statement again.
         assert.strictEqual((await worker.invoke('runConsole', 'SELECT 1')).mutated, false);
         const started = Date.now();
-        await assert.rejects(worker.invoke('runConsole', 'SELECT 1'), /timed out after 200ms/);
+        await assert.rejects(worker.invoke('runConsole', 'PRAGMA main.application_id = 9'), /timed out after 200ms/);
         assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
+        assert.strictEqual(Number(await workerScalar(worker, 'PRAGMA main.application_id')), 0);
     });
 
     it('runs nothing when the counters read before a run are malformed', async () => {

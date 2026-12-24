@@ -1,4 +1,4 @@
-import { escapeIdentifier } from './sql-utils';
+import { escapeColumnReference, escapeIdentifier, SQL_CHAR_CHAIN_MAX } from './sql-utils';
 
 /**
  * Table export lines built inside SQLite.
@@ -39,18 +39,21 @@ import { escapeIdentifier } from './sql-utils';
  * Everything else (other TEXT, a REAL outside that range or not read back, a
  * BLOB in JSON) is a slow cell, decoded and encoded by the JavaScript path.
  *
- * Where the worker takes the lines as UTF-8 bytes (`rawText`), TEXT with no
- * NUL and no C0 control character or DEL (CSV; JSON admits DEL) is also
- * SQLite's to write, as its own bytes: quoted where it holds a comma or a
- * quote, and in CSV only when it starts with a printable ASCII character
- * other than the space and the formula characters, which JavaScript's
- * formula guard stops at. Those bytes are the text JavaScript would write
- * only if they are valid UTF-8, which SQLite cannot tell (its decoder takes
- * overlong forms, surrogates and stray bytes): each such token is marked
- * with U+0003 (never part of a token), SQLite removes the marks after
- * writing the line, the worker tells a marked line by its length and
- * validates it with a fatal decoder, and it reads the export again without
- * raw tokens when one is not valid.
+ * Where the runtime's cell helpers apply (`textCheck`: a UTF-8 database),
+ * SQLite writes any TEXT that sqlite_explorer_cell_text_check() finds plain:
+ * valid UTF-8, which SQLite itself cannot tell (its decoder takes overlong
+ * forms, surrogates and stray bytes), with no NUL and no leading BOM. Those
+ * bytes are the text JavaScript would write:
+ * - JSON: json_quote() escapes what JSON.stringify escapes and spells it the
+ *   same (the short forms, \u00xx in lower case);
+ * - CSV: TEXT that starts with a printable ASCII character other than the
+ *   space and the formula characters, or with a letter of CSV_LETTER_RANGES,
+ *   which JavaScript's formula guard stops at, quoted where it holds a comma,
+ *   a quote, a tab or a line break;
+ * - SQL: quote() doubles the quote and nothing else.
+ * CSV and SQL leave out TEXT holding the slow-cell marker's U+0001. These are
+ * scans in C, a fraction of the cost of the GLOB class that tells printable
+ * ASCII, which takes about 150 instructions a character.
  */
 
 /**
@@ -60,16 +63,25 @@ import { escapeIdentifier } from './sql-utils';
 export const SLOW_EXPORT_CELL = /\u0001(\d+):([^\u0002]*)\u0002/g;
 export const SLOW_EXPORT_CELL_START = '\u0001';
 export interface ExportLineOptions {
-  /** TEXT beyond printable ASCII as its own bytes, marked (see above). */
-  rawText?: boolean;
+  /** The runtime's sqlite_explorer_cell_text_check can be called (see above). */
+  textCheck?: boolean;
 }
 
-/** No NUL and none of `controls` (a GLOB class body). */
-function noControls(x: string, controls: string): string {
-  return `instr(CAST(${x} AS BLOB), X'00') = 0 AND ${x} NOT GLOB concat('*[', ${controls}, ']*')`;
+/** Valid UTF-8 with no NUL and no leading BOM (query-plan.c is_plain_utf8), of any length. */
+function plainUtf8(x: string): string {
+  return `sqlite_explorer_cell_text_check(${x}, 2147483647) ISNULL`;
 }
-const C0_AND_DEL = "char(1), '-', char(31), char(127)";
-const C0 = "char(1), '-', char(31)";
+/**
+ * GLOB ranges of letters no formula guard skips or stops at (White_Space, Cc,
+ * Cf, a full-width sign): Latin, Greek and Cyrillic, Hebrew, Arabic, the
+ * Indic scripts to Thai, kana, CJK ideographs, Hangul.
+ */
+export const CSV_LETTER_RANGES =
+  '\u00C0-\u024F\u0370-\u052F\u05D0-\u05EA\u0620-\u064A\u0900-\u0E7F\u3041-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7A3';
+/** No U+0001, which starts a slow cell. */
+function noMarker(x: string): string {
+  return `instr(${x}, char(1)) = 0`;
+}
 
 /** Function arguments per concat()/concat_ws() call (SQLite allows 127 by default). */
 const CONCAT_ARGUMENTS = 100;
@@ -136,76 +148,92 @@ function printableAscii(x: string, glob = '*[^ -~]*'): string {
 }
 
 function csvCellSql(column: string, index: number, options: ExportLineOptions): string {
-  const x = escapeIdentifier(column);
+  const x = escapeColumnReference(column);
   const quoted = `replace(${x}, '"', '""')`;
+  // A printable ASCII character first that is not a space or a formula character.
+  const plainStart = `${x} GLOB '[!-*,.-<>?A-~]*'`;
+  const holds = (character: string) => `instr(${x}, ${character}) > 0`;
   return (
+    // TEXT first, here and in the other formats: a cell pays a string comparison
+    // for each class named before its own.
     `CASE typeof(${x}) ` +
-    "WHEN 'null' THEN '' " +
-    `WHEN 'integer' THEN CAST(${x} AS TEXT) ` +
-    `WHEN 'real' THEN ${realTokenSql(x, index)} ` +
-    "WHEN 'blob' THEN '[BLOB]' " +
     `WHEN 'text' THEN CASE ` +
+    (options.textCheck
+      // The common case: json_quote() adds its two quotes and nothing else, so
+      // the value holds no quote, backslash or control character.
+      ? `WHEN ${plainStart} AND instr(${x}, ',') = 0 ` +
+        `AND octet_length(json_quote(${x})) = octet_length(${x}) + 2 AND ${plainUtf8(x)} THEN ${x} ` +
+        // GLOB reads a whole class for each value: the letters are only here.
+        `WHEN ${x} GLOB '[!-*,.-<>?A-~${CSV_LETTER_RANGES}]*' AND ${plainUtf8(x)} AND ${noMarker(x)} THEN CASE ` +
+        `WHEN ${[`','`, `'"'`, 'char(9)', 'char(10)', 'char(13)'].map(holds).join(' OR ')} ` +
+        `THEN concat('"', ${quoted}, '"') ELSE ${x} END `
+      : '') +
     // The common case: no comma or quote, and no space or formula character first.
-    // A token written here that holds a ';' is quoted after the line is read
-    // (quoteSemicolonTokens). A tab is not printable ASCII: its value is a slow
-    // cell or, as raw text, refused by noControls, so the JavaScript encoder quotes it.
-    `WHEN ${printableAscii(x, '*[^ !#-+--~]*')} AND ${x} NOT GLOB '[-=+@ ]*' THEN ${x} ` +
+    // The branches above take all of these but the empty string, which the next
+    // one writes the same.
+    // A token left unquoted, here or above, that holds a ';' is quoted after the
+    // line is read (quoteSemicolonTokens). A tab is not printable ASCII: its
+    // value is a slow cell here, so the JavaScript encoder quotes it.
+    (options.textCheck
+      ? ''
+      : `WHEN ${printableAscii(x, '*[^ !#-+--~]*')} AND ${x} NOT GLOB '[-=+@ ]*' THEN ${x} `) +
     `WHEN ${printableAscii(x)} THEN CASE ` +
     `WHEN substr(ltrim(${x}, ' '), 1, 1) IN ('=', '+', '-', '@') THEN concat('"''', ${quoted}, '"') ` +
     `WHEN instr(${x}, ',') > 0 OR instr(${x}, '"') > 0 THEN concat('"', ${quoted}, '"') ` +
     `ELSE ${x} END ` +
-    (options.rawText
-      // A printable ASCII character first that is not a space or a formula character.
-      ? `WHEN ${noControls(x, C0_AND_DEL)} AND ${x} GLOB '[!-*,.-<>?A-~]*' THEN concat(char(3), CASE ` +
-        `WHEN instr(${x}, ',') > 0 OR instr(${x}, '"') > 0 THEN concat('"', ${quoted}, '"') ` +
-        `ELSE ${x} END) `
-      : '') +
     `ELSE ${slowCellSql(index, x, 'text')} END ` +
+    "WHEN 'null' THEN '' " +
+    `WHEN 'integer' THEN CAST(${x} AS TEXT) ` +
+    `WHEN 'real' THEN ${realTokenSql(x, index)} ` +
+    "WHEN 'blob' THEN '[BLOB]' " +
     `ELSE ${slowCellSql(index, x, '?')} END`
   );
 }
 
 function jsonCellSql(column: string, index: number, options: ExportLineOptions): string {
-  const x = escapeIdentifier(column);
+  const x = escapeColumnReference(column);
   return (
     `CASE typeof(${x}) ` +
+    `WHEN 'text' THEN CASE ` +
+    (options.textCheck
+      // The casts keep the bytes and drop the subtype of a value a JSON function
+      // made (a virtual generated column's), which json_quote() would write as JSON.
+      ? `WHEN ${plainUtf8(x)} THEN json_quote(CAST(CAST(${x} AS BLOB) AS TEXT)) `
+      // No quote and no backslash: nothing to escape.
+      : `WHEN ${printableAscii(x, '*[^] !#-[^-~]*')} THEN concat('"', ${x}, '"') ` +
+        `WHEN ${printableAscii(x)} THEN concat('"', replace(replace(${x}, '\\', '\\\\'), '"', '\\"'), '"') `) +
+    `ELSE ${slowCellSql(index, x, 'text')} END ` +
     "WHEN 'null' THEN 'null' " +
     `WHEN 'integer' THEN CAST(${x} AS TEXT) ` +
     `WHEN 'real' THEN ${realTokenSql(x, index)} ` +
     `WHEN 'blob' THEN ${slowCellSql(index, x, 'blob')} ` +
-    `WHEN 'text' THEN CASE ` +
-    // No quote and no backslash: nothing to escape.
-    `WHEN ${printableAscii(x, '*[^] !#-[^-~]*')} THEN concat('"', ${x}, '"') ` +
-    `WHEN ${printableAscii(x)} THEN concat('"', replace(replace(${x}, '\\', '\\\\'), '"', '\\"'), '"') ` +
-    (options.rawText
-      ? `WHEN ${noControls(x, C0)} THEN concat(char(3), '"', replace(replace(${x}, '\\', '\\\\'), '"', '\\"'), '"') `
-      : '') +
-    `ELSE ${slowCellSql(index, x, 'text')} END ` +
     `ELSE ${slowCellSql(index, x, '?')} END`
   );
 }
 
 /** An SQL literal as encodeSqlExportCell writes one (sql-utils.ts cellValueToSql). */
 function sqlCellSql(column: string, index: number, options: ExportLineOptions): string {
-  const x = escapeIdentifier(column);
-  const quoted = `replace(${x}, '''', '''''')`;
+  const x = escapeColumnReference(column);
+  // No NUL, which cellValueToSql writes as char(), and none of the markers;
+  // every other character goes in the quotes as it is, but a CR (sql-utils.ts sqlTextOfChars).
+  const whole = options.textCheck
+    ? `${plainUtf8(x)} AND ${noMarker(x)}`
+    // ASCII only.
+    : `length(${x}) = octet_length(${x}) AND ${x} NOT GLOB concat('*[^', char(3), '-', char(127), ']*')`;
+  const literal = options.textCheck ? `quote(${x})` : `concat('''', replace(${x}, '''', ''''''), '''')`;
+  const returns = `length(${x}) - length(replace(${x}, char(13), ''))`;
   return (
     `CASE typeof(${x}) ` +
+    `WHEN 'text' THEN CASE ` +
+    `WHEN ${whole} AND instr(${x}, char(13)) = 0 THEN ${literal} ` +
+    `WHEN ${whole} AND ${returns} <= ${SQL_CHAR_CHAIN_MAX} ` +
+    `THEN concat('(', replace(${literal}, char(13), ''' || char(13) || '''), ')') ` +
+    `ELSE ${slowCellSql(index, x, 'text')} END ` +
     "WHEN 'null' THEN 'NULL' " +
     `WHEN 'integer' THEN CAST(${x} AS TEXT) ` +
     `WHEN 'real' THEN ${realTokenSql(x, index, true)} ` +
     // cellValueToSql writes a BLOB's hex in lower case.
     `WHEN 'blob' THEN concat('X''', lower(hex(${x})), '''') ` +
-    `WHEN 'text' THEN CASE ` +
-    // ASCII with no NUL, which cellValueToSql writes as a chain, and none of the
-    // markers U+0001-U+0003; every other character goes in the quotes as it is.
-    `WHEN length(${x}) = octet_length(${x}) AND ${x} NOT GLOB concat('*[^', char(4), '-', char(127), ']*') ` +
-    `THEN concat('''', ${quoted}, '''') ` +
-    (options.rawText
-      ? `WHEN instr(CAST(${x} AS BLOB), X'00') = 0 AND ${x} NOT GLOB concat('*[', char(1), '-', char(3), ']*') ` +
-        `THEN concat(char(3), '''', ${quoted}, '''') `
-      : '') +
-    `ELSE ${slowCellSql(index, x, 'text')} END ` +
     `ELSE ${slowCellSql(index, x, '?')} END`
   );
 }
@@ -360,7 +388,7 @@ export function exportLineReadingOnce(
   });
   endRun();
   columns.forEach((column, index) => {
-    if (readOnce[index]) select.push(`${escapeIdentifier(column)} AS ${escapeIdentifier(names[index])}`);
+    if (readOnce[index]) select.push(`${escapeColumnReference(column)} AS ${escapeIdentifier(names[index])}`);
   });
   return { select, line: concatSql(parts.fn, parts.separator, outer) };
 }
@@ -382,8 +410,8 @@ const SLOW_CELL_END = 0x02;
  * A token's first character tells its kind: a quote starts a quoted token,
  * which ends at the quote that is not doubled; U+0001 a slow cell, which ends
  * at U+0002 (and is encoded later, by the per-cell encoder, which quotes a ';'
- * itself); any other is unquoted and holds no comma, quote or control
- * character, so it ends at the next comma. A line that is not so is refused.
+ * itself); any other is unquoted and holds no comma or quote, so it ends at
+ * the next comma. A line that is not so is refused.
  * The UTF-8 bytes of a line read the same way (quoteSemicolonTokenBytes): no
  * byte of a multi-byte character is an ASCII one.
  */

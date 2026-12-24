@@ -41,6 +41,7 @@ importDocument.createElement = (name: string) => {
     return node;
 };
 const importDataModulePath = '../../core/ui/modules/import-data.js';
+const importModalsPath = '../../core/ui/modules/modals.js';
 let importData: any;
 before(async () => {
     importData = await import(importDataModulePath);
@@ -324,6 +325,65 @@ test('a failed import keeps its dialog open and says why inside it', async () =>
         assert.match(displayedText(importElement('importNotice')), /Import failed: UNIQUE constraint failed: first\.label/);
         assert.equal(importElement('importNotice').classList.contains('import-notice-error'), true);
         assert.equal(importElement('btnSubmitImport').disabled, false);
+    });
+});
+
+for (const outcome of ['fails', 'succeeds']) {
+    test(`an import that ${outcome} after a switch to another database is reported with its database's name`, async () => {
+        await withImportUi(async ({ api, state }) => {
+            const { closeAllModals } = await import(importModalsPath);
+            const status = importElement('statusText');
+            const answer = createDeferred<unknown>();
+            let reloads = 0;
+            Object.assign(api, {
+                databaseName: (dbId: string) => ({ 'import-db': 'first.db', 'other-db': 'other.db' })[dbId],
+                importRows: () => answer.promise,
+                fetchTableData: async () => { reloads++; return { headers: [], rows: [] }; }
+            });
+            await importData.openImportDialog();
+            importDocument.dispatchClick(importElement('btnSubmitImport'));
+            await settleImport();
+            // What the page's databaseSwitched does.
+            state.dbId = 'other-db';
+            state.selectedTable = 'first';
+            state.selectedTableType = 'table';
+            closeAllModals();
+            status.textContent = '12 rows';
+            const originalConsoleError = console.error;
+            console.error = () => {};
+            try {
+                if (outcome === 'fails') answer.reject(new Error('UNIQUE constraint failed: first.label'));
+                else answer.resolve({ rowCount: 2 });
+                await settleImport();
+            } finally {
+                console.error = originalConsoleError;
+            }
+            assert.equal(status.textContent, outcome === 'fails'
+                ? 'Import into first failed in first.db: UNIQUE constraint failed: first.label'
+                : 'Imported 2 rows into first in first.db - save it there');
+            assert.equal(importElement('importDataModal').classList.contains('hidden'), true);
+            assert.equal(reloads, 0);
+        });
+    });
+}
+
+test('an import that fails while its own database is being read again says why', async () => {
+    await withImportUi(async ({ api, state }) => {
+        await importData.openImportDialog();
+        const answer = createDeferred<unknown>();
+        api.importRows = () => answer.promise;
+        importDocument.dispatchClick(importElement('btnSubmitImport'));
+        await settleImport();
+        state.isRefreshingContent = true;
+        const originalConsoleError = console.error;
+        console.error = () => {};
+        try {
+            answer.reject(new Error('UNIQUE constraint failed: first.label'));
+            await settleImport();
+        } finally {
+            console.error = originalConsoleError;
+        }
+        assert.equal(importElement('statusText').textContent, 'Import failed: UNIQUE constraint failed: first.label');
     });
 });
 

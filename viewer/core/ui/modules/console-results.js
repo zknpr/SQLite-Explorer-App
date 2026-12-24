@@ -12,6 +12,7 @@
  * the suite rather than shipping an XSS sink into the desktop webview.
  */
 import { formatCellValueAsText } from './utils.js';
+import { needsWindow, windowRows } from './result-window.js';
 
 /** Separator between status segments — middle dot, spaced. */
 const STATUS_SEPARATOR = ' · ';
@@ -90,16 +91,52 @@ export function formatStatus(result) {
 }
 
 /**
- * Builds one result set's pane: a scroll wrapper around a table whose
- * `<thead>` the stylesheet makes sticky.
+ * Builds one result set's pane: a scroll wrapper, empty until
+ * {@link fillPane} puts the set's table in it.
  *
- * @param {{ headers: string[], rows: unknown[][] }} set
  * @returns {HTMLElement}
  */
-function buildPane(set) {
+function buildPane() {
     const pane = document.createElement('div');
     pane.className = 'sql-console-results-pane';
+    return pane;
+}
 
+/**
+ * Builds one result row.
+ *
+ * @param {unknown[]} row
+ * @returns {HTMLElement}
+ */
+function buildRow(row) {
+    const tr = document.createElement('tr');
+    for (const value of row) {
+        const td = document.createElement('td');
+        // Same NULL class the grid uses (grid-render.js), so console NULLs
+        // pick up the one existing null-cell rule instead of a parallel
+        // style. Deliberately WITHOUT the grid's `data-cell` class: that
+        // class carries the grid's own layout rules (fixed --row-height,
+        // relative positioning) which do not belong to console output, and
+        // omitting it keeps console cells inert to the grid's cell-edit and
+        // drop handlers, which match `.data-cell` via closest(). Those
+        // handlers are bound to #gridContainer today (dnd.js:36-38,
+        // grid-events.js:53-59), so this is defense against a future
+        // re-scoping, not a live exposure.
+        if (value === null || value === undefined) td.className = 'null-value';
+        td.textContent = formatCellValueAsText(value);
+        tr.appendChild(td);
+    }
+    return tr;
+}
+
+/**
+ * Puts one result set's table, whose `<thead>` the stylesheet makes sticky,
+ * into its pane: every row, or a window of a large set's (result-window.js).
+ *
+ * @param {HTMLElement} pane
+ * @param {{ headers: string[], rows: unknown[][] }} set
+ */
+function fillPane(pane, set) {
     const table = document.createElement('table');
     table.className = 'sql-console-results-table';
 
@@ -113,38 +150,20 @@ function buildPane(set) {
     thead.appendChild(headerRow);
 
     const tbody = document.createElement('tbody');
-    for (const row of set.rows) {
-        const tr = document.createElement('tr');
-        for (const value of row) {
-            const td = document.createElement('td');
-            // Same NULL class the grid uses (grid-render.js), so console NULLs
-            // pick up the one existing null-cell rule instead of a parallel
-            // style. Deliberately WITHOUT the grid's `data-cell` class: that
-            // class carries the grid's own layout rules (fixed --row-height,
-            // relative positioning) which do not belong to console output, and
-            // omitting it keeps console cells inert to the grid's cell-edit and
-            // drop handlers, which match `.data-cell` via closest(). Those
-            // handlers are bound to #gridContainer today (dnd.js:36-38,
-            // grid-events.js:53-59), so this is defense against a future
-            // re-scoping, not a live exposure.
-            if (value === null || value === undefined) td.className = 'null-value';
-            td.textContent = formatCellValueAsText(value);
-            tr.appendChild(td);
-        }
-        tbody.appendChild(tr);
-    }
+    const windowed = needsWindow(set);
+    if (!windowed) for (const row of set.rows) tbody.appendChild(buildRow(row));
 
     table.appendChild(thead);
     table.appendChild(tbody);
     pane.appendChild(table);
-    return pane;
+    if (windowed) windowRows(pane, table, headerRow, tbody, set.rows, buildRow);
 }
 
 /**
  * Builds the tab strip for a multi-set run and wires it to show exactly one
  * pane. Selection state lives in this closure — it is per render, so a new
  * run can never inherit a stale index. `onSelect` hears every change so the
- * export control can follow the visible set.
+ * export control can follow the visible set and its table can be built.
  *
  * @param {HTMLElement[]} panes
  * @param {(index: number) => void} onSelect
@@ -299,7 +318,8 @@ function isRenderableRun(payload) {
  *
  * Two payload shapes, discriminated by a non-blank `error`:
  * - success: runConsole's result — a status line, a tab strip when (and only
- *   when) there is more than one result set, and one table per set.
+ *   when) there is more than one result set, and one pane per set, whose table
+ *   is built when the pane is first shown.
  * - failure: the error message, plus the fixed multi-statement note when the
  *   failed run had more than one statement.
  *
@@ -348,9 +368,17 @@ export function renderConsoleResults(container, payload, options) {
     container.appendChild(buildStatusRow(payload, options, selected));
     renderNotice(container, payload);
 
-    const panes = payload.results.map(set => buildPane(set));
-    if (panes.length > 1) {
-        container.appendChild(buildTabStrip(panes, index => { selected.index = index; }));
-    }
+    // A set's table is built when its pane is first shown: a script of several
+    // SELECTs pays for the ones that are looked at.
+    const panes = payload.results.map(() => buildPane());
+    const filled = new Set();
+    const show = index => {
+        selected.index = index;
+        if (filled.has(index)) return;
+        filled.add(index);
+        fillPane(panes[index], payload.results[index]);
+    };
+    if (panes.length > 1) container.appendChild(buildTabStrip(panes, show));
+    else if (panes.length === 1) show(0);
     for (const pane of panes) container.appendChild(pane);
 }

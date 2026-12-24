@@ -82,9 +82,11 @@
       })) === true;
     },
     // Whether this process may write the file at `path`: the page opens one it may
-    // not write read-only on the WebAssembly engine, as the native engine does.
+    // not write read-only on the WebAssembly engine, as the native engine does. For
+    // a link the answer is the file it leads to, which the page names to the user.
     async databaseWritable(path) {
-      return (await invoke('database_writable', { path })) !== false;
+      const answer = await invoke('database_writable', { path });
+      return typeof answer === 'string' ? answer : answer !== false;
     },
     // In-place save of a WASM image. The shell REFUSES (ERR_FILE_CHANGED) when the
     // file's generation is not the one this window last read or wrote there —
@@ -128,7 +130,13 @@
       );
     },
     loadSettings: () => invoke('load_settings'),
-    saveSettings: (settings) => invoke('save_settings', { settings }),
+    // Only what the page changed: a value, or null for one back at its default.
+    // The shell puts it into the file and tells the other windows
+    // (onSettingsChanged), so no window writes back what another one changed.
+    saveSettings: (changes) => invoke('save_settings', { changes }),
+    onSettingsChanged(handler) {
+      listenBeforeReady('desktop-settings', () => handler());
+    },
     onMenu(handler) {
       listenBeforeReady('desktop-menu', (event) => handler(event.payload));
     },
@@ -145,6 +153,10 @@
       listenBeforeReady('desktop-drag-drop', (event) => handler(event.payload.paths));
     },
     setTitle: (title) => invoke('set_title', { title }),
+    // Whether the shell holds a file for this window that viewerReady will
+    // release, asked as the page starts: its open then brings the window's first
+    // database. A yes stays true until viewerReady.
+    opensWaiting: () => invoke('opens_waiting'),
     async viewerReady() {
       for (const result of await Promise.all(subscriptions)) {
         if (!result.ok) throw result.error;

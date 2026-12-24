@@ -133,14 +133,28 @@ export function projectDeletedRowEntryBytes(input: {
   );
   // The row object, its three keys, the row map and the storageClasses array.
   const rowBytes = 8 + 2 * ('rowId'.length + 'row'.length + 'storageClasses'.length) + 8 + 8;
-  const perRowColumnBytes = input.insertableColumns.reduce(
+  return input.valueBytes + identityBytes + input.rowCount * (rowBytes + perRowColumnBytes(input.insertableColumns));
+}
+
+/**
+ * What a row's columns add to its entry, whatever they hold. Kept for a frozen
+ * list (the worker's schema facts), which cannot change under its answer: a
+ * row added to a 51-column table counted them again in the native engine's
+ * interpreter, longer than most of its SQL took.
+ */
+const keptColumnBytes = new WeakMap<readonly string[], number>();
+function perRowColumnBytes(columns: readonly string[]): number {
+  const kept = keptColumnBytes.get(columns);
+  if (kept !== undefined) return kept;
+  const bytes = columns.reduce(
     (total, column) => total
       // The column's key in `row`, and its { column, storageClass } entry.
       + column.length * 2
       + 8 + 2 * ('column'.length + 'storageClass'.length) + column.length * 2 + 2 * 'integer'.length,
     0
   );
-  return input.valueBytes + identityBytes + input.rowCount * (rowBytes + perRowColumnBytes);
+  if (Object.isFrozen(columns)) keptColumnBytes.set(columns, bytes);
+  return bytes;
 }
 
 export function undoSnapshotBudgetError(operation: 'Delete' | 'Insert', maxSnapshotBytes: number): Error {

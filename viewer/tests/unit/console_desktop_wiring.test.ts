@@ -20,6 +20,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
+import * as esbuild from 'esbuild';
 
 const uiDir = path.resolve(process.cwd(), 'core/ui');
 const modulesDir = path.join(uiDir, 'modules');
@@ -59,8 +60,32 @@ test('only desktop-viewer.js imports the console modules', () => {
     // Positive control: the isolation assertion above is worthless if nobody
     // imports the console at all.
     const desktopEntry = readUi('desktop-viewer.js');
-    assert.match(desktopEntry, /from\s+'\.\/modules\/console\.js'/);
+    assert.match(desktopEntry, /await import\('\.\/modules\/console\.js'\)/);
     assert.match(desktopEntry, /from\s+'\.\/modules\/console-results\.js'/);
+});
+
+test('a window that opens no console evaluates none of CodeMirror', async () => {
+    // What the page's script evaluates as it starts: everything the entry
+    // reaches without passing an import() (esbuild keeps such a module in the
+    // bundle and evaluates it when the import() runs).
+    const { metafile } = await esbuild.build({
+        entryPoints: ['core/ui/desktop-viewer.js'],
+        bundle: true, write: false, metafile: true, format: 'iife', target: 'es2020',
+        absWorkingDir: process.cwd()
+    });
+    const reach = (follow: (kind: string) => boolean) => {
+        const seen = new Set(['core/ui/desktop-viewer.js']);
+        for (const file of seen) {
+            for (const next of metafile.inputs[file]?.imports ?? []) if (follow(next.kind)) seen.add(next.path);
+        }
+        return [...seen];
+    };
+    const editor = /node_modules\/@(?:codemirror|lezer)\//;
+    const atStart = reach(kind => kind !== 'dynamic-import');
+    assert.ok(atStart.includes('core/ui/modules/console-history.js'), 'the saved history is checked at the start');
+    assert.deepEqual(atStart.filter(file => editor.test(file)), []);
+    // Positive control: the console, and the editor with it, is in the bundle.
+    assert.ok(reach(() => true).some(file => editor.test(file)));
 });
 
 test('the shared template carries the console mount points, inert by default', () => {

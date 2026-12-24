@@ -7,10 +7,10 @@ import { webcrypto } from 'node:crypto';
 import path from 'node:path';
 import vm from 'node:vm';
 import initSqlJs from '../../vendor/sql.js/sql-wasm.js';
-import { encodeCsvExportCell, encodeJsonExportCell, encodeSqlExportCell, type ExportEncodingCell } from '../../src/core/export-encoding';
+import { encodeCsvExportCell, encodeCsvExportText, encodeJsonExportCell, encodeSqlExportCell, type ExportEncodingCell } from '../../src/core/export-encoding';
 import { createCellTextDecoder } from '../../src/core/cell-text-decoder';
 import { normalizeCellTextEncoding } from '../../src/core/cell-read';
-import { csvExportLineSql, packedExportCellSql, quoteSemicolonTokenBytes, quoteSemicolonTokens } from '../../src/core/export-lines';
+import { CSV_LETTER_RANGES, csvExportLineSql, packedExportCellSql, quoteSemicolonTokenBytes, quoteSemicolonTokens } from '../../src/core/export-lines';
 import { escapeIdentifier, escapeMainIdentifier } from '../../src/core/sql-utils';
 
 // Table exports write CSV, JSON and SQL lines inside SQLite (export-lines.ts) and
@@ -201,11 +201,12 @@ const TEXTS = [
     '  =lead', ' x', ' -', '\t=tabbed', 'ü', '世界', '＝fullwidth', '＋', '－', '＠', '\uFEFF=bom', '\u200B=zwsp',
     '\u00A0=nbsp', '\u3000=ideo', 'emoji 😀', '\x7Fdel', '\x7F=del', '\x01ctl', '\x1F=us', 'back\\slash',
     'q"uo\\te', '"', ',', "'", "'=quoted", '/slash', 'x'.repeat(70000), 'é'.repeat(4000) + ',', '\u2028sep',
-    'a\u0085b', '\u061C=alm', '~!#$%^&*()_[]{}|;:<>?/'
+    'a\u0085b', '\u061C=alm', '~!#$%^&*()_[]{}|;:<>?/',
+    'tab\tinside', 'a\b\f\vb', 'a\x02b\x03', 'q"\x7F\x1B', 'x\u00010:i:0:5\u0002', 'é\u00010:i:0:5\u0002', 'a\uFEFFb', "it's é"
 ];
 // Stored bytes JavaScript cannot write as a string: NUL, stray and truncated
 // sequences, overlong forms, surrogates, past U+10FFFF.
-const TEXT_BYTES = ['610062', '00', '0061', '80', 'C3', 'C328', 'E08280', 'F4908080', 'EDA080', 'EFBFBD', 'EFBFBF', 'C0AF', 'FF', '3D80', '2C80'];
+const TEXT_BYTES = ['610062', '00', '0061', '80', 'C3', 'C328', 'E08280', 'F4908080', 'EDA080', 'EFBFBD', 'EFBFBF', 'C0AF', 'FF', '3D80', '2C80', '6180', '61C3', '22C32C'];
 const REALS = [
     '0.0', '-0.0', '1.0', '-1.0', '0.1', '(1.0/3)', '(2.0/3)', '1e-4', '9.999999999999999e-5', '1.0000000000000001e-4',
     '1e-5', '1e-7', '1e15', '999999999999999.9', '999999999999999.0', '1e15-1', '-1e15', '1e16', '1e21', '1e22', '123e300',
@@ -294,24 +295,80 @@ describe('a CSV line SQLite wrote has its unquoted tokens that hold a ";" quoted
 });
 
 describe('table exports written by SQLite match the per-cell encoders', () => {
-    it('take valid UTF-8 TEXT as raw tokens, and read again without them when a token is not valid UTF-8', async () => {
+    it('take plain UTF-8 TEXT from SQLite, and leave any other to the per-cell encoder, in one read', async () => {
         const content = await databaseBytes(buildValues);
-        const valid = await assertSameAsReference(content, 'unicode_ok', ['v', 'w']);
-        // Six string exports and six UTF-8 exports, each read once; only the UTF-8 ones mark raw tokens.
-        assert.strictEqual(valid.length, 12);
-        assert.strictEqual(valid.filter((sql) => sql.includes('char(3)')).length, 6);
-        // The marked read is a co-routine: a materialized subquery or CTE would
-        // copy the whole export into a temp table, which spills to TMPDIR.
         const invoke = await workerFor(content);
-        const marked = valid.find((sql) => sql.includes('char(3)'));
-        assert.ok(marked);
-        const plan = (await invoke('runQuery', `EXPLAIN QUERY PLAN ${marked}`))[0].rows.map((row: unknown[]) => String(row[3]));
-        assert.ok(plan.some((detail: string) => detail.startsWith('CO-ROUTINE')), plan.join('; '));
-        assert.ok(!plan.some((detail: string) => detail.startsWith('MATERIALIZE')), plan.join('; '));
-        const invalid = await assertSameAsReference(content, 'adv', ['id', 'c_text']);
-        // adv holds invalid UTF-8: each UTF-8 export reads a second time, unmarked.
-        assert.strictEqual(invalid.length, 18);
-        assert.strictEqual(invalid.filter((sql) => sql.includes('char(3)')).length, 6);
+        // Rows of a UTF-8 read whose line holds a slow cell.
+        const slowRows = async (sql: string) => (await invoke('runQuery', sql.replace(' AS BLOB) AS "__export_line"', ' AS TEXT) AS "__export_line"')))[0]
+            .rows.filter((row: unknown[]) => String(row[0]).includes('\u0001')).length;
+        const checked = (reads: string[]) => reads.filter((sql) => sql.includes('sqlite_explorer_cell_text_check'));
+        const valid = [...await assertSameAsReference(content, 'unicode_ok', ['v', 'w'])];
+        // Six string exports and six UTF-8 exports, each read once; only the UTF-8 ones check TEXT.
+        assert.strictEqual(valid.length, 12);
+        assert.strictEqual(checked(valid).length, 6);
+        // JSON and SQL: the leading BOM alone is not plain. CSV: and a value
+        // that starts with a character the formula guard may skip.
+        const slow = [];
+        for (const sql of checked(valid)) slow.push(await slowRows(sql));
+        assert.deepStrictEqual(slow, [12, 12, 12, 2, 2, 2]);
+        const invalid = [...await assertSameAsReference(content, 'adv', ['id', 'c_text'])];
+        assert.strictEqual(invalid.length, 12);
+        for (const sql of checked(invalid)) assert.ok(await slowRows(sql) >= TEXT_BYTES.length - 2, sql);
+    });
+
+    it('write CSV text that starts with a letter of any script from SQLite, as the formula guard leaves it', async () => {
+        const letters: string[] = [];
+        const ranges = Array.from(CSV_LETTER_RANGES);
+        for (let at = 0; at < ranges.length; at += 3) {
+            assert.strictEqual(ranges[at + 1], '-');
+            for (let code = ranges[at].codePointAt(0)!; code <= ranges[at + 2].codePointAt(0)!; code++) letters.push(String.fromCodePoint(code));
+        }
+        for (const letter of letters) assert.strictEqual(encodeCsvExportText(`${letter}=1`), `${letter}=1`, letter.codePointAt(0)!.toString(16));
+        const content = await databaseBytes((db) => {
+            db.run('CREATE TABLE letters (v TEXT, w TEXT)');
+            for (const letter of ['é', 'Ж', 'Ω', 'ש', 'ع', 'अ', 'ก', 'あ', '字', '한']) {
+                db.run(`INSERT INTO letters VALUES (${sqlText(`${letter}=1`)}, ${sqlText(`${letter}, "${letter}"`)})`);
+            }
+        });
+        const read = [...await assertSameAsReference(content, 'letters', ['v', 'w'])].find((sql) => sql.includes('sqlite_explorer_cell_text_check'));
+        const lines = (await (await workerFor(content))('runQuery', String(read).replace(' AS BLOB) AS "__export_line"', ' AS TEXT) AS "__export_line"')))[0].rows;
+        assert.strictEqual(lines.length, 10);
+        assert.ok(lines.every(([line]: [unknown]) => !String(line).includes('\u0001')));
+    });
+
+    it('write a value a JSON function made as the text it is', async () => {
+        const content = await databaseBytes((db) => {
+            db.run("CREATE TABLE made (a TEXT, j GENERATED ALWAYS AS (json(a)) VIRTUAL, s GENERATED ALWAYS AS (json(a)) STORED)");
+            db.run(`INSERT INTO made (a) VALUES ('{"k": [1, "é"]}'), ('"x"'), ('5'), (NULL)`);
+            db.run('CREATE VIEW made_view AS SELECT json(a) AS j, json_extract(a, \'$.k\') AS k FROM made');
+        });
+        await assertSameAsReference(content, 'made_view', ['j', 'k']);
+        const invoke = await workerFor(content);
+        const exported = await invoke('exportTable', { table: 'made' }, ['j', 's'], {}, {}, { format: 'json', utf8Chunks: true });
+        const text = Buffer.concat(Array.from(exported.contentChunks as Uint8Array[])).toString('utf8');
+        assert.deepStrictEqual(JSON.parse(text), ['{"k":[1,"é"]}', '"x"', '5', null].map((value) => ({ j: value, s: value })));
+    });
+
+    it('refuse past a cap of the bytes each cell can take, and not at it', async () => {
+        const content = await databaseBytes((db) => {
+            db.run('CREATE TABLE sized (t TEXT, b BLOB, n, r REAL)');
+            db.run(`INSERT INTO sized VALUES ('héllo', X'0102030405', 1, 1.5), ('', X'', NULL, NULL), (NULL, X'00', 'x', 2)`);
+        });
+        const invoke = await workerFor(content);
+        const textBytes = 6 + 0 + 1;
+        const blobs = [5, 0, 1];
+        for (const [format, blobBytes] of [
+            ['csv', 0],
+            ['excel', 0],
+            ['json', blobs.reduce((total, size) => total + Math.floor((size + 2) / 3) * 4, 0)],
+            ['sql', blobs.reduce((total, size) => total + size * 2, 0)]
+        ] as const) {
+            const cap = 1024 + 3 * (128 + 4 * 64) + textBytes * 6 + blobBytes;
+            const run = (maxExportBytes: number) =>
+                invoke('exportTable', { table: 'sized' }, ['t', 'b', 'n', 'r'], {}, {}, { format, maxExportBytes });
+            await run(cap);
+            await assert.rejects(run(cap - 1), new RegExp(`\\(${cap - 1} bytes\\) an export may hold`), format);
+        }
     });
 
     it('for every storage class and the text and REAL values the encoders treat apart', async () => {
@@ -340,7 +397,7 @@ describe('table exports written by SQLite match the per-cell encoders', () => {
         await assertSameAsReference(content, 't16', ['a', 'b', 'c']);
     });
 
-    it('quote a value holding a semicolon or a tab, and SQLite writes no token holding a tab', async () => {
+    it('quote a value holding a semicolon or a tab', async () => {
         const values = ['a;b', 'x;=1', ';', ' ; ', 'a\tb', '\t', 'ü;x', 'ü\tx', 'é'.repeat(3) + ';', '😀;', 'plain', 'a,b', 'ü', ''];
         for (const encoding of ['UTF-8', 'UTF-16le']) {
             const content = await databaseBytes((db) => {
@@ -358,12 +415,10 @@ describe('table exports written by SQLite match the per-cell encoders', () => {
                 assert.deepStrictEqual(text.split('\n'), values.map((value) =>
                     `${/[;\t,]/.test(value) ? `"${value}"` : value},z`), `${encoding} utf8Chunks=${utf8Chunks}`);
             }
-            // A value holding a tab is never a token SQLite writes: it is a slow cell, which the JavaScript encoder writes.
-            for (const rawText of [false, true]) {
-                const [lines] = await invoke('runQuery', `SELECT ${csvExportLineSql(['v'], { rawText })} FROM main.semi WHERE instr(v, char(9)) > 0`);
-                assert.strictEqual(lines.rows.length, 3);
-                for (const [line] of lines.rows) assert.match(String(line), /^\u0001\d+:t:\d+:[0-9A-F]+\u0002$/, `${encoding} rawText=${rawText}`);
-            }
+            // In a string line a value holding a tab is a slow cell, which the JavaScript encoder writes.
+            const [lines] = await invoke('runQuery', `SELECT ${csvExportLineSql(['v'])} FROM main.semi WHERE instr(v, char(9)) > 0`);
+            assert.strictEqual(lines.rows.length, 3);
+            for (const [line] of lines.rows) assert.match(String(line), /^\u0001\d+:t:\d+:[0-9A-F]+\u0002$/, encoding);
         }
     });
 
@@ -460,17 +515,16 @@ describe('table exports read each cell once a row', () => {
                 assert.ok(object.d === 2.5 || object.d === FORMULA, `JSON d ${JSON.stringify(object.d)}`);
             }
         }
-        // Both read shapes (string lines, and UTF-8 lines with raw tokens) read
-        // the cells through a co-routine of their own, under the raw lines' one,
-        // and copy nothing into a temp table. Three formats each way, every one
-        // read once (no token needed a second read).
+        // Both read shapes (string lines, and UTF-8 lines whose TEXT is checked)
+        // read the cells through a co-routine and copy nothing into a temp
+        // table. Three formats each way, every one read once.
         const reads = [...lineReads];
         assert.strictEqual(reads.length, 6);
-        assert.strictEqual(reads.filter((read) => read.includes('char(3)')).length, 3);
+        assert.strictEqual(reads.filter((read) => read.includes('sqlite_explorer_cell_text_check')).length, 3);
         for (const read of reads) {
             const plan = (await invoke('runQuery', `EXPLAIN QUERY PLAN ${read}`))[0].rows.map((row: unknown[]) => String(row[3]));
             const coroutines = plan.filter((detail: string) => detail.startsWith('CO-ROUTINE')).length;
-            assert.strictEqual(coroutines, read.includes('char(3)') ? 2 : 1, plan.join('; '));
+            assert.strictEqual(coroutines, 1, plan.join('; '));
             assert.ok(!plan.some((detail: string) => detail.startsWith('MATERIALIZE')), plan.join('; '));
         }
     });
@@ -489,8 +543,7 @@ describe('table exports read each cell once a row', () => {
         for (const read of new Set(lineReads)) {
             const plan = (await invoke('runQuery', `EXPLAIN QUERY PLAN ${read}`))[0].rows.map((row: unknown[]) => String(row[3]));
             const coroutines = plan.filter((detail: string) => detail.startsWith('CO-ROUTINE')).length;
-            // The raw lines' own subquery is the one co-routine a table read keeps.
-            assert.strictEqual(coroutines, read.includes('char(3)') ? 1 : 0, plan.join('; '));
+            assert.strictEqual(coroutines, 0, plan.join('; '));
             assert.ok(!read.includes('"c0"'), read);
         }
     });
@@ -830,7 +883,7 @@ describe('table exports read each cell once a row', () => {
             for (const read of new Set(viewReads)) {
                 const plan = (await invoke('runQuery', `EXPLAIN QUERY PLAN ${read}`))[0].rows.map((row: unknown[]) => String(row[3]));
                 const coroutines = plan.filter((detail: string) => detail.startsWith('CO-ROUTINE')).length;
-                assert.strictEqual(coroutines, read.includes('char(3)') ? 1 : 0, plan.join('; '));
+                assert.strictEqual(coroutines, 0, plan.join('; '));
             }
         }
     });

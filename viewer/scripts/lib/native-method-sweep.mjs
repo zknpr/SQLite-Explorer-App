@@ -148,6 +148,36 @@ const SWEEP = [
             && data?.views?.some((v) => v.identifier === 'people_view')
             && data?.indexes?.some((i) => i.identifier === 'idx_people_note' && i.parentTable === 'people'),
             'sweep/fetchSchema/happy', detail(schema));
+
+        // SQLite writes this answer's JSON (row-identity.ts schemaAnswerJsonSql),
+        // and the rows are read where it does not: the last name, which the
+        // frame escapes, makes the second answer one of those.
+        const names = ['a"b', "it's", 'back\\slash', 'tab\there', 'ctl\u0001', 'ls\u2028', '\u{1F600}', 'pragma_table_list'];
+        const quoted = (name) => '"' + name.replaceAll('"', '""') + '"';
+        const drop = [];
+        for (const [index, extra] of [[], ['~~tilde']].entries()) {
+            const shown = [...names, ...extra];
+            await s.invoke('runQuery', [shown.map((name) => {
+                drop.push(`DROP VIEW ${quoted('v' + name)}`, `DROP TABLE ${quoted(name)}`);
+                return `CREATE TABLE ${quoted(name)} (a, ${quoted(name)} "ty""pe" COLLATE NOCASE, PRIMARY KEY (${quoted(name)}, a)) WITHOUT ROWID;`
+                    + `CREATE INDEX ${quoted('i' + name)} ON ${quoted(name)} (a); CREATE VIEW ${quoted('v' + name)} AS SELECT 1 AS a`;
+            }).join(';')]);
+            const answer = body(await s.invoke('fetchSchema', [])).data ?? {};
+            const expected = {
+                tables: shown.map((name) => ({ identifier: name, identity: { kind: 'primaryKey', columns: [
+                    { identifier: name, declaredType: 'ty"pe', position: 1, collation: 'NOCASE' },
+                    { identifier: 'a', declaredType: '', position: 2, collation: 'BINARY' }
+                ] } })),
+                views: shown.map((name) => ({ identifier: 'v' + name })),
+                indexes: shown.map((name) => ({ identifier: 'i' + name, parentTable: name }))
+            };
+            const same = ['tables', 'views', 'indexes'].every((list) => expected[list].every((item) =>
+                answer[list]?.filter((other) => JSON.stringify(other) === JSON.stringify(item)).length === 1));
+            const before = body(schema).data;
+            check(same && ['tables', 'views', 'indexes'].every((list) => answer[list].length === before[list].length + shown.length),
+                `sweep/fetchSchema/${index === 0 ? 'awkward-names' : 'a-name-the-frame-escapes'}`, JSON.stringify(answer).slice(0, 600));
+            await s.invoke('runQuery', [drop.splice(0).join(';')]);
+        }
         check(true, 'sweep/fetchSchema/error-deferred-to-dead-session-phase');
     }],
 
@@ -209,6 +239,12 @@ const SWEEP = [
             && body(survived).data?.[0]?.rows?.[0]?.[0] === 3,
             'sweep/setPragma/error-injection-in-a-string-value-is-refused-and-inert',
             detail(injected));
+
+        const noJournal = [];
+        for (const value of ['OFF', 'off', 'o', false]) noJournal.push(await s.invoke('setPragma', ['journal_mode', value]));
+        const journal = body(await s.invoke('getPragmas', [])).data?.journal_mode;
+        check(noJournal.every((answer) => failed(answer, /Save, undo and discard need a journal/)) && journal !== 'off',
+            'sweep/setPragma/error-journal-mode-off-is-refused', `mode=${journal}, ${noJournal.map(detail).join(' ')}`);
     }],
 
     // ---- data reads ------------------------------------------------------

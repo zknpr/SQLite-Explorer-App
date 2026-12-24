@@ -99,6 +99,23 @@ test('viewer readiness waits for native event subscriptions to finish', async ()
   assert.deepEqual(calls, ['viewer_ready']);
 });
 
+test('whether files wait is asked at once, without waiting for the subscriptions', async () => {
+  const calls = [];
+  const window = {
+    __TAURI__: {
+      core: { invoke: async (...args) => { calls.push(args); return true; } },
+      webviewWindow: { getCurrentWebviewWindow: () => ({ listen: () => new Promise(() => {}) }) }
+    },
+    addEventListener() {}
+  };
+  runInNewContext(source, { window, navigator: { platform: 'Win32' }, console });
+  window.__SQLITE_DESKTOP__.onOpenFile(() => {});
+  assert.equal(await window.__SQLITE_DESKTOP__.opensWaiting(), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'opens_waiting');
+  assert.equal(calls[0][1], undefined, 'nothing from the page goes with it');
+});
+
 test('a failed native subscription refuses readiness and reports the failure', async () => {
   const failure = new Error('listener registration failed'), calls = [];
   const window = {

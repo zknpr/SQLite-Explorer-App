@@ -13,6 +13,7 @@ import {
     getOrderedColumnIndices
 } from './data-utils.js';
 import { getMarkedCellIds, syncSelectedRowsDOM, syncSelectionDOM } from './grid-selection.js';
+import { holdCellEditor } from './edit.js';
 
 const OVERSIZED_BLOB_PREVIEW_BYTES = 16;
 export const MIN_COLUMN_WIDTH = 30;
@@ -45,6 +46,9 @@ export const VIRTUAL_ROW_OVERSCAN = 20;
 // materialized edge. Must be < VIRTUAL_ROW_OVERSCAN so a freshly centered
 // window never immediately re-triggers.
 export const VIRTUAL_EDGE_TRIGGER = 10;
+// Rows beyond each edge right after a jump that left no row of the window in
+// view. Must be < VIRTUAL_EDGE_TRIGGER so the next frame fills the window.
+export const VIRTUAL_JUMP_OVERSCAN = 4;
 // Pages up to this many viewports of rows render fully (no window overhead).
 export const VIRTUAL_SMALL_PAGE_FACTOR = 1.5;
 
@@ -671,18 +675,18 @@ function buildDataRow(ctx, dyn, rowIdx, displayOrdinal) {
     const columnWindow = ctx.columnWindow;
     if (!columnWindow) {
         for (let displayColIdx = 0; displayColIdx < ctx.orderedColumns.length; displayColIdx++) {
-            tr.appendChild(buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx));
+            tr.appendChild(buildDataCell(ctx, dyn, row, rowIdx, displayColIdx));
         }
         return tr;
     }
     for (let displayColIdx = 0; displayColIdx < ctx.pinnedColumnCount; displayColIdx++) {
-        tr.appendChild(buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx));
+        tr.appendChild(buildDataCell(ctx, dyn, row, rowIdx, displayColIdx));
     }
     const left = createColumnSpacer();
     tr.appendChild(left);
     const cells = [];
     for (let position = columnWindow.start; position < columnWindow.end; position++) {
-        const td = buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, ctx.pinnedColumnCount + position);
+        const td = buildDataCell(ctx, dyn, row, rowIdx, ctx.pinnedColumnCount + position);
         cells.push(td);
         tr.appendChild(td);
     }
@@ -700,7 +704,7 @@ function rowNumberValue(rowIdx) {
 }
 
 /** One data <td> for the column at displayColIdx in ctx.orderedColumns. */
-function buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx) {
+function buildDataCell(ctx, dyn, row, rowIdx, displayColIdx) {
     const col = ctx.orderedColumns[displayColIdx];
     const originalColIdx = ctx.columnIndexMap.get(col.name);
     const value = getCellValue(row, originalColIdx);
@@ -708,9 +712,6 @@ function buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx) {
     const isCellSelected = dyn.selectedCellIds.has(`cell-${rowIdx}-${originalColIdx}`);
     const isColPinned = state.pinnedColumns.has(col.name);
     const oversizedMetadata = getOversizedCellMetadata(rowIdx, originalColIdx);
-    // A bounded grid value is still viewable through the snapshot-backed
-    // inspector. Hiding the affordance made containment look like data loss.
-    const hasContent = !!oversizedMetadata || (!isNull && !(value instanceof Uint8Array));
     const colWidth = state.columnWidths[col.name] || 120;
     const isActiveMatch = !!dyn.activeMatch && dyn.activeMatch.rowIdx === rowIdx
         && dyn.activeMatch.colIdx === originalColIdx;
@@ -735,7 +736,7 @@ function buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx) {
     const isKeyboardTarget = ctx.keyboardTarget?.rowIdx === rowIdx
         && ctx.keyboardTarget?.colIdx === originalColIdx;
     td.tabIndex = isKeyboardTarget ? 0 : -1;
-    td.dataset.gridTabstop = String(isKeyboardTarget);
+    if (isKeyboardTarget) td.dataset.gridTabstop = 'true';
     const mutationBlockReason = getCellMutationBlockReason(rowIdx, originalColIdx);
     if (mutationBlockReason) {
         td.title = mutationBlockReason;
@@ -746,8 +747,6 @@ function buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx) {
         minWidth: `${colWidth}px`,
         maxWidth: `${colWidth}px`
     });
-
-    if (hasContent) td.style.position = 'relative';
 
     if (isColPinned) {
         td.style.position = 'sticky';
@@ -771,20 +770,43 @@ function buildDataCell(ctx, dyn, row, rowIdx, rowNumVal, displayColIdx) {
     }
     td.appendChild(textSpan);
 
-    if (hasContent) {
-        const expandButton = document.createElement('button');
-        expandButton.type = 'button';
-        expandButton.className = 'expand-icon codicon codicon-link-external';
-        const rawTextBytes = oversizedMetadata?.storageClass === 'text'
-            && value instanceof Uint8Array;
-        expandButton.title = rawTextBytes ? 'Inspect raw TEXT bytes' : 'View full content';
-        expandButton.ariaLabel = rawTextBytes
-            ? `Inspect raw TEXT bytes for ${col.name}, row ${rowNumVal}`
-            : `View full content for ${col.name}, row ${rowNumVal}`;
-        td.appendChild(expandButton);
-    }
-
     return td;
+}
+
+/**
+ * Give a data cell its expand button, if its value has one and the cell has
+ * none yet. The stylesheet shows the button only in a cell that has focus or,
+ * where the text is clipped, the pointer, and display:none keeps every other
+ * one out of the accessibility tree and the Tab order: so grid-events.js calls
+ * this when a cell gets either, and the cells of a page, thousands with many
+ * columns, are built without a control nobody can reach.
+ */
+export function ensureExpandButton(td) {
+    if (td.querySelector('.expand-icon')) return;
+    const rowIdx = Number(td.dataset.rowidx);
+    const colIdx = Number(td.dataset.colidx);
+    const row = state.gridData[rowIdx];
+    const col = state.tableColumns[colIdx];
+    if (!row || !col) return;
+    const value = getCellValue(row, colIdx);
+    const oversizedMetadata = getOversizedCellMetadata(rowIdx, colIdx);
+    // A bounded grid value is still viewable through the snapshot-backed
+    // inspector. Hiding the affordance made containment look like data loss.
+    const hasContent = !!oversizedMetadata
+        || (value !== null && value !== undefined && !(value instanceof Uint8Array));
+    if (!hasContent) return;
+
+    const expandButton = document.createElement('button');
+    expandButton.type = 'button';
+    expandButton.className = 'expand-icon codicon codicon-link-external';
+    const rawTextBytes = oversizedMetadata?.storageClass === 'text'
+        && value instanceof Uint8Array;
+    const rowNumVal = rowNumberValue(rowIdx);
+    expandButton.title = rawTextBytes ? 'Inspect raw TEXT bytes' : 'View full content';
+    expandButton.ariaLabel = rawTextBytes
+        ? `Inspect raw TEXT bytes for ${col.name}, row ${rowNumVal}`
+        : `View full content for ${col.name}, row ${rowNumVal}`;
+    td.appendChild(expandButton);
 }
 
 function createTableBody(ctx, hasActiveFilters) {
@@ -935,10 +957,9 @@ function editorHoldsWindow() {
  * Revalidate the row and column windows against the live scroll position,
  * rebuilding the materialized slice when the visible range drifted near/past
  * its edges. No-ops while an inline cell edit is live — the DOM must stay
- * frozen so the editor's <textarea> survives (mirrors the render-skip in
- * loadTableData); cleanupCellEdit schedules a revalidation when the edit ends.
- * A grid rendered in full has no window, but is re-rendered here too when a
- * commit replaced its page under that render skip.
+ * frozen so the editor's <textarea> survives; cleanupCellEdit schedules a
+ * revalidation when the edit ends. A grid rendered in full has no window, but
+ * is re-rendered here too should its page have been replaced undrawn.
  * Returns true when it changed the DOM.
  */
 export function updateVirtualGridWindow() {
@@ -956,9 +977,8 @@ export function updateVirtualGridWindow() {
         return false;
     }
     if (editorHoldsWindow()) return false;
-    // A background commit replaced the page under a skipped render. Re-render
-    // from current state (captures the live scroll position, so the viewport
-    // does not move).
+    // The page was replaced undrawn. Re-render from current state (captures the
+    // live scroll position, so the viewport does not move).
     if (mounted.gridDataRef !== state.gridData) {
         renderDataGrid();
         return true;
@@ -983,8 +1003,15 @@ function updateRowWindow(vw, container) {
     if (!virtualWindowNeedsUpdate(vw.start, vw.end, visible.first, visible.last, vw.totalUnpinned)) {
         return false;
     }
-    const next = windowFromVisible(visible, vw.totalUnpinned);
+    // A fling or a dragged scrollbar can leave the whole window behind on every
+    // frame, and none of its rows can be reused. Build what is in view first;
+    // the next frame, once the scroll slows down, builds the rest around it.
+    const jumped = visible.first >= vw.end || visible.last < vw.start;
+    const next = windowFromVisible(
+        visible, vw.totalUnpinned, jumped ? VIRTUAL_JUMP_OVERSCAN : VIRTUAL_ROW_OVERSCAN
+    );
     renderWindowRows(vw, next.start, next.end);
+    if (jumped) scheduleVirtualGridUpdate();
     return true;
 }
 
@@ -1018,9 +1045,8 @@ function updateColumnWindow(cw, container) {
  */
 function patchRowColumns(ctx, dyn, tr, entry, start, end) {
     const row = state.gridData[entry.rowIdx];
-    const rowNumVal = rowNumberValue(entry.rowIdx);
     const build = position => buildDataCell(
-        ctx, dyn, row, entry.rowIdx, rowNumVal, ctx.pinnedColumnCount + position
+        ctx, dyn, row, entry.rowIdx, ctx.pinnedColumnCount + position
     );
     const keepStart = Math.max(start, entry.start);
     const keepEnd = Math.min(end, entry.end);
@@ -1087,9 +1113,7 @@ export function scheduleVirtualGridUpdate() {
 export function ensureGridRowMaterialized(rowIdx) {
     let vw = virtualWindow;
     if (!vw) {
-        // Every row is built, but possibly from a page an inline edit kept off
-        // screen: render the committed one before the caller (the next editor,
-        // started before the frame cleanupCellEdit scheduled) addresses it.
+        // Every row is built, of this page: see updateVirtualGridWindow.
         if (fullGrid) updateVirtualGridWindow();
         return;
     }
@@ -1175,7 +1199,14 @@ export function noteColumnWidthsChanged() {
 // FULL GRID RENDER
 // ================================================================
 
+/** Every draw of the whole grid passes here, so that none leaves an open cell editor behind. */
 export function renderDataGrid(savedScrollTop = null, savedScrollLeft = null) {
+    const putEditorBack = holdCellEditor();
+    drawDataGrid(savedScrollTop, savedScrollLeft);
+    putEditorBack?.();
+}
+
+function drawDataGrid(savedScrollTop, savedScrollLeft) {
     const focusedCell = parkFocusForRender();
     // Whatever window described the previous DOM is invalid the moment we
     // rebuild (or bail before rebuilding).
@@ -1401,10 +1432,13 @@ export function renderDataGrid(savedScrollTop = null, savedScrollLeft = null) {
 
 export function updatePagination() {
     if (state.countStatus === 'pending' || state.countStatus === 'unavailable') {
+        const isPending = state.countStatus === 'pending';
         document.getElementById('pageIndicator').textContent = `${state.currentPageIndex + 1} / ?`;
-        for (const id of ['btnFirst', 'btnPrev', 'btnNext', 'btnLast']) {
-            document.getElementById(id).disabled = true;
-        }
+        document.getElementById('btnFirst').disabled = !isPending || state.currentPageIndex === 0;
+        document.getElementById('btnPrev').disabled = !isPending || state.currentPageIndex === 0;
+        // Only a full page shows before its count, so there may be another after it (goToPage).
+        document.getElementById('btnNext').disabled = !isPending;
+        document.getElementById('btnLast').disabled = true;
         return;
     }
     const boundPrefix = state.totalRecordCountIsExact ? '' : '≤';

@@ -308,6 +308,16 @@ pub(crate) fn open_unless_held(dir: &Path) -> Option<File> {
     }
 }
 
+/// Whether another handle keeps the file at `path` from being replaced: one opened without
+/// sharing its deletion, as SQLite opens a database. False when that cannot be told.
+pub(crate) fn held_open(path: &Path) -> bool {
+    std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(path)
+        .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
+}
+
 /// Makes the file `path` for reading and writing, failing on anything at the name (as
 /// `File::create_new`), with an access list naming this user alone: what a write over an
 /// existing file starts as, until it takes that file's list (`Dacl::give_to`, through

@@ -36,19 +36,31 @@ interface SqlToken {
   end: number;
 }
 
+/** A letter, digit, _ or $, or any character past ASCII. By its code: this runs once a character of every stored trigger's header. */
 function isSqlWordCharacter(char: string): boolean {
-  return /[A-Za-z0-9_$\u0080-\uFFFF]/.test(char);
+  const code = char.charCodeAt(0);
+  return (code >= 97 && code <= 122) || (code >= 65 && code <= 90) || (code >= 48 && code <= 57)
+    || code === 95 || code === 36 || code >= 0x80;
 }
 
-/** Tokenize SQL structure while keeping quoted text and comments opaque. */
-function scanSqlTokens(sql: string): SqlToken[] {
+/** What /\s/ matches. */
+function isSqlSpace(char: string): boolean {
+  const code = char.charCodeAt(0);
+  return code < 0x80 ? code === 32 || (code >= 9 && code <= 13) : /\s/.test(char);
+}
+
+/**
+ * Tokenize SQL structure while keeping quoted text and comments opaque.
+ * throughBegin: only up to the first BEGIN word, that token included.
+ */
+function scanSqlTokens(sql: string, throughBegin = false): SqlToken[] {
   const tokens: SqlToken[] = [];
   let index = 0;
 
   while (index < sql.length) {
     const char = sql[index];
     const next = sql[index + 1];
-    if (/\s/.test(char)) {
+    if (isSqlSpace(char)) {
       index++;
       continue;
     }
@@ -87,7 +99,9 @@ function scanSqlTokens(sql: string): SqlToken[] {
     if (isSqlWordCharacter(char)) {
       const start = index++;
       while (index < sql.length && isSqlWordCharacter(sql[index])) index++;
-      tokens.push({ kind: 'word', value: sql.slice(start, index), start, end: index });
+      const word: SqlToken = { kind: 'word', value: sql.slice(start, index), start, end: index };
+      tokens.push(word);
+      if (throughBegin && isSqlKeyword(word, 'BEGIN')) break;
       continue;
     }
 
@@ -140,8 +154,10 @@ interface ParsedStoredTriggerSql {
 }
 
 /** Parse the structural header shared by trigger attribution and compatibility checks. */
-function parseStoredTriggerSql(triggerSql: string): ParsedStoredTriggerSql {
-  const tokens = scanSqlTokens(triggerSql);
+export function parseStoredTriggerSql(
+  triggerSql: string,
+  tokens: SqlToken[] = scanSqlTokens(triggerSql)
+): ParsedStoredTriggerSql {
   const updateOfColumns: SqlToken[] = [];
   let event: ParsedStoredTriggerSql['event'];
   let index = 0;
@@ -225,6 +241,23 @@ function parseStoredTriggerSql(triggerSql: string): ParsedStoredTriggerSql {
   };
 }
 
+/**
+ * What parseStoredTriggerSql reads of the header, without scanning the body:
+ * a schema change asks it of every stored trigger, and the body is nearly all
+ * of the text. The tokens through the first BEGIN decide it whenever they
+ * parse: that BEGIN is then the one that opens the body, and the parser reads
+ * no token past it. They do not parse when that BEGIN is a name (a table may
+ * be called begin with no quotes) or the header is not one this parser reads;
+ * the whole text then answers, or refuses in its own words.
+ */
+function parseStoredTriggerHeader(triggerSql: string): Omit<ParsedStoredTriggerSql, 'tokens'> {
+  try {
+    return parseStoredTriggerSql(triggerSql, scanSqlTokens(triggerSql, true));
+  } catch {
+    return parseStoredTriggerSql(triggerSql);
+  }
+}
+
 /** Recreate a captured persistent trigger explicitly in main despite TEMP shadows. */
 export function qualifyMainCreateTriggerSql(
   triggerSql: string,
@@ -281,7 +314,7 @@ export interface StoredTriggerValidationHeader {
 export function readStoredTriggerValidationHeader(
   triggerSql: string
 ): StoredTriggerValidationHeader {
-  const parsed = parseStoredTriggerSql(triggerSql);
+  const parsed = parseStoredTriggerHeader(triggerSql);
   return {
     event: parsed.event,
     targetSchema: parsed.targetSchema,
@@ -328,7 +361,7 @@ export function buildStoredTriggerValidationSql(
 
 /** Return the schema explicitly named by a CREATE TRIGGER ON target, if any. */
 function extractTriggerTargetSchema(triggerSql: string): string | undefined {
-  return parseStoredTriggerSql(triggerSql).targetSchema;
+  return parseStoredTriggerHeader(triggerSql).targetSchema;
 }
 
 /** Qualify a persistent view so a same-named TEMP view cannot shadow DDL. */

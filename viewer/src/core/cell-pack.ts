@@ -5,6 +5,9 @@ import {
   type CellContainmentQuery
 } from './cell-containment';
 import {
+  PLAIN_CELL_BIG_INTEGER,
+  PLAIN_CELL_BIG_ROWID,
+  PLAIN_CELL_BLOB,
   PLAIN_CELL_INTEGER,
   PLAIN_CELL_NULL,
   PLAIN_CELL_REAL,
@@ -91,11 +94,12 @@ export function buildCellPackWrappedQuery(
 
 // sql.js getString(): Emscripten's UTF8ToString over the stored byte length
 // is a default TextDecoder, which keeps NUL, replaces malformed bytes with
-// U+FFFD and drops a leading BOM. Values must match it, lossy or not.
+// U+FFFD and, as build-query-plan.mjs makes the glue, keeps a leading BOM.
+// Values must match it, lossy or not.
 // txiki's binding decodes differently (it keeps a leading BOM, emits one
 // U+FFFD per byte of a truncated sequence and lone surrogates for encoded
 // ones), so a native caller re-reads a page that has any such value.
-const valueDecoder = new TextDecoder();
+const valueDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
 // The text area holds only bytes the runtime found plain; a fatal decoder
 // fails the page instead of trusting a wrong verdict.
 const plainDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -462,19 +466,26 @@ export class CellPackDecoder {
    * asks for it again, core/native/native-page.js): decodeKeptRows then
    * throws. `cells` and `textBytes`, when the caller knows them, size the
    * page's buffers once instead of doubling them as rows arrive.
+   *
+   * `bigRowId` is what an INTEGER outside Number's safe range is in the
+   * page's first column, when that column is named rowid: 'exact' where it is
+   * the table's own rowid, whose decimal text the rows then carry
+   * (normalizeIntegerRowsForTransport's exactIntegerIdentityColumn), and
+   * 'unknown' where the caller has not settled that: such a row is not read.
+   * Without it the first column is a value like any other.
    */
-  startPlainPage(options: { keepRows?: boolean; cells?: number; textBytes?: number } = {}): void {
+  startPlainPage(options: PlainPageOptions = {}): void {
     if (this.plain || this.exactTexts || this.nonPlainTextValues !== 0) {
       throw new Error('A plain page must start before any row is decoded');
     }
-    this.plain = new PlainPageState(this.valueCount, options.keepRows !== false, options.cells, options.textBytes);
+    this.plain = new PlainPageState(this.valueCount, options);
   }
 
   /**
    * Read the row at [starts, starts + lengths) of `source`, the bytes
    * decodeRow would decode, into the plain page when every cell is NULL, an
-   * INTEGER within Number's safe range, a REAL, or plain UTF-8 TEXT, whole or
-   * as the preview of longer TEXT (tags 0-3 and 5). A copy of the row's
+   * INTEGER, a REAL, plain UTF-8 TEXT or a BLOB, the last two whole or as the
+   * preview of a longer value (tags 0-3, 5, 7 and 8). A copy of the row's
    * chunks is kept, so that a page declined later is still decoded by
    * decodeRow (decodeKeptRows). Returns false, keeping nothing of the row,
    * for any other cell and for any byte decodeRow would not accept: the
@@ -486,8 +497,9 @@ export class CellPackDecoder {
     if (!plain) throw new Error('No plain page is being read');
     const { valueCount, limit, keepRealTexts } = this;
     const mark = plain.mark();
-    let rowOversized: number[] | undefined;
-    let realTexts: Record<number, string> | undefined;
+    let rowOversized: OversizedCellMap[number] | undefined;
+    // REAL texts that are not String(value), and the big INTEGERs' texts.
+    let exactTexts: Record<number, string> | undefined;
     for (let chunk = 0; chunk < this.chunkCount; chunk++) {
       const begin = starts[chunk];
       const size = lengths[chunk];
@@ -520,13 +532,20 @@ export class CellPackDecoder {
           if (units > bytes || bytes > units * 3) return plain.rollBack(mark);
           plain.text(units, bytes);
           areaBytes += bytes;
-          if (tag === 5) (rowOversized ??= []).push(base + cell, stored);
+          if (tag === 5) (rowOversized ??= {})[base + cell] = { storageClass: 'text', byteLength: stored };
         } else if (tag === 1) {
           // The INTEGER as Number reads it, from its two halves: no BigInt.
           // Exact whenever the result is a safe integer.
           const value = view.getInt32(offset + 4, true) * 0x100000000 + view.getUint32(offset, true);
-          if (!Number.isSafeInteger(value)) return plain.rollBack(mark);
-          plain.number(PLAIN_CELL_INTEGER, value);
+          if (Number.isSafeInteger(value)) {
+            plain.number(PLAIN_CELL_INTEGER, value);
+          } else {
+            const exact = view.getBigInt64(offset, true);
+            const bigRowId = base + cell === 0 ? plain.bigRowId : undefined;
+            if (bigRowId === 'unknown') return plain.rollBack(mark);
+            if (bigRowId !== 'exact') (exactTexts ??= {})[base + cell] = exact.toString();
+            plain.bigInteger(bigRowId === 'exact' ? PLAIN_CELL_BIG_ROWID : PLAIN_CELL_BIG_INTEGER, exact);
+          }
           offset += 8;
         } else if (tag === 0) {
           plain.cell(PLAIN_CELL_NULL);
@@ -546,22 +565,36 @@ export class CellPackDecoder {
               while (same < ownLength && same < length && source[offset + same] === own.charCodeAt(same)) same++;
               if (same === ownLength && length === ownLength + 2
                 && source[offset + same] === 0x2e && source[offset + same + 1] === 0x30) {
-                (realTexts ??= {})[base + cell] = `${own}.0`;
+                (exactTexts ??= {})[base + cell] = `${own}.0`;
               } else {
                 differs = same !== ownLength || length !== ownLength;
               }
             }
             if (differs) {
               if (!realTextIsAscii(source, offset, offset + length)) return plain.rollBack(mark);
-              (realTexts ??= {})[base + cell] = plainDecoder.decode(source.subarray(offset, offset + length));
+              (exactTexts ??= {})[base + cell] = plainDecoder.decode(source.subarray(offset, offset + length));
             }
           } else if (!realTextIsAscii(source, offset, offset + length)) {
             return plain.rollBack(mark);
           }
           plain.number(PLAIN_CELL_REAL, value);
           offset += length;
+        } else if (tag === 7 || tag === 8) {
+          // decodeRow's rule for a BLOB, whole or clipped, its bytes inline.
+          let stored = 0;
+          if (tag === 8) {
+            stored = view.getUint32(offset, true);
+            offset += 4;
+          }
+          const length = view.getUint32(offset, true);
+          offset += 4;
+          if (tag === 7 ? length > limit : stored <= limit || stored > MAX_SQLITE_BYTES || length !== limit) return plain.rollBack(mark);
+          if (length > areaStart - offset) return plain.rollBack(mark);
+          plain.blob(source, offset, length);
+          offset += length;
+          if (tag === 8) (rowOversized ??= {})[base + cell] = { storageClass: 'blob', byteLength: stored };
         } else {
-          // Non-plain TEXT and BLOBs: only decodeRow carries them.
+          // Non-plain TEXT: only decodeRow carries it.
           return plain.rollBack(mark);
         }
       }
@@ -569,7 +602,7 @@ export class CellPackDecoder {
     }
     plain.keep(source, starts, lengths, this.chunkCount);
     if (rowOversized) plain.oversized(rowOversized);
-    if (realTexts) plain.realTexts(realTexts);
+    if (exactTexts) plain.exact(exactTexts);
     return true;
   }
 
@@ -618,21 +651,34 @@ export class CellPackDecoder {
 /** A plain page as finishPlainPage reads it: the columns and what the containment needs. */
 export interface PlainPage {
   columns: GridPageColumns;
-  /** The clipped TEXT cells' stored lengths, as decodeCellContainment reads them from the tokens. */
+  /** The clipped TEXT and BLOB cells' stored lengths, as decodeCellContainment reads them from the tokens. */
   oversizedCells?: OversizedCellMap;
-  /** REAL texts that differ from String(value), as CellPackDecoder.exactTexts holds them. */
+  /**
+   * REAL texts that differ from String(value), as CellPackDecoder.exactTexts
+   * holds them, and the INTEGERs outside Number's safe range, as
+   * normalizeIntegerRowsForTransport adds them.
+   */
   exactTexts?: ExactIntegerTextMap;
+  /** Cells that are strings in the rows: TEXT, and rowids outside Number's safe range. */
   textCells: number;
-  /** The TEXT cells' UTF-8 bytes. */
+  /** Those strings' UTF-8 bytes. */
   textBytes: number;
-  /** NULL, INTEGER and REAL cells. */
+  /** NULL and REAL cells, and every other INTEGER. */
   scalarCells: number;
+}
+
+/** What startPlainPage takes. */
+interface PlainPageOptions {
+  keepRows?: boolean;
+  cells?: number;
+  textBytes?: number;
+  bigRowId?: 'exact' | 'unknown';
 }
 
 /** A Uint8Array that doubles when full. */
 function grownBytes(bytes: Uint8Array<ArrayBuffer>, needed: number): Uint8Array<ArrayBuffer> {
   if (needed <= bytes.length) return bytes;
-  const grown = new Uint8Array(Math.max(needed, bytes.length * 2));
+  const grown = new Uint8Array(Math.max(needed, bytes.length * 2, 4096));
   grown.set(bytes);
   return grown;
 }
@@ -653,6 +699,13 @@ class PlainPageState {
   private textCount = 0;
   private textBytes: Uint8Array<ArrayBuffer>;
   private textByteCount = 0;
+  // Empty until a page has such a cell: most have none.
+  private integers: BigInt64Array<ArrayBuffer> = new BigInt64Array(0);
+  private integerCount = 0;
+  private blobLengths: Uint32Array<ArrayBuffer> = new Uint32Array(0);
+  private blobCount = 0;
+  private blobs: Uint8Array<ArrayBuffer> = new Uint8Array(0);
+  private blobByteCount = 0;
   kept: Uint8Array<ArrayBuffer> = new Uint8Array(64 * 1024);
   private keptByteCount = 0;
   readonly keptStarts: number[] = [];
@@ -660,15 +713,18 @@ class PlainPageState {
   private oversizedCells: OversizedCellMap | undefined;
   private exactTexts: ExactIntegerTextMap | undefined;
   // The row being read: where its cells start, to take them back.
+  private rowNumber = 0;
   private rowText = 0;
   private rowTextBytes = 0;
+  private rowInteger = 0;
+  private rowBlob = 0;
+  private rowBlobByte = 0;
+  readonly keepRows: boolean;
+  readonly bigRowId: 'exact' | 'unknown' | undefined;
 
-  constructor(
-    private readonly columnCount: number,
-    readonly keepRows = true,
-    cells?: number,
-    textBytes?: number
-  ) {
+  constructor(private readonly columnCount: number, { keepRows, cells, textBytes, bigRowId }: PlainPageOptions) {
+    this.keepRows = keepRows !== false;
+    this.bigRowId = bigRowId;
     this.kinds = new Uint8Array(sizedFrom(cells, 4096));
     this.numbers = new Float64Array(sizedFrom(cells, 4096));
     this.units = new Uint32Array(sizedFrom(cells, 1024));
@@ -677,25 +733,24 @@ class PlainPageState {
   }
 
   mark(): number {
+    this.rowNumber = this.numberCount;
     this.rowText = this.textCount;
     this.rowTextBytes = 0;
+    this.rowInteger = this.integerCount;
+    this.rowBlob = this.blobCount;
+    this.rowBlobByte = this.blobByteCount;
     return this.kindCount;
   }
 
   rollBack(mark: number): false {
-    // A row taken back keeps none of its cells; its numbers are overwritten.
-    this.numberCount -= this.countNumbers(mark);
+    // A row taken back keeps none of its cells: the next row overwrites them.
     this.kindCount = mark;
+    this.numberCount = this.rowNumber;
     this.textCount = this.rowText;
+    this.integerCount = this.rowInteger;
+    this.blobCount = this.rowBlob;
+    this.blobByteCount = this.rowBlobByte;
     return false;
-  }
-
-  private countNumbers(from: number): number {
-    let count = 0;
-    for (let index = from; index < this.kindCount; index++) {
-      if (this.kinds[index] === PLAIN_CELL_INTEGER || this.kinds[index] === PLAIN_CELL_REAL) count++;
-    }
-    return count;
   }
 
   cell(kind: number): void {
@@ -711,6 +766,30 @@ class PlainPageState {
       this.numbers = grown;
     }
     this.numbers[this.numberCount++] = value;
+  }
+
+  bigInteger(kind: number, value: bigint): void {
+    this.cell(kind);
+    if (this.integerCount === this.integers.length) {
+      const grown = new BigInt64Array(Math.max(this.integers.length * 2, 1024));
+      grown.set(this.integers);
+      this.integers = grown;
+    }
+    this.integers[this.integerCount++] = value;
+  }
+
+  /** Copies the BLOB at [start, start + length) of `source`, which the caller has bounded. */
+  blob(source: Uint8Array, start: number, length: number): void {
+    this.cell(PLAIN_CELL_BLOB);
+    if (this.blobCount === this.blobLengths.length) {
+      const grown = new Uint32Array(Math.max(this.blobLengths.length * 2, 1024));
+      grown.set(this.blobLengths);
+      this.blobLengths = grown;
+    }
+    this.blobLengths[this.blobCount++] = length;
+    this.blobs = grownBytes(this.blobs, this.blobByteCount + length);
+    this.blobs.set(source.subarray(start, start + length), this.blobByteCount);
+    this.blobByteCount += length;
   }
 
   text(units: number, bytes: number): void {
@@ -753,15 +832,11 @@ class PlainPageState {
     this.rowCount++;
   }
 
-  oversized(columnsAndLengths: number[]): void {
-    const row: Record<number, { storageClass: 'text'; byteLength: number }> = {};
-    for (let index = 0; index < columnsAndLengths.length; index += 2) {
-      row[columnsAndLengths[index]] = { storageClass: 'text', byteLength: columnsAndLengths[index + 1] };
-    }
-    (this.oversizedCells ??= {})[this.rowCount - 1] = row;
+  oversized(cells: OversizedCellMap[number]): void {
+    (this.oversizedCells ??= {})[this.rowCount - 1] = cells;
   }
 
-  realTexts(texts: Record<number, string>): void {
+  exact(texts: Record<number, string>): void {
     (this.exactTexts ??= {})[this.rowCount - 1] = texts;
   }
 
@@ -792,6 +867,19 @@ class PlainPageState {
       if (!ascii && utf8BytesOfRange(text, position, end) !== this.bytes[index]) return undefined;
       position = end;
     }
+    // A big rowid is its decimal text in the rows, and costs what TEXT costs.
+    let rowIdTexts = 0;
+    let rowIdTextBytes = 0;
+    if (this.bigRowId === 'exact' && this.integerCount > 0) {
+      let integer = 0;
+      for (let cell = 0; cell < this.kindCount; cell++) {
+        if (this.kinds[cell] === PLAIN_CELL_BIG_INTEGER) integer++;
+        else if (this.kinds[cell] === PLAIN_CELL_BIG_ROWID) {
+          rowIdTexts++;
+          rowIdTextBytes += this.integers[integer++].toString().length;
+        }
+      }
+    }
     return {
       columns: {
         rowCount: this.rowCount,
@@ -799,13 +887,16 @@ class PlainPageState {
         kinds: this.kinds.slice(0, this.kindCount),
         numbers: this.numbers.slice(0, this.numberCount),
         units: this.units.slice(0, this.textCount),
-        text
+        text,
+        integers: this.integers.slice(0, this.integerCount),
+        blobLengths: this.blobLengths.slice(0, this.blobCount),
+        blobs: this.blobs.slice(0, this.blobByteCount)
       },
       ...(this.oversizedCells ? { oversizedCells: this.oversizedCells } : {}),
       ...(this.exactTexts ? { exactTexts: this.exactTexts } : {}),
-      textCells: this.textCount,
-      textBytes: this.textByteCount,
-      scalarCells: this.kindCount - this.textCount
+      textCells: this.textCount + rowIdTexts,
+      textBytes: this.textByteCount + rowIdTextBytes,
+      scalarCells: this.kindCount - this.textCount - rowIdTexts - this.blobCount
     };
   }
 }

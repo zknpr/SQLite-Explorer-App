@@ -60,6 +60,8 @@ function trapModalTab(event, modal) {
 }
 
 const CONFIRM_MODAL_ID = 'destructiveConfirmModal';
+/** The template's message dialog (showNotice). */
+const NOTICE_MODAL_ID = 'noticeModal';
 /** The confirmation dialog's elements; built on first use, then reused. */
 let confirmDialog = null;
 /** `{ resolve }` while a confirmation is on screen, `null` otherwise. */
@@ -160,8 +162,8 @@ export function showModalError(modalId, message) {
 }
 
 /** Invalidate every draft or confirmation bound to the old database content. */
-export function closeDatabaseTargetModals({ connectionReplaced = false } = {}) {
-    for (const modalId of DATABASE_TARGET_MODAL_IDS) closeModal(modalId);
+export function closeDatabaseTargetModals({ connectionReplaced = false, keep = null } = {}) {
+    for (const modalId of DATABASE_TARGET_MODAL_IDS) if (modalId !== keep) closeModal(modalId);
     if (connectionReplaced) closeModal('settingsModal');
 }
 
@@ -179,6 +181,7 @@ export function closeAllModals() {
         '.modal-overlay:not(.hidden), .cell-preview-modal:not(.hidden)'
     );
     for (const el of open) {
+        if (el.id === NOTICE_MODAL_ID) continue; // it names its own database
         if (el.id) closeModal(el.id);
         else el.classList.add('hidden');
     }
@@ -275,6 +278,39 @@ export function confirmDestructiveAction({ title = 'Confirm', message, confirmLa
     });
     if (pendingConfirmation) pendingConfirmation.answer = answer;
     return answer;
+}
+
+/**
+ * Show a message that stays until the user closes it, for something that failed
+ * while they may have gone on to something else. It takes the keyboard, so it
+ * waits until no other dialog is open and no text field has the focus: a key
+ * meant for either would close it unread.
+ *
+ * @param {{title: string, message: Parameters<typeof confirmDestructiveAction>[0]['message']}} options
+ *   `message` as confirmDestructiveAction takes it
+ */
+export async function showNotice({ title, message }) {
+    const paragraphs = messageParagraphs(message);
+    while (getTopVisibleModal() || isTextFieldFocused()) {
+        await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    const body = document.getElementById(`${NOTICE_MODAL_ID}Body`);
+    document.getElementById(`${NOTICE_MODAL_ID}Title`).textContent = title;
+    body.replaceChildren();
+    for (const parts of paragraphs) {
+        const paragraph = document.createElement('p');
+        showMessageParagraph(paragraph, parts);
+        body.appendChild(paragraph);
+    }
+    openModal(NOTICE_MODAL_ID);
+    keepNamesInView(NOTICE_MODAL_ID, body);
+}
+
+function isTextFieldFocused() {
+    const field = document.activeElement;
+    if (!field) return false;
+    return field.isContentEditable === true || field.tagName === 'TEXTAREA'
+        || (field.tagName === 'INPUT' && !['checkbox', 'radio', 'button'].includes(field.type));
 }
 
 /**

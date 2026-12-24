@@ -25,6 +25,7 @@ import {
 import { openCellPreview } from './edit.js';
 import { clearSelection } from './grid-selection.js';
 import {
+    ensureExpandButton,
     ensureGridCellMaterialized,
     focusGridTabStop,
     noteGridKeyboardTarget,
@@ -195,6 +196,7 @@ function handleFocusin(event) {
     if (event.target?.classList?.contains('data-cell')
         && !event.target.classList.contains('row-number')) {
         setGridTabstop(event.target, false);
+        ensureExpandButton(event.target);
     }
 }
 
@@ -389,6 +391,7 @@ function handleMouseover(event) {
             const hasOverflow = textSpan.scrollWidth > textSpan.clientWidth;
             cell.classList.toggle('has-overflow', hasOverflow);
             cell.classList.add('checked-overflow');
+            if (hasOverflow) ensureExpandButton(cell);
         }
     }
 }

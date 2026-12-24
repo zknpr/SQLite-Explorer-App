@@ -80,6 +80,7 @@ function makePage(options: { hasTriggers?: boolean } = {}) {
       state,
       invalidateAllCounts: record('invalidateAllCounts'),
       keepTableRowCounts: record('keepTableRowCounts'),
+      keepPageStart: record('keepPageStart'),
       persistState: record('persistState'),
       updateMutationControlCapabilities: () => {},
       applyConnectionResult: (result: Record<string, unknown>) => {
@@ -91,6 +92,8 @@ function makePage(options: { hasTriggers?: boolean } = {}) {
       updateEngineBadge: record('updateEngineBadge'),
       reportReadOnlyReason: record('reportReadOnlyReason'),
       closeDatabaseTargetModals: record('closeDatabaseTargetModals'),
+      releaseCellPreview: record('releaseCellPreview'),
+      releaseCellEdit: record('releaseCellEdit'),
       clearSelection: () => {},
       updateToolbarButtons: () => {},
       showErrorState: record('showErrorState'),
@@ -144,6 +147,19 @@ test('a cell edit\'s undo/redo keeps table row counts only when the last schema 
     const page = makePage(hasTriggers === undefined ? {} : { hasTriggers });
     assert.deepEqual(await counted(page, connection, change), [['invalidateAllCounts']],
       JSON.stringify({ hasTriggers, connection: !!connection, change }));
+  }
+});
+
+test('a database whose rows did not move while another was in front keeps the place its page starts at', async () => {
+  for (const [connection, kept] of [
+    [{ ...CONNECTION, rowsUnmoved: true }, true],
+    [CONNECTION, false],
+    [undefined, false]
+  ] as const) {
+    const page = makePage();
+    await page.refreshContentOnce('qa.db', connection);
+    const order = page.names().filter(name => ['invalidateAllCounts', 'keepPageStart', 'loadTableData'].includes(name));
+    assert.deepEqual(order, kept ? ['invalidateAllCounts', 'keepPageStart', 'loadTableData'] : ['invalidateAllCounts', 'loadTableData']);
   }
 });
 
@@ -231,6 +247,29 @@ test('an older refresh that finishes after a newer one has started does not mark
   assert.deepEqual(await older, { success: true });
   assert.equal(page.state.refreshedContentGeneration, 0);
   assert.equal(page.state.isRefreshingContent, true, 'the newer refresh still owns the flag');
+});
+
+test('a refresh keeps the text typed in a cell editor, unless what it was typed in is gone', async () => {
+  const released = (page: Page) => page.calls.filter(([name]) => /^releaseCell|closeDatabaseTargetModals/.test(name as string));
+  const page = makePage();
+  page.state.cellPreviewInfo = { dirty: true };
+  await page.refreshContentOnce('qa.db', undefined, { modificationType: 'cell_update' });
+  assert.deepEqual(released(page), [
+    ['closeDatabaseTargetModals', { connectionReplaced: false, keep: 'cellPreviewModal' }], ['releaseCellEdit', null]
+  ]);
+
+  page.calls.length = 0;
+  await page.refreshContentOnce('qa.db', { ...CONNECTION, connectionGeneration: 2 });
+  assert.deepEqual(released(page), [
+    ['releaseCellPreview', 'the database was read again'],
+    ['closeDatabaseTargetModals', { connectionReplaced: true, keep: null }],
+    ['releaseCellEdit', 'the database was read again']
+  ]);
+
+  page.calls.length = 0;
+  page.setSchemaAnswer({ tables: [{ name: 'other' }], views: [], indexes: [] });
+  await page.refreshContentOnce('qa.db');
+  assert.deepEqual(released(page).at(-1), ['releaseCellEdit', 'its table is gone']);
 });
 
 test('the desktop refresh keeps its connection-only behaviour: badge, read-only reason, reload-required state', async () => {

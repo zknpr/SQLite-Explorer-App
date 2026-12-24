@@ -10,6 +10,7 @@ import {
     resolveDisplayedCell
 } from './data-utils.js';
 import { updateStatus } from './ui.js';
+import { operationDatabase } from './operation-database.js';
 import { writeSelectedTextCopy } from './clipboard.js';
 import { noteCellValuesChanged } from './count-cache.js';
 import { closeModal, openModal, registerModalCloseHandler, showModalError } from './modals.js';
@@ -19,7 +20,9 @@ import {
 } from '../../../src/core/cell-edit-policy.ts';
 import { MAX_UNREPRESENTABLE_TEXT_PREVIEW_BYTES } from '../../../src/core/cell-containment.ts';
 import { MAX_CELL_READ_CHUNK_BYTES } from '../../../src/core/cell-read.ts';
-import { getErrorMessage, normalizeBinaryData } from './utils.js';
+import { getErrorMessage, normalizeBinaryData, storedEditValue } from './utils.js';
+import { renameDisplayedRow, updateCellDom } from './edit.js';
+import { layoutJson } from './json-format.js';
 
 
 /**
@@ -218,6 +221,99 @@ export function decodeCellTextPrefix(bytes, encoding, complete) {
     } catch (error) {
         throw new Error(`Cell TEXT is not validly encoded as ${encoding}`, { cause: error });
     }
+}
+
+/** The encoding a byte order mark at the start of `bytes` names, or null without one. */
+function byteOrderMarkEncoding(bytes) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le';
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be';
+    return bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 'utf-8' : null;
+}
+
+/** A control character other than white space. */
+const CONTROL_CHARACTER = /[\0-\x08\x0e-\x1f]/;
+
+/**
+ * The reading that is text of a file without a byte order mark, in a UTF-16
+ * database: `utf8` (null where the bytes are not UTF-8), `utf16`, or null where
+ * that cannot be told. It judges the bytes, not the letters, so it holds in any
+ * script: UTF-16 that is valid UTF-8 has a control character or white space in
+ * the same half of most byte pairs, and the high byte of a pair names a
+ * character's block, so a text has no more different high bytes than low ones
+ * unless it is read in the wrong byte order.
+ */
+function textReading(utf8, utf16) {
+    const highBytes = new Set();
+    const lowBytes = new Set();
+    let highControls = 0;
+    let lowControls = 0;
+    for (let i = 0; i < utf16.length; i++) {
+        const unit = utf16.charCodeAt(i);
+        highBytes.add(unit >> 8);
+        lowBytes.add(unit & 0xff);
+        if (unit < 0x2000) highControls++;
+        if ((unit & 0xff) < 0x20) lowControls++;
+    }
+    const half = utf16.length / 2;
+    if (utf8 !== null && highControls <= half) return lowControls > half ? null : utf8;
+    return CONTROL_CHARACTER.test(utf16) || highBytes.size > lowBytes.size ? null : utf16;
+}
+
+/**
+ * The text of a file that is the inspected value itself, as Save Full and
+ * Download write it, or null for any other file. The inspector holds the value,
+ * or the first part of it and its stored length.
+ */
+function inspectedValueIn(bytes, operation, decode) {
+    let shown;
+    try {
+        shown = decodeCellTextPrefix(operation.originalValue, operation.originalEncoding, false);
+    } catch {
+        return null; // Stored bytes that are no text: no file can be told by them.
+    }
+    const storedLength = operation.originalByteLength;
+    if (!shown || (storedLength !== undefined && storedLength !== bytes.byteLength)) return null;
+    for (const encoding of operation.textEncoding ? [operation.textEncoding] : CELL_TEXT_ENCODINGS) {
+        const text = decode(encoding);
+        if (storedLength === undefined ? text === shown : text?.startsWith(shown)) return text;
+    }
+    return null;
+}
+
+/**
+ * The text of a file that replaces a TEXT cell. Save Full and Download write
+ * the stored bytes, so in a UTF-16 database such a file is UTF-16 without a
+ * byte order mark. The value's own file is known by its bytes; every other one
+ * is UTF-8, UTF-16 with a mark, or UTF-16 that cannot be UTF-8 text, and is
+ * refused where that cannot be told. A mark is dropped unless the value being
+ * replaced starts with one as well.
+ */
+async function decodeReplacementText(bytes, fileName, operation, readStoredEncoding) {
+    const decode = (encoding) => {
+        try {
+            return new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(bytes);
+        } catch {
+            return null; // Not valid in this encoding.
+        }
+    };
+    const own = inspectedValueIn(bytes, operation, decode);
+    if (own !== null) return own;
+    const marked = byteOrderMarkEncoding(bytes);
+    const decoded = decode(marked ?? 'utf-8');
+    let text = decoded;
+    // Without a NUL, bytes that are not UTF-8 are as likely in an 8-bit encoding as in UTF-16.
+    if (!marked && (decoded === null ? bytes.includes(0) : CONTROL_CHARACTER.test(decoded))) {
+        const stored = await readStoredEncoding();
+        const utf16 = stored === 'utf-8' ? null : decode(stored);
+        if (utf16 !== null) text = textReading(decoded, utf16);
+    }
+    if (text === null) {
+        throw new Error(decoded === null
+            ? `${fileName} is not valid UTF-8 and cannot replace a TEXT cell. `
+                + 'Save it as UTF-8, or as UTF-16 with a byte order mark.'
+            : `${fileName} could be UTF-8 or UTF-16 and cannot replace a TEXT cell. Save it with a byte order mark.`);
+    }
+    return marked && !byteOrderMarkEncoding(operation.originalValue ?? []) ? text.slice(1) : text;
 }
 
 function validateCellReadMetadata(metadata) {
@@ -504,6 +600,7 @@ export class BlobInspector {
         if (!targetTable || !this.currentCellInfo) return null;
         const operation = {
             generation: this.previewGeneration,
+            database: operationDatabase(),
             connectionGeneration: state.connectionGeneration,
             contentGeneration: state.contentGeneration,
             targetTable,
@@ -511,6 +608,12 @@ export class BlobInspector {
             targetColumn: this.currentColName,
             targetCell: { ...this.currentCellInfo },
             originalValue: this.currentData,
+            // What originalValue is encoded in (stored bytes, or a preview of the
+            // decoded text), and the length of the stored value it is the start of.
+            originalEncoding: this.currentOversizedMetadata && !this.currentHexNeedsSnapshot
+                ? this.currentOversizedMetadata.textEncoding : 'utf-8',
+            originalByteLength: this.currentOversizedMetadata?.byteLength,
+            textEncoding: this.currentOversizedMetadata?.textEncoding,
             targetStorageClass:
                 this.currentOversizedMetadata?.storageClass
                 ?? this.currentStorageClass
@@ -524,11 +627,26 @@ export class BlobInspector {
     isReplacementOperationCurrent(operation) {
         return this.activeReplacement === operation
             && this.previewGeneration === operation.generation
+            && operation.database.isCurrent()
             && state.connectionGeneration === operation.connectionGeneration
             && state.contentGeneration === operation.contentGeneration
             && state.selectedTable === operation.targetTable
             && this.currentRowId === operation.targetRowId
             && this.currentColName === operation.targetColumn;
+    }
+
+    /**
+     * The outcome of an action the inspector no longer shows as its own (it was
+     * closed, or shows another cell). The message names its target.
+     */
+    reportAfter(operation, message) {
+        if ((this.previewGeneration ?? 0) === (operation.generation ?? 0)) reportInInspector(message);
+        else updateStatus(message);
+    }
+
+    /** A file was chosen, and its cell left the inspector before the write began. */
+    reportReplacementAbandoned(operation) {
+        this.reportAfter(operation, `Replace cancelled: ${operation.targetTable}.${operation.targetColumn} was not changed`);
     }
 
     finishReplacementOperation(operation) {
@@ -573,7 +691,10 @@ export class BlobInspector {
                 // NOTE: Use backendApi directly because it has the proper serialize/deserialize
                 // layer for Uint8Array data, ensuring consistent handling across all callers.
                 const result = await backendApi.selectFile();
-                if (!this.isReplacementOperationCurrent(operation)) return;
+                if (!this.isReplacementOperationCurrent(operation)) {
+                    if (result) this.reportReplacementAbandoned(operation);
+                    return;
+                }
                 if (result) {
                     const data = normalizeBinaryData(result.data);
 
@@ -593,6 +714,9 @@ export class BlobInspector {
             console.error('Replace failed:', err);
             if (this.isReplacementOperationCurrent(operation)) {
                 reportInInspector(`Replace failed: ${getErrorMessage(err)}`);
+            } else {
+                this.reportAfter(operation,
+                    `Replace failed for ${operation.targetTable}.${operation.targetColumn}: ${getErrorMessage(err)}`);
             }
         } finally {
             if (!fileInputOwnsOperation && !this.isUploading) {
@@ -637,9 +761,20 @@ export class BlobInspector {
         }
     }
 
+    /** The database's own TEXT encoding, asked of the engine unless this cell was already read from it. */
+    async readStoredTextEncoding(operation) {
+        if (operation.textEncoding) return operation.textEncoding;
+        const session = await backendApi.openCellReadSession({
+            table: operation.targetTable, rowId: operation.targetRowId, column: operation.targetColumn
+        });
+        await backendApi.closeCellReadSession(session.sessionId);
+        validateCellReadMetadata(session.metadata);
+        return session.metadata.textEncoding;
+    }
+
     async uploadFile(file, operation = this.beginReplacementOperation()) {
         if (!operation || state.isReadOnly || this.isUploading) return;
-        if (!this.isReplacementOperationCurrent(operation)) return;
+        if (!this.isReplacementOperationCurrent(operation)) return this.reportReplacementAbandoned(operation);
         const {
             targetTable,
             targetRowId,
@@ -668,7 +803,7 @@ export class BlobInspector {
             const buffer = await file.arrayBuffer();
             const uint8Array = new Uint8Array(buffer);
 
-            if (!this.isReplacementOperationCurrent(operation)) return;
+            if (!this.isReplacementOperationCurrent(operation)) return this.reportReplacementAbandoned(operation);
 
             // Recheck the bytes actually read to close size/read races and to
             // distrust file-like providers whose metadata understates data.
@@ -681,14 +816,13 @@ export class BlobInspector {
             }
             let replacementValue = uint8Array;
             if (operation.targetStorageClass === 'text') {
-                try {
-                    replacementValue = new TextDecoder('utf-8', { fatal: true }).decode(uint8Array);
-                } catch (error) {
-                    throw new Error(
-                        `${file.name} is not valid UTF-8 and cannot replace a TEXT cell`,
-                        { cause: error }
-                    );
-                }
+                replacementValue = await decodeReplacementText(
+                    uint8Array,
+                    file.name,
+                    operation,
+                    () => this.readStoredTextEncoding(operation)
+                );
+                if (!this.isReplacementOperationCurrent(operation)) return this.reportReplacementAbandoned(operation);
             }
             const sizeMB = uint8Array.length / (1024 * 1024);
 
@@ -699,7 +833,7 @@ export class BlobInspector {
                 updateStatus(`Uploading ${file.name}...`);
             }
 
-            if (!this.isReplacementOperationCurrent(operation)) return;
+            if (!this.isReplacementOperationCurrent(operation)) return this.reportReplacementAbandoned(operation);
             const { rowIdx, colIdx } = targetCell;
 
             const updatedRowId = await backendApi.updateCell(
@@ -713,15 +847,27 @@ export class BlobInspector {
             // set, so the table's cached filtered counts can't be trusted.
             noteCellValuesChanged(targetTable);
 
+            if (!operation.database.isCurrent()) {
+                updateStatus(`${targetTable}.${targetColumn} replaced in ${operation.database.name} - save it there`);
+                return;
+            }
+
             const currentCell = resolveDisplayedCell(targetTable, targetRowId, targetColumn)
                 ?? (updatedRowId !== undefined
                     ? resolveDisplayedCell(targetTable, updatedRowId, targetColumn)
                     : null);
             remapDisplayedRowIdentity(targetTable, targetRowId, updatedRowId, currentCell);
+            renameDisplayedRow(targetTable, targetRowId, updatedRowId);
             if (currentCell) {
-                state.gridData[currentCell.rowIdx][currentCell.colIdx + getRowDataOffset()] = replacementValue;
+                const shownValue = storedEditValue(replacementValue, state.tableColumns[currentCell.colIdx]);
+                state.gridData[currentCell.rowIdx][currentCell.colIdx + getRowDataOffset()] = shownValue;
                 clearExactIntegerText(currentCell.rowIdx, currentCell.colIdx);
                 clearOversizedCellMetadata(currentCell.rowIdx, currentCell.colIdx);
+                // An editor opened on this cell meanwhile keeps its text; it draws the cell when it ends.
+                const editing = state.editingCellInfo;
+                if (editing?.rowIdx !== currentCell.rowIdx || editing?.colIdx !== currentCell.colIdx) {
+                    updateCellDom(currentCell.rowIdx, currentCell.colIdx, shownValue);
+                }
             }
 
             if (this.isReplacementOperationCurrent(operation)) {
@@ -734,6 +880,8 @@ export class BlobInspector {
                     currentCell?.colIdx ?? colIdx
                 );
                 updateStatus(`Replaced with ${file.name}`);
+            } else {
+                updateStatus(`${targetTable}.${targetColumn} replaced with ${file.name}`);
             }
 
         } catch (err) {
@@ -745,6 +893,10 @@ export class BlobInspector {
             }
             if (this.isReplacementOperationCurrent(operation)) {
                 reportInInspector(`Replace failed: ${errorMessage}`);
+            } else if (!operation.database.isCurrent()) {
+                updateStatus(`Replacing ${targetTable}.${targetColumn} failed in ${operation.database.name}: ${errorMessage}`);
+            } else {
+                this.reportAfter(operation, `Replace failed for ${targetTable}.${targetColumn}: ${errorMessage}`);
             }
         } finally {
             this.finishReplacementOperation(operation);
@@ -915,10 +1067,9 @@ export class BlobInspector {
             } else {
                 // Native mode: Use VS Code API to save file via backendApi
                 const result = await backendApi.saveFile(operation.filename, operation.data);
-                if (!this.isDownloadOperationCurrent(operation)) return false;
                 if (result?.success === false) {
                     if (result.cancelled) updateStatus('Save cancelled');
-                    else reportInInspector(result.message || 'Save failed');
+                    else this.reportAfter(operation, result.message || 'Save failed');
                     return false;
                 }
                 // The desktop host names the file its dialog actually wrote
@@ -931,6 +1082,8 @@ export class BlobInspector {
             console.error('Download failed:', err);
             if (this.isDownloadOperationCurrent(operation)) {
                 reportInInspector(`Download failed: ${getErrorMessage(err)}`);
+            } else {
+                this.reportAfter(operation, `Download failed for ${operation.filename}: ${getErrorMessage(err)}`);
             }
             return false;
         } finally {
@@ -994,12 +1147,13 @@ export class BlobInspector {
                     ...(operation.download ? { download: true } : {})
                 }
             );
-            if (!this.isFullContentOperationCurrent(operation)) return false;
             if (result?.success === false) {
                 if (result.cancelled) updateStatus('Save cancelled');
-                else reportInInspector(result.message || 'Full content is unavailable in the web demo');
+                else this.reportAfter(operation, result.message || 'Full content is unavailable in the web demo');
                 return false;
             }
+            // Only a saved file needs a word after the inspector moved on; an opened view shows itself.
+            if (result?.mode !== 'download' && !this.isFullContentOperationCurrent(operation)) return false;
             // The desktop host names the file its dialog wrote (`savedAs`), as
             // Download's status does; the VS Code host resolves without one.
             updateStatus(result?.mode === 'download'
@@ -1012,6 +1166,9 @@ export class BlobInspector {
             if (this.isFullContentOperationCurrent(operation)) {
                 const details = getErrorMessage(error);
                 reportInInspector(`Full content unavailable: ${details}`);
+            } else {
+                this.reportAfter(operation,
+                    `Full content unavailable for ${operation.targetTable}.${operation.column}: ${getErrorMessage(error)}`);
             }
             return false;
         } finally {
@@ -1693,7 +1850,7 @@ export class BlobInspector {
             const pre = document.createElement('pre');
             if (type.type === 'json') {
                 try {
-                    pre.textContent = JSON.stringify(JSON.parse(text), null, 2);
+                    pre.textContent = layoutJson(text, 2);
                 } catch {
                     pre.textContent = text;
                 }

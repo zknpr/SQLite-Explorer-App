@@ -82,6 +82,9 @@ function startSession(binary, script, dbPath, mode) {
     };
 }
 
+/** An answer as text; an INTEGER past 2^53 in it is a BigInt. */
+const shown = (content) => JSON.stringify(content, (_key, value) => (typeof value === 'bigint' ? `${value}n` : value));
+
 /** An answer's bytes as the page receives them, with its duration (wall clock) set aside. */
 const comparable = (raw) => raw.toString('utf8').replace(/"durationMs":\d+/g, '"durationMs":0');
 
@@ -129,6 +132,7 @@ const CASES = [
     // usual read answers with its own error.
     ['a read that fails while it runs', 'SELECT v, abs(-9223372036854775808) FROM e', {}, 'declined'],
     ['plain text at the UTF-8 boundaries', "SELECT char(128), char(2047), char(2048), char(55295), char(57344), char(65533), 'a' || char(65279) || 'b', char(65536), char(1114111), char(128, 2047, 2048, 65533, 65536, 1114111) || '~'", {}, 'lines'],
+    ['BLOBs beside plain text', "SELECT id, 'a' || char(65279) || 'b\u00e9', X'', X'00FF7F80', NULL, zeroblob(70000), CAST(printf('%.*c', 40001, '~') AS BLOB), 2.5 FROM e WHERE id < 4", {}, 'lines'],
     ['a body naming the line read’s CTE', 'SELECT * FROM e WHERE id IN (SELECT id FROM "__sqlx_console_rows")', {}, 'declined'],
     ['an answer over the frame', "WITH r(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 24) SELECT i, printf('%.*c', 900000, 'x') FROM r", {}, 'lines'],
     ['EXPLAIN', 'SELECT v FROM e WHERE id = 1', { explain: true }, null],
@@ -197,8 +201,8 @@ export async function runConsoleLinesCase(binary, scratch, note) {
                         // where there is no row for the runtime to refuse.
                         const expected = encoding === 'utf-16' && read === 'lines' && !NO_ROWS.has(label) ? 'declined' : read;
                         if (expected !== null) {
-                            const declined = /console lines declined/.test(JSON.stringify(probe.message.content));
-                            check(declined === (expected === 'declined'), name(`read-by-${expected}`), JSON.stringify(probe.message.content).slice(0, 300));
+                            const declined = /console lines declined/.test(shown(probe.message.content));
+                            check(declined === (expected === 'declined'), name(`read-by-${expected}`), shown(probe.message.content).slice(0, 300));
                         }
                     } finally {
                         for (const { session, file } of sessions) {

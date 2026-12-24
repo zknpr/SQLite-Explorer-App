@@ -33,8 +33,8 @@
  *   and one that starts with '~' gains one, as escapeJsonSafeNumberString
  *   writes it.
  *
- * Marked: an INTEGER past 2^53 (its decimal: get() returns the Number of the
- * binding's BigInt), any other REAL (the bytes of its double, from
+ * Marked: an INTEGER past 2^53 (its decimal, which the row's get() returns as
+ * a BigInt: worker.js consoleRow), any other REAL (the bytes of its double, from
  * sqlite_explorer_cell_pack), a BLOB (its bytes) and TEXT that is not plain
  * UTF-8 (its bytes as the database stores them): the string the binding makes
  * of such bytes is its own, so the binding makes it, of a TEXT cast from the
@@ -89,8 +89,23 @@ function concatSql(parts) {
   return concatSql(groups);
 }
 
+/** Cells per sqlite_explorer_console_row call (the runtime's CONSOLE_ROW_MAX_CELLS). */
+const ROW_FUNCTION_CELLS = 100;
+
+/** The line as the native runtime's sqlite_explorer_console_row writes it (consoleRowFunctionSql). */
+function rowFunctionLine(columnCount) {
+  const calls = [];
+  for (let start = 0; start < columnCount; start += ROW_FUNCTION_CELLS) {
+    const end = Math.min(columnCount, start + ROW_FUNCTION_CELLS);
+    const flags = (start === 0 ? 1 : 0) | (end === columnCount ? 2 : 0);
+    const cells = Array.from({ length: end - start }, (_, index) => `c${start + index}`).join(', ');
+    calls.push(`sqlite_explorer_console_row(${flags}, (SELECT encoding FROM pragma.pragma_encoding), ${cells})`);
+  }
+  return calls.length === 1 ? calls[0] : `concat(${calls.join(', ')})`;
+}
+
 /**
- * The column list and the line expression for `columnCount` columns, kept for
+ * The column list and the line expressions for `columnCount` columns, kept for
  * the last few counts: they depend on the count alone, and building the 40 KB
  * of a 51-column line was a tenth of a one-row read.
  */
@@ -105,7 +120,7 @@ function linesOfColumns(columnCount) {
       parts.push(cellSql(name));
     });
     parts.push("']'");
-    entry = { names: names.join(', '), line: concatSql(parts) };
+    entry = { names: names.join(', '), line: concatSql(parts), rowFunction: rowFunctionLine(columnCount) };
     if (linesByColumnCount.size >= 8) linesByColumnCount.delete(linesByColumnCount.keys().next().value);
     linesByColumnCount.set(columnCount, entry);
   }
@@ -141,9 +156,6 @@ export function consoleJsonRowSql(body, columnCount, limit, { bytes = false } = 
     `FROM (SELECT ${line} AS l FROM "${ROWS_NAME}" LIMIT -1 OFFSET 0)`;
 }
 
-/** Cells per sqlite_explorer_console_row call (the runtime's CONSOLE_ROW_MAX_CELLS). */
-const ROW_FUNCTION_CELLS = 100;
-
 /**
  * consoleJsonRowSql's statement with each line written by the native
  * runtime's sqlite_explorer_console_row (src/runtime/query-plan.c), one call
@@ -155,17 +167,9 @@ const ROW_FUNCTION_CELLS = 100;
 export function consoleRowFunctionSql(body, columnCount, limit) {
   if (!Number.isSafeInteger(columnCount) || columnCount < 1) throw new RangeError('console rows need at least one column');
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('console rows need a positive row limit');
-  const { names } = linesOfColumns(columnCount);
-  const calls = [];
-  for (let start = 0; start < columnCount; start += ROW_FUNCTION_CELLS) {
-    const end = Math.min(columnCount, start + ROW_FUNCTION_CELLS);
-    const flags = (start === 0 ? 1 : 0) | (end === columnCount ? 2 : 0);
-    const cells = Array.from({ length: end - start }, (_, index) => `c${start + index}`).join(', ');
-    calls.push(`sqlite_explorer_console_row(${flags}, (SELECT encoding FROM pragma.pragma_encoding), ${cells})`);
-  }
-  const line = calls.length === 1 ? calls[0] : `concat(${calls.join(', ')})`;
+  const { names, rowFunction } = linesOfColumns(columnCount);
   return `WITH "${ROWS_NAME}"(${names}) AS (SELECT * FROM (\n${body}\n) LIMIT ${limit} OFFSET 0) ` +
-    `SELECT CAST(${line} AS BLOB) AS "${LINE_NAME}" FROM "${ROWS_NAME}"`;
+    `SELECT CAST(${rowFunction} AS BLOB) AS "${LINE_NAME}" FROM "${ROWS_NAME}"`;
 }
 
 /** The runtime's refusal of a database that is not UTF-8. */
@@ -199,7 +203,7 @@ function realOfPack(bytes) {
  * binding made of the marks' bytes, in the order the marks come.
  */
 function markedValue(kind, payload, texts) {
-  if (kind === 'i') return DECIMAL.test(payload) ? Number(BigInt(payload)) : undefined;
+  if (kind === 'i') return DECIMAL.test(payload) ? BigInt(payload) : undefined;
   if (!HEX.test(payload)) return undefined;
   if (kind === 'b') return bytesOfHex(payload);
   if (kind === 'r') return realOfPack(bytesOfHex(payload));
@@ -208,6 +212,54 @@ function markedValue(kind, payload, texts) {
     return step !== undefined && !step.done && typeof step.value === 'string' ? step.value : undefined;
   }
   return undefined;
+}
+
+/** The codec's text of a BLOB, before and after its base64. */
+const [BLOB_TEXT_HEAD, BLOB_TEXT_TAIL] = JSON.stringify(encodeFrameValue(new Uint8Array(1))).split('AA==').map((text) => UTF8_ENCODER.encode(text));
+/** 'a' to 'f': digits fromHex takes and SQLite's hex() never writes. */
+const LOWER_HEX_LETTERS = [0x61, 0x62, 0x63, 0x64, 0x65, 0x66];
+
+/**
+ * A line of bytes whose only marks are BLOBs, with each replaced as
+ * resolveConsoleJsonRows replaces it, by the runtime's own hex and base64: a
+ * megabyte of BLOB read as a string and matched by a pattern cost the
+ * interpreter hundreds of millions of instructions. Undefined for a line that
+ * holds anything else, or in a runtime without them: that line is read as
+ * text, which resolves or refuses it.
+ */
+function blobMarksResolved(line) {
+  if (typeof Uint8Array.fromHex !== 'function' || typeof Uint8Array.prototype.toBase64 !== 'function') return undefined;
+  if (line[0] !== 0x5b) return undefined;
+  const parts = [];
+  let from = 0;
+  try {
+    for (;;) {
+      const start = line.indexOf(1, from);
+      const end = line.indexOf(2, from);
+      const between = line.subarray(from, start < 0 ? line.length : start);
+      UTF8_DECODER.decode(between);
+      parts.push(between);
+      if (start < 0 && end < 0) break;
+      if (start < 0 || end < start + 2 || line[start + 1] !== 0x62) return undefined;
+      const hex = line.subarray(start + 2, end);
+      if (LOWER_HEX_LETTERS.some((letter) => hex.indexOf(letter) >= 0)) return undefined;
+      parts.push(BLOB_TEXT_HEAD, UTF8_ENCODER.encode(Uint8Array.fromHex(UTF8_DECODER.decode(hex)).toBase64()), BLOB_TEXT_TAIL);
+      from = end + 1;
+    }
+  } catch {
+    return undefined;
+  }
+  return concatBytes(parts);
+}
+
+function concatBytes(parts) {
+  const joined = new Uint8Array(parts.reduce((length, part) => length + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    joined.set(part, offset);
+    offset += part.length;
+  }
+  return joined;
 }
 
 /**
@@ -223,11 +275,13 @@ export function resolveConsoleJsonRows(lines, decodeTexts) {
   // resolved: the binding decodes all of them in one call.
   const sources = new Map();
   const textBytes = [];
+  const resolved = new Array(lines.length);
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     const bytes = line instanceof Uint8Array;
     if (!bytes && typeof line !== 'string') return null;
     if (bytes ? line.indexOf(1) < 0 && line.indexOf(2) < 0 : line.charCodeAt(0) !== 1) continue;
+    if (bytes && (resolved[index] = blobMarksResolved(line)) !== undefined) continue;
     let source;
     try {
       source = bytes ? UTF8_DECODER.decode(line) : line.slice(1);
@@ -247,8 +301,8 @@ export function resolveConsoleJsonRows(lines, decodeTexts) {
     if (!Array.isArray(decoded) || decoded.length !== textBytes.length) return null;
     texts = decoded[Symbol.iterator]();
   }
-  const resolved = new Array(lines.length);
   for (let index = 0; index < lines.length; index++) {
+    if (resolved[index] !== undefined) continue;
     const line = lines[index];
     // A line with neither mark character is the row's text as it is: bytes
     // say so through their own indexOf, a text line by SQLite's leading

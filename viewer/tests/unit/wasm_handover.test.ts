@@ -18,13 +18,17 @@ import { createDesktopHost } from '../../core/ui/modules/desktop-host.js';
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const FTS = new Set(['/tmp/handover-a.db', '/tmp/handover-b.db', '/tmp/handover-bad.db']);
 
-/** The native side: every file opens; the FTS ones have a table the native engine cannot read. */
+/**
+ * The native side: every file opens; the FTS ones have a table the native engine
+ * cannot read. /tmp/link is a link to /tmp, which the bound path resolves.
+ */
 function nativeMembers(log: string[]) {
     let ids = 0;
     const paths = new Map<string, string>();
     return {
         nativeAvailable: async () => true,
-        nativeOpen: async (filePath: string) => {
+        nativeOpen: async (requested: string) => {
+            const filePath = requested.replace('/tmp/link/', '/tmp/');
             const dbId = 'db_' + (ids++);
             paths.set(dbId, filePath);
             log.push('native open ' + filePath);
@@ -49,7 +53,7 @@ function nativeMembers(log: string[]) {
 }
 
 /** Fake sql.js workers, numbered in the order they are made; each logs the opens it is sent. */
-function fakeWorkers(log: string[], { failInit = '' } = {}) {
+function fakeWorkers(log: string[], { failInit = '', whileOpening = async (_name: string) => {} } = {}) {
     const made: any[] = [];
     const createWorker = () => {
         const index = made.length;
@@ -59,7 +63,8 @@ function fakeWorkers(log: string[], { failInit = '' } = {}) {
                 if (message?.channel !== 'rpc') return;
                 const { messageId, targetMethod, payload } = message.content;
                 if (targetMethod === 'initializeDatabase') log.push(`worker ${index} opens ${payload[0]}`);
-                queueMicrotask(() => {
+                const ready = targetMethod === 'initializeDatabase' ? whileOpening(payload[0]) : Promise.resolve();
+                void ready.then(() => {
                     if (worker.terminated) return;
                     const fails = targetMethod === 'initializeDatabase' && failInit && payload[0] === failInit;
                     const data = targetMethod === 'initializeDatabase' ? { isReadOnly: false, storage: 'memory' }
@@ -78,7 +83,7 @@ function fakeWorkers(log: string[], { failInit = '' } = {}) {
     return { made, createWorker };
 }
 
-function handoverHost(options: Record<string, unknown> = {}, workerOptions: { failInit?: string } = {}) {
+function handoverHost(options: Record<string, unknown> = {}, workerOptions: { failInit?: string; whileOpening?: (name: string) => Promise<void> } = {}) {
     const log: string[] = [];
     const { made, createWorker } = fakeWorkers(log, workerOptions);
     const bridge: any = {
@@ -90,7 +95,7 @@ function handoverHost(options: Record<string, unknown> = {}, workerOptions: { fa
     const host: any = createDesktopHost({ bridge, createWorker, confirmAction: async () => true, ...options } as any);
     host.setWebviewMethods(new Proxy({}, { get: () => async () => ({ success: true }) }) as any);
     const engines = () => host.listDatabases().map((entry: any) => [entry.name, entry.engine]);
-    return { host, log, made, engines };
+    return { host, log, made, engines, bridge };
 }
 
 describe('the FTS3/FTS4 handover to WebAssembly', () => {
@@ -123,6 +128,90 @@ describe('the FTS3/FTS4 handover to WebAssembly', () => {
         assert.deepEqual(engines(), [['plain.db', 'native'], ['handover-a.db', 'wasm']]);
         assert.ok(log.indexOf('worker 1 made') < log.indexOf('read /tmp/handover-a.db'), log.join('\n'));
         assert.ok(log.includes('worker 1 opens handover-a.db'), log.join('\n'));
+    });
+
+    it('is found again under another spelling of its path, also after a reload', async () => {
+        const { host, engines } = handoverHost();
+        await host.start();
+        await host.openFromShellPath('/tmp/link/handover-a.db');
+        const opened = host.activeDatabaseId();
+        await host.openFromShellPath('/tmp/plain.db');
+        await host.openFromShellPath('/tmp/handover-a.db');
+        assert.deepEqual(engines(), [['handover-a.db', 'wasm'], ['plain.db', 'native']]);
+        assert.equal(host.activeDatabaseId(), opened);
+        await host.refreshFromDisk();
+        await host.openFromShellPath('/tmp/plain.db');
+        await host.openFromShellPath('/tmp/handover-a.db');
+        assert.deepEqual(engines(), [['handover-a.db', 'wasm'], ['plain.db', 'native']]);
+    });
+
+    it('is chosen by Refresh From Disk when another program added such a table, native kept where WebAssembly cannot open it', async () => {
+        for (const [name, engine] of [['later.db', 'wasm'], ['later-bad.db', 'native']]) {
+            const { host, log, engines } = handoverHost({}, { failInit: 'later-bad.db' });
+            await host.start();
+            await host.openFromShellPath('/tmp/' + name);
+            const opened = host.activeDatabaseId();
+            await host.refreshFromDisk();
+            assert.deepEqual(engines(), [[name, 'native']]);
+            FTS.add('/tmp/' + name);
+            await host.refreshFromDisk();
+            FTS.delete('/tmp/' + name);
+            assert.deepEqual(engines(), [[name, engine]]);
+            assert.equal(host.activeDatabaseId(), opened);
+            const { connected, reloadRequiredReason } = await host.invoke('initialize', []);
+            assert.deepEqual([connected, reloadRequiredReason], [true, undefined]);
+            await host.invoke('fetchSchema', []);
+            const left = log.filter(line => line.startsWith('native open')).length - log.filter(line => line.startsWith('native close')).length;
+            assert.equal(left, engine === 'native' ? 1 : 0, log.join('\n'));
+        }
+    });
+
+    it('leaves no engine behind when the database is closed during it', async () => {
+        for (const during of ['the read', 'the open in the worker']) {
+            let close = async () => {};
+            const { host, log, made, engines, bridge } = handoverHost({}, { whileOpening: async name => { if (name === 'later.db' && during === 'the open in the worker') await close(); } });
+            await host.start();
+            await host.openFromShellPath('/tmp/later.db');
+            const dbId = host.activeDatabaseId();
+            await host.openFromShellPath('/tmp/other.db');
+            await host.setActiveDb(dbId);
+            close = () => host.closeDatabase(dbId);
+            const { readDatabaseBytes } = bridge;
+            if (during === 'the read') bridge.readDatabaseBytes = async (filePath: string) => { await close(); return readDatabaseBytes(filePath); };
+            FTS.add('/tmp/later.db');
+            await assert.rejects(host.refreshFromDisk(), /"later\.db" (is|was) closed/).finally(() => FTS.delete('/tmp/later.db'));
+            assert.deepEqual(engines(), [['other.db', 'native']], during);
+            const count = (start: string) => log.filter(line => line.startsWith(start)).length;
+            assert.equal(count('native open /tmp/later.db') - count('native close /tmp/later.db'), 0, during);
+            assert.equal(made.filter(worker => !worker.terminated).length, 0, during);
+        }
+    });
+
+    it('that leaves a refreshed database on neither engine keeps its tab, to reload', async () => {
+        const { host, engines, bridge } = handoverHost({}, { failInit: 'later-bad.db' });
+        await host.start();
+        await host.openFromShellPath('/tmp/later-bad.db');
+        FTS.add('/tmp/later-bad.db');
+        const { nativeOpen } = bridge;
+        bridge.nativeOpen = async () => { throw new Error('ERR_NATIVE_SPAWN_FAILED: no more processes'); };
+        await assert.rejects(host.refreshFromDisk(), /file is not a database/);
+        assert.deepEqual(engines().map(([name]: string[]) => name), ['later-bad.db']);
+        assert.match((await host.invoke('initialize', [])).reloadRequiredReason, /file is not a database/);
+        FTS.delete('/tmp/later-bad.db');
+        bridge.nativeOpen = nativeOpen;
+        await host.refreshFromDisk();
+        assert.deepEqual(engines(), [['later-bad.db', 'native']]);
+        assert.equal((await host.invoke('initialize', [])).reloadRequiredReason, undefined);
+    });
+
+    it('is what a change to WAL mode is asked about: only such a database would lose tables here', async () => {
+        const { host } = handoverHost();
+        await host.start();
+        assert.equal(host.walHidesTables(), false, 'the empty database');
+        await host.openFromShellPath('/tmp/handover-a.db');
+        assert.equal(host.walHidesTables(), true);
+        await host.openFromShellPath('/tmp/plain.db');
+        assert.equal(host.walHidesTables(), false, 'the active database counts');
     });
 
     it('that fails in the placeholder\'s worker stays native, and the native commit removes the placeholder', async () => {

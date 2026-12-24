@@ -310,6 +310,117 @@ describe('Batch Update and Add Row values of any length', () => {
     });
 });
 
+describe('a value field typed in and emptied again', () => {
+    afterEach(async () => {
+        const { closeModal } = await import(modalsModulePath);
+        closeModal('addRowModal', null, { restoreFocus: false });
+        delete (globalThis as any).document;
+        const { state } = await import(stateModulePath);
+        Object.assign(state, { selectedTable: null, tableColumns: [], gridData: [], selectedCells: [] });
+    });
+
+    it('says in Batch Update that an empty string will be stored', async () => {
+        const dom = installDocument('webkit');
+        await prepareState();
+        const { initSidebar, updateBatchSidebar } = await import(sidebarModulePath);
+        initSidebar();
+        updateBatchSidebar();
+        const field = findNode(dom.elements.batchUpdateFields, node => node.className === 'batch-input');
+        const type = (text: string) => { field.value = text; dom.listeners.get('input')!({ target: { closest: () => field } }); };
+        const untouched = field.placeholder;
+
+        type('Par');
+        assert.deepStrictEqual([field.dataset.mode, field.placeholder, field.style.fontStyle], ['value', untouched, 'normal']);
+        type('');
+        assert.deepStrictEqual([field.dataset.mode, field.placeholder, field.style.fontStyle], ['value', 'SET TO EMPTY STRING', 'italic']);
+        type('Paris');
+        assert.deepStrictEqual([field.dataset.mode, field.placeholder, field.style.fontStyle], ['value', untouched, 'normal']);
+    });
+
+    it('leaves an emptied JSON patch field as it is', async () => {
+        const dom = installDocument('webkit');
+        await prepareState();
+        const { initSidebar, updateBatchSidebar } = await import(sidebarModulePath);
+        initSidebar();
+        updateBatchSidebar();
+        const field = findNode(dom.elements.batchUpdateFields, node => node.className === 'batch-input');
+        Object.assign(field.dataset, { mode: 'patch', ispatch: 'true' });
+        field.placeholder = 'JSON Patch (e.g. {"a": 1})';
+        dom.listeners.get('input')!({ target: { closest: () => field } });
+        assert.deepStrictEqual([field.dataset.mode, field.placeholder, field.style.fontStyle],
+            ['patch', 'JSON Patch (e.g. {"a": 1})', 'normal']);
+    });
+
+    it('says in Add Row that an empty string will be stored', async () => {
+        const dom = installDocument('webkit');
+        const state = await prepareState();
+        state.tableColumns = [{ name: 'qty', type: 'INTEGER', notnull: 0, dflt_value: '5' }];
+        const { openAddRowModal } = await import(crudModulePath);
+        openAddRowModal();
+        const field = findNode(dom.elements.addRowForm, node => node.dataset?.column === 'qty');
+        const type = (text: string) => { field.value = text; field.oninput(); };
+        assert.strictEqual(field.placeholder, 'Default: 5');
+
+        type('7');
+        assert.deepStrictEqual([field.dataset.mode, field.placeholder, field.style.fontStyle], ['value', 'Default: 5', 'normal']);
+        type('');
+        assert.deepStrictEqual([field.dataset.mode, field.placeholder, field.style.fontStyle], ['value', 'EMPTY STRING', 'italic']);
+        type('8');
+        assert.deepStrictEqual([field.dataset.mode, field.placeholder, field.style.fontStyle], ['value', 'Default: 5', 'normal']);
+    });
+});
+
+describe('Batch Update fields after an Apply that wrote nothing', () => {
+    afterEach(async () => {
+        delete (globalThis as any).document;
+        const { state } = await import(stateModulePath);
+        Object.assign(state, { selectedTable: null, tableColumns: [], gridData: [], selectedCells: [] });
+    });
+
+    async function typeInto(cellCount: number) {
+        const dom = installDocument('webkit');
+        const state = await prepareState();
+        state.gridData = Array.from({ length: cellCount }, (_, i) => [i + 1, 'before']);
+        state.selectedCells = state.gridData.map((row: any[], rowIdx: number) => ({ rowIdx, colIdx: 0, rowId: row[0], value: 'before' }));
+        const { initSidebar, updateBatchSidebar, applyBatchUpdate } = await import(sidebarModulePath);
+        initSidebar();
+        updateBatchSidebar();
+        const field = findNode(dom.elements.batchUpdateFields, node => node.className === 'batch-input');
+        dom.setQueryAll(selector => selector === '.batch-input' ? [field] : []);
+        field.value = 'a paragraph written by hand';
+        dom.listeners.get('input')!({ target: { ...field, closest: () => field } });
+        const shown = () => findNode(dom.elements.batchUpdateFields, node => node.className === 'batch-input');
+        return { dom, state, applyBatchUpdate, field, shown };
+    }
+
+    it('keeps what was typed when SQLite refuses the batch', async () => {
+        const { dom, state, applyBatchUpdate, field, shown } = await typeInto(2);
+        const call = await captureCall('updateCellBatch', () => applyBatchUpdate());
+        assert.ok(call, 'the batch update reached the worker call');
+        assert.match(dom.elements.statusText.textContent, /^Batch update failed: /);
+        assert.strictEqual(shown(), field, 'the field is the one the user typed in');
+        assert.strictEqual(field.value, 'a paragraph written by hand');
+        assert.strictEqual(state.selectedCells.length, 2);
+        assert.strictEqual(dom.elements.btnApplyBatchUpdate.disabled, false, 'Apply can be tried again');
+    });
+
+    it('keeps what was typed when the large-change question is answered with Cancel', async () => {
+        const { backendApi } = await import(apiModulePath);
+        const original = backendApi.confirmLargeChanges;
+        backendApi.confirmLargeChanges = async () => false;
+        try {
+            const { dom, applyBatchUpdate, field, shown } = await typeInto(1500);
+            const call = await captureCall('updateCellBatch', () => applyBatchUpdate());
+            assert.strictEqual(call, undefined, 'nothing was sent');
+            assert.strictEqual(shown(), field);
+            assert.strictEqual(field.value, 'a paragraph written by hand');
+            assert.strictEqual(dom.elements.btnApplyBatchUpdate.disabled, false);
+        } finally {
+            backendApi.confirmLargeChanges = original;
+        }
+    });
+});
+
 describe('pasting into the one-row value fields', () => {
     afterEach(async () => {
         const { closeModal } = await import(modalsModulePath);

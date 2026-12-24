@@ -64,7 +64,10 @@ export interface DesktopHostBridge {
      */
     saveDatabaseAs?(defaultName: string, bytes: Uint8Array): Promise<string | null>;
     loadSettings(): Promise<Record<string, unknown>>;
-    saveSettings(settings: Record<string, unknown>): Promise<void>;
+    /** Only what changed: a value, or null for a setting back at its default. */
+    saveSettings(changes: Record<string, unknown>): Promise<void>;
+    /** Another window saved a setting. Optional like {@link onOpenFile}. */
+    onSettingsChanged?(handler: () => void): void;
     /**
      * CSV/JSON import source: a native open dialog filtered to `.csv`/`.json`.
      * The picked path joins the shell's IMPORT allowlist only — a read-only
@@ -121,6 +124,13 @@ export interface DesktopHostBridge {
      * as {@link onOpenFile}.
      */
     viewerReady?(): Promise<void>;
+    /**
+     * Whether the shell holds a file for this window that {@link viewerReady}
+     * will release through {@link onOpenFile}. The host asks at its start and
+     * then leaves the empty first database out. Optional for the same reason
+     * as {@link onOpenFile}; absent reads as no.
+     */
+    opensWaiting?(): Promise<boolean>;
     /**
      * The window's registry summary, pushed on every dirty-state and registry
      * change. Optional for the same reason as {@link onOpenFile}.
@@ -283,18 +293,35 @@ export interface CreateDesktopHostOptions {
  * drive directly (open/save dialogs, refresh, unsaved-changes state).
  */
 export interface DesktopHost {
-    /** Boots the empty in-memory database the app starts with. */
+    /**
+     * Loads the settings and boots the empty in-memory database the app starts
+     * with, or no database where the shell holds a file for this window
+     * ({@link ensureDatabase}).
+     */
     start(): Promise<void>;
+    /**
+     * Starts the empty first database in a window that has none: {@link start}
+     * leaves it out where the shell holds a file for the window. Does nothing
+     * while a database is there or an open is under way, which calls it itself
+     * when it fails.
+     */
+    ensureDatabase(): Promise<void>;
     /** Whether the shell writes grid copies itself (bridge.copyTicket and bridge.writeCopy). */
     readonly writesCopies: boolean;
     /** On the active database, or on `dbId`; refused when that one is closed. */
     invoke(method: string, args: unknown[], dbId?: string | null): Promise<unknown>;
     /**
      * Registers webview-side callbacks the host notifies. Beyond
-     * `refreshContent` / `updateCellEditBehavior` / `updateColorScheme`, two
-     * are multi-database hooks and both are optional:
+     * `refreshContent` / `updateCellEditBehavior` / `updateColorScheme`, these
+     * are all optional:
      * - `databasesChanged(list: OpenDatabase[])` — the registry, the active
      *   pointer, or a dirty flag changed; the tab strip renders from it.
+     * - `changeNotSaved({ dbId, name, reason })` — Auto-Commit could not save a
+     *   change that is in the database and stays unsaved. The change's own call
+     *   answers as made, so this is the only place that says so.
+     * - `leavingDatabase()` — fired inside `setActiveDb` and an open, BEFORE the
+     *   swap, for what cannot survive it: a call it makes synchronously goes to
+     *   the outgoing database.
      * - `databaseSwitched(dbId: string)` — fired inside `setActiveDb` AFTER the
      *   UI state swap and BEFORE the reload, so the page can re-sync the DOM
      *   that mirrors per-database state and is not re-rendered by the reload
@@ -318,6 +345,14 @@ export interface DesktopHost {
     listDatabases(): OpenDatabase[];
     /** The active database's registry id, or null before `start()`. */
     activeDatabaseId(): string | null;
+    /** Whether the active database has tables that could not be read here once its file is in WAL mode. */
+    walHidesTables(): boolean;
+    /** The page's word that `dbId` has a typed cell text the engine does not hold, or has none any more. */
+    noteCellDraft(dbId: string | null, hasDraft: boolean): void;
+    /** The last such word: unsaved work, as `isDirty` is. */
+    hasCellDraft(dbId: string): boolean;
+    /** Whether closing `dbId` would lose something: an unsaved change (`isDirty`), one on its way, or a typed cell text. */
+    hasUnsavedWork(dbId: string): boolean;
     /**
      * Makes `dbId` active, swapping the viewer's per-database UI state out of
      * the outgoing database and into the incoming one. Resolves false when it
@@ -337,9 +372,16 @@ export interface DesktopHost {
      * Saves the active database, or `dbId`, routing one with no file on disk yet (the boot
      * placeholder, a dropped file) to a Save As dialog and adopting the chosen
      * path. Never a silent no-op: a genuine failure REJECTS, and
-     * `success: false` always carries the `reason` the page reports.
+     * `success: false` always carries the `reason` the page reports. It waits
+     * for the changes asked for before it; `onWaiting` is called when it has to.
      */
-    saveToDisk(dbId?: string | null): Promise<SaveResult>;
+    saveToDisk(dbId?: string | null, onWaiting?: () => void): Promise<SaveResult>;
+    /**
+     * The page is about to ask for a change of the ACTIVE database, after a read:
+     * a Save, undo or redo waits until the returned function is called, then for
+     * the change.
+     */
+    changeComing(): () => void;
     /**
      * Re-reads the ACTIVE database from disk, discarding pending edits. With
      * any, it asks first (`confirmAction`); declined, nothing changes and it

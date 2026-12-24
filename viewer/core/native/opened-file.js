@@ -129,6 +129,11 @@ function identityOf(stat) {
     return `${statNumber(stat.dev)}:${statNumber(stat.ino)}`;
 }
 
+/** Whether `st`, a `stat` as the runtime gives it, is the pinned file's (`pinned` as `parsePinnedIdentity` spells it). */
+export function namesPinnedFile(st, pinned) {
+    return identityOf(st) === pinned;
+}
+
 function openedAnotherFile(boundPath, detail) {
     return new Error(
         `ERR_NATIVE_FILE_CHANGED: the database file at ${boundPath} is not the file the shell checked (${detail}): ` +

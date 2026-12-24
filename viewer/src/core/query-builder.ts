@@ -3,7 +3,7 @@
  *
  * Constructs safe SQL queries for read operations.
  */
-import { escapeIdentifier, escapeLikePattern, escapeMainIdentifier } from './sql-utils';
+import { escapeColumnReference, escapeLikePattern, escapeMainIdentifier } from './sql-utils';
 import { getActiveFilterValue } from './filter-utils';
 import {
   assembleKeysetSelect,
@@ -59,11 +59,11 @@ export function buildSelectQuery(
     throw new Error('A replaced select list needs named columns and a forward page');
   }
   const selectListSql = (qualifier: string) => selectList
-    ? selectList(columns.map(col => qualifier + escapeIdentifier(col)))
+    ? selectList(columns.map(col => qualifier + escapeColumnReference(col)))
     : columns.map(col => {
         if (col === '*') return `${qualifier}*`;
         if (col === 'rowid') return `${qualifier}"rowid" AS "rowid"`;
-        return qualifier + escapeIdentifier(col);
+        return qualifier + escapeColumnReference(col);
       }).join(', ');
   const escapedColumns = selectListSql('');
   const rowIdLookupSelectListSql = engine.rowIdLookup ? selectListSql(`${ROW_ID_LOOKUP_ROW}.`) : undefined;
@@ -205,7 +205,7 @@ export function buildFilterConditions(
   for (const filter of filters) {
     const filterValue = getActiveFilterValue(filter.value);
     if (filterValue !== undefined) {
-      conditions.push(`${escapeIdentifier(filter.column)} LIKE ? ESCAPE '\\'`);
+      conditions.push(`${escapeColumnReference(filter.column)} LIKE ? ESCAPE '\\'`);
       params.push(`%${escapeLikePattern(filterValue)}%`);
     }
   }
@@ -216,7 +216,7 @@ export function buildFilterConditions(
     const pattern = `%${escapeLikePattern(activeGlobalFilter)}%`;
     const likeChain = (columns: string[]) => {
       for (let i = 0; i < columns.length; i++) params.push(pattern);
-      return `(${columns.map(col => `${escapeIdentifier(col)} LIKE ? ESCAPE '\\'`).join(' OR ')})`;
+      return `(${columns.map(col => `${escapeColumnReference(col)} LIKE ? ESCAPE '\\'`).join(' OR ')})`;
     };
     if (engine.likeAny) {
       // One call per row and chunk instead of one LIKE per column. The LIKE
@@ -226,7 +226,7 @@ export function buildFilterConditions(
       for (let start = 0; start < searchColumns.length; start += LIKE_ANY_CHUNK) {
         const columns = searchColumns.slice(start, start + LIKE_ANY_CHUNK);
         params.push(activeGlobalFilter);
-        const call = `sqlite_explorer_like_any(?, ${columns.map(escapeIdentifier).join(', ')})`;
+        const call = `sqlite_explorer_like_any(?, ${columns.map(escapeColumnReference).join(', ')})`;
         chunks.push(`COALESCE(CASE WHEN 'a' LIKE 'A' THEN ${call} END, ${likeChain(columns)})`);
       }
       conditions.push(`(${chunks.join(' OR ')})`);

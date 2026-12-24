@@ -266,6 +266,69 @@ describe('read-only primary-key action eligibility', () => {
         }
     });
 
+    it('says in the dialog and in the status that only the selected rows are exported', async () => {
+        const { backendApi } = await import(apiModulePath);
+        const { openExportModal, onExportFormatChange, submitExport } = await import(exportModulePath);
+        const originalExportTable = backendApi.exportTable;
+        const page = Array.from({ length: 5000 }, (_, i) => i + 1); // select all takes the loaded page
+        const { elements } = installDocument();
+        elements.exportOptions = makeNode('div');
+        elements.exportColumns = makeNode('div');
+        const state = await prepareState();
+        state.gridReadOnlyRowReasons = {};
+        state.gridData = page.map(id => [id, 'item ' + id]);
+        try {
+            for (const [ids, notice, status, counted] of [
+                [[], undefined, 'Exported to orders.csv', 'Exported 12000 rows'],
+                [[5], 'Only the 1 selected row will be exported.', 'Exported 1 selected row to orders.csv', 'Exported 1 selected row'],
+                [page, 'Only the 5000 selected rows will be exported.', 'Exported 5000 selected rows to orders.csv', 'Exported 5000 selected rows']
+            ] as Array<[number[], string | undefined, string, string]>) {
+                for (const result of [{ success: true, savedAs: 'orders.csv' }, { success: true, rowCount: ids.length || 12000 }]) {
+                    state.selectedRowIds = new Set(ids);
+                    let sent: any;
+                    backendApi.exportTable = async (...args: any[]) => { sent = args[4]; return result; };
+                    openExportModal();
+                    // Another format draws the options again; the notice stays.
+                    for (const format of ['csv', 'sql', 'json']) {
+                        elements.exportFormat.value = format;
+                        onExportFormatChange();
+                        const notices = elements.exportOptions.children.filter((node: any) => node.className === 'selection-notice');
+                        assert.deepStrictEqual(notices.map((node: any) => node.textContent), notice ? [notice] : []);
+                    }
+                    await submitExport();
+                    assert.deepStrictEqual(sent.rowIds, ids.length ? ids : undefined);
+                    assert.strictEqual(elements.statusText.textContent, 'savedAs' in result ? status : counted);
+                }
+            }
+        } finally {
+            backendApi.exportTable = originalExportTable;
+        }
+    });
+
+    it('names the rows that are exported beside the read-only ones that are skipped', async () => {
+        const { elements } = installDocument();
+        elements.exportOptions = makeNode('div');
+        elements.exportColumns = makeNode('div');
+        const state = await prepareState();
+        const { backendApi } = await import(apiModulePath);
+        const { openExportModal, submitExport } = await import(exportModulePath);
+        const originalExportTable = backendApi.exportTable;
+        backendApi.exportTable = async () => ({ success: true, savedAs: 'items.csv' });
+        try {
+            state.selectedRowIds.add(7);
+            openExportModal();
+            assert.deepStrictEqual(
+                elements.exportOptions.children.filter((node: any) => node.className === 'selection-notice').map((node: any) => node.textContent),
+                ['Only the 1 selected row will be exported.', '1 read-only selected row will be skipped: ' + readOnlyReason]
+            );
+            await submitExport();
+            assert.strictEqual(elements.statusText.textContent,
+                'Exported 1 selected row to items.csv; skipped 1 read-only selected row');
+        } finally {
+            backendApi.exportTable = originalExportTable;
+        }
+    });
+
     it('reports an export command failure without claiming it started', async () => {
         const { elements } = installDocument();
         const state = await prepareState();

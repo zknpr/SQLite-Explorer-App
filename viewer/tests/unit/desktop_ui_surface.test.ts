@@ -153,6 +153,24 @@ test('an edited path-less database is dirty and reports itself unsaved (precondi
     assert.deepEqual(host.listDatabases().map(d => [d.name, d.path]), [['untitled.db', null]]);
 });
 
+test('the shell is asked for a window title only when it changes, and again after it refused one', async () => {
+    const { host, titles } = makeHost();
+    await host.start();
+    for (let row = 0; row < 3; row++) await host.invoke('insertRow', ['t', { a: row }]);
+    assert.deepEqual(titles, ['untitled.db — SQLite Explorer', 'untitled.db — Edited — SQLite Explorer']);
+
+    const asked: string[] = [];
+    const refusing = makeHost({}, {
+        setTitle: async (title: string) => {
+            asked.push(title);
+            if (asked.length === 2) throw new Error('no window');
+        }
+    });
+    await refusing.host.start();
+    for (let row = 0; row < 3; row++) await refusing.host.invoke('insertRow', ['t', { a: row }]);
+    assert.deepEqual(asked.slice(1), Array(2).fill('untitled.db — Edited — SQLite Explorer'));
+});
+
 test('⌘S on a path-less database saves it through Save As and adopts the picked file', async () => {
     // Was: `saveToDisk` short-circuited on `!entry.currentPath` and returned a
     // quiet `false` that both callers discarded — no dialog, no status line, no
@@ -1021,14 +1039,20 @@ test('FIXED F-B: OS-delivered opens run one at a time, in delivery order, and ev
             settledCount += 1;
             if (p.includes('bad')) throw new Error('file is not a database');
             completed.push(p);
+            updateStatus('Ready');
             return true;
         }
     };
-    const surface = (label: string) => (err: Error) => { reported.push(`${label}: ${err.message}`); };
     let deliver: ((p: string) => void) | null = null;
-    const bridge = { onOpenFile: (handler: (p: string) => void) => { deliver = handler; } };
+    let drop: ((paths: string[]) => void) | null = null;
+    const bridge = {
+        onOpenFile: (handler: (p: string) => void) => { deliver = handler; },
+        onDragDropPaths: (handler: (paths: string[]) => void) => { drop = handler; }
+    };
+    // Each open that succeeds ends in "Ready" on the status line.
+    const updateStatus = (message: string) => { reported.push(message); };
 
-    new Function('bridge', 'host', 'surface', shellOpenLaneSource())(bridge, host, surface);
+    new Function('bridge', 'host', 'updateStatus', 'console', shellOpenLaneSource())(bridge, host, updateStatus, { error() {} });
     assert.notEqual(deliver, null, 'the registration did not install a handler');
 
     // Five SEPARATE events in one synchronous burst — exactly how a Finder
@@ -1048,7 +1072,21 @@ test('FIXED F-B: OS-delivered opens run one at a time, in delivery order, and ev
     // A file that fails is reported and does not break the chain: the two after
     // it still open.
     assert.deepEqual(completed, ['/a.db', '/b.db', '/c.db', '/d.db']);
-    assert.deepEqual(reported, ['Open failed: file is not a database']);
+    // It is named, and still on the line once the files after it are open.
+    const named = 'Could not open bad.db: file is not a database';
+    assert.deepEqual(reported, ['Ready', 'Ready', named, 'Ready', 'Ready', named]);
+
+    // A drop waits in the same line, and an earlier batch's failure is not told again.
+    reported.length = 0;
+    settledCount = 0;
+    drop!(['/x.db', '/y-bad.db']);
+    deliver!('C:\\data\\z-bad.db');
+    deliver!('/e.db');
+    for (let i = 0; i < 500 && settledCount < 4; i++) await new Promise(resolve => setTimeout(resolve, 0));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(overlaps, []);
+    assert.equal(reported.at(-1),
+        'Could not open y-bad.db: file is not a database Could not open z-bad.db: file is not a database');
 });
 
 // ===========================================================================

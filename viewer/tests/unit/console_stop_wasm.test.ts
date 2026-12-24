@@ -263,7 +263,8 @@ describe('console stop on the WebAssembly engine', () => {
         const editing = edit('x', 'y');
         await posted;
         // The edit is on its way to the worker, its answer not back.
-        assert.equal(host.hasUnsavedChanges(), false);
+        assert.equal(host.listDatabases()[0].isDirty, false);
+        assert.equal(host.hasUnsavedChanges(), true);
         const running = consoleRun(ENDLESS_WRITE);
         await editing;
         await stepping(host);

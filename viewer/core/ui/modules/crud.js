@@ -15,6 +15,7 @@ import { assertUsableSqlIdentifier } from '../../../src/core/sql-utils.ts';
 import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-change-guard.js';
 import { keepEnterSingleLine, pasteWithoutTrailingLineBreak } from './text-editor.js';
 import { noteEditIntent } from './edit-intent.js';
+import { operationDatabase } from './operation-database.js';
 
 let isSubmittingAddRow = false;
 let isSubmittingDelete = false;
@@ -62,6 +63,14 @@ function mayBeIncompleteInputValue(value) {
     const probe = document.createElement('input');
     probe.value = 'x'.repeat(INPUT_VALUE_LIMIT + 1);
     return probe.value.length <= INPUT_VALUE_LIMIT;
+}
+
+/**
+ * A switch to another database closes the dialogs, so a refusal that comes
+ * after it has none to stand in: the status line names the database it is about.
+ */
+function reportFailureElsewhere(database, operation, err) {
+    if (!database.isCurrent()) updateStatus(`${operation} failed in ${database.name}: ${getErrorMessage(err)}`);
 }
 
 function snapshotAddRowSession() {
@@ -177,8 +186,10 @@ export function openAddRowModal() {
         input.onpaste = pasteWithoutTrailingLineBreak;
         input.oninput = () => {
             input.dataset.mode = 'value';
-            input.placeholder = input.dataset.valuePlaceholder || '';
-            input.style.fontStyle = 'normal';
+            // A field emptied by hand stores '' like the Empty string button, and says so.
+            const storesEmpty = input.value === '';
+            input.placeholder = storesEmpty ? 'EMPTY STRING' : input.dataset.valuePlaceholder || '';
+            input.style.fontStyle = storesEmpty ? 'italic' : 'normal';
         };
 
         if (col.isGenerated) {
@@ -321,6 +332,7 @@ async function submitAddRowOnce() {
     // Snapshot the target so the count delta below can never be applied to a
     // table the user switched to while the insert RPC was in flight.
     const targetTable = session.table;
+    const database = operationDatabase();
 
     try {
         updateStatus('Inserting row...');
@@ -328,10 +340,11 @@ async function submitAddRowOnce() {
         await backendApi.insertRow(targetTable, rowData);
         // VS Code retains this known delta until its refreshContent echo. The
         // demo cache drops it because INSERT triggers can ignore/add rows.
-        noteRowCountChanged(targetTable, 1);
+        if (database.isCurrent()) noteRowCountChanged(targetTable, 1);
 
         const ownsModal = isCurrentSession();
-        const targetIsCurrent = () => session.connectionGeneration === state.connectionGeneration
+        const targetIsCurrent = () => database.isCurrent()
+            && session.connectionGeneration === state.connectionGeneration
             && state.selectedTable === targetTable
             && state.selectedTableType === 'table';
         if (ownsModal) {
@@ -348,6 +361,7 @@ async function submitAddRowOnce() {
     } catch (err) {
         console.error('Insert failed:', err);
         if (isCurrentSession()) reportInDialog('addRowModal', `Error: ${getErrorMessage(err)}`);
+        reportFailureElsewhere(database, `Add Row to ${targetTable}`, err);
     }
 }
 
@@ -476,6 +490,7 @@ async function submitDeleteRows(session, isCurrentSession) {
         return;
     }
     const targetTable = session.table;
+    const database = operationDatabase();
     if (session.connectionGeneration !== state.connectionGeneration
         || session.contentGeneration !== state.contentGeneration) {
         reportInDialog('deleteModal', 'Delete cancelled because the database content changed');
@@ -489,10 +504,11 @@ async function submitDeleteRows(session, isCurrentSession) {
         await backendApi.deleteRows(targetTable, rowIds);
         // VS Code retains this requested delta until its refreshContent echo.
         // The demo drops it because DELETE triggers can ignore/cascade rows.
-        noteRowCountChanged(targetTable, -rowIds.length);
+        if (database.isCurrent()) noteRowCountChanged(targetTable, -rowIds.length);
 
         const ownsModal = isCurrentSession();
-        const targetIsCurrent = () => session.connectionGeneration === state.connectionGeneration
+        const targetIsCurrent = () => database.isCurrent()
+            && session.connectionGeneration === state.connectionGeneration
             && state.selectedTable === targetTable
             && state.selectedTableType === 'table';
         if (ownsModal) {
@@ -529,6 +545,7 @@ async function submitDeleteRows(session, isCurrentSession) {
         if (isCurrentSession() && state.selectedTable === targetTable) {
             updateStatus(message);
         }
+        reportFailureElsewhere(database, `Delete from ${targetTable}`, err);
     }
 }
 
@@ -536,6 +553,7 @@ async function submitDeleteColumns(session, isCurrentSession) {
     const columnNames = session.columns;
     if (columnNames.length === 0) return;
     const table = session.table;
+    const database = operationDatabase();
     if (session.connectionGeneration !== state.connectionGeneration
         || session.contentGeneration !== state.contentGeneration) {
         reportInDialog('deleteModal', 'Delete cancelled because the database content changed');
@@ -552,6 +570,7 @@ async function submitDeleteColumns(session, isCurrentSession) {
                 updateStatus('Delete cancelled');
                 closeModal('deleteModal');
             }
+            if (result.message) updateStatus(result.message);
             return;
         }
 
@@ -562,7 +581,8 @@ async function submitDeleteColumns(session, isCurrentSession) {
         noteCellValuesChanged(table);
 
         const schemaRefreshed = await refreshSchema();
-        const targetStillSelected = session.connectionGeneration === state.connectionGeneration
+        const targetStillSelected = database.isCurrent()
+            && session.connectionGeneration === state.connectionGeneration
             && state.selectedTable === table
             && state.selectedTableType === 'table';
 
@@ -594,6 +614,7 @@ async function submitDeleteColumns(session, isCurrentSession) {
         if (isCurrentSession() && state.selectedTable === table) {
             updateStatus(message);
         }
+        reportFailureElsewhere(database, `Drop column from ${table}`, err);
     }
 }
 
@@ -763,10 +784,12 @@ async function submitCreateTableOnce() {
     const isCurrentSession = () => modalSession === null
         ? createTableSession === null
         : createTableSession === modalSession;
+    const database = operationDatabase();
     const operationStatus = 'Creating table...';
     const canReportCompletion = () => {
         const activeSession = createTableSession;
-        return targetConnectionGeneration === state.connectionGeneration
+        return database.isCurrent()
+            && targetConnectionGeneration === state.connectionGeneration
             && (activeSession === null || activeSession === modalSession)
             && document.getElementById('statusText')?.textContent === operationStatus;
     };
@@ -845,6 +868,7 @@ async function submitCreateTableOnce() {
     } catch (err) {
         console.error('Create table failed:', err);
         if (isCurrentSession()) reportInDialog('createTableModal', `Error: ${getErrorMessage(err)}`);
+        reportFailureElsewhere(database, `Create Table ${tableName}`, err);
     }
 }
 
@@ -882,6 +906,7 @@ async function submitAddColumnOnce() {
     const isCurrentSession = () => modalSession === null
         ? addColumnSession === null
         : addColumnSession === modalSession;
+    const database = operationDatabase();
     const columnName = document.getElementById('newColumnName').value;
     const columnType = document.getElementById('newColumnType').value;
     const enteredDefault = document.getElementById('newColumnDefault').value;
@@ -927,5 +952,6 @@ async function submitAddColumnOnce() {
     } catch (err) {
         console.error('Add column failed:', err);
         if (isCurrentSession()) reportInDialog('addColumnModal', `Error: ${getErrorMessage(err)}`);
+        reportFailureElsewhere(database, `Add Column to ${table}`, err);
     }
 }

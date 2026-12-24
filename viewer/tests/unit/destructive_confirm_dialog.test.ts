@@ -494,6 +494,34 @@ test('a malformed message is refused before anything is shown', () => {
     assert.equal(overlay().classList.contains('hidden'), true);
 });
 
+test('WAL mode on a database whose full-text tables it would hide is asked about first', async () => {
+    const { backendApi, initDesktopApi } = sites.desktopApi;
+    const sent: Array<{ method: string; mode: unknown }> = [];
+    let hides = true;
+    initDesktopApi({
+        invoke: async (method: string, args: unknown[]) => { sent.push({ method, mode: args[1] }); return { value: args[1] }; },
+        walHidesTables: () => hides
+    });
+
+    const cancelled = backendApi.setPragma('journal_mode', 'WAL');
+    assert.equal(button('modal-title').textContent, 'Change to WAL mode');
+    assert.match(shownLines().join(' '), /full-text tables .*change Journal Mode back to DELETE/);
+    doc.dispatchClick(button('modal-cancel'));
+    assert.deepEqual(await cancelled, { cancelled: true });
+    assert.equal(sent.length, 0, 'nothing changed');
+
+    const approved = backendApi.setPragma('journal_mode', 'WAL');
+    doc.dispatchClick(button('btn-danger'));
+    assert.deepEqual(await approved, { value: 'WAL' });
+
+    // Any other mode, and any other database, is not asked about.
+    await backendApi.setPragma('journal_mode', 'DELETE');
+    hides = false;
+    await backendApi.setPragma('journal_mode', 'WAL');
+    assert.deepEqual(sent, ['WAL', 'DELETE', 'WAL'].map(mode => ({ method: 'setPragma', mode })));
+    assert.equal(overlay().classList.contains('hidden'), true);
+});
+
 test('the confirm button answers TRUE and closes', async () => {
     const answer = modals.confirmDestructiveAction({ message: 'Proceed?' });
     doc.dispatchClick(button('btn-danger'));

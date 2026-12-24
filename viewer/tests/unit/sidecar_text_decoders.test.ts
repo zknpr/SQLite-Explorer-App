@@ -7,7 +7,7 @@ import path from 'node:path';
  * The native runtime's TextDecoder keeps U+FEFF only with ignoreBOM, wherever
  * it stands in the text; a browser's leaves out a leading one alone. So every
  * decoder in the sources the sidecar is built from asks for it, but the ones
- * named here, which only the page runs or which match sql.js on purpose. The
+ * named here, which only the page runs. The
  * native lane sends such text through the real engine
  * (scripts/lib/native-text-fidelity.mjs).
  */
@@ -15,9 +15,7 @@ const PAGE_ONLY: Record<string, number> = {
     // JSON text, which starts with a brace.
     'core/native/native-page.js': 1,
     'core/native/packed-page-frame.js': 1,
-    'src/core/undo-history.ts': 1,
-    // Emscripten's own reading of a string, for the WebAssembly engine's values.
-    'src/core/cell-pack.ts': 1
+    'src/core/undo-history.ts': 1
 };
 
 describe('the text decoders of the native engine', () => {

@@ -188,6 +188,8 @@
 
             <!-- Footer -->
             <div class="footer-panel">
+                <!-- A change Auto-Commit could not save (desktop only, unsaved-notice.js) -->
+                <div id="unsavedNotice" class="unsaved-notice" role="alert" hidden></div>
                 <div class="footer-left">
                     <span id="statusText" role="status" aria-live="polite" aria-atomic="true">Ready</span>
                     <!-- Engine badge (desktop only): which engine serves the
@@ -521,6 +523,21 @@
                 <button id="blob-load-more-btn" class="btn-secondary" hidden>Load more</button>
                 <button id="blob-save-full-btn" class="btn-secondary" hidden>Download complete cell</button>
                 <button id="blob-download-btn" class="btn-primary">Download</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- A message that stays until it is closed (modals.js showNotice) -->
+    <div class="modal-overlay confirm-modal-overlay hidden" id="noticeModal" role="alertdialog" aria-modal="true"
+        aria-labelledby="noticeModalTitle" aria-describedby="noticeModalBody">
+        <div class="modal-dialog">
+            <div class="modal-header">
+                <span class="modal-title" id="noticeModalTitle"></span>
+                <button type="button" class="modal-close" data-modal="noticeModal" aria-label="Close message">&times;</button>
+            </div>
+            <div class="modal-body" id="noticeModalBody"></div>
+            <div class="modal-footer">
+                <button type="button" class="btn-secondary modal-cancel" data-modal="noticeModal">Close</button>
             </div>
         </div>
     </div>

@@ -34,6 +34,8 @@ import {
     isNativeFrameError,
     readFrameHeader,
     toFrameErrorData,
+    utf8ByteLength,
+    countUtf8Bytes,
     FRAME_CELL_WIRE
 } from '../../core/native/frame-codec.js';
 import type { NativeFrameError } from '../../core/native/frame-codec.js';
@@ -177,6 +179,29 @@ describe('native frame value codec', () => {
             assert.ok(decoded instanceof Uint8Array);
             assert.deepStrictEqual(Array.from(decoded), Array.from(bytes));
         }
+    });
+
+    it('writes the same marker with the runtime\'s base64 encoder as without it', () => {
+        const values = [0, 1, 2, 3, 4, 255, 32_767, 32_768, 32_769, 100_000]
+            .map((length) => Uint8Array.from({ length }, (_, index) => (index * 73 + (index >>> 8)) & 255));
+        // A view into a larger buffer must encode its own bytes only.
+        values.push(new Uint8Array(new Uint8Array(64).fill(7).buffer, 5, 10));
+        const expected = values.map((bytes) => ({ __type: 'Uint8Array', base64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64') }));
+        const original = Object.getOwnPropertyDescriptor(Uint8Array.prototype, 'toBase64');
+        let calls = 0;
+        try {
+            Object.defineProperty(Uint8Array.prototype, 'toBase64', { configurable: true, writable: true, value: undefined });
+            assert.deepStrictEqual(values.map((bytes) => encodeFrameValue(bytes)), expected);
+            Object.defineProperty(Uint8Array.prototype, 'toBase64', { configurable: true, writable: true, value(this: Uint8Array) {
+                calls++;
+                return Buffer.from(this.buffer, this.byteOffset, this.byteLength).toString('base64');
+            } });
+            assert.deepStrictEqual(values.map((bytes) => encodeFrameValue(bytes)), expected);
+        } finally {
+            if (original) Object.defineProperty(Uint8Array.prototype, 'toBase64', original);
+            else delete (Uint8Array.prototype as { toBase64?: unknown }).toBase64;
+        }
+        assert.strictEqual(calls, values.length - 1, 'every value but the empty one');
     });
 
     it('uses the repo-wide Uint8Array marker', () => {
@@ -348,6 +373,28 @@ describe('native frame outgoing cap', () => {
                 && (error as NativeFrameError).actualBytes! > limit
         );
     });
+    it('counts a text a slice at a time as its encoding counts it, lone surrogates and slice ends included', () => {
+        const units = ['a', '\u00e9', '\u6f22', '\u{1F600}', '\ud83d', '\ude00', '\0', '\uffff'];
+        const texts = ['', '\ud83d', '\ud83d'.repeat(140_000), '\ude00'.repeat(140_000), '\u{1F600}'.repeat(70_000), 'x' + '\u{1F600}'.repeat(70_000)];
+        // Every unit across each slice end (64 Ki units), alone and before each half of a pair.
+        for (const at of [65_535, 65_536, 65_537, 131_071, 131_072]) {
+            for (const unit of units) for (const tail of ['', 'z', '\ude00', '\ud83d']) texts.push('x'.repeat(at - 1) + unit + tail);
+        }
+        let seed = 7;
+        const random = () => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) / 0x80000000;
+        for (let index = 0; index < 20; index++) {
+            const parts: string[] = [];
+            const length = Math.floor(random() * 200_000);
+            for (let part = 0; part < length; part++) parts.push(units[Math.floor(random() * units.length)]);
+            texts.push(parts.join(''));
+        }
+        for (const text of texts) {
+            const bytes = new TextEncoder().encode(text).length;
+            assert.strictEqual(utf8ByteLength(text), bytes);
+            assert.strictEqual(countUtf8Bytes(text), bytes);
+        }
+    });
+
     // native-host sends a history-bearing write's answer from the text it
     // already encoded to measure it, rather than encoding the answer twice
     // more: the frame must be the one encodeFrame writes.

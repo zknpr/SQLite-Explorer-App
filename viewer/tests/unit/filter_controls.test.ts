@@ -3,6 +3,7 @@ import './vscode_mock_setup';
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert';
 import { createDeferred } from './helpers/deferred';
+import { inertDrawing } from './helpers/inert-element';
 
 const stateModulePath = '../../core/ui/modules/state.js';
 const apiModulePath = '../../core/ui/modules/api.js';
@@ -154,12 +155,14 @@ function installFilterDocument(options: {
         },
         addEventListener(type: string, listener: (event: any) => any) {
             containerListeners.set(type, listener);
-        }
+        },
+        appendChild() {}
     };
     elements.gridContainer = gridContainer;
 
     (globalThis as any).document = {
         activeElement: null,
+        ...inertDrawing,
         getElementById(id: string) {
             return options.cells?.get(id) ?? elements[id] ?? null;
         },
@@ -179,6 +182,9 @@ function installFilterDocument(options: {
     return { globalInput, columnInputs, elements, documentListeners, containerListeners };
 }
 
+/** The count a loaded page asks for, once the load has ended. */
+const countAsked = () => new Promise(resolve => setImmediate(resolve));
+
 async function prepareState(columns: Array<{ name: string; type: string }>) {
     const { state } = await import(stateModulePath);
     state.selectedTable = 'items';
@@ -188,14 +194,14 @@ async function prepareState(columns: Array<{ name: string; type: string }>) {
     state.gridData = [];
     state.currentPageIndex = 0;
     // The mocks return one row, which fills a one-row first page, so each load
-    // still requests its count and holds the reload guard while counting.
+    // shows it and then asks for its count.
     state.rowsPerPage = 1;
     state.totalPageCount = 1;
     state.columnFilters = {};
     state.filterQuery = '';
     state.isGridReloading = false;
     state.isLoadingData = false;
-    state.editingCellInfo = { rowIdx: 0, colIdx: 0 };
+    state.editingCellInfo = null;
     state.matchNav = { scope: null, term: null, matches: [], currentIndex: -1 };
     state.filterTimer = null;
     state.filterApplyPending = false;
@@ -276,6 +282,7 @@ describe('filter controls', () => {
             assert.strictEqual(countOptions.length, 0);
 
             await timers.run(300);
+            await countAsked();
 
             assert.strictEqual(countOptions.length, 1);
             assert.strictEqual(dataOptions.length, 1);
@@ -301,20 +308,21 @@ describe('filter controls', () => {
         const { backendApi } = await import(apiModulePath);
         const originalFetchCount = backendApi.fetchTableCount;
         const originalFetchData = backendApi.fetchTableData;
-        const firstCount = createDeferred<number>();
-        const firstCountStarted = createDeferred<void>();
+        const firstPage = createDeferred<void>();
+        const firstPageStarted = createDeferred<void>();
         const seenFilters: string[] = [];
         const seenDataFilters: string[] = [];
-        let countCall = 0;
         backendApi.fetchTableCount = async (_table: string, options: any) => {
             seenFilters.push(options.filters[0]?.value ?? '');
-            countCall++;
-            if (countCall === 1) firstCountStarted.resolve();
-            return countCall === 1 ? firstCount.promise : 1;
+            return 1;
         };
         backendApi.fetchTableData = async (_table: string, options: any) => {
             const filter = options.filters[0]?.value ?? '';
             seenDataFilters.push(filter);
+            if (seenDataFilters.length === 1) {
+                firstPageStarted.resolve();
+                await firstPage.promise;
+            }
             return { rows: [[filter]] };
         };
 
@@ -322,7 +330,7 @@ describe('filter controls', () => {
             const { onFilterInput } = await import(gridActionsModulePath);
             onFilterInput({ target: columnInputs[0], isComposing: false });
             const firstApply = timers.start(300);
-            await firstCountStarted.promise;
+            await firstPageStarted.promise;
             assert.strictEqual(state.isGridReloading, true);
 
             columnInputs[0].value = 'latest';
@@ -330,7 +338,7 @@ describe('filter controls', () => {
             assert.strictEqual(state.columnFilters.value, 'latest');
             assert.strictEqual(columnInputs[0].disabled, false);
 
-            firstCount.resolve(1);
+            firstPage.resolve();
             await firstApply;
             assert.strictEqual(
                 columnInputs[0].focusCount >= 1,
@@ -338,6 +346,7 @@ describe('filter controls', () => {
                 'the rebuilt input must regain focus before the successor reload'
             );
 
+            await countAsked();
             assert.deepStrictEqual(seenFilters, ['first', 'latest']);
             assert.deepStrictEqual(seenDataFilters, ['first', 'latest']);
             assert.deepStrictEqual(state.gridData, [['latest']]);
@@ -407,16 +416,16 @@ describe('filter controls', () => {
         const { loadTableData } = await import(gridDataModulePath);
         const originalFetchCount = backendApi.fetchTableCount;
         const originalFetchData = backendApi.fetchTableData;
-        const firstCount = createDeferred<number>();
-        const secondCount = createDeferred<number>();
-        let countCalls = 0;
-        backendApi.fetchTableCount = async () => {
-            countCalls++;
-            if (countCalls === 1) return firstCount.promise;
-            if (countCalls === 2) return secondCount.promise;
-            return 1;
+        const firstPage = createDeferred<void>();
+        const secondPage = createDeferred<void>();
+        let pageCalls = 0;
+        backendApi.fetchTableCount = async () => 1;
+        backendApi.fetchTableData = async () => {
+            pageCalls++;
+            if (pageCalls === 1) await firstPage.promise;
+            if (pageCalls === 2) await secondPage.promise;
+            return { rows: [['needle']] };
         };
-        backendApi.fetchTableData = async () => ({ rows: [['needle']] });
         let firstLoad: Promise<unknown> | undefined;
         let secondLoad: Promise<unknown> | undefined;
 
@@ -443,7 +452,7 @@ describe('filter controls', () => {
             assert.ok(timers.delays().includes(50));
             assert.doesNotMatch(elements.statusText.textContent, /not applied|failed/i);
 
-            secondCount.resolve(1);
+            secondPage.resolve();
             await secondLoad;
             await timers.run(50);
 
@@ -451,8 +460,8 @@ describe('filter controls', () => {
             assert.strictEqual(state.filterApplyTable, null);
             assert.deepStrictEqual(state.gridData, [['needle']]);
         } finally {
-            firstCount.resolve(1);
-            secondCount.resolve(1);
+            firstPage.resolve();
+            secondPage.resolve();
             await firstLoad;
             await secondLoad;
             backendApi.fetchTableCount = originalFetchCount;
@@ -513,6 +522,7 @@ describe('filter controls', () => {
         try {
             assert.strictEqual(await loadTableData(false, false), true);
             assert.deepStrictEqual(state.gridData, [['working row']]);
+            (elements.gridContainer as any).innerHTML = 'the working grid';
 
             globalInput.value = 'broken draft';
             const { onFilterInput } = await import(gridActionsModulePath);
@@ -531,7 +541,7 @@ describe('filter controls', () => {
             assert.strictEqual(state.filterApplyTable, null);
             assert.strictEqual(
                 (elements.gridContainer as any).innerHTML,
-                undefined,
+                'the working grid',
                 'a failed background filter must leave the successful grid mounted'
             );
         } finally {
@@ -632,6 +642,7 @@ describe('filter controls', () => {
             assert.deepStrictEqual(state.columnFilters, {});
             assert.strictEqual(columnInputs[0].focusCount >= 1, true);
             await pending;
+            await countAsked();
 
             assert.strictEqual(countOptions.length, 1);
             assert.deepStrictEqual(countOptions[0].filters, []);
@@ -641,6 +652,7 @@ describe('filter controls', () => {
 
             const { clearGlobalFilter } = await import(gridActionsModulePath);
             await clearGlobalFilter();
+            await countAsked();
             assert.strictEqual(globalInput.value, '');
             assert.strictEqual(state.filterQuery, '');
             assert.strictEqual(globalInput.clearButton.hidden, true);

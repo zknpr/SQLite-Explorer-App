@@ -39,13 +39,17 @@ const textOf = (lines: unknown[] | undefined) => lines?.map((line) => line insta
 /** What a run of text and byte parts is as UTF-8. */
 const bytesOf = (parts: Array<string | Uint8Array>) => Buffer.concat(parts.map((part) => typeof part === 'string' ? Buffer.from(part, 'utf8') : Buffer.from(part)));
 
-/** get()'s rows for the console's bounded read, as the native engine returned them before. */
+/** get()'s rows for the console's bounded read, an INTEGER past 2^53 as a BigInt (worker.js consoleRow). */
 function referenceRows(db: any, body: string, limit: number, params: unknown[] = []): unknown[][] {
   const statement = db.prepare(`SELECT * FROM (\n${body}\n) LIMIT ${limit}`);
   try {
     if (params.length > 0) statement.bind(params);
     const rows: unknown[][] = [];
-    while (statement.step()) rows.push(statement.get());
+    while (statement.step()) {
+      const exact = statement.get(null, { useBigInt: true });
+      rows.push(statement.get().map((value: unknown, index: number) =>
+        typeof exact[index] === 'bigint' && !Number.isSafeInteger(value) ? exact[index] : value));
+    }
     return rows;
   } finally {
     statement.free();
@@ -204,7 +208,7 @@ describe('console JSON lines on SQLite', () => {
       const read = await linesOf(db, 'SELECT random(), random() * 1.0', 2, 1000);
       assert.ok(read);
       const [line] = textOf(read.rows.lines) as string[];
-      assert.match(line, /^\[-?\d+,-?\d+(?:\.\d+)?(?:e[+-]\d+)?\]$/);
+      assert.match(line, /^\[(?:-?\d+|\{"__type":"BigInt","decimal":"-?\d+"\}),-?\d+(?:\.\d+)?(?:e[+-]\d+)?\]$/);
     } finally {
       db.close();
     }
@@ -222,8 +226,8 @@ describe('console JSON line marks', () => {
 
   it('writes a marked value as the codec writes it', () => {
     const cases: [string, unknown][] = [
-      [`\u0001i9007199254740993\u0002`, Number(9007199254740993n)],
-      [`\u0001i-9223372036854775808\u0002`, Number(-9223372036854775808n)],
+      [`\u0001i9007199254740993\u0002`, 9007199254740993n],
+      [`\u0001i-9223372036854775808\u0002`, -9223372036854775808n],
       [`\u0001r${pack(-0)}\u0002`, -0],
       [`\u0001r${pack(Infinity)}\u0002`, Infinity],
       [`\u0001r${pack(-Infinity)}\u0002`, -Infinity],
@@ -236,7 +240,7 @@ describe('console JSON line marks', () => {
       assert.deepEqual(resolveConsoleJsonRows([flagged(`[1,${mark},"x"]`)]), [lineOf([1, value, 'x'])], mark);
     }
     assert.deepEqual(resolveConsoleJsonRows(['[1,"\\u0001"]', flagged(`[\u0001b01\u0002,\u0001i9007199254740992\u0002]`)]),
-      ['[1,"\\u0001"]', lineOf([new Uint8Array([1]), 9007199254740992])]);
+      ['[1,"\\u0001"]', lineOf([new Uint8Array([1]), 9007199254740992n])]);
     // The same lines as UTF-8 bytes stay bytes.
     const encoder = new TextEncoder();
     // Byte lines carry no flag: their marks are found by indexOf.
@@ -246,6 +250,62 @@ describe('console JSON line marks', () => {
     assert.equal(resolveConsoleJsonRows([encoder.encode('[1,\u0002]')]), null);
     // A byte line with a mark that is not UTF-8 is refused.
     assert.equal(resolveConsoleJsonRows([new Uint8Array([0x5b, 1, 0x62, 2, 0xc3, 0x5d])]), null);
+  });
+
+  it('answers a line of bytes the same with the runtime\u2019s hex and base64 as without them', () => {
+    const { prototype } = Uint8Array;
+    const added: Array<[object, string, (this: any, ...args: any[]) => unknown]> = [
+      [Uint8Array, 'fromHex', (hex: string) => {
+        if (hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) throw new SyntaxError('not hex');
+        return new Uint8Array(Buffer.from(hex, 'hex'));
+      }],
+      [prototype, 'toBase64', function () {
+        encoded++;
+        return Buffer.from(this.buffer, this.byteOffset, this.byteLength).toString('base64');
+      }]
+    ];
+    let encoded = 0;
+    const withEncoders = <T>(present: boolean, run: () => T): T => {
+      const before = added.map(([owner, name]) => Object.getOwnPropertyDescriptor(owner, name));
+      try {
+        for (const [owner, name, value] of added) Object.defineProperty(owner, name, { configurable: true, writable: true, value: present ? value : undefined });
+        return run();
+      } finally {
+        added.forEach(([owner, name], index) => {
+          if (before[index]) Object.defineProperty(owner, name, before[index]!);
+          else delete (owner as Record<string, unknown>)[name];
+        });
+      }
+    };
+    const encoder = new TextEncoder();
+    const long = Buffer.from(Uint8Array.from({ length: 70_001 }, (_, index) => (index * 13 + (index >>> 8)) & 255)).toString('hex').toUpperCase();
+    const pieces: Array<string | Uint8Array> = [
+      '[', ']', ',', 'null', '12', '"\u00e9\u{1F600}"', '"\\u0001\\u0002"', '\u0001b\u0002', '\u0001b00FF7F80\u0002', `\u0001b${long}\u0002`,
+      '\u0001i9007199254740993\u0002', '\u0001t41FF\u0002', '\u0001', '\u0002', '\u0001b', '\u0001bff\u0002', '\u0001b0\u0002', '\u0001bzz\u0002',
+      '\u0001x00\u0002', '\u0001b00\u000100\u0002', '\u0001b0\u00e9\u0002', new Uint8Array([0xc3]), new Uint8Array([0xef, 0xbb, 0xbf])
+    ];
+    let seed = 11;
+    const pick = (count: number) => (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff) % count;
+    const lines = [[encoder.encode(`[1,\u0001b00FF\u0002,"\u00e9",\u0001b\u0002,\u0001b${long}\u0002]`)], [encoder.encode('[1]'), encoder.encode('[\u0001b01\u0002]'), encoder.encode('[\u0001t41\u0002]')]];
+    for (let index = 0; index < 4000; index++) {
+      // Mostly lines that read: the pieces from '\u0001' on break one.
+      lines.push(Array.from({ length: 1 + pick(2) }, () => Buffer.concat(Array.from({ length: 1 + pick(5) }, () => {
+        const piece = pieces[pick(3) === 0 ? pick(pieces.length) : pick(12)];
+        return typeof piece === 'string' ? encoder.encode(piece) : piece;
+      }))).map((line) => new Uint8Array(line)));
+    }
+    const decode = (list: Uint8Array[]) => list.map((bytes) => `<${bytes.length}>`);
+    let answered = 0;
+    for (const group of lines) {
+      const text = withEncoders(false, () => resolveConsoleJsonRows(group, decode));
+      const bytes = withEncoders(true, () => resolveConsoleJsonRows(group, decode));
+      assert.equal(bytes === null, text === null);
+      if (text === null) continue;
+      answered++;
+      assert.deepEqual(bytes!.map((line) => Buffer.from(line as Uint8Array).toString('hex')), text.map((line) => Buffer.from(line as Uint8Array).toString('hex')));
+    }
+    assert.ok(answered > 500 && answered < lines.length - 500, `${answered} of ${lines.length} read`);
+    assert.ok(encoded > 500, 'BLOBs went through the encoders');
   });
 
   it('refuses a line whose marks do not read, and TEXT that is not plain UTF-8', () => {

@@ -41,7 +41,7 @@ import { runSessionLockCase } from './native-session-lock-lane.mjs';
 import { runConsoleStopCase } from './native-console-stop-lane.mjs';
 import { encodeCellEdits, encodeRowIds } from '../../src/core/history-codec.ts';
 import { runPackedPageCase } from './native-page-lane.mjs';
-import { runConsoleInFrameCase } from './native-console-frame-lane.mjs';
+import { runConsoleInFrameCase, runRefusalSessionStateCase } from './native-console-frame-lane.mjs';
 import { runConsoleLinesCase } from './native-console-lines-lane.mjs';
 import { runProbeAnswerCase } from './native-probe-answer-lane.mjs';
 import { runPragmaShadowCase } from './native-pragma-shadow-lane.mjs';
@@ -1140,6 +1140,7 @@ export async function runSidecarLane({ binary, scratch, note }) {
     checks += await runViewPreviewFrameCase(binary, scratch, note);
     checks += await runPackedPageCase(binary, scratch, note);
     checks += await runConsoleInFrameCase(binary, scratch, note);
+    checks += await runRefusalSessionStateCase(binary, scratch, note);
     checks += await runConsoleLinesCase(binary, scratch, note);
     checks += await runProbeAnswerCase(binary, scratch, note);
     checks += await runPragmaShadowCase(binary, scratch, note);
@@ -4041,7 +4042,8 @@ async function runJournalModeCase(binary, scratch, note) {
  * only the last connection's close deletes them, after copying the -wal into
  * the main file. The sidecar closes at exit only when the -wal is one its own
  * open created and is still empty; a -wal that was already there or that
- * holds committed edits must survive byte for byte, main file included.
+ * holds committed edits must survive byte for byte, main file included. With a
+ * rollback journal it closes to take an unsaved change back.
  *
  * @returns {Promise<number>} checks run
  */
@@ -4179,10 +4181,8 @@ async function runWalExitCase(binary, scratch, note) {
             'sidecar/wal-exit/unsaved-wal-edits-are-discarded-and-the-files-removed', JSON.stringify({ ...result, rows }));
     }
 
-    // KNOWN LIMIT, pinned: unsaved edits in a rollback-journal database leave
-    // their -journal behind, because nothing closes that database at exit
-    // (as before this change). It is a hot journal, and the next writable
-    // open rolls it back; the main file is unchanged.
+    // Unsaved edits in a rollback-journal database: the exit rolls them back,
+    // so the file is the one the session opened and no -journal stays beside it.
     {
         const dbPath = path.join(directory, 'unsaved-journal.sqlite');
         const seed = new DatabaseSync(dbPath);
@@ -4194,8 +4194,76 @@ async function runWalExitCase(binary, scratch, note) {
             await s.invoke('runQuery', ["INSERT INTO t (v) VALUES ('unsaved')"]);
         });
         check(result.code === 0 && digest(dbPath) === main
-            && result.after.some((entry) => entry.startsWith(`${name(dbPath)}-journal:`)),
-            'sidecar/wal-exit/known-limit/unsaved-rollback-journal-edits-leave-a-hot-journal', JSON.stringify(result));
+            && result.during.some((entry) => entry.startsWith(`${name(dbPath)}-journal:`))
+            && JSON.stringify(result.after) === JSON.stringify([`${name(dbPath)}:${fs.statSync(dbPath).size}`]),
+            'sidecar/rollback-exit/unsaved-edits-leave-the-folder-as-found', JSON.stringify(result));
+    }
+
+    // The same for a change larger than SQLite's page cache, part of which is
+    // in the main file before any Save: a copy of the file alone is sound and
+    // holds none of the change. Once with nothing running at the exit, and once
+    // with a console read on the thread pool, which holds the connection until
+    // the exit has interrupted it.
+    const ROWS = 60000;
+    const seedLarge = (dbPath) => {
+        const seed = new DatabaseSync(dbPath);
+        seed.exec(`PRAGMA journal_mode = DELETE; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${ROWS})
+            INSERT INTO t SELECT i, printf('%.400c', 'a') FROM n; CREATE INDEX t_v ON t (v, id);`);
+        seed.close();
+    };
+    const changeEveryRow = async (s) => {
+        await s.invoke('runQuery', ['BEGIN']);
+        const write = await s.invoke('runQuery', ["UPDATE t SET v = printf('%.500c', 'b')"]);
+        if (write.content?.success !== true) throw new Error(JSON.stringify(write.content));
+    };
+    const ENDLESS_READ = 'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n';
+    const readWithoutEnd = async (s) => {
+        await changeEveryRow(s);
+        s.invoke('runConsole', [ENDLESS_READ, {}]).catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 300));
+    };
+    for (const [label, work] of [['', changeEveryRow], ['-with-a-console-read-running', readWithoutEnd]]) {
+        const dbPath = path.join(directory, `unsaved-large${label}.sqlite`);
+        seedLarge(dbPath);
+        const main = digest(dbPath);
+        let spilled = false;
+        const result = await session(dbPath, 'rw', async (s) => {
+            await work(s);
+            spilled = digest(dbPath) !== main;
+        });
+        const copy = `${dbPath}.copy`;
+        fs.copyFileSync(dbPath, copy);
+        const reader = new DatabaseSync(copy, { readOnly: true });
+        const integrity = String(Object.values(reader.prepare('PRAGMA integrity_check(1)').get() ?? {})[0]);
+        const changed = integrity === 'ok' ? reader.prepare("SELECT count(*) AS c FROM t WHERE v LIKE 'b%'").get()?.c : null;
+        reader.close();
+        check(spilled && result.code === 0 && digest(dbPath) === main && integrity === 'ok' && changed === 0
+            && !fs.existsSync(`${dbPath}-journal`),
+            `sidecar/rollback-exit/a-change-larger-than-the-page-cache-is-taken-back${label}`,
+            JSON.stringify({ ...result, spilled, integrity, changed }));
+    }
+
+    // Another file put at the database's name while a change is unsaved: the
+    // exit leaves the files at that name alone (SQLite would remove the
+    // -journal by name, which may be the other file's by then).
+    if (process.platform !== 'win32') {
+        const dbPath = path.join(directory, 'replaced.sqlite');
+        const seed = new DatabaseSync(dbPath);
+        seed.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t (v) VALUES ('one');");
+        seed.close();
+        const other = Buffer.from('another program made this file');
+        const result = await session(dbPath, 'rw', async (s) => {
+            await s.invoke('runQuery', ['BEGIN']);
+            await s.invoke('runQuery', ["INSERT INTO t (v) VALUES ('unsaved')"]);
+            fs.renameSync(dbPath, `${dbPath}.moved`);
+            fs.writeFileSync(dbPath, other);
+            fs.rmSync(`${dbPath}-journal`);
+            fs.writeFileSync(`${dbPath}-journal`, other);
+        });
+        const kept = (file) => fs.existsSync(file) && fs.readFileSync(file).equals(other);
+        check(result.code === 0 && kept(dbPath) && kept(`${dbPath}-journal`),
+            'sidecar/rollback-exit/the-files-of-another-database-at-that-name-are-left-alone', JSON.stringify(result));
     }
 
     // KNOWN LIMIT, pinned: a session opened read-only leaves behind the two
@@ -4305,7 +4373,8 @@ async function runWalWatchdogCase(binary, scratch, note) {
  * counts the sleeps it asks for, not the time they take, so where the OS
  * oversleeps, one wait lasts well past 600 ms of wall time. The single-wait
  * ceilings in runLockWaitCase scale with this, so they still tell one wait from
- * two on such a machine. Median of three.
+ * two on such a machine. The longest of three: on GitHub's macOS runner single
+ * waits took 1.0 to 2.0 s.
  *
  * @returns {number} milliseconds
  */
@@ -4334,7 +4403,7 @@ function measureOneBusyWait(scratch) {
         holder.exec('ROLLBACK');
         holder.close();
     }
-    return walls.sort((a, b) => a - b)[1];
+    return Math.max(...walls);
 }
 
 /**
@@ -4827,6 +4896,38 @@ async function runShellExportCase(binary, scratch, note) {
             && manyLines[70000] === '70000,row 70000',
             'sidecar/shell-export-table-past-the-argument-limit',
             `reply=${JSON.stringify(manyReply?.content ?? manyReply).slice(0, 300)} lines=${manyLines.length}`);
+
+        // TEXT that SQLite writes into the export's lines itself, beside TEXT it
+        // leaves to the JavaScript encoders, in each format on this engine.
+        const textsSeeded = await session.invoke('runQuery', [
+            "CREATE TABLE export_texts (v TEXT); INSERT INTO export_texts VALUES ('Привет, \"мир\"'), ('a\\b' || char(9)), " +
+            "('x' || char(1) || '0:i:0:5' || char(2)), (CAST(X'61C3' AS TEXT)), ('a' || char(0) || 'b'), ('it''s'); " +
+            "CREATE TABLE export_made (a TEXT, j GENERATED ALWAYS AS (json(a)) VIRTUAL); INSERT INTO export_made (a) VALUES ('{\"k\": 1}')"
+        ]);
+        const exportText = async (table, format) => {
+            const target = path.join(scratch, `shell-export-texts.${format}`);
+            fs.rmSync(target, { force: true });
+            const reply = await session.shellExport('exportTable', target, [
+                { table }, [], null, null, { format, header: false, maxExportBytes: DESKTOP_EXPORT_MAX_BYTES }
+            ], 60000).catch((error) => ({ laneError: String(error?.message ?? error) }));
+            return reply?.content?.success === true ? fs.readFileSync(target, 'utf8') : JSON.stringify(reply?.content ?? reply);
+        };
+        const jsonRow = (value) => `  {\n    "v": ${value}\n  }`;
+        for (const [format, expected] of [
+            ['csv', ['"Привет, ""мир"""', '"a\\b\t"', 'x\u00010:i:0:5\u0002',
+                '[SQLite TEXT bytes; encoding=utf-8; base64=YcM=]', 'a\0b', "it's"].join('\n')],
+            ['json', `[\n${[...['Привет, "мир"', 'a\\b\t', 'x\u00010:i:0:5\u0002'].map((value) => JSON.stringify(value)),
+                '{"$sqliteExplorerTextBytes":{"encoding":"utf-8","base64":"YcM="}}', JSON.stringify('a\0b'), '"it\'s"'].map(jsonRow).join(',\n')}\n]`],
+            ['sql', ["'Привет, \"мир\"'", "'a\\b\t'", "'x\u00010:i:0:5\u0002'", "CAST(X'61c3' AS TEXT)", "('a' || char(0) || 'b')", "'it''s'"]
+                .map((literal) => `INSERT INTO "export_texts" ("v") VALUES (${literal});`).join('\n')]
+        ]) {
+            const text = await exportText('export_texts', format);
+            check(textsSeeded.content?.success === true && text === expected,
+                `sidecar/shell-export-table-writes-every-kind-of-text/${format}`, JSON.stringify({ seeded: textsSeeded.content?.errorMessage, text }));
+        }
+        const made = await exportText('export_made', 'json');
+        check(made.includes('"j": "{\\"k\\":1}"'),
+            'sidecar/shell-export-table-writes-json-made-text-as-text', made);
 
         // Failure contract, exportDatabase: an existing target fails closed
         // (VACUUM INTO refuses it) with a structured error; file untouched.

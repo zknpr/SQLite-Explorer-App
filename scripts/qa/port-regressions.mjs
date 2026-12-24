@@ -58,7 +58,11 @@ ${longIndexes.map(name => `CREATE INDEX ${name} ON wide("${longColumn}");`).join
 const readOnlyDb = join(evidence, 'read-only.sqlite');
 sqlite(readOnlyDb, "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES(1,'as it was');");
 await chmod(readOnlyDb, 0o444);
-const allowed = new Set([primaryDb, secondaryDb, dialogsDb, readOnlyDb]);
+// No count of `series` ends before knob says how long it is.
+const countingDb = join(evidence, 'counting.sqlite');
+sqlite(countingDb, `CREATE TABLE knob(id INTEGER PRIMARY KEY, n INTEGER); INSERT INTO knob VALUES(1, 1000000000000);
+CREATE VIEW series AS WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < (SELECT n FROM knob)) SELECT i FROM c;`);
+const allowed = new Set([primaryDb, secondaryDb, dialogsDb, readOnlyDb, countingDb]);
 const artifacts = Object.fromEntries(await Promise.all(['viewer.html', 'worker.js', 'sql-wasm.js', 'sql-wasm.wasm'].map(async name => [name, createHash('sha256').update(await readFile(join(viewerDir, name))).digest('hex')])));
 const saves = [];
 const errors = [];
@@ -110,6 +114,18 @@ async function sql(statement, params = '') {
     await page.waitForFunction(() => document.querySelector('.sql-console-results-status-text, .sql-console-results-error'));
     assert.equal(await page.locator('.sql-console-results-error').count(), 0, await page.locator('#consoleResults').innerText());
 }
+// The event is the page's own, so the machine's clipboard is neither read nor
+// written; its target is where the browser would send it.
+const copyOfSelection = () => page.evaluate(() => {
+    const clipboardData = new DataTransfer();
+    const selection = document.getSelection();
+    const node = selection.anchorNode;
+    const event = new ClipboardEvent('copy', { clipboardData, bubbles: true, cancelable: true });
+    (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement).dispatchEvent(event);
+    return { selected: selection.toString(), taken: event.defaultPrevented,
+        text: clipboardData.getData('text/plain'), html: clipboardData.getData('text/html') };
+});
+const MARKED = `<td style="mso-number-format:'\\@'" sdnum="1033;0;@">`;
 async function saveDb() {
     const before = saves.length;
     await menu('save-db');
@@ -155,11 +171,16 @@ try {
             readImportText: path => window.__qaImportRead(path),
             readDatabaseBytes: async path => Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)),
             databaseWritable: path => window.__qaWritable(path),
-            saveDatabase: (path, bytes) => window.__qaSave('database', path, '', Array.from(bytes)),
+            saveDatabase: async (path, bytes) => {
+                if (window.__QA_REFUSE_SAVE__) throw new Error(window.__QA_REFUSE_SAVE__);
+                return window.__qaSave('database', path, '', Array.from(bytes));
+            },
             saveFileAs: (name, bytes) => window.__qaSave('export', '', name, Array.from(bytes)),
             saveDatabaseAs: (name, bytes) => window.__qaSave('export', '', name, Array.from(bytes)),
             loadSettings: async () => settings,
-            saveSettings: async next => { settings = { ...settings, ...next }; },
+            saveSettings: async changes => {
+                settings = Object.fromEntries(Object.entries({ ...settings, ...changes }).filter(([, value]) => value !== null));
+            },
             onMenu: handler => { menuHandler = handler; },
             onOpenFile() {},
             setTitle: async title => { document.title = title; },
@@ -341,6 +362,169 @@ try {
         await page.locator('.cell-input').press('Escape');
         assert.equal(await cell(2, 1).innerText(), 'on its way');
     });
+    await step('Auto-Commit: a change whose Save is refused is made once, kept as unsaved and said so until it is saved', async () => {
+        const refuse = reason => page.evaluate(reason => { window.__QA_REFUSE_SAVE__ = reason; }, reason);
+        const autoCommit = async on => {
+            await page.locator('#btnOpenSettings').click();
+            await page.locator('.setting-extension[data-key="autoCommit"]').setChecked(on);
+            await page.locator('#settingsModal .modal-footer .modal-cancel').click();
+        };
+        const notice = page.locator('#unsavedNotice');
+        const before = saves.length;
+        await table('codes');
+        await autoCommit(true);
+        await refuse('ERR_FILE_CHANGED: another program changed the file.');
+        await page.locator('#btnAddRow').click();
+        await page.locator('#addRowForm textarea').first().waitFor();
+        await page.locator('#btnSubmitAddRow').click();
+        await page.locator('#addRowModal').waitFor({ state: 'hidden' });
+        await page.waitForFunction(() => /^Row inserted/.test(document.querySelector('#statusText')?.textContent ?? ''));
+        assert.equal(await notice.innerText(),
+            'Auto-Commit could not save to primary.sqlite: another program changed the file. The change is kept as unsaved.');
+        assert.match(await page.title(), /Edited/);
+        assert.equal(saves.length, before);
+        assert.equal(sqlite(primaryDb, 'SELECT count(*) FROM codes;'), '2');
+        await page.screenshot({ path: join(evidence, '03-auto-commit-refused.png') });
+        // The undo is a change of its own: saved, it leaves nothing unsaved.
+        await refuse('');
+        await page.keyboard.press('ControlOrMeta+z');
+        await notice.waitFor({ state: 'hidden' });
+        assert.doesNotMatch(await page.title(), /Edited/);
+        assert.equal(sqlite(primaryDb, 'SELECT count(*) FROM codes;'), '2');
+        await page.keyboard.press('ControlOrMeta+Shift+z');
+        await page.waitForFunction(() => document.querySelectorAll('.data-row').length === 3);
+        assert.equal(sqlite(primaryDb, 'SELECT count(*) FROM codes;'), '3');
+        await page.keyboard.press('ControlOrMeta+z');
+        await page.waitForFunction(() => document.querySelectorAll('.data-row').length === 2);
+        assert.equal(sqlite(primaryDb, 'SELECT count(*) FROM codes;'), '2');
+        assert.doesNotMatch(await page.title(), /Edited/);
+        await autoCommit(false);
+    });
+    await step('a click on another table stores the value typed in a cell, and stays at one that is refused', async () => {
+        const type = async (text) => {
+            await cell(2, 1).dblclick();
+            await page.locator('.cell-input').fill(text);
+        };
+        const people = page.locator('.list-item[data-name="people"]');
+        await table('codes');
+        await type('by key');
+        await people.click();
+        await page.waitForFunction(() => /UNIQUE.*press Escape to keep the stored one\.$/.test(document.querySelector('#statusText')?.textContent ?? ''));
+        assert.deepEqual(await page.evaluate(() => [document.activeElement?.className, document.activeElement?.value]), ['cell-input', 'by key']);
+        assert.ok(errors.length > 0 && errors.every(error => /UNIQUE/.test(error)), errors.join('\n'));
+        errors.length = 0;
+        await page.locator('.cell-input').fill('by a click');
+        await people.click();
+        await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Alice'));
+        await table('codes');
+        assert.equal(await cell(2, 1).innerText(), 'by a click');
+        await page.keyboard.press('ControlOrMeta+z');
+        await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('on its way'));
+    });
+    await step('Next, First, a sort, a filter and the page size store the text typed in a cell before they read the rows', async () => {
+        const type = async (rowId, text) => {
+            await cell(rowId, 1).dblclick();
+            await page.locator('.cell-input').fill(text);
+        };
+        const firstRow = id => page.waitForFunction(id => document.querySelector('.data-row')?.dataset.rowid === id, String(id));
+        const sort = page.locator('.header-cell[data-column="value"] .header-sort-button');
+        await table('bulk');
+        await type(3, 'before the page size');
+        await page.locator('#pageSizeSelect').selectOption('500');
+        await page.waitForFunction(() => document.querySelector('#pageIndicator')?.textContent === '1 / 3');
+        assert.equal(await cell(3, 1).innerText(), 'before the page size');
+        await type(4, 'before Next');
+        await page.locator('#btnNext').click();
+        await firstRow(501);
+        await type(503, 'before First');
+        await page.locator('#btnFirst').click();
+        await firstRow(1);
+        assert.equal(await cell(4, 1).innerText(), 'before Next');
+        await type(7, 'a text the order starts with');
+        await sort.click();
+        await firstRow(7);
+        await cell(10, 1).dblclick();
+        await page.locator('.cell-input').fill('needle');
+        await page.locator('#filterInput').fill('needle');
+        await page.locator('#filterInput').press('Enter');
+        await page.waitForFunction(() => document.querySelectorAll('.data-row').length === 1);
+        assert.equal(await cell(10, 1).innerText(), 'needle');
+        await page.locator('#btnClearFilter').click();
+        await firstRow(7);
+        await sort.click();
+        await sort.click();
+        await firstRow(1);
+        await page.locator('#pageSizeSelect').selectOption('5000');
+        await page.locator('#statusText').click();
+        for (let edits = 5; edits > 0; edits--) await page.keyboard.press('ControlOrMeta+z');
+        await page.waitForFunction(() => document.querySelector('[data-rowid="3"] [data-colidx="1"]')?.textContent === 'row 3');
+    });
+    await step('a refused text keeps the page as it is, and stays in its editor when the rows are drawn again', async () => {
+        const editor = page.locator('.cell-input');
+        const status = pattern => page.waitForFunction(pattern => new RegExp(pattern).test(document.querySelector('#statusText')?.textContent ?? ''), pattern);
+        const rows = () => page.evaluate(() => [...document.querySelectorAll('.data-row')].map(row => row.dataset.rowid));
+        const refuse = async () => {
+            await cell(2, 1).dblclick();
+            await editor.fill('by key');
+            await editor.press('Enter');
+            await status('^Save failed: UNIQUE');
+        };
+        const deleteRow = async (id, left) => {
+            await page.locator(`.data-row[data-rowid="${id}"] .row-select-button`).click();
+            await page.locator('#btnDeleteRows').click();
+            await page.locator('#btnSubmitDelete').click();
+            await page.waitForFunction(left => document.querySelectorAll('.data-row').length === left, left);
+        };
+        const undoDelete = async () => {
+            await page.locator('#statusText').click();
+            await page.keyboard.press('ControlOrMeta+z');
+            await page.waitForFunction(() => document.querySelectorAll('.data-row').length === 2);
+        };
+        await table('codes');
+        // One line high: a text wider than the cell stays on one line, whose end shows.
+        await cell(2, 1).dblclick();
+        await editor.fill('wider than the cell '.repeat(10));
+        await editor.press('End');
+        assert.deepEqual(await editor.evaluate(input => [input.scrollHeight - input.clientHeight <= 1, input.scrollTop, input.scrollLeft > 0]), [true, 0, true]);
+        await editor.press('Escape');
+        await page.waitForTimeout(200);
+        await refuse();
+        await page.locator('.header-cell[data-column="code"] .header-sort-button').click();
+        await status('press Escape to keep the stored one\\.$');
+        assert.deepEqual(await page.evaluate(() => [document.activeElement?.className, document.activeElement?.value]), ['cell-input', 'by key']);
+        assert.equal(await page.locator('.sort-indicator').count(), 0);
+        // A filter being typed keeps the focus, and has to wait for the text.
+        await page.locator('#filterInput').fill('on its');
+        await page.waitForTimeout(700);
+        assert.deepEqual([await rows(), await editor.inputValue()], [['1', '2'], 'by key']);
+        assert.equal(await page.evaluate(() => document.activeElement?.id), 'filterInput');
+        await page.locator('#filterInput').fill('');
+        await page.waitForTimeout(700);
+
+        await editor.evaluate(input => { input.focus(); input.setSelectionRange(2, 4); });
+        await page.evaluate(() => document.querySelector('#dateFormatSelect').dispatchEvent(new Event('change')));
+        await page.waitForTimeout(300);
+        assert.deepEqual(await cell(2, 1).locator('.cell-input').evaluateAll(inputs => inputs.map(input =>
+            [document.activeElement === input, input.value, input.selectionStart, input.selectionEnd])), [[true, 'by key', 2, 4]]);
+
+        await deleteRow(1, 1);
+        assert.equal(await cell(2, 1).locator('.cell-input').inputValue(), 'by key');
+        await editor.press('Escape');
+        await status('^codes\\.code keeps its stored value$');
+        assert.equal(await cell(2, 1).innerText(), 'on its way');
+        await undoDelete();
+
+        await refuse();
+        await deleteRow(2, 1);
+        await status('^codes\\.code was not changed: its row is not on the page now\\. Typed text: "by key"$');
+        // A cell takes no click in the first tenth of a second of an editor.
+        await page.waitForTimeout(200);
+        await cell(1, 1).click();
+        assert.equal(await page.locator('.data-cell.cell-selected').count(), 1, 'a click selects again');
+        await undoDelete();
+        assert.ok(errors.length > 0 && errors.every(error => /UNIQUE/.test(error)), errors.join('\n'));
+        errors.length = 0;
+    });
     await step('the console\'s completion list is readable in every theme', async () => {
         await menu('sql-console');
         try {
@@ -380,17 +564,6 @@ try {
     await step('a copy of text selected with the mouse marks a cell that could be a formula, and leaves any other alone', async () => {
         await menu('sql-console');
         await sql("SELECT '=1+1' AS a, 'x' AS b UNION ALL SELECT 'y', 'z'", '');
-        // The event is the page's own, so the machine's clipboard is neither
-        // read nor written; its target is where the browser would send it.
-        const copyOfSelection = () => page.evaluate(() => {
-            const clipboardData = new DataTransfer();
-            const selection = document.getSelection();
-            const node = selection.anchorNode;
-            const event = new ClipboardEvent('copy', { clipboardData, bubbles: true, cancelable: true });
-            (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement).dispatchEvent(event);
-            return { selected: selection.toString(), taken: event.defaultPrevented,
-                text: clipboardData.getData('text/plain'), html: clipboardData.getData('text/html') };
-        });
         // A real drag makes the selection.
         const copyOfDrag = async (from, to) => {
             // A press on text already selected would drag it instead.
@@ -402,7 +575,6 @@ try {
             await page.mouse.up();
             return copyOfSelection();
         };
-        const MARKED = `<td style="mso-number-format:'\\@'" sdnum="1033;0;@">`;
         const result = text => page.locator('#consoleResults td').filter({ hasText: text }).first();
         const formula = await copyOfDrag(result('=1+1'), result('z'));
         assert.equal(formula.taken, true);
@@ -454,6 +626,234 @@ try {
         assert.equal(value.html.split('<td').length, 2, 'one cell');
         await page.keyboard.press('Escape');
         await page.locator('#blob-inspector-modal').waitFor({ state: 'hidden' });
+    });
+    await step('a large SQL result shows, scrolls and copies every row, though its table holds those in view', async () => {
+        await menu('sql-console');
+        const run = async statement => {
+            await page.evaluate(() => { window.__qaBefore = document.querySelector('#consoleResults').firstChild; });
+            await page.locator('.cm-content').fill(statement);
+            await page.locator('.sql-console-run').click();
+            await page.waitForFunction(() => {
+                const shown = document.querySelector('#consoleResults').firstChild;
+                return shown && shown !== window.__qaBefore;
+            });
+            await frames();
+        };
+        const frames = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+        const numbers = count => `WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<${count - 1})`;
+        const large = (count, formula = -1) => `${numbers(count)} SELECT x AS id, 'name '||x AS name,
+            CASE WHEN x%5=0 THEN 'two'||char(10)||'lines '||x ELSE 'one line' END AS note,
+            CASE WHEN x=2600 THEN 'the widest cell of its column, far from the first row' WHEN x=${formula} THEN '=1+1' END AS far FROM n`;
+        const rowText = (x, formula = -1, space = '\n') => [x, `name ${x}`, x % 5 ? 'one line' : `two${space}lines ${x}`,
+            x === 2600 ? 'the widest cell of its column, far from the first row' : x === formula ? '=1+1' : 'NULL'].join('\t');
+        const rowTexts = (from, to, ...rest) => Array.from({ length: to - from + 1 }, (_, i) => rowText(from + i, ...rest));
+        // What the shown pane holds and what of it is in view, below the sticky header.
+        const look = () => page.evaluate(() => {
+            const pane = document.querySelector('.sql-console-results-pane:not([hidden])');
+            const box = pane.getBoundingClientRect();
+            const header = pane.querySelector('thead tr');
+            const below = header.cells[0].getBoundingClientRect().bottom;
+            const inView = [...pane.querySelectorAll('tbody tr')].filter(tr => {
+                const { top, bottom } = tr.getBoundingClientRect();
+                return bottom > below + 1 && top < box.bottom - 1;
+            });
+            return {
+                cells: pane.querySelectorAll('td').length, scrollTop: pane.scrollTop,
+                height: pane.scrollHeight, view: pane.clientHeight, headerAt: Math.round(header.cells[0].getBoundingClientRect().top - box.top),
+                widths: [...header.cells].map(th => th.getBoundingClientRect().width),
+                rowCount: pane.querySelector('table').getAttribute('aria-rowcount'),
+                rows: inView.map(tr => tr.getAttribute('aria-rowindex')).map(Number),
+                gaps: inView.filter(tr => tr.matches('.sql-console-results-gap')).length,
+                first: inView[0]?.textContent, last: inView.at(-1)?.textContent
+            };
+        });
+        const scrollTo = async top => {
+            await page.evaluate(top => { document.querySelector('.sql-console-results-pane:not([hidden])').scrollTop = top; }, top);
+            await frames();
+        };
+        // The view shows consecutive rows and no gap.
+        const wholeView = shown => {
+            assert.equal(shown.gaps, 0, JSON.stringify(shown));
+            assert.deepEqual(shown.rows, shown.rows.map((_, i) => shown.rows[0] + i));
+            assert.equal(shown.headerAt, 0, 'the header stays at the top');
+        };
+        const cellOf = (id, column) => page.locator(`.sql-console-results-pane:not([hidden]) tr[aria-rowindex="${id + 2}"] td`).nth(column);
+        const press = async (id, column, atEnd, options) => {
+            const box = await cellOf(id, column).evaluate(td => {
+                const range = document.createRange();
+                range.selectNodeContents(td);
+                const { left, right, top } = range.getBoundingClientRect();
+                return { left, right, top };
+            });
+            await page.mouse.move(atEnd ? box.right - 1 : box.left + 1, box.top + 7);
+            await page.mouse.down(options);
+        };
+        const deselect = () => page.evaluate(() => document.getSelection().removeAllRanges());
+        const rowTop = id => id * 21 + Math.ceil(id / 5) * 14;
+
+        await run(large(5000));
+        const top = await look();
+        wholeView(top);
+        assert.equal(top.rows[0], 2);
+        assert.equal(top.rowCount, '5001');
+        assert.ok(top.cells < 600, `${top.cells} cells in the page`);
+        for (const at of [10_000, 60_000, 58_000, 1e7, 30_000]) {
+            await scrollTo(at);
+            const shown = await look();
+            wholeView(shown);
+            assert.deepEqual([shown.widths, shown.height], [top.widths, top.height], 'columns and height stay as they are');
+            assert.ok(shown.cells < 600, `${shown.cells} cells in the page`);
+            if (at === 1e7) assert.equal(shown.rows.at(-1), 5001);
+        }
+        await page.screenshot({ path: join(evidence, '02-large-result.png') });
+
+        // A drag that starts in one place and ends where the scroll led it.
+        const dragged = async (from, to) => {
+            await deselect();
+            await scrollTo(rowTop(from) - 40);
+            await press(from, 1, from > to);
+            await page.mouse.move(400, 700, { steps: 3 });
+            await scrollTo(30_000);
+            await scrollTo(rowTop(to) - 40);
+            const box = await cellOf(to, 1).evaluate(td => { const range = document.createRange(); range.selectNodeContents(td); const { left, right, top } = range.getBoundingClientRect(); return { left, right, top }; });
+            await page.mouse.move(from > to ? box.left + 1 : box.right - 1, box.top + 7, { steps: 4 });
+            await page.mouse.up();
+        };
+        const cut = texts => texts.with(0, texts[0].slice(texts[0].indexOf('\t') + 1)).with(-1, texts.at(-1).split('\t').slice(0, 2).join('\t'));
+        for (const [from, to] of [[40, 3000], [3000, 40]]) {
+            await dragged(from, to);
+            const copy = await copyOfSelection();
+            assert.equal(copy.taken, true);
+            assert.equal(copy.text, cut(rowTexts(40, 3000)).join('\n'));
+            assert.equal(copy.html.split('<tr>').length - 1, 2961);
+            assert.ok(!copy.html.includes('mso-number-format'));
+        }
+        // Scrolled away from, the selection is the same; a click elsewhere ends it.
+        await scrollTo(100_000);
+        assert.equal((await copyOfSelection()).text, cut(rowTexts(40, 3000)).join('\n'));
+        // A shift click extends from where the last click was.
+        await deselect();
+        await scrollTo(rowTop(12) - 40);
+        await press(12, 1, false);
+        await page.mouse.up();
+        await scrollTo(rowTop(4321) - 40);
+        await page.keyboard.down('Shift');
+        await press(4321, 1, true);
+        await page.mouse.up();
+        await page.keyboard.up('Shift');
+        assert.equal((await copyOfSelection()).text, cut(rowTexts(12, 4321)).join('\n'));
+        // Rows that are all in the table are the browser's to copy.
+        await deselect();
+        await scrollTo(rowTop(4321) - 40);
+        await press(4321, 1, false);
+        const near = await cellOf(4323, 1).boundingBox();
+        await page.mouse.move(near.x + 20, near.y + 8, { steps: 4 });
+        await page.mouse.up();
+        assert.equal((await copyOfSelection()).taken, false);
+
+        // The browser scrolls by keyboard from the row clicked, long out of view.
+        await deselect();
+        await scrollTo(rowTop(4321) - 40);
+        await press(4321, 1, false);
+        await page.mouse.up();
+        // Each scroll ends first: Chromium drops a key pressed as the one before ends.
+        const scrollKey = async key => {
+            await page.evaluate(() => {
+                window.__qaScrolled = new Promise(done => {
+                    document.querySelector('.sql-console-results-pane').addEventListener('scrollend', () => done(), { once: true });
+                });
+            });
+            await page.keyboard.press(key);
+            await page.evaluate(() => window.__qaScrolled);
+            await frames();
+            const shown = await look();
+            wholeView(shown);
+            return shown;
+        };
+        let place = await scrollKey('Home');
+        assert.equal(place.scrollTop, 0);
+        for (let i = 0; i < 6; i++) {
+            const { scrollTop } = await scrollKey('PageDown');
+            assert.ok(scrollTop > place.scrollTop + 300, `page ${i}: ${place.scrollTop} to ${scrollTop}`);
+            place = { scrollTop };
+        }
+        assert.equal((await scrollKey('End')).rows.at(-1), 5001);
+
+        // A formula in a row out of the page is marked, and Select All takes every row.
+        await run(large(5000, 1500));
+        assert.equal((await look()).scrollTop, 0, 'a new result starts at its top');
+        await scrollTo(90_000);
+        const all = await page.evaluate(() => { document.activeElement.blur(); document.getSelection().removeAllRanges(); return document.execCommand('selectAll'); });
+        assert.equal(all, true);
+        const everything = await copyOfSelection();
+        const lines = everything.text.split('\n');
+        const header = lines.indexOf('id\tname\tnote\tfar');
+        assert.ok(header > 0, 'the header row, after the text above the table');
+        assert.deepEqual(lines.slice(header + 1, header + 5001), rowTexts(0, 4999, 1500, ' '));
+        assert.equal(everything.html.split(MARKED).length, 2, 'one marked cell');
+        assert.ok(everything.html.includes(`<tr><td>1500</td><td>name 1500</td><td>two lines 1500</td>${MARKED}=1+1</td></tr>`));
+        await dragged(1400, 1600);
+        assert.ok((await copyOfSelection()).html.includes(`${MARKED}=1+1</td>`));
+
+        // The text dragged out of the page is the selection's, as a copy's is.
+        const drag = await page.evaluate(() => {
+            const dataTransfer = new DataTransfer();
+            document.getSelection().anchorNode.dispatchEvent(new DragEvent('dragstart', { dataTransfer, bubbles: true }));
+            return dataTransfer.getData('text/plain');
+        });
+        assert.equal(drag, cut(rowTexts(1400, 1600, 1500)).join('\n'));
+        await deselect();
+
+        // Closed and opened again, it is where it was.
+        await scrollTo(50_000);
+        const shown = await look();
+        await menu('sql-console');
+        await menu('sql-console');
+        await frames();
+        assert.deepEqual(await look(), shown);
+
+        const before = saves.length;
+        await page.locator('.sql-console-results-export').click();
+        await page.waitForFunction(() => document.querySelector('#statusText')?.textContent.includes('Exported 5000 rows'));
+        assert.equal(saves.length, before + 1);
+        assert.equal((await readFile(saves.at(-1).path, 'utf8')).match(/^"?\d+"?,/gm).length, 5000);
+
+        // Several sets, each built when chosen; an error; and the smallest and widest results.
+        await run(`${large(3000)}; SELECT 'one' AS only; ${large(4000)}`);
+        const panes = () => page.evaluate(() => [...document.querySelectorAll('.sql-console-results-pane')].map(pane => pane.querySelector('table')?.getAttribute('aria-rowcount') ?? pane.querySelectorAll('td').length));
+        assert.deepEqual(await panes(), ['3001', 0, 0]);
+        await scrollTo(20_000);
+        await page.locator('.sql-console-results-tab').nth(2).click();
+        await frames();
+        assert.deepEqual(await panes(), ['3001', 0, '4001']);
+        wholeView(await look());
+        await scrollTo(1e7);
+        assert.equal((await look()).rows.at(-1), 4001);
+        await page.locator('.sql-console-results-tab').nth(1).click();
+        assert.deepEqual(await panes(), ['3001', 1, '4001']);
+        await page.locator('.sql-console-results-tab').nth(0).click();
+        await frames();
+        const back = await look();
+        assert.equal(back.scrollTop, 20_000);
+        wholeView(back);
+        await run(`${large(3000)}; SELECT nope`);
+        assert.match(await page.locator('.sql-console-results-error').innerText(), /nope/);
+        assert.equal(await page.locator('.sql-console-results-pane').count(), 0);
+        for (const [statement, cells] of [
+            ['SELECT 1 AS a WHERE 0', 0], ['SELECT 1 AS a', 1], [`${numbers(90)} SELECT x FROM n`, 90],
+            [`SELECT ${Array.from({ length: 2000 }, (_, i) => `${i} AS c${i}`).join()}`, 2000]
+        ]) {
+            await run(statement);
+            const { cells: built, rowCount } = await look();
+            assert.deepEqual([built, rowCount], [cells, null], 'a small result is built whole');
+        }
+        await run(`${numbers(5000)} SELECT x FROM n`);
+        await scrollTo(1e7);
+        const narrow = await look();
+        wholeView(narrow);
+        assert.deepEqual([narrow.rows.at(-1), narrow.cells < 150], [5001, true]);
+        await page.locator('.cm-content').fill('');
+        await menu('sql-console');
     });
     await step('create WITHOUT ROWID table with literal default', async () => {
         await page.locator('#btnOpenCreateTable').click();
@@ -555,6 +955,21 @@ try {
         await saveDb();
         assert.equal(sqlite(primaryDb, 'SELECT count(*) FROM bulk;'), '1100');
     });
+    // With the focus on a cell, Chromium took the rows a jump replaces as a
+    // change above the reader and moved the grid back up, by as many rows as
+    // the focused one was from the top.
+    await step('a scroll jump away from a focused cell stays where it was put', async () => {
+        await table('bulk');
+        await cell(13, 1).click();
+        for (const top of [5200, 15600, 2600]) {
+            const landed = await page.locator('#gridContainer').evaluate(async (grid, top) => {
+                grid.scrollTop = top;
+                for (let frame = 0; frame < 6; frame++) await new Promise(done => requestAnimationFrame(done));
+                return grid.scrollTop;
+            }, top);
+            assert.equal(landed, top, 'The grid must stay at ' + top);
+        }
+    });
     await step('console Stop: a write inside a console BEGIN asks first; Keep running keeps it, Stop and discard takes it back', async () => {
         assert.equal(await page.evaluate(() => globalThis.crossOriginIsolated), true, 'the page must be cross-origin isolated');
         await table('bulk');
@@ -640,6 +1055,62 @@ try {
         await menu('theme:dark');
         assert.equal(await page.locator('html').evaluate(el => getComputedStyle(el).colorScheme), 'dark');
     });
+    await step('a later page is read from its own first row after a look at another database', async () => {
+        await table('bulk');
+        await page.locator('#pageSizeSelect').selectOption('100');
+        for (const at of [2, 3]) {
+            await page.locator('#btnNext').click();
+            await page.waitForFunction(at => document.querySelector('#pageIndicator')?.textContent.startsWith(at + ' /')
+                && document.querySelector('.data-row')?.dataset.rowid === String(at * 100 - 99), at);
+        }
+        await page.evaluate(() => {
+            const send = Worker.prototype.postMessage;
+            window.__qaPages = [];
+            Worker.prototype.postMessage = function (message, ...rest) {
+                const { targetMethod, payload } = message?.content ?? {};
+                if (targetMethod === 'fetchTableData' && payload[0] === 'bulk') window.__qaPages.push(payload[1].keyset?.mode ?? 'offset ' + payload[1].offset);
+                return send.call(this, message, ...rest);
+            };
+        });
+        await page.locator('.db-tab-select').filter({ hasText: 'secondary.sqlite' }).click();
+        await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Second database'));
+        await page.locator('.db-tab-select').filter({ hasText: 'primary.sqlite' }).click();
+        await page.waitForFunction(() => document.querySelector('.data-row')?.dataset.rowid === '201');
+        assert.deepEqual(await page.evaluate(() => window.__qaPages), ['atOrAfter']);
+        await page.locator('#pageSizeSelect').selectOption('5000');
+        await table('people');
+    });
+    await step('a tab still opens or closes when the unsaved mark comes while the mouse is down on it', async () => {
+        const primaryTab = page.locator('.db-tab').filter({ hasText: 'primary.sqlite' });
+        const mark = primaryTab.locator('.db-tab-dirty');
+        // The left edge, which another tab's mark, or this one's, could push from under the mouse.
+        const pressAsMarkComes = async (text, target) => {
+            await saveDb();
+            await mark.waitFor({ state: 'detached' });
+            await cell(1, 1).dblclick();
+            await page.locator('.cell-input').fill(text);
+            const box = await target.boundingBox();
+            await page.mouse.move(box.x + 2, box.y + box.height / 2);
+            await page.mouse.down();
+            // As Enter pressed just before, whose answer comes during the press.
+            await page.evaluate(() => { document.querySelector('.cell-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); });
+            await mark.waitFor();
+            await page.mouse.up();
+        };
+        for (const [text, list] of [['pressed a tab', '.db-tab-select'], ['pressed a sidebar row', '.db-list-item .list-item-select']]) {
+            await pressAsMarkComes(text, page.locator(list).filter({ hasText: 'secondary.sqlite' }));
+            await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Second database'));
+            await primaryTab.locator('.db-tab-select').click();
+            await page.waitForFunction(text => document.querySelector('.data-row[data-rowid="1"] .data-cell[data-colidx="1"]')?.textContent.includes(text), text);
+        }
+        await pressAsMarkComes('Alice edited', primaryTab.locator('.db-tab-close'));
+        const prompt = page.locator('#destructiveConfirmModal');
+        await prompt.waitFor({ state: 'visible' });
+        assert.match(await prompt.innerText(), /primary.sqlite.*unsaved/s);
+        await prompt.getByRole('button', { name: 'Cancel', exact: true }).click();
+        await saveDb();
+        assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=1;'), 'Alice edited');
+    });
     await step('dirty database close prompts in-page, cancellation preserves edits, confirmation closes only its tab', async () => {
         await page.locator('.db-tab-select').filter({ hasText: 'secondary.sqlite' }).click();
         await table('people');
@@ -709,6 +1180,35 @@ try {
         assert.equal(sqlite(readOnlyDb, 'SELECT body FROM notes;'), 'edited');
         await page.keyboard.press('ControlOrMeta+w');
         await page.waitForFunction(() => document.querySelectorAll('.db-tab-select').length <= 1);
+    });
+    await step('a page works while its rows are counted, and another table opens at once', async () => {
+        nextPick = countingDb;
+        await menu('open-db');
+        await page.waitForFunction(() => document.querySelector('.list-item[data-name="series"][data-type="view"]'));
+        const views = page.locator('.section-toggle[data-section="views"]');
+        if (await views.getAttribute('aria-expanded') !== 'true') await views.click();
+        await page.locator('.list-item[data-name="series"][data-type="view"]').click();
+        await page.waitForFunction(() => document.querySelector('#statusText')?.textContent === '5000 records loaded; counting…');
+        assert.equal(await page.locator('#pageIndicator').innerText(), '1 / ?');
+        // Each request below ends the count, which so never meets this page's query timeout.
+        await page.locator('.data-cell[data-colidx="0"]').first().click();
+        await page.locator('.data-cell.cell-selected').waitFor();
+        await page.locator('#btnNext').click();
+        await page.waitForFunction(() => document.querySelector('#pageIndicator')?.textContent === '2 / ?'
+            && document.querySelector('#btnLast').disabled
+            && document.querySelector('.data-cell[data-colidx="0"]')?.textContent === '5001');
+        await table('knob');
+        await cell(1, 1).dblclick();
+        await page.locator('.cell-input').fill('7001');
+        await page.locator('.cell-input').press('Enter');
+        await page.waitForFunction(() => document.querySelector('.db-tab-dirty'));
+        await page.locator('.list-item[data-name="series"][data-type="view"]').click();
+        await page.waitForFunction(() => document.querySelector('#statusText')?.textContent === '7001 records'
+            && document.querySelector('#pageIndicator')?.textContent === '1 / 2');
+        await saveDb();
+        assert.equal(sqlite(countingDb, 'SELECT n FROM knob;'), '7001');
+        await page.keyboard.press('ControlOrMeta+w');
+        await page.waitForFunction(() => ![...document.querySelectorAll('.db-tab-select')].some(tab => tab.textContent.includes('counting.sqlite')));
     });
     await step('a name of any length or width leaves a confirmation\'s words and buttons in view; an ordinary one reads as 0.4.1 drew it', async () => {
         // What the user sees of a confirmation: each paragraph's text and
@@ -838,6 +1338,73 @@ try {
         } finally {
             await page.setViewportSize({ width: 1440, height: 1000 });
         }
+    });
+    await step('a launch opens the files the shell held, with the empty database only when none of them opens', async () => {
+        // As the shell delivers them: held until viewerReady, then one event a
+        // file, before that call's answer.
+        async function launch(paths) {
+            const launched = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+            launched.setDefaultTimeout(15_000);
+            launched.on('pageerror', error => errors.push(error.stack ?? error.message));
+            await launched.exposeFunction('__qaRead', async path => {
+                if (!allowed.has(path)) throw new Error(`No such file: ${path}`);
+                return (await readFile(path)).toString('base64');
+            });
+            await launched.addInitScript(held => {
+                const seen = window.__QA_LAUNCH__ = { opens: 0, titles: [] };
+                let openFile;
+                let menuHandler;
+                window.__SQLITE_DESKTOP__ = {
+                    pickDatabase: async () => null,
+                    readDatabaseBytes: async path => { seen.opens++; return Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)); },
+                    databaseWritable: async () => true,
+                    loadSettings: async () => ({}),
+                    saveSettings: async () => {},
+                    onMenu: handler => { menuHandler = handler; },
+                    onOpenFile: handler => { openFile = handler; },
+                    setTitle: async title => { seen.titles.push(title); },
+                    opensWaiting: async () => held.length > 0,
+                    viewerReady: async () => { for (const path of held.splice(0)) openFile(path); }
+                };
+                window.__QA_MENU__ = id => menuHandler(id);
+            }, paths);
+            await launched.goto(`${baseUrl}/viewer.html`);
+            return launched;
+        }
+        const status = shown => shown.locator('#statusText').innerText();
+        const seen = shown => shown.evaluate(() => window.__QA_LAUNCH__);
+        const tabs = shown => shown.locator('.db-tab-name').allTextContents().then(names => names.sort());
+
+        const one = await launch([secondaryDb]);
+        await one.locator('.list-item[data-name="people"]').waitFor();
+        await one.locator('.list-item[data-name="people"] .list-item-select').click();
+        await one.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Second database'));
+        const { opens, titles } = await seen(one);
+        assert.equal(opens, 1);
+        assert.equal(titles.at(-1), 'secondary.sqlite — SQLite Explorer');
+        assert.ok(!titles.some(title => title.startsWith('untitled.db')), 'the empty database was never there');
+        assert.deepEqual(await tabs(one), ['secondary.sqlite']);
+        await one.close();
+
+        const none = await launch(['/nowhere/missing.db']);
+        await none.waitForFunction(() => document.querySelector('#statusText')?.textContent.startsWith('Could not open missing.db: '));
+        assert.match(await status(none), /No such file: \/nowhere\/missing\.db/);
+        assert.match(await none.locator('#gridContainer').innerText(), /Select a table/);
+        assert.equal((await seen(none)).titles.at(-1), 'untitled.db — SQLite Explorer');
+        // The empty database works as in a window that started with it.
+        await none.evaluate(() => { window.__QA_MENU__('sql-console'); window.__QA_MENU__('sql-console'); window.__QA_MENU__('sql-console'); });
+        await none.locator('.cm-content').fill('CREATE TABLE made_here(id INTEGER PRIMARY KEY)');
+        assert.equal(await none.locator('.cm-content').count(), 1, 'one console, however often it was asked for');
+        await none.locator('.sql-console-run').click();
+        await none.locator('.list-item[data-name="made_here"]').waitFor();
+        await none.close();
+
+        const several = await launch(['/nowhere/missing.db', dialogsDb, secondaryDb]);
+        await several.waitForFunction(() => document.querySelectorAll('.db-tab-select').length === 2);
+        await several.waitForFunction(() => window.__QA_LAUNCH__.titles.at(-1) === 'secondary.sqlite — SQLite Explorer');
+        assert.equal((await seen(several)).opens, 3, 'each file once');
+        assert.deepEqual(await tabs(several), ['dialogs.sqlite', 'secondary.sqlite']);
+        await several.close();
     });
     await writeFile(join(evidence, 'results.json'), JSON.stringify({ viewerDir, artifacts, saves, errors }, null, 2));
     console.log(`Evidence: ${evidence}`);

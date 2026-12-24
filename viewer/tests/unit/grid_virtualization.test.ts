@@ -1,6 +1,6 @@
 import './vscode_mock_setup';
 
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert';
 import { createDeferred } from './helpers/deferred';
 
@@ -11,6 +11,8 @@ const gridRenderModulePath = '../../core/ui/modules/grid-render.js';
 const gridSelectionModulePath = '../../core/ui/modules/grid-selection.js';
 const matchNavModulePath = '../../core/ui/modules/match-nav.js';
 const editModulePath = '../../core/ui/modules/edit.js';
+const apiModulePath = '../../core/ui/modules/api.js';
+const gridDataModulePath = '../../core/ui/modules/grid-data.js';
 
 const ROW = 26;
 const HEADER = 52;
@@ -281,13 +283,15 @@ function tbodyOf(container: FakeNode): FakeNode {
 
 describe('grid row virtualization', () => {
     afterEach(async () => {
+        const { state } = await import(stateModulePath);
+        state.editingCellInfo = null;
+        state.activeCellInput = null;
         // Drop the module-level window metadata before removing the document:
         // a render with no gridContainer resets it and bails immediately.
         const { renderDataGrid } = await import(gridRenderModulePath);
         (globalThis as any).document = { getElementById: () => null };
         renderDataGrid();
         delete (globalThis as any).document;
-        const { state } = await import(stateModulePath);
         state.selectedTable = null;
         state.gridData = [];
         state.tableColumns = [];
@@ -297,8 +301,6 @@ describe('grid row virtualization', () => {
         state.pinnedRowIds.clear();
         state.pinnedColumns.clear();
         state.columnFilters = {};
-        state.editingCellInfo = null;
-        state.activeCellInput = null;
         state.matchNav = { scope: null, term: null, matches: [], currentIndex: -1 };
     });
 
@@ -512,6 +514,50 @@ describe('grid row virtualization', () => {
             assert.ok(doc.getElementById('row-1300'));
         });
 
+        it('builds the rows in view first after a jump, and the rest of the window a frame later', async () => {
+            const { container } = installGridDom(520);
+            await primeState(2500);
+            const {
+                renderDataGrid, getVirtualWindowBounds, scheduleVirtualGridUpdate
+            } = await import(gridRenderModulePath);
+            const frames: (() => void)[] = [];
+            (globalThis as any).requestAnimationFrame = (callback: () => void) => frames.push(callback);
+            const frame = () => {
+                const due = frames.splice(0);
+                assert.strictEqual(due.length, 1, 'one update a frame');
+                due[0]();
+            };
+            try {
+                renderDataGrid(0, 0);
+                container.scrollTop = 1250 * ROW;
+                scheduleVirtualGridUpdate();
+                frame();
+                assert.deepStrictEqual(getVirtualWindowBounds(), { start: 1246, end: 1272 });
+
+                // Still flinging: the next frame jumps again.
+                container.scrollTop = 1500 * ROW;
+                scheduleVirtualGridUpdate();
+                frame();
+                assert.deepStrictEqual(getVirtualWindowBounds(), { start: 1496, end: 1522 });
+
+                // At rest, with no scroll event: the rows in view stay, the others join them.
+                const inView = (globalThis as any).document.getElementById('row-1500');
+                frame();
+                assert.deepStrictEqual(getVirtualWindowBounds(), { start: 1480, end: 1538 });
+                assert.strictEqual((globalThis as any).document.getElementById('row-1500'), inView);
+                assert.strictEqual(frames.length, 0, 'nothing more to do');
+
+                // An ordinary scroll keeps rows in view, so it fills the window at once.
+                container.scrollTop = 1515 * ROW;
+                scheduleVirtualGridUpdate();
+                frame();
+                assert.deepStrictEqual(getVirtualWindowBounds(), { start: 1495, end: 1553 });
+                assert.strictEqual(frames.length, 0);
+            } finally {
+                delete (globalThis as any).requestAnimationFrame;
+            }
+        });
+
         it('applies identity-keyed selection to rows that materialize after the fact', async () => {
             const { container } = installGridDom(520);
             const state = await primeState(2500);
@@ -654,7 +700,7 @@ describe('grid row virtualization', () => {
             assert.ok(container.scrollTop < 1250 * ROW, 'container scrolled toward row 0');
         });
 
-        it('heals a page committed under the editing render-skip once editing ends', async () => {
+        it('draws a page replaced undrawn under an editor once editing ends', async () => {
             const { container } = installGridDom(520);
             const state = await primeState(2500);
             const {
@@ -665,8 +711,7 @@ describe('grid row virtualization', () => {
             const doc = (globalThis as any).document;
             assert.strictEqual(doc.getElementById('cell-0-0').textContent, 'v0');
 
-            // Simulate loadTableData's editing render-skip: the commit replaces
-            // gridData while the mounted DOM is left alone.
+            // The page is replaced while the mounted DOM is left alone.
             state.editingCellInfo = { rowIdx: 0, colIdx: 0, rowId: 1, columnName: 'value' };
             state.gridData = Array.from({ length: 2500 }, (_, i) => [i + 1, `fresh${i}`]);
             container.scrollTop = 3 * ROW;
@@ -683,6 +728,104 @@ describe('grid row virtualization', () => {
             assert.strictEqual(doc.getElementById('cell-0-0').textContent, 'fresh0');
             assert.deepStrictEqual(getVirtualWindowBounds(), { start: 0, end: 41 });
             assert.strictEqual(container.scrollTop, 3 * ROW, 'the heal preserved the viewport');
+        });
+
+        describe('a load under an open inline editor', () => {
+            const drawnIds = (container: FakeNode) => dataRows(container).map(tr => Number(tr.dataset.rowid));
+
+            /** A page of `ids` with 'typed' in the editor of row `edited`; `load(ids)` reads the page again. */
+            async function typedInto(ids: number[], edited: number) {
+                const { container, elements } = installGridDom(520);
+                const state = await primeState(ids.length);
+                state.gridData = ids.map(id => [id, `v${id}`]);
+                const { renderDataGrid } = await import(gridRenderModulePath);
+                const { loadTableData } = await import(gridDataModulePath);
+                const { backendApi } = await import(apiModulePath);
+                const edit = await import(editModulePath);
+                renderDataGrid(0, 0);
+                edit.startCellEdit(ids.indexOf(edited), 0, edited);
+                const editor = state.activeCellInput;
+                editor.value = 'typed';
+                return {
+                    container, state, edit, editor, status: () => elements.statusText.textContent,
+                    async load(rows: number[] | Error, showSpinner: boolean) {
+                        backendApi.fetchTableCount = async () => ({ count: (rows as number[]).length, isExact: true });
+                        backendApi.fetchTableData = async () => {
+                            if (rows instanceof Error) throw rows;
+                            return { rows: rows.map(id => [id, `new${id}`]) };
+                        };
+                        return loadTableData(showSpinner);
+                    }
+                };
+            }
+
+            const originals: Record<string, unknown> = {};
+            beforeEach(async () => {
+                const { backendApi } = await import(apiModulePath);
+                for (const name of ['fetchTableCount', 'fetchTableData', 'updateCell']) originals[name] = backendApi[name];
+            });
+            afterEach(async () => {
+                const { backendApi } = await import(apiModulePath);
+                Object.assign(backendApi, originals);
+            });
+
+            const many = Array.from({ length: 2500 }, (_, i) => i + 1);
+            for (const [size, ids] of [['a small page', many.slice(0, 8)], ['a large page', many]] as const) {
+                for (const showSpinner of [false, true]) {
+                    it(`draws the rows it read and keeps the text in its row's cell (${size}, spinner ${showSpinner})`, async () => {
+                        const page = await typedInto([...ids], 5);
+                        const left = ids.filter(id => id !== 2);
+                        assert.strictEqual(await page.load(left, showSpinner), true);
+
+                        const drawn = drawnIds(page.container);
+                        assert.deepStrictEqual(drawn, left.slice(0, drawn.length));
+                        const cell = (globalThis as any).document.getElementById('cell-3-0');
+                        assert.ok(cell.children.length === 1 && cell.children[0] === page.editor, 'the editor is in the cell');
+                        assert.strictEqual(cell.classList.contains('editing'), true);
+                        assert.strictEqual(page.editor.value, 'typed');
+                        assert.ok(page.state.activeCellInput === page.editor);
+                        assert.deepStrictEqual(
+                            [page.state.editingCellInfo.rowIdx, page.state.editingCellInfo.rowId], [3, 5]
+                        );
+
+                        // Escape shows the value the load read, and the cells can be used again.
+                        page.edit.cancelCellEdit();
+                        assert.strictEqual(cell.textContent, 'new5');
+                        assert.strictEqual(page.state.editingCellInfo, null);
+                    });
+                }
+            }
+
+            it('scrolls to the cell where the new page puts it outside the window', async () => {
+                const page = await typedInto([...many], 5);
+                const moved = [...many.filter(id => id !== 5), 5];
+                assert.strictEqual(await page.load(moved, false), true);
+                const cell = (globalThis as any).document.getElementById('cell-2499-0');
+                assert.ok(cell?.children[0] === page.editor, 'the editor is in the cell');
+                assert.ok(page.container.scrollTop > 0);
+            });
+
+            for (const [what, rows, why] of [
+                ['a page without its row', [1, 2, 3], 'its row is not on the page now'],
+                ['rows that cannot be read', new Error('disk I/O error'), 'its rows could not be read']
+            ] as const) {
+                it(`ends the editor at ${what}, and tells its text after the status of what loaded it`, async () => {
+                    const page = await typedInto([1, 2, 3, 4], 4);
+                    const { backendApi } = await import(apiModulePath);
+                    let sent = 0;
+                    backendApi.updateCell = async () => { sent++; };
+                    await page.load(rows as any, true);
+                    const { updateStatus } = await import('../../core/ui/modules/ui.js' as string);
+                    updateStatus('Deleted 1 row');
+                    await new Promise(resolve => setTimeout(resolve, 5));
+
+                    assert.strictEqual(page.status(), `items.value was not changed: ${why}. Typed text: "typed"`);
+                    assert.strictEqual(page.state.editingCellInfo, null);
+                    assert.strictEqual(page.state.activeCellInput, null);
+                    assert.strictEqual(await page.edit.finishCellEdit(), true);
+                    assert.strictEqual(sent, 0, 'a text no editor shows is not sent');
+                });
+            }
         });
 
         it('drops a window whose grid was replaced by a non-grid view', async () => {
@@ -705,6 +848,42 @@ describe('grid row virtualization', () => {
         });
     });
 
+    describe('the expand button', () => {
+        it('is made for the cell that gets focus or, where the text is clipped, the pointer', async () => {
+            const { container } = installGridDom(520);
+            const doc = (globalThis as any).document;
+            doc.addEventListener = () => {};
+            const listeners: Record<string, (event: unknown) => void> = {};
+            (container as any).addEventListener = (type: string, listener: (event: unknown) => void) => {
+                listeners[type] = listener;
+            };
+            await primeState(2500);
+            const { renderDataGrid } = await import(gridRenderModulePath);
+            const { initGridInteraction } = await import('../../core/ui/modules/grid-events.js' as string);
+            initGridInteraction();
+            renderDataGrid(0, 0);
+            const cell = (rowIdx: number) => doc.getElementById(`cell-${rowIdx}-0`);
+            const buttons = () => queryAll(container, '.expand-icon').map(button => button.ariaLabel);
+            const hover = (rowIdx: number, textWidth: number) => {
+                const target = cell(rowIdx);
+                Object.assign(target.querySelector('.cell-text'), { scrollWidth: textWidth, clientWidth: 100 });
+                listeners.mouseover({ target: { closest: () => target } });
+            };
+            assert.deepStrictEqual(buttons(), []);
+
+            listeners.focusin({ target: cell(3), currentTarget: container });
+            assert.deepStrictEqual(buttons(), ['View full content for value, row 4']);
+
+            hover(5, 100);
+            assert.strictEqual(buttons().length, 1, 'text that fits gets none under the pointer');
+            hover(6, 101);
+            hover(3, 101);
+            assert.deepStrictEqual(buttons(), [
+                'View full content for value, row 4', 'View full content for value, row 7'
+            ]);
+        });
+    });
+
     describe('a database switch', () => {
         // desktop-host.js activateEntry snapshots the outgoing database's
         // per-database state and restores the incoming one's into `state`;
@@ -712,8 +891,6 @@ describe('grid row virtualization', () => {
         // loadTableData(false) while the OUTGOING grid is still mounted (no
         // spinner on that path). The grid on screen belongs to the other
         // database, so nothing it reports may land in the incoming state.
-        const apiModulePath = '../../core/ui/modules/api.js';
-        const gridDataModulePath = '../../core/ui/modules/grid-data.js';
         const gridEventsModulePath = '../../core/ui/modules/grid-events.js';
         const dbUiStateModulePath = '../../core/ui/modules/db-ui-state.js';
         const countCacheModulePath = '../../core/ui/modules/count-cache.js';

@@ -472,6 +472,49 @@ const CASES = [
         return [same(restored, [[2, 'b', 'kept']]), JSON.stringify(restored)];
     }],
 
+    // The same across a Save: the session's COMMIT and the next BEGIN keep the
+    // facts, so between them too only the cookie tells of another
+    // connection's schema change. Under both kinds of journal.
+    ...['DELETE', 'WAL'].flatMap((journal) => [
+        ['facts-kept-across-a-save-follow-a-column-another-connection-adds-' + journal.toLowerCase(), 'PRAGMA journal_mode = ' + journal + '; ' + SEED,
+            async ({ sql, ok, rows, external, remove }) => {
+                await sql('BEGIN');
+                await ok('undoHistoryEntry', await remove([1]));
+                await sql('COMMIT');
+                external("ALTER TABLE t ADD COLUMN extra TEXT DEFAULT 'default'; UPDATE t SET extra = 'kept' WHERE id = 2;");
+                await sql('BEGIN');
+                await ok('undoHistoryEntry', await remove([2]));
+                await sql('COMMIT');
+                const restored = await rows('SELECT id, v, extra FROM t WHERE id = 2');
+                return [same(restored, [[2, 'b', 'kept']]), JSON.stringify(restored)];
+            }],
+        ['facts-kept-across-a-save-follow-a-trigger-another-connection-adds-' + journal.toLowerCase(), 'PRAGMA journal_mode = ' + journal + '; ' + SEED,
+            async ({ sql, call, edit, values, external }) => {
+                await sql('BEGIN');
+                await edit([{ rowId: 1, column: 'v', value: 'A' }]);
+                await sql('COMMIT');
+                external("CREATE TRIGGER w AFTER UPDATE OF v ON t WHEN NEW.id = 1 BEGIN UPDATE t SET v = 'from-trigger' WHERE id = 2; END;");
+                await sql('BEGIN');
+                const refused = await call('updateCellBatch', ...cellEditArgs('t', [{ rowId: 1, column: 'v', value: 'B' }]));
+                await sql('ROLLBACK');
+                const stored = await values();
+                return [refused.success === false && /trigger/i.test(String(refused.errorMessage)) && same(stored, ['A', 'b', 'c']),
+                    JSON.stringify({ refused: refused.errorMessage ?? 'accepted', stored })];
+            }],
+        ['facts-kept-across-a-save-follow-a-table-another-connection-remakes-' + journal.toLowerCase(), 'PRAGMA journal_mode = ' + journal + '; ' + SEED,
+            async ({ sql, call, edit, rows, external }) => {
+                await sql('BEGIN');
+                await edit([{ rowId: 1, column: 'v', value: 'A' }]);
+                await sql('COMMIT');
+                external("DROP TABLE t; CREATE TABLE t (id TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID; INSERT INTO t VALUES ('1', 'other');");
+                await sql('BEGIN');
+                const refused = await call('updateCellBatch', ...cellEditArgs('t', [{ rowId: 1, column: 'v', value: 'B' }]));
+                await sql('ROLLBACK');
+                const stored = await rows('SELECT id, v FROM t');
+                return [refused.success === false && same(stored, [['1', 'other']]), JSON.stringify({ refused: refused.errorMessage ?? 'accepted', stored })];
+            }]
+    ]),
+
 // The statements engine history keeps per connection are found again by
     // their text (worker.js keptHistoryStatements). Kept in a Map keyed by the
     // text, the native engine's QuickJS missed the long texts of a wide table

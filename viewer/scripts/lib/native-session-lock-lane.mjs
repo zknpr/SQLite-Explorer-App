@@ -3,7 +3,7 @@
  * desktop-host.js over the committed sidecar bundle in the real binary.
  *
  * A write by key on a WITHOUT ROWID table first reads the table's key order
- * (worker.js primaryKeyOrder), about 40 ms a million rows natively, unless it
+ * (worker.js primaryKeyOrder), about 30 ms a million rows natively, unless it
  * is kept. The session begins with 0.4.1's deferred BEGIN, so that read held a
  * snapshot, and the other program's commit meanwhile left the change's write
  * unable to take the lock: SQLITE_BUSY_SNAPSHOT in WAL mode, SQLITE_BUSY with
@@ -40,9 +40,9 @@ import { encodePrimaryKeyRecordId } from '../../src/core/row-identity.ts';
 /**
  * The rows of each key-ordered table: enough that its key-order read lasts
  * past MIN_SCAN_INTERVALS writer intervals and DURING_SCAN_MS with room (the
- * calibration checks the first): 147 ms natively, one calibration.
+ * calibration checks the first): about 190 ms of CPU natively, at 31 ms a million rows.
  */
-const ROWS = 4000000;
+const ROWS = 6000000;
 const WRITER_INTERVAL_MS = 25;
 /** The key-order read must last at least this many of the writer's intervals. */
 const MIN_SCAN_INTERVALS = 4;
@@ -58,20 +58,27 @@ const FILE_READ_WAIT_MS = 5000;
 /**
  * One statement's wait for another connection's exclusive lock under the
  * sidecar's busy timeout, timed on a connection of the lane's own (SQLite's
- * VFS for this platform), and whether that lock refused it at the end.
+ * VFS for this platform), and whether that lock refused it at the end. The
+ * longest of three: on GitHub's macOS runner single waits took 1.2 to 1.8 s.
  */
 function timeOneLockWait(dbPath) {
     const probe = new DatabaseSync(dbPath);
     try {
         probe.exec(`PRAGMA busy_timeout = ${SIDECAR_LOCK_WAIT_MS}`);
-        let refused = false;
-        const t0 = performance.now();
-        try {
-            probe.prepare('SELECT count(*) FROM o').get();
-        } catch (error) {
-            refused = BUSY.test(String(error?.message));
+        let ms = 0;
+        let refused = true;
+        for (let i = 0; i < 3; i++) {
+            let locked = false;
+            const t0 = performance.now();
+            try {
+                probe.prepare('SELECT count(*) FROM o').get();
+            } catch (error) {
+                locked = BUSY.test(String(error?.message));
+            }
+            ms = Math.max(ms, performance.now() - t0);
+            refused &&= locked;
         }
-        return { ms: performance.now() - t0, refused };
+        return { ms, refused };
     } finally {
         probe.close();
     }
@@ -975,6 +982,13 @@ const JOIN_AT = 0.5;
  */
 const ONE_READ_SHARE = [0.75, 1.3];
 const JOINED_SHARE = 0.8;
+/**
+ * How often an arm judged by such a share (its `share`) runs when the share alone
+ * is off. A busy machine adds CPU time to a read (a metadata read that joined took
+ * 0.83 of a whole one on a CI Mac), while a read started again takes its whole time
+ * in every try.
+ */
+const SHARE_TRIES = 3;
 
 /**
  * The CPU time a key-order read of t2 takes in this sidecar: the reference
@@ -999,7 +1013,7 @@ function keptByCpu(editCpuMs, whole) {
 
 /**
  * CPU time a key-order read of t2 takes in a stretch it ran through (two clock
- * ticks; the whole read takes 140-180 ms), and at most what the sidecar takes
+ * ticks; the whole read takes about 190 ms), and at most what the sidecar takes
  * through PAUSE_WATCH_MS answering its pings (a read going on through it
  * would take about PAUSE_WATCH_MS).
  */
@@ -1560,6 +1574,7 @@ const BACKGROUND_ARMS = [
         name: 'the-same-word-during-its-read-leaves-the-read-running-' + journal.toLowerCase(),
         journal,
         setup: addT2,
+        share: 'oneWholeRead',
         body: async (host, dbPath, kept, scanMs, hooks) => {
             const cpu = hooks.sidecarCpuMs;
             const whole = await wholeReadCpuMs(host, cpu);
@@ -1602,6 +1617,7 @@ const BACKGROUND_ARMS = [
         name: 'a-cell-metadata-read-during-the-words-read-joins-it-' + journal.toLowerCase(),
         journal,
         setup: addT2,
+        share: 'joined',
         body: async (host, dbPath, kept, scanMs, hooks) => {
             const cpu = hooks.sidecarCpuMs;
             const whole = await wholeReadCpuMs(host, cpu);
@@ -1960,8 +1976,9 @@ const FRAME_ARMS = [
             const before = value();
             const { round, refused } = await landRound(async () => {
                 const edit = await send('updateCellBatch', goodEdit('f' + i), { inSession: true });
-                const commit = await send('runQuery', ['COMMIT']);
-                return [edit.success ? 'ok' : 'refused: ' + String(edit.errorMessage).slice(0, 80), commit.success ? 'ok' : 'refused'];
+                // A refused edit with nothing unsaved ends the session it began: there is no COMMIT to make.
+                const save = edit.nativeSession?.heldNothing ? 'ok' : answerOf(await send('runQuery', ['COMMIT']));
+                return [edit.success ? 'ok' : 'refused: ' + String(edit.errorMessage).slice(0, 80), save];
             }, () => value() === before, wait);
             rounds.push(round);
             retries.push(refused);
@@ -2031,9 +2048,9 @@ const FRAME_ARMS = [
 
     // A change frame (inSession, with no page BEGIN: the session its own frame
     // opens) refused for another program's lock keeps the key order the
-    // connection kept: the change after the next COMMIT reads none (under a
-    // quarter of the first change, which read it), and the refused one left
-    // its row as it was. ms is reported, not compared.
+    // connection kept: the next change reads none (under a quarter of the first
+    // change, which read it), and the refused one left its row as it was and no
+    // session open. ms is reported, not compared.
     ...['WAL', 'DELETE'].map((journal) => ['a-change-frame-refused-for-another-programs-lock-keeps-the-key-order-' + journal.toLowerCase(), journal, async (send, dbPath) => {
         const change = async (i, value) => {
             const t0 = performance.now();
@@ -2043,16 +2060,16 @@ const FRAME_ARMS = [
         const first = await change(30, 'a');
         const commit = answerOf(await send('runQuery', ['COMMIT']));
         const refused = await underAnotherProgramsLock(dbPath, () => change(31, 'x'), 'ROLLBACK');
-        const end = answerOf(await send('runQuery', ['COMMIT']));
+        const free = outsideCanTakeTheLock(dbPath);
         const next = await change(32, 'b');
         const save = answerOf(await send('runQuery', ['COMMIT']));
         return {
-            first: first.answer, commit, refused: BUSY.test(refused.answer) || refused.answer, end, next: next.answer, save,
+            first: first.answer, commit, refused: BUSY.test(refused.answer) || refused.answer, free, next: next.answer, save,
             kept: next.ms < first.ms / 4 ? true : next.ms > first.ms / 2 ? false : 'between',
             file: fileValues(dbPath, "SELECT v FROM t WHERE k IN ('k00000030', 'k00000031', 'k00000032') ORDER BY k"),
             ms: { first: Math.round(first.ms), refused: Math.round(refused.ms), next: Math.round(next.ms) }
         };
-    }, { first: 'ok', commit: 'ok', refused: true, end: 'ok', next: 'ok', save: 'ok', kept: true, file: ['a', 'v31', 'b'] }])
+    }, { first: 'ok', commit: 'ok', refused: true, free: true, next: 'ok', save: 'ok', kept: true, file: ['a', 'v31', 'b'] }])
 ];
 
 /**
@@ -2201,21 +2218,27 @@ export async function runSessionLockCase(binary, scratch, note) {
             checks++;
         }
 
-        for (const { name, journal, setup, body, expected } of BACKGROUND_ARMS) {
-            copyOf(templates[journal], armPath);
-            setup?.(armPath);
+        for (const { name, journal, setup, body, expected, share } of BACKGROUND_ARMS) {
             const kept = (ms) => (ms < scanMs / 4 ? true : ms > scanMs / 2 ? false : 'between');
-            let outcome;
-            try {
-                outcome = await withHost(binary, armPath, (host, hooks) => body(host, armPath, kept, scanMs, hooks));
-            } catch (error) {
-                outcome = { error: String(error?.message ?? error).slice(0, 300) };
-            } finally {
-                removeArm(armPath);
-            }
-            const checked = Object.fromEntries(Object.entries(outcome).filter(([key]) => !key.endsWith('Ms') && key !== 'commitCount'));
+            const outcomes = [];
+            let checked;
+            do {
+                copyOf(templates[journal], armPath);
+                setup?.(armPath);
+                let outcome;
+                try {
+                    outcome = await withHost(binary, armPath, (host, hooks) => body(host, armPath, kept, scanMs, hooks));
+                } catch (error) {
+                    outcome = { error: String(error?.message ?? error).slice(0, 300) };
+                } finally {
+                    removeArm(armPath);
+                }
+                outcomes.push(outcome);
+                checked = Object.fromEntries(Object.entries(outcome).filter(([key]) => !key.endsWith('Ms') && key !== 'commitCount'));
+            } while (share !== undefined && outcomes.length < SHARE_TRIES && checked[share] === false
+                && JSON.stringify({ ...checked, [share]: true }) === JSON.stringify(expected));
             note(JSON.stringify(checked) === JSON.stringify(expected), 'sidecar/session-lock/' + name,
-                JSON.stringify(outcome) + ` against a first edit of ${scanMs.toFixed(0)} ms`);
+                outcomes.map((outcome) => JSON.stringify(outcome)).join(' then ') + ` against a first edit of ${scanMs.toFixed(0)} ms`);
             checks++;
         }
 

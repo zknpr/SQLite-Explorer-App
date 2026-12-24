@@ -352,6 +352,27 @@ test('a commit whose answer is lost is asked again; lost twice, the outcome is r
   }
 });
 
+test('a replacement of an oversized value that no frame holds is refused with the way through, and not sent', async () => {
+  const sent: string[] = [];
+  const replace = (bytes: number) => {
+    const messageId = 'rpc_1_1764000000000';
+    const args = ['t', 1, 'v', new Uint8Array(bytes), { storageClass: 'blob', byteLength: 17 * MiB }, 16 * MiB];
+    return exchangeNativeCall({
+      method: 'replaceOversizedCell', messageId, args,
+      envelopeJson: JSON.stringify(encodeFrameValue({ channel: 'rpc', content: { kind: 'invoke', messageId, targetMethod: 'replaceOversizedCell', payload: args } })),
+      send: async (json: string) => {
+        sent.push(json);
+        return JSON.stringify({ channel: 'rpc', content: { kind: 'response', messageId, success: true, data: 1 } });
+      },
+      alive: () => true
+    });
+  };
+  await assert.rejects(replace(14 * MiB), /about 12 MiB of a file.*Nothing was changed.*small file first/);
+  assert.equal(sent.length, 0);
+  assert.equal((await replace(11 * MiB) as any).content.data, 1);
+  assert.equal(sent.length, 1);
+});
+
 test('an answer the page cannot decode is not committed', async () => {
   const sidecar = fakeSidecar(() => ['x'.repeat(20 * MiB)]);
   const send = async (json: string) => {

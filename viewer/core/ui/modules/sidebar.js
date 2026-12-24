@@ -31,6 +31,8 @@ import { closeDatabaseTargetModals } from './modals.js';
 import { getErrorMessage } from './utils.js';
 import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-change-guard.js';
 import { keepEnterSingleLine, pasteWithoutTrailingLineBreak } from './text-editor.js';
+import { operationDatabase } from './operation-database.js';
+import { leaveCellEdit, releaseCellEdit, releaseCellPreview } from './edit.js';
 
 let isApplyingBatchUpdate = false;
 let activeSchemaLoadToken = 0;
@@ -64,13 +66,15 @@ export function initSidebar() {
     sidebarPanel.addEventListener('input', (event) => {
         const input = event.target?.closest?.('.batch-input');
         if (!input) return;
+        // A field emptied by hand stores '' like the Empty button, and says so.
+        const storesEmpty = input.dataset.mode !== 'patch' && input.value === '';
         if (input.dataset.mode !== 'patch') {
             input.dataset.mode = 'value';
             input.dataset.isnull = 'false';
             input.dataset.ispatch = 'false';
-            input.placeholder = input.dataset.valuePlaceholder || '(mixed values)';
+            input.placeholder = storesEmpty ? 'SET TO EMPTY STRING' : input.dataset.valuePlaceholder || '(mixed values)';
         }
-        input.style.fontStyle = 'normal';
+        input.style.fontStyle = storesEmpty ? 'italic' : 'normal';
     });
     sidebarPanel.addEventListener('keydown', (event) => {
         if (event.target?.closest?.('.batch-input')) keepEnterSingleLine(event);
@@ -243,9 +247,58 @@ function updateBadge(badgeId, filteredCount, totalCount, isFiltered) {
     }
 }
 
+/**
+ * What each sidebar list shows. renderSidebar runs on every table click, undo,
+ * redo and content refresh, nearly always over a schema that did not change,
+ * and a list costs time for each of its items: 1,500 tables take longer to
+ * build and lay out than the page of rows the click asked for. A list that
+ * would come out the same keeps its items, and with them a keyboard user's
+ * focus on one of them; only the selected item's marks move.
+ */
+const shownLists = new WeakMap();
+
+/** Whether `list` already shows `items`; otherwise records that it is about to. */
+function listShows(list, items, emptyText) {
+    const shown = shownLists.get(list);
+    // The buttons of a view's item follow isReadOnly.
+    if (shown && shown.readOnly === state.isReadOnly && shown.items.length === items.length
+        && (items.length > 0 || shown.emptyText === emptyText)
+        && items.every(({ name, table }, index) => (
+            name === shown.items[index].name && table === shown.items[index].table
+        ))) return true;
+    shownLists.set(list, {
+        items: items.map(({ name, table }) => ({ name, table })),
+        emptyText,
+        readOnly: state.isReadOnly,
+        elements: new Map(),
+        selected: undefined
+    });
+    return false;
+}
+
+/** Move the selection marks to the item of the selected table or view, if `list` shows it. */
+function markSelectedItem(list, type) {
+    const shown = shownLists.get(list);
+    const selected = state.selectedTableType === type ? shown.elements.get(state.selectedTable) : undefined;
+    if (selected === shown.selected) return;
+    if (shown.selected) {
+        shown.selected.li.classList.remove('selected');
+        shown.selected.selectButton.removeAttribute('aria-current');
+    }
+    if (selected) {
+        selected.li.classList.add('selected');
+        selected.selectButton.setAttribute('aria-current', 'true');
+    }
+    shown.selected = selected;
+}
+
 function renderSidebarList(listId, items, type, iconClass, emptyText) {
     const list = document.getElementById(listId);
     if (!list) return;
+    if (listShows(list, items, emptyText)) {
+        markSelectedItem(list, type);
+        return;
+    }
 
     list.replaceChildren(); // Clear list
 
@@ -258,13 +311,11 @@ function renderSidebarList(listId, items, type, iconClass, emptyText) {
         return;
     }
 
+    const { elements } = shownLists.get(list);
     const fragment = document.createDocumentFragment();
     items.forEach(item => {
         const li = document.createElement('li');
         li.className = 'list-item';
-        if (state.selectedTable === item.name && state.selectedTableType === type) {
-            li.classList.add('selected');
-        }
         // Data attributes for delegation
         li.dataset.name = item.name;
         if (type) li.dataset.type = type;
@@ -274,9 +325,7 @@ function renderSidebarList(listId, items, type, iconClass, emptyText) {
         selectButton.type = 'button';
         selectButton.className = 'list-item-select';
         selectButton.setAttribute('aria-label', `Open ${type} ${item.name}`);
-        if (state.selectedTable === item.name && state.selectedTableType === type) {
-            selectButton.setAttribute('aria-current', 'true');
-        }
+        elements.set(item.name, { li, selectButton });
 
         const icon = document.createElement('span');
         icon.className = `item-icon codicon ${iconClass}`;
@@ -319,12 +368,13 @@ function renderSidebarList(listId, items, type, iconClass, emptyText) {
 
         fragment.appendChild(li);
     });
+    markSelectedItem(list, type);
     list.appendChild(fragment);
 }
 
 function renderIndexesList(listId, indexes, emptyText) {
     const indexesList = document.getElementById(listId);
-    if (!indexesList) return;
+    if (!indexesList || listShows(indexesList, indexes, emptyText)) return;
 
     indexesList.replaceChildren();
 
@@ -591,11 +641,12 @@ export async function applyBatchUpdate() {
     // on the desktop, to a whole different database (the host targeted the
     // active one when the RPC was issued, and `state` is swapped on a switch).
     const targetTable = state.selectedTable;
-    const targetDbId = state.dbId;
+    const database = operationDatabase();
     const targetSelectionSignature = cellSelectionSignature();
     isApplyingBatchUpdate = true;
     const applyButton = document.getElementById('btnApplyBatchUpdate');
     if (applyButton) applyButton.disabled = true;
+    let applied = false;
 
     try {
         const cellCountLabel = `${updates.length} cell${updates.length === 1 ? '' : 's'}`;
@@ -613,11 +664,15 @@ export async function applyBatchUpdate() {
         }));
 
         const outcomes = await backendApi.updateCellBatch(targetTable, backendUpdates, label);
+        applied = true;
         // The edit landed in the database it was issued against and lives in
         // that database's undo history; only this page's bookkeeping is left,
         // and none of it belongs to the database now on screen. Its own grid
         // reload will show the new values when the user switches back.
-        if (targetDbId !== state.dbId) return;
+        if (!database.isCurrent()) {
+            updateStatus(`${label}: done in ${database.name} - save it there`);
+            return;
+        }
         // Edited values may enter/leave an active filter's match set, so the
         // table's cached filtered counts are no longer trustworthy.
         noteCellValuesChanged(targetTable);
@@ -686,7 +741,7 @@ export async function applyBatchUpdate() {
             }
         }
 
-        if (state.selectedTable === targetTable) {
+        if (database.isCurrent() && state.selectedTable === targetTable) {
             updateStatus(eligibility.readOnlyCount > 0
                 ? `Batch update completed; excluded ${eligibility.readOnlyCount} read-only selected cell${eligibility.readOnlyCount === 1 ? '' : 's'}`
                 : 'Batch update completed');
@@ -694,12 +749,18 @@ export async function applyBatchUpdate() {
 
     } catch (err) {
         console.error('Batch update failed:', err);
-        if (state.selectedTable === targetTable) {
-            updateStatus(`Batch update failed: ${getErrorMessage(err)}`);
-        }
+        updateStatus(database.isCurrent() && state.selectedTable === targetTable
+            ? `Batch update failed: ${getErrorMessage(err)}`
+            : `Batch update failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}: ${getErrorMessage(err)}`);
     } finally {
         isApplyingBatchUpdate = false;
-        updateBatchSidebar();
+        // Refused, failed or cancelled: nothing was written, and the fields
+        // keep what was typed so it can be corrected. Only Apply comes back.
+        if (applied) updateBatchSidebar();
+        else if (applyButton) {
+            applyButton.disabled = !!getBatchMutationBlockReason()
+                || getBatchSelectionEligibility().cells.length === 0;
+        }
     }
 }
 
@@ -791,6 +852,9 @@ export function toggleSection(section) {
 }
 
 export async function selectTableItem(name, type) {
+    const dbId = state.dbId;
+    const leaving = leaveCellEdit();
+    if (leaving && (!await leaving || state.dbId !== dbId)) return;
     // Drop every cached count, not just the target's: views project other
     // tables and triggers/cascades can fan a mutation out, so counts cached
     // for objects other than the one being edited are only sound while the
@@ -851,16 +915,19 @@ export async function selectTableItem(name, type) {
     const clearFilterButton = document.getElementById('btnClearFilter');
     if (clearFilterButton) clearFilterButton.hidden = true;
 
+    // Every answer below is this selection's only: the user may have chosen
+    // another table, or put another database with a table of this name in front.
+    const isStillSelected = () => state.dbId === dbId && state.selectedTable === name && state.selectedTableType === type;
     if (!await loadTableColumns()) {
-        if (state.selectedTable === name && state.selectedTableType === type) {
+        if (isStillSelected()) {
             showErrorState('Unable to load table columns');
             updateToolbarButtons();
         }
         return;
     }
-    if (state.selectedTable !== name || state.selectedTableType !== type) return;
+    if (!isStillSelected()) return;
     await loadTableData(true, false);
-    if (state.selectedTable !== name || state.selectedTableType !== type) return;
+    if (!isStillSelected()) return;
     persistState();
 }
 
@@ -876,8 +943,14 @@ export async function reloadFromDisk() {
     // the reload was asked for — the incoming database's own switch reload is
     // already on its way and owns the status line from here.
     const requestedDbId = state.dbId;
+    let reloadEnded;
+    const reload = new Promise(resolve => { reloadEnded = resolve; });
 
     try {
+        // A text still in a cell editor is an edit like any other: stored, it
+        // counts among the changes the host asks about.
+        const leaving = leaveCellEdit();
+        if (leaving && (!await leaving || requestedDbId !== state.dbId)) return;
         updateStatus('Reloading...');
         // The reload exists to pick up changes this webview didn't make, so
         // no cached count survives it.
@@ -888,8 +961,11 @@ export async function reloadFromDisk() {
             updateStatus('Reload cancelled');
             return;
         }
+        // What was typed since, over the rows the reload replaces.
+        releaseCellEdit('the database was read again', reload);
         if (connectionResult?.connected === true) {
             applyConnectionResult(connectionResult);
+            releaseCellPreview('the database was read again', reload);
             closeDatabaseTargetModals({ connectionReplaced: true });
         }
         // The successful reopen has replaced the logical database even when
@@ -906,8 +982,6 @@ export async function reloadFromDisk() {
         state.gridReadOnlyRowReasons = {};
         state.keysetAnchors = null;
         state.renderedTable = null;
-        state.editingCellInfo = null;
-        state.activeCellInput = null;
         showLoading();
         updateToolbarButtons();
         persistState();
@@ -948,5 +1022,6 @@ export async function reloadFromDisk() {
         }
     } finally {
         isReloadingFromDisk = false;
+        reloadEnded();
     }
 }

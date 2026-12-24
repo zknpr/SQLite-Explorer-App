@@ -11,8 +11,8 @@
  * pushes a fresh list through its `databasesChanged` hook on every open, close,
  * save (a dirty flag clearing) and switch, and the desktop entry re-renders
  * both from it. Neither presentation holds any REGISTRY state — nothing here
- * can drift from the host's answer; the one module-level variable below
- * remembers what the last render looked like, not what is open.
+ * can drift from the host's answer; what is kept below is the elements drawn
+ * and what the last render looked like, not what is open.
  *
  * Both appear only from the SECOND database on. At one open database the strip
  * and the sidebar section would carry nothing the window title and the engine
@@ -42,15 +42,23 @@ let confirmClose = confirmDestructiveAction;
 let surface = (label) => (err) => console.error(label, err);
 
 /**
+ * Asked before a switch: null to go on, or whether to, once the open cell
+ * editor has stored its value (edit.js leaveDatabaseEdit).
+ */
+let leaveDatabase = () => null;
+
+/**
  * @param {object} options
  * @param {import('./desktop-host.js').DesktopHost} options.host
  * @param {(label: string) => (err: Error) => void} [options.surface]
  * @param {typeof confirmDestructiveAction} [options.confirmClose]
+ * @param {() => Promise<boolean> | null} [options.leaveDatabase]
  */
 export function initDatabaseTabs(options) {
     host = options.host;
     confirmClose = options.confirmClose ?? confirmDestructiveAction;
     if (options.surface) surface = options.surface;
+    leaveDatabase = options.leaveDatabase ?? (() => null);
     renderDatabaseTabs();
 }
 
@@ -128,12 +136,21 @@ export function handleDatabaseShortcut(event) {
  */
 async function requestCloseDatabase(dbId) {
     if (!host) return false;
-    const database = host.listDatabases().find(entry => entry.dbId === dbId);
+    const closing = () => host?.listDatabases().find(entry => entry.dbId === dbId);
+    let database = closing();
     // Already gone (a double click on ×, a close raced with the shell's own):
     // closeDatabase would reject on the unknown id, which is right for a
     // programmatic caller and noise for this one.
     if (!database) return false;
-    if (database.isDirty) {
+    // A text still in its cell editor is stored first, as for a click elsewhere,
+    // and is an unsaved change below; so is one whose answer is not here yet.
+    const leaving = database.isActive ? leaveDatabase() : null;
+    if (leaving) {
+        if (!await leaving) return false;
+        database = closing();
+        if (!database) return false;
+    }
+    if (database.isDirty || host.hasUnsavedWork?.(dbId)) {
         const askingHost = host;
         const activeId = host.activeDatabaseId();
         // Browser confirm is unavailable in the desktop webview. Reuse the
@@ -191,13 +208,15 @@ function shortcutIndex(event) {
  * grid), so its failure belongs in the status line, not in an unhandled
  * rejection behind chrome that now points at the wrong database.
  */
-function switchTo(dbId) {
+async function switchTo(dbId) {
     // Only reachable before initDatabaseTabs if the host pushed a
     // `databasesChanged` during start() and the user clicked a tab in that
     // window — which the two-database threshold already makes impossible, since
     // start() boots exactly one. Guarded anyway: a TypeError here would be a
     // dead tab strip for the rest of the session.
-    if (!host) return Promise.resolve(false);
+    if (!host) return false;
+    const leaving = leaveDatabase();
+    if (leaving && !await leaving) return false;
     return host.setActiveDb(dbId).catch(surface('Database switch failed'));
 }
 
@@ -214,63 +233,79 @@ function closeFromUi(dbId) {
  */
 let scrolledActiveDbId = null;
 
-/**
- * The two focusable roles a tab is built from, used both as the class name and
- * as the key half that survives a re-render.
- */
+/** The two focusable roles a tab is built from, by class name. */
 const TAB_SELECT = 'db-tab-select';
 const TAB_CLOSE = 'db-tab-close';
 
-/** Identity of one focusable button across a re-render that replaces it. */
-const focusKey = (dbId, role) => `${role} ${dbId}`;
+/**
+ * What each list shows, by database: `element`, its place in the list, and
+ * `update`, which writes the registry's row to it. By the list's own node, so
+ * another document starts empty.
+ */
+const drawnIn = new WeakMap();
 
 /**
- * Which of the strip's buttons currently holds focus, as {dbId, role}, or null.
+ * Draws one element a database in `list`, and changes what is there in place.
+ * Renders are FREQUENT — the host notifies on every dirty-flag flip, i.e. on
+ * every edit — and can come between the press and the release of a mouse
+ * button: a button taken out or moved meanwhile gets no click, and one with the
+ * keyboard focus loses it. So an element goes only with its database.
+ */
+function drawDatabases(list, databases, build) {
+    const drawn = drawnIn.get(list) ?? new Map();
+    drawnIn.set(list, drawn);
+    const open = new Set(databases.map(database => database.dbId));
+    for (const [dbId, { element }] of drawn) {
+        if (open.has(dbId)) continue;
+        element.remove();
+        drawn.delete(dbId);
+    }
+    databases.forEach((database, index) => {
+        if (!drawn.has(database.dbId)) drawn.set(database.dbId, build(database.dbId));
+        const { element, update } = drawn.get(database.dbId);
+        update(database);
+        const there = list.children[index];
+        if (there !== element) list.insertBefore(element, there ?? null);
+    });
+    return drawn;
+}
+
+/**
+ * The database whose tab holds focus, on either of its buttons, or null.
  *
  * Keyed off the class name rather than a DOM walk: both roles are built here
  * and carry exactly one class, so this is precise without needing `closest`.
  * The sidebar overview's rows also carry `data-db-id` but are `<li>`s with a
  * different class, and are not focusable.
  */
-function focusedStripTarget() {
+function focusedTabDatabase() {
     const active = document.activeElement;
     const role = active?.className;
     if (role !== TAB_SELECT && role !== TAB_CLOSE) return null;
-    const dbId = active?.dataset?.dbId;
-    return dbId ? { dbId, role } : null;
+    return active?.dataset?.dbId ?? null;
 }
 
 function renderStrip(databases, visible) {
     const strip = document.getElementById('dbTabStrip');
     if (!strip) return;
     strip.hidden = !visible;
-    // Every render replaces the whole subtree, and renders are FREQUENT — the
-    // host notifies on every dirty-flag flip, i.e. on every edit. Without this,
-    // a user navigating the strip by keyboard would silently lose focus to the
-    // body the moment they typed into a cell.
-    const focused = focusedStripTarget();
-    const focusables = new Map();
-    const tabs = databases.map(database => buildTab(database, focusables));
-    strip.replaceChildren(...tabs);
+    const focused = focusedTabDatabase();
+    const drawn = drawDatabases(strip, databases, buildTab);
 
-    const activeIndex = databases.findIndex(database => database.isActive);
-    const activeDbId = activeIndex === -1 ? null : databases[activeIndex].dbId;
+    const activeDbId = databases.find(database => database.isActive)?.dbId ?? null;
     if (visible && activeDbId !== null && activeDbId !== scrolledActiveDbId) {
         // At the open cap the strip is wider than any window, so ⌘7 could
         // otherwise select a tab that never comes into view. Optional-called:
         // it is a nicety, and the unit runner's DOM stand-in has no layout.
-        tabs[activeIndex].scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+        drawn.get(activeDbId).element.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     }
     scrolledActiveDbId = activeDbId;
 
-    if (!focused) return;
     // The database that held focus may be gone — the close button the user just
     // pressed Enter on is the ordinary way that happens. Fall back to the now
     // active tab so keyboard navigation survives its own close instead of
     // dumping focus on the body.
-    const restored = focusables.get(focusKey(focused.dbId, focused.role))
-        ?? (activeDbId === null ? undefined : focusables.get(focusKey(activeDbId, TAB_SELECT)));
-    restored?.focus?.();
+    if (focused && !drawn.has(focused) && activeDbId !== null) drawn.get(activeDbId).select.focus?.();
 }
 
 /**
@@ -278,54 +313,70 @@ function renderStrip(databases, visible) {
  * (a button inside a button is invalid HTML and unfocusable in practice), so
  * both are natively keyboard-operable without a roving-tabindex implementation.
  */
-function buildTab(database, focusables) {
-    const tab = document.createElement('div');
-    tab.className = database.isActive ? 'db-tab active' : 'db-tab';
-    tab.dataset.dbId = database.dbId;
+function buildTab(dbId) {
+    const element = document.createElement('div');
+    element.dataset.dbId = dbId;
 
     const select = document.createElement('button');
     select.type = 'button';
     select.className = TAB_SELECT;
-    select.dataset.dbId = database.dbId;
-    focusables.set(focusKey(database.dbId, TAB_SELECT), select);
-    // Two open files can share a basename; the path is what tells them apart.
-    select.title = database.path ?? database.name;
-    // A group of toggle buttons rather than an ARIA tablist: a tablist promises
-    // arrow-key navigation between tabs and a labelled panel per tab, and a
-    // half-kept promise reads worse to a screen reader than an honest one.
-    select.setAttribute('aria-pressed', database.isActive ? 'true' : 'false');
-    select.addEventListener('click', () => { void switchTo(database.dbId); });
-
-    // textContent throughout: a database name is a filename, i.e. arbitrary
-    // user-controlled text.
-    const name = document.createElement('span');
-    name.className = 'db-tab-name';
-    name.textContent = database.name;
-    select.appendChild(name);
-
-    const engine = document.createElement('span');
-    engine.className = 'db-tab-engine';
-    engine.dataset.engine = database.engine;
-    engine.textContent = database.engine;
-    select.appendChild(engine);
-
-    if (database.isDirty) select.appendChild(dirtyMarker('db-tab-dirty'));
-    tab.appendChild(select);
+    select.dataset.dbId = dbId;
+    select.addEventListener('click', () => { void switchTo(dbId); });
+    const describe = describeIn(select, 'db-tab-name', 'db-tab-engine', 'db-tab-dirty');
+    element.appendChild(select);
 
     const close = document.createElement('button');
     close.type = 'button';
     close.className = TAB_CLOSE;
-    close.dataset.dbId = database.dbId;
-    focusables.set(focusKey(database.dbId, TAB_CLOSE), close);
-    close.title = `Close ${database.name}`;
-    close.setAttribute('aria-label', `Close ${database.name}`);
+    close.dataset.dbId = dbId;
     const icon = document.createElement('span');
     icon.className = 'codicon codicon-close';
     close.appendChild(icon);
-    close.addEventListener('click', () => { void closeFromUi(database.dbId); });
-    tab.appendChild(close);
+    close.addEventListener('click', () => { void closeFromUi(dbId); });
+    element.appendChild(close);
 
-    return tab;
+    return {
+        element,
+        select,
+        update(database) {
+            element.className = database.isActive ? 'db-tab active' : 'db-tab';
+            // Two open files can share a basename; the path is what tells them apart.
+            select.title = database.path ?? database.name;
+            // A group of toggle buttons rather than an ARIA tablist: a tablist promises
+            // arrow-key navigation between tabs and a labelled panel per tab, and a
+            // half-kept promise reads worse to a screen reader than an honest one.
+            select.setAttribute('aria-pressed', database.isActive ? 'true' : 'false');
+            describe(database);
+            close.title = `Close ${database.name}`;
+            close.setAttribute('aria-label', `Close ${database.name}`);
+        }
+    };
+}
+
+/**
+ * The name, the engine and the unsaved mark in a database's button, in either
+ * list: made once, then written by the function this answers.
+ */
+function describeIn(button, nameClass, engineClass, dirtyClass) {
+    const name = document.createElement('span');
+    name.className = nameClass;
+    button.appendChild(name);
+    const engine = document.createElement('span');
+    engine.className = engineClass;
+    button.appendChild(engine);
+    let dirty = null;
+    return (database) => {
+        // textContent throughout: a database name is a filename, i.e. arbitrary
+        // user-controlled text.
+        if (name.textContent !== database.name) name.textContent = database.name;
+        engine.dataset.engine = database.engine;
+        if (engine.textContent !== database.engine) engine.textContent = database.engine;
+        if (database.isDirty && !dirty) dirty = button.appendChild(dirtyMarker(dirtyClass));
+        if (!database.isDirty && dirty) {
+            dirty.remove();
+            dirty = null;
+        }
+    };
 }
 
 function renderOverview(databases, visible) {
@@ -339,21 +390,12 @@ function renderOverview(databases, visible) {
     // user's collapse (sidebar.js toggleSection). Two mechanisms on purpose:
     // re-rendering must not un-collapse a section the user closed.
     list.hidden = !visible;
-    list.replaceChildren(...databases.map(buildOverviewItem));
+    drawDatabases(list, databases, buildOverviewItem);
 }
 
-function buildOverviewItem(database) {
-    const item = document.createElement('li');
-    // `list-item` for the sidebar's shared hover/selected styling — but
-    // deliberately NO data-name/data-type. sidebar.js's delegated handler reads
-    // that pair as "a table was clicked" (and desktop-viewer.js's console
-    // wiring closes the console on it); an entry carrying them would select a
-    // table that does not exist.
-    item.className = database.isActive
-        ? 'list-item db-list-item selected'
-        : 'list-item db-list-item';
-    item.dataset.dbId = database.dbId;
-    item.title = database.path ?? database.name;
+function buildOverviewItem(dbId) {
+    const element = document.createElement('li');
+    element.dataset.dbId = dbId;
 
     // The row's content lives in a real button, like the schema tree's rows
     // (sidebar.js renderSidebarList): `.list-item` is a bare flex container
@@ -364,29 +406,31 @@ function buildOverviewItem(database) {
     const select = document.createElement('button');
     select.type = 'button';
     select.className = 'list-item-select';
-    select.setAttribute('aria-label', `Switch to ${database.name}`);
-    if (database.isActive) select.setAttribute('aria-current', 'true');
-
     const icon = document.createElement('span');
     icon.className = 'item-icon codicon codicon-database';
     select.appendChild(icon);
+    const describe = describeIn(select, 'item-name', 'db-item-engine', 'db-item-dirty');
+    element.appendChild(select);
 
-    const name = document.createElement('span');
-    name.className = 'item-name';
-    name.textContent = database.name;
-    select.appendChild(name);
-
-    const engine = document.createElement('span');
-    engine.className = 'db-item-engine';
-    engine.dataset.engine = database.engine;
-    engine.textContent = database.engine;
-    select.appendChild(engine);
-
-    if (database.isDirty) select.appendChild(dirtyMarker('db-item-dirty'));
-    item.appendChild(select);
-
-    item.addEventListener('click', () => { void switchTo(database.dbId); });
-    return item;
+    element.addEventListener('click', () => { void switchTo(dbId); });
+    return {
+        element,
+        update(database) {
+            // `list-item` for the sidebar's shared hover/selected styling — but
+            // deliberately NO data-name/data-type. sidebar.js's delegated handler reads
+            // that pair as "a table was clicked" (and desktop-viewer.js's console
+            // wiring closes the console on it); an entry carrying them would select a
+            // table that does not exist.
+            element.className = database.isActive
+                ? 'list-item db-list-item selected'
+                : 'list-item db-list-item';
+            element.title = database.path ?? database.name;
+            select.setAttribute('aria-label', `Switch to ${database.name}`);
+            if (database.isActive) select.setAttribute('aria-current', 'true');
+            else select.removeAttribute('aria-current');
+            describe(database);
+        }
+    };
 }
 
 function dirtyMarker(className) {

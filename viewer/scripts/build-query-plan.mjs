@@ -51,20 +51,25 @@ function run(command, args, options = {}) {
   return execFileSync(command, args, { cwd: root, stdio: 'inherit', ...options });
 }
 
-async function download(url, destination, algorithm, expectedHash) {
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`Download failed (${response.status}): ${url}`);
-  const contents = Buffer.from(await response.arrayBuffer());
-  if (createHash(algorithm).update(contents).digest('hex') !== expectedHash) throw new Error(`Source checksum mismatch: ${url}`);
+/** The file at `url`, or its copy at `local`, held to the same checksum. */
+async function download(url, destination, algorithm, expectedHash, local) {
+  let contents;
+  if (local) contents = readFileSync(local);
+  else {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`Download failed (${response.status}): ${url}`);
+    contents = Buffer.from(await response.arrayBuffer());
+  }
+  if (createHash(algorithm).update(contents).digest('hex') !== expectedHash) throw new Error(`Source checksum mismatch: ${local ?? url}`);
   writeFileSync(destination, contents);
 }
 
 export async function buildQueryPlanRuntime(args = process.argv.slice(2)) {
   if (args.length === 1 && args[0] === '--check') { verifyQueryPlanArtifacts(); console.log('Query-plan runtime inputs and all generated copies match.'); return; }
-  const options = { emcc: process.env.EMCC || 'emcc', zig: process.env.ZIG || 'zig', source: undefined };
+  const options = { emcc: process.env.EMCC || 'emcc', zig: process.env.ZIG || 'zig', source: undefined, extensionFunctions: undefined };
   for (let index = 0; index < args.length; index += 2) {
-    const key = { '--emcc': 'emcc', '--zig': 'zig', '--sqljs-source': 'source' }[args[index]];
-    if (!key || !args[index + 1]) throw new Error('Usage: node scripts/build-query-plan.mjs [--check] [--emcc PATH] [--zig PATH] [--sqljs-source GIT_CHECKOUT]');
+    const key = { '--emcc': 'emcc', '--zig': 'zig', '--sqljs-source': 'source', '--extension-functions': 'extensionFunctions' }[args[index]];
+    if (!key || !args[index + 1]) throw new Error('Usage: node scripts/build-query-plan.mjs [--check] [--emcc PATH] [--zig PATH] [--sqljs-source GIT_CHECKOUT] [--extension-functions FILE]');
     options[key] = args[index + 1];
   }
   // Resolve once so every child process runs the same tool whatever its cwd.
@@ -104,7 +109,9 @@ export async function buildQueryPlanRuntime(args = process.argv.slice(2)) {
     await download('https://sqlite.org/2026/sqlite-amalgamation-3540100.zip', zip, 'sha3-256', '92281c86e2957f9b9305890f9ac04204caa7b677cc868dc326d942689df28e30');
     run('unzip', ['-q', zip, '-d', sqliteSource]);
     const headers = path.join(sqliteSource, 'sqlite-amalgamation-3540100');
-    await download('https://www.sqlite.org/contrib/download/extension-functions.c?get=25', path.join(headers, 'extension-functions.c'), 'sha1', 'c68fa706d6d9ff98608044c00212473f9c14892f');
+    // sqlite.org asks a browser for this file and may answer a script with a
+    // page instead: --extension-functions names a copy.
+    await download('https://www.sqlite.org/contrib/download/extension-functions.c?get=25', path.join(headers, 'extension-functions.c'), 'sha1', 'c68fa706d6d9ff98608044c00212473f9c14892f', options.extensionFunctions);
     const helper = path.join(root, sourceFiles[0]);
     const outputs = new Map();
     for (const [triple, target, extension] of nativeTargets) {
@@ -165,6 +172,13 @@ export async function buildQueryPlanRuntime(args = process.argv.slice(2)) {
     // compiles it with SQLJS_SILENT_LEGACY_FUNCTIONS, so nothing warns.
     run('make', ['dist/sql-wasm.js', `EMCC=${options.emcc}`, 'BITCODE_FILES=out/sqlite3.o out/extension-functions.o out/vfs.o out/query-plan.o',
       '-o', 'out/sqlite3.o', '-o', 'out/extension-functions.o', '-o', 'out/vfs.o'], { cwd: source });
+    // Emscripten's glue reads every string SQLite hands over with a default
+    // TextDecoder, which leaves out a U+FEFF the text starts with; values and
+    // names must read as they are stored (src/core/cell-pack.ts valueDecoder).
+    const gluePath = path.join(dist, 'sql-wasm.js');
+    const glue = readFileSync(gluePath, 'utf8').split('new TextDecoder');
+    if (glue.length !== 2 || glue[1].startsWith('(')) throw new Error('The sql.js glue no longer makes one default TextDecoder');
+    writeFileSync(gluePath, glue.join('new TextDecoder("utf-8",{ignoreBOM:!0})'));
     for (const [file, copies] of Object.entries(wasmCopies)) {
       const contents = readFileSync(path.join(dist, file));
       for (const copy of copies) outputs.set(copy, contents);
