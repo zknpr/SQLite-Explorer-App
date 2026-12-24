@@ -94,6 +94,9 @@
   writing when nothing is unsaved.
 - Closing a tab, a window or the app asks about a change that is still being
   made.
+- The Return key no longer discards unsaved changes in the question that asks
+  about them when you close a window, quit or update. Cancel is the first
+  button there.
 - A click on a database tab counts also when the tabs change under the mouse,
   as after typing in a cell.
 - Closing a database without saving no longer leaves a journal file beside it,

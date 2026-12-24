@@ -48,7 +48,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::{
-    answer_on, inform, reports_decision, target_window, unsaved_prompt, unsaved_reports_for, write_atomically,
+    agrees_to_discard, answer_on, inform, reports_decision, target_window, unsaved_prompt, unsaved_reports_for, write_atomically,
     CloseDecision, QuitPrompt, UnsavedReport, Windows, QUIT_PROMPT,
 };
 
@@ -1134,7 +1134,13 @@ fn agreed_to_close(app: &AppHandle, question: &str, confirm: &str) -> Option<Vec
         return None;
     };
     let text = unsaved_prompt(databases).replace("Close anyway?", question);
-    ask(app, "Unsaved Changes", &text, true, (confirm, "Cancel")).then_some(reports)
+    if qa_mode() {
+        eprintln!("qa-updater: Unsaved Changes: {text} -> {confirm}");
+        return Some(reports);
+    }
+    let parent = target_window(app).and_then(|label| app.get_webview_window(&label));
+    let attached = parent.as_ref().map(|window| window.as_ref().window());
+    agrees_to_discard(app, attached.as_ref(), &text, confirm).then_some(reports)
 }
 
 /// Asks on the focused window and waits; `true` only for the first button.
