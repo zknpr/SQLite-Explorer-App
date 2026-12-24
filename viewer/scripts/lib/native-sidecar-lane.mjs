@@ -4373,7 +4373,8 @@ async function runWalWatchdogCase(binary, scratch, note) {
  * counts the sleeps it asks for, not the time they take, so where the OS
  * oversleeps, one wait lasts well past 600 ms of wall time. The single-wait
  * ceilings in runLockWaitCase scale with this, so they still tell one wait from
- * two on such a machine. Median of three.
+ * two on such a machine. The longest of three: on GitHub's macOS runner single
+ * waits took 1.0 to 2.0 s.
  *
  * @returns {number} milliseconds
  */
@@ -4402,7 +4403,7 @@ function measureOneBusyWait(scratch) {
         holder.exec('ROLLBACK');
         holder.close();
     }
-    return walls.sort((a, b) => a - b)[1];
+    return Math.max(...walls);
 }
 
 /**

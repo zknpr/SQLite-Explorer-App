@@ -1967,8 +1967,9 @@ const FRAME_ARMS = [
             const before = value();
             const { round, refused } = await landRound(async () => {
                 const edit = await send('updateCellBatch', goodEdit('f' + i), { inSession: true });
-                const commit = await send('runQuery', ['COMMIT']);
-                return [edit.success ? 'ok' : 'refused: ' + String(edit.errorMessage).slice(0, 80), commit.success ? 'ok' : 'refused'];
+                // A refused edit with nothing unsaved ends the session it began: there is no COMMIT to make.
+                const save = edit.nativeSession?.heldNothing ? 'ok' : answerOf(await send('runQuery', ['COMMIT']));
+                return [edit.success ? 'ok' : 'refused: ' + String(edit.errorMessage).slice(0, 80), save];
             }, () => value() === before, wait);
             rounds.push(round);
             retries.push(refused);
