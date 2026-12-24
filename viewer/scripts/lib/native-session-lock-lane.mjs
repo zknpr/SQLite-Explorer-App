@@ -982,6 +982,13 @@ const JOIN_AT = 0.5;
  */
 const ONE_READ_SHARE = [0.75, 1.3];
 const JOINED_SHARE = 0.8;
+/**
+ * How often an arm judged by such a share (its `share`) runs when the share alone
+ * is off. A busy machine adds CPU time to a read (a metadata read that joined took
+ * 0.83 of a whole one on a CI Mac), while a read started again takes its whole time
+ * in every try.
+ */
+const SHARE_TRIES = 3;
 
 /**
  * The CPU time a key-order read of t2 takes in this sidecar: the reference
@@ -1567,6 +1574,7 @@ const BACKGROUND_ARMS = [
         name: 'the-same-word-during-its-read-leaves-the-read-running-' + journal.toLowerCase(),
         journal,
         setup: addT2,
+        share: 'oneWholeRead',
         body: async (host, dbPath, kept, scanMs, hooks) => {
             const cpu = hooks.sidecarCpuMs;
             const whole = await wholeReadCpuMs(host, cpu);
@@ -1609,6 +1617,7 @@ const BACKGROUND_ARMS = [
         name: 'a-cell-metadata-read-during-the-words-read-joins-it-' + journal.toLowerCase(),
         journal,
         setup: addT2,
+        share: 'joined',
         body: async (host, dbPath, kept, scanMs, hooks) => {
             const cpu = hooks.sidecarCpuMs;
             const whole = await wholeReadCpuMs(host, cpu);
@@ -2209,21 +2218,27 @@ export async function runSessionLockCase(binary, scratch, note) {
             checks++;
         }
 
-        for (const { name, journal, setup, body, expected } of BACKGROUND_ARMS) {
-            copyOf(templates[journal], armPath);
-            setup?.(armPath);
+        for (const { name, journal, setup, body, expected, share } of BACKGROUND_ARMS) {
             const kept = (ms) => (ms < scanMs / 4 ? true : ms > scanMs / 2 ? false : 'between');
-            let outcome;
-            try {
-                outcome = await withHost(binary, armPath, (host, hooks) => body(host, armPath, kept, scanMs, hooks));
-            } catch (error) {
-                outcome = { error: String(error?.message ?? error).slice(0, 300) };
-            } finally {
-                removeArm(armPath);
-            }
-            const checked = Object.fromEntries(Object.entries(outcome).filter(([key]) => !key.endsWith('Ms') && key !== 'commitCount'));
+            const outcomes = [];
+            let checked;
+            do {
+                copyOf(templates[journal], armPath);
+                setup?.(armPath);
+                let outcome;
+                try {
+                    outcome = await withHost(binary, armPath, (host, hooks) => body(host, armPath, kept, scanMs, hooks));
+                } catch (error) {
+                    outcome = { error: String(error?.message ?? error).slice(0, 300) };
+                } finally {
+                    removeArm(armPath);
+                }
+                outcomes.push(outcome);
+                checked = Object.fromEntries(Object.entries(outcome).filter(([key]) => !key.endsWith('Ms') && key !== 'commitCount'));
+            } while (share !== undefined && outcomes.length < SHARE_TRIES && checked[share] === false
+                && JSON.stringify({ ...checked, [share]: true }) === JSON.stringify(expected));
             note(JSON.stringify(checked) === JSON.stringify(expected), 'sidecar/session-lock/' + name,
-                JSON.stringify(outcome) + ` against a first edit of ${scanMs.toFixed(0)} ms`);
+                outcomes.map((outcome) => JSON.stringify(outcome)).join(' then ') + ` against a first edit of ${scanMs.toFixed(0)} ms`);
             checks++;
         }
 
