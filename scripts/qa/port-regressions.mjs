@@ -421,6 +421,44 @@ try {
         await page.keyboard.press('ControlOrMeta+z');
         await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('on its way'));
     });
+    await step('Next, First, a sort, a filter and the page size store the text typed in a cell before they read the rows', async () => {
+        const type = async (rowId, text) => {
+            await cell(rowId, 1).dblclick();
+            await page.locator('.cell-input').fill(text);
+        };
+        const firstRow = id => page.waitForFunction(id => document.querySelector('.data-row')?.dataset.rowid === id, String(id));
+        const sort = page.locator('.header-cell[data-column="value"] .header-sort-button');
+        await table('bulk');
+        await type(3, 'before the page size');
+        await page.locator('#pageSizeSelect').selectOption('500');
+        await page.waitForFunction(() => document.querySelector('#pageIndicator')?.textContent === '1 / 3');
+        assert.equal(await cell(3, 1).innerText(), 'before the page size');
+        await type(4, 'before Next');
+        await page.locator('#btnNext').click();
+        await firstRow(501);
+        await type(503, 'before First');
+        await page.locator('#btnFirst').click();
+        await firstRow(1);
+        assert.equal(await cell(4, 1).innerText(), 'before Next');
+        await type(7, 'a text the order starts with');
+        await sort.click();
+        await firstRow(7);
+        await cell(10, 1).dblclick();
+        await page.locator('.cell-input').fill('needle');
+        await page.locator('#filterInput').fill('needle');
+        await page.locator('#filterInput').press('Enter');
+        await page.waitForFunction(() => document.querySelectorAll('.data-row').length === 1);
+        assert.equal(await cell(10, 1).innerText(), 'needle');
+        await page.locator('#btnClearFilter').click();
+        await firstRow(7);
+        await sort.click();
+        await sort.click();
+        await firstRow(1);
+        await page.locator('#pageSizeSelect').selectOption('5000');
+        await page.locator('#statusText').click();
+        for (let edits = 5; edits > 0; edits--) await page.keyboard.press('ControlOrMeta+z');
+        await page.waitForFunction(() => document.querySelector('[data-rowid="3"] [data-colidx="1"]')?.textContent === 'row 3');
+    });
     await step('the console\'s completion list is readable in every theme', async () => {
         await menu('sql-console');
         try {

@@ -349,7 +349,8 @@ export function leaveCellEdit() {
     return (async () => {
         if (await finished) return state.dbId !== dbId || (leaveCellEdit() ?? true);
         if (session?.refusal && state.editingCellInfo === session) {
-            state.activeCellInput?.focus();
+            // Not from under a filter being typed, which waits for this text.
+            if (!/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName ?? '')) state.activeCellInput?.focus();
             reportRefusal(`Save failed: ${session.refusal}. Correct the value, or press Escape to keep the stored one.`);
         }
         return false;

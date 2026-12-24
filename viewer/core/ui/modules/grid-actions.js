@@ -9,7 +9,7 @@ import {
     renderDataGrid
 } from './grid-render.js';
 import { updateSelectionStates } from './grid-selection.js';
-import { updateStatus, updateToolbarButtons } from './ui.js';
+import { syncPageSizeSelect, updateStatus, updateToolbarButtons } from './ui.js';
 import { updateBatchSidebar } from './sidebar.js';
 import {
     getRowId,
@@ -19,7 +19,7 @@ import {
     getOrderedColumnIndices,
     getOrderedRowIndices
 } from './data-utils.js';
-import { openCellPreview, startCellEdit, openCellInVsCode } from './edit.js';
+import { cancelCellEdit, leaveCellEdit, openCellPreview, startCellEdit, openCellInVsCode } from './edit.js';
 import { noteEditIntent } from './edit-intent.js';
 import {
     GLOBAL_MATCH_SCOPE,
@@ -379,6 +379,21 @@ function getReloadWait(owner, previousWait) {
     };
 }
 
+/**
+ * The one way the page's controls load other rows. What is typed in an open
+ * cell editor is stored first: it was typed over the rows on screen, which an
+ * engine compares it with only until it reads others. Refused, it keeps them
+ * and its editor: null, and `change`, which says what rows to load, is not made.
+ */
+async function loadOtherRows(change, ...load) {
+    const { dbId, selectedTable } = state;
+    const leaving = leaveCellEdit();
+    if (!leaving) cancelCellEdit();
+    else if (!await leaving || state.dbId !== dbId || state.selectedTable !== selectedTable) return null;
+    change();
+    return loadTableData(...load);
+}
+
 async function processFilterQueue(table = state.selectedTable, reloadWait = null) {
     // A table switch resets the filter state. Never let an old debounce reload or
     // focus a different table's controls.
@@ -419,11 +434,18 @@ async function processFilterQueue(table = state.selectedTable, reloadWait = null
     }
 
     if (state.filterApplyPending) {
+        // Typed before the cell editor the user is typing in was opened: it
+        // waits until that is left, for half a text must not be stored for it.
+        if (state.activeCellInput && document.activeElement === state.activeCellInput) {
+            scheduleFilterApply(FILTER_RELOAD_RETRY_MS, table);
+            return undefined;
+        }
         state.filterApplyPending = false;
         const dbId = state.dbId;
-        const result = await loadTableData(false);
+        const result = await loadOtherRows(() => {}, false);
         // Another database is in front: its filters are not this load's to settle.
-        if (state.dbId !== dbId) return result;
+        // Nor are those of a table chosen while a cell's text was stored.
+        if (state.dbId !== dbId || (result === null && state.selectedTable !== table)) return result;
         if (result !== true) {
             // Text typed during the failed request is a distinct successor and
             // should still be tried immediately against the retained grid.
@@ -446,16 +468,19 @@ async function processFilterQueue(table = state.selectedTable, reloadWait = null
             // A genuine query failure must not become the persisted/current
             // predicate. Restore the filter identity paired with the grid that
             // loadTableData deliberately kept mounted; the failed draft remains
-            // in the live input for correction and another debounce/Enter.
+            // in the live input for correction and another debounce/Enter. So
+            // must a filter that a refused cell text kept from loading (null).
             const successful = state.lastSuccessfulFilterState;
             if (successful?.table === table) {
                 state.filterQuery = successful.filterQuery;
                 state.columnFilters = createSafeColumnState(successful.columnFilters);
+                state.currentPageIndex = state.keysetAnchors?.pageIndex ?? 0;
             }
             state.filterApplyPending = false;
             state.filterApplyTable = null;
             state.filterPendingAction = null;
             persistState();
+            if (result === null) return result; // the refusal has the status line
             const details = state.lastGridLoadError ? `: ${state.lastGridLoadError}` : '';
             updateStatus(`Filter failed and was reverted${details}`);
             return result;
@@ -542,12 +567,15 @@ export function onFilterEnter(event) {
     }
 }
 
-export function onPageSizeChange() {
-    state.rowsPerPage = parseInt(document.getElementById('pageSizeSelect').value, 10);
-    state.currentPageIndex = 0;
-    resetMatchNav();
-    loadTableData();
-    persistState();
+export async function onPageSizeChange() {
+    const rowsPerPage = parseInt(document.getElementById('pageSizeSelect').value, 10);
+    const loaded = await loadOtherRows(() => {
+        state.rowsPerPage = rowsPerPage;
+        state.currentPageIndex = 0;
+        resetMatchNav();
+        persistState();
+    });
+    if (loaded === null) syncPageSizeSelect(state.rowsPerPage);
 }
 
 export function onDateFormatChange() {
@@ -562,36 +590,38 @@ export function onDateFormatChange() {
     }
 }
 
-export function goToPage(pageIndex, navIntent) {
+export async function goToPage(pageIndex, navIntent) {
     // While the count is outstanding the pages known are those up to the one
     // shown, and the one after it may exist: its load finds out.
     const pageCount = state.totalPageCount + (state.countStatus === 'pending' ? 1 : 0);
     if (pageIndex >= 0 && pageIndex < pageCount) {
-        state.currentPageIndex = pageIndex;
-        state.scrollPosition = { top: 0, left: 0 };
-        resetMatchNav();
         // Callers without an intent (arbitrary jumps) load via OFFSET.
-        loadTableData(true, false, navIntent);
-        persistState();
+        await loadOtherRows(() => {
+            state.currentPageIndex = pageIndex;
+            state.scrollPosition = { top: 0, left: 0 };
+            resetMatchNav();
+            persistState();
+        }, true, false, navIntent);
     }
 }
 
-export function onColumnSort(columnName) {
-    // Cycle through three states on repeated clicks of the same column:
-    // none (original order) -> ascending -> descending -> none ...
-    if (state.sortedColumn !== columnName) {
-        state.sortedColumn = columnName;
-        state.sortAscending = true;
-    } else if (state.sortAscending) {
-        state.sortAscending = false;
-    } else {
-        // Back to the original, unsorted order.
-        state.sortedColumn = null;
-        state.sortAscending = true;
-    }
-    resetMatchNav();
-    loadTableData();
-    persistState();
+export async function onColumnSort(columnName) {
+    await loadOtherRows(() => {
+        // Cycle through three states on repeated clicks of the same column:
+        // none (original order) -> ascending -> descending -> none ...
+        if (state.sortedColumn !== columnName) {
+            state.sortedColumn = columnName;
+            state.sortAscending = true;
+        } else if (state.sortAscending) {
+            state.sortAscending = false;
+        } else {
+            // Back to the original, unsorted order.
+            state.sortedColumn = null;
+            state.sortAscending = true;
+        }
+        resetMatchNav();
+        persistState();
+    });
 }
 
 export async function applyColumnFilter(columnName, direction = 1) {

@@ -40,7 +40,8 @@ describe('leaving a cell editor', () => {
                 toggle: (name: string, on = !classes.has(name)) => { if (on) classes.add(name); else classes.delete(name); }
             },
             focus() { this.focused++; }, setAttribute() {}, removeAttribute() {}, getAttribute: () => null,
-            addEventListener() {}, removeEventListener() {}, appendChild() {}, append() {}, replaceChildren() {}, scrollIntoView() {},
+            listeners: {} as Record<string, (event?: unknown) => unknown>,
+            addEventListener(type: string, listener: () => void) { this.listeners[type] = listener; }, removeEventListener() {}, appendChild() {}, append() {}, replaceChildren() {}, scrollIntoView() {},
             setSelectionRange() {}, select() {}, querySelector: () => null, querySelectorAll: () => [], closest: () => null, matches: () => false
         } as any;
     };
@@ -467,6 +468,127 @@ describe('leaving a cell editor', () => {
             assert.equal(await done, true);
             assert.equal(state.cellPreviewInfo, null);
         }
+    });
+
+    /** The controls of a page of `people`, each with what its load then asks for. */
+    async function pageControls() {
+        const actions = await import(modules + 'grid-actions.js');
+        const { initGridControls } = await import(modules + 'grid-events.js');
+        initGridControls();
+        const on = (id: string, type = 'click') => (event?: unknown) => (elements.get(id) as any).listeners[type](event);
+        const columnFilter: any = Object.assign(element(), { tagName: 'INPUT', dataset: { column: 'name' } });
+        (globalThis as any).document.querySelectorAll = (selector: string) => (selector === '.column-filter' ? [columnFilter] : []);
+        const key = { key: 'Enter', preventDefault() {}, stopPropagation() {} };
+        const filled = (id: string, value: string, then: () => unknown) => () => {
+            elements.get(id).value = value;
+            return then();
+        };
+        /** The second of four pages, filtered. */
+        const reset = () => Object.assign(state, {
+            rowsPerPage: 2, pageSize: 2, currentPageIndex: 1, totalPageCount: 4, totalRecordCount: 8, totalRecordCountIsExact: true,
+            countStatus: 'ready', sortedColumn: null, sortAscending: true, filterQuery: 'w', columnFilters: {},
+            keysetAnchors: { table: 'people', pageIndex: 1, pageSize: 2, first: null, last: null },
+            lastSuccessfulFilterState: { table: 'people', filterQuery: 'w', columnFilters: {} }
+        });
+        elements.get('pageSizeSelect').options = [{ value: '2' }, { value: '3' }];
+        const first = { offset: 0 };
+        return {
+            reset,
+            controls: {
+                'First': [on('btnFirst'), first],
+                'Previous': [on('btnPrev'), first],
+                'Next': [on('btnNext'), { offset: 4 }],
+                'Last': [on('btnLast'), { offset: 6 }],
+                'a sort': [() => actions.onColumnSort('name'), { orderBy: 'name' }],
+                'the page size': [filled('pageSizeSelect', '3', on('pageSizeSelect', 'change')), { offset: 0, pageSize: 3 }],
+                'Enter in the filter': [filled('filterInput', 'o', () => on('filterInput', 'keydown')(key)), { offset: 0, globalFilter: 'o' }],
+                'the Search button': [filled('filterInput', 'o', on('btnApplyFilter')), { offset: 0, globalFilter: 'o' }],
+                'a cleared filter': [on('btnClearFilter'), { offset: 0, globalFilter: undefined }],
+                'a filter typed': [filled('filterInput', 'o', async () => {
+                    on('filterInput', 'input')({ target: elements.get('filterInput') });
+                    await settle(400);
+                }), { offset: 0, globalFilter: 'o' }],
+                'a column filter': [() => { columnFilter.value = 'o'; return actions.applyColumnFilter('name'); },
+                    { offset: 0, filters: [{ column: 'name', value: 'o' }] }],
+                'a cleared column filter': [() => { state.columnFilters = { name: 'z' }; columnFilter.value = 'z'; return actions.clearColumnFilter('name'); },
+                    { offset: 0, filters: [] }]
+            } as Record<string, [() => unknown, Record<string, unknown>]>
+        };
+    }
+    const pageState = () => JSON.stringify([state.currentPageIndex, state.sortedColumn, state.sortAscending, state.rowsPerPage, state.filterQuery]);
+
+    it('stores the text before other rows of the table are asked for, by every control of the page', async () => {
+        const { controls, reset } = await pageControls();
+        const showSecondPage = () => {
+            reset();
+            for (const id of ['filterInput', 'pageSizeSelect']) elements.get(id).value = id === 'filterInput' ? 'w' : '2';
+            state.gridData = [[1, 'one'], [2, 'two']];
+        };
+        for (const [name, [use, asked]] of Object.entries(controls)) {
+            showSecondPage();
+            const calls: any[] = [];
+            answer = () => { calls.push('stored'); return 1; };
+            stub('fetchTableData', async (_table: string, options: any) => {
+                calls.push(options);
+                return { rows: [[3, 'three'], [4, 'four']] };
+            });
+            stub('fetchTableCount', async () => ({ count: 8, isExact: true }));
+            typeInline('typed');
+            await use();
+            await settle(5);
+            assert.equal(calls[0], 'stored', name);
+            for (const [key, value] of Object.entries(asked)) assert.deepEqual(calls[1][key], value, `${name}: ${key}`);
+            assert.deepEqual(state.gridData, [[3, 'three'], [4, 'four']], name);
+            assert.equal(state.editingCellInfo, null, name);
+
+            // Refused: the page, its sort and its filter stay, and so does the editor.
+            showSecondPage();
+            const before = pageState();
+            calls.length = 0;
+            answer = () => { throw new Error('CHECK constraint failed'); };
+            const refused = typeInline('typed');
+            await use();
+            await settle(5);
+            assert.deepEqual(calls, [], name);
+            assert.equal(status(), 'Save failed: CHECK constraint failed. Correct the value, or press Escape to keep the stored one.', name);
+            assert.deepEqual([state.activeCellInput, refused.value], [refused, 'typed'], name);
+            if (name !== 'a cleared column filter') assert.equal(pageState(), before, name);
+            assert.deepEqual(state.gridData, [[1, 'one'], [2, 'two']], name);
+            if (name === 'the page size') assert.equal(elements.get('pageSizeSelect').value, '2');
+            state.editingCellInfo = null;
+            state.activeCellInput = null;
+        }
+    });
+
+    it('does not take the focus from a filter being typed when the cell text is refused', async () => {
+        const { controls, reset } = await pageControls();
+        reset();
+        answer = () => { throw new Error('refused'); };
+        const input = typeInline('typed');
+        const filter = elements.get('filterInput');
+        (globalThis as any).document.activeElement = Object.assign(filter, { tagName: 'INPUT' });
+        await controls['a filter typed'][0]();
+        assert.equal(input.focused, 0);
+        assert.equal(filter.value, 'o');
+    });
+
+    it('holds a filter typed before the cell editor was opened until that editor is left', async () => {
+        const { controls, reset } = await pageControls();
+        reset();
+        const asked: any[] = [];
+        stub('fetchTableData', async (_table: string, options: any) => { asked.push(options.globalFilter); return { rows: [[1, 'typed']] }; });
+        stub('fetchTableCount', async () => ({ count: 1, isExact: true }));
+        const input = typeInline('typ');
+        (globalThis as any).document.activeElement = input;
+        await controls['a filter typed'][0]();
+        assert.deepEqual([writes, asked], [[], []], 'half a text is not stored for it');
+        assert.equal(state.activeCellInput, input);
+        input.value = 'typed';
+        enter();
+        (globalThis as any).document.activeElement = null;
+        await settle(150);
+        assert.deepEqual(writes, [['people', 1, 'name', 'typed']]);
+        assert.deepEqual(asked, ['o']);
     });
 
     it('tells the host when a typed text starts and stops being unsaved work', async () => {

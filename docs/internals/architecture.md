@@ -93,8 +93,11 @@ I/O via the bridge.
   answer that comes after a switch says in the status line which database it is about.
 - **Leaving a cell stores what was typed in it** (`edit.js` `leaveCellEdit`). A click on another cell,
   table or database, Refresh and Reload finish the open editor, inline or large, before they go on
-  (`finishCellEdit`, as Save does); a refused value keeps the user there with the reason in the
-  status line, and Escape drops the text. What the open editor holds now is what is stored, also while
+  (`finishCellEdit`, as Save does). So does every control that loads other rows of the table: the
+  pager, a sort, a filter, the page size (`grid-actions.js` `loadOtherRows`, the only load there). The
+  native engine holds an edit against what its page showed only until it reads the table's next page.
+  A filter typed before the editor was opened waits until that is left. A refused value keeps the
+  user there with the reason in the status line, and Escape drops the text. What the open editor holds now is what is stored, also while
   an earlier text is on its way (`storeEditor`): another cell's goes behind that one at once; the same
   cell's waits for the answer, which says what row and value it goes over, and an editor typed on
   meanwhile stays open. A text the status line tells is not replaced by the success of another edit

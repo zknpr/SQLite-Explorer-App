@@ -3,6 +3,7 @@ import './vscode_mock_setup';
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert';
 import { createDeferred } from './helpers/deferred';
+import { inertDrawing } from './helpers/inert-element';
 
 const stateModulePath = '../../core/ui/modules/state.js';
 const apiModulePath = '../../core/ui/modules/api.js';
@@ -154,12 +155,14 @@ function installFilterDocument(options: {
         },
         addEventListener(type: string, listener: (event: any) => any) {
             containerListeners.set(type, listener);
-        }
+        },
+        appendChild() {}
     };
     elements.gridContainer = gridContainer;
 
     (globalThis as any).document = {
         activeElement: null,
+        ...inertDrawing,
         getElementById(id: string) {
             return options.cells?.get(id) ?? elements[id] ?? null;
         },
@@ -198,7 +201,7 @@ async function prepareState(columns: Array<{ name: string; type: string }>) {
     state.filterQuery = '';
     state.isGridReloading = false;
     state.isLoadingData = false;
-    state.editingCellInfo = { rowIdx: 0, colIdx: 0 };
+    state.editingCellInfo = null;
     state.matchNav = { scope: null, term: null, matches: [], currentIndex: -1 };
     state.filterTimer = null;
     state.filterApplyPending = false;
@@ -519,6 +522,7 @@ describe('filter controls', () => {
         try {
             assert.strictEqual(await loadTableData(false, false), true);
             assert.deepStrictEqual(state.gridData, [['working row']]);
+            (elements.gridContainer as any).innerHTML = 'the working grid';
 
             globalInput.value = 'broken draft';
             const { onFilterInput } = await import(gridActionsModulePath);
@@ -537,7 +541,7 @@ describe('filter controls', () => {
             assert.strictEqual(state.filterApplyTable, null);
             assert.strictEqual(
                 (elements.gridContainer as any).innerHTML,
-                undefined,
+                'the working grid',
                 'a failed background filter must leave the successful grid mounted'
             );
         } finally {
