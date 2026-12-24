@@ -55,8 +55,13 @@
 - Text typed in a cell, the inspector, Add Row or Batch Update is stored the way
   SQLite stores it: leading zeros, a plus sign, hexadecimal and long numbers in
   a `TEXT` column stay as typed. The line breaks of a text stay as they are.
-- Text typed in a cell is stored when you click elsewhere, and the app asks
-  about it when you close the tab, the window or the app.
+- Text typed in a cell is stored when you click elsewhere, also on another page,
+  a sort or a filter, and the app asks about it when you close the tab, the
+  window or the app. So is text typed while an earlier one is still being
+  stored, and Save includes it.
+- A text that the database refuses stays in its cell when the rows are drawn
+  again, and the rows marked on the screen are the ones that Delete removes.
+  Where its cell is gone, the line at the bottom repeats the text.
 - Format JSON and Compact JSON change white space only.
 - Batch Update keeps what you typed when an update is refused or cancelled, and
   an emptied field says that it stores an empty string.
