@@ -347,7 +347,7 @@ export function leaveCellEdit() {
         if (session?.refusal && state.editingCellInfo === session) {
             // Not from under a filter being typed, which waits for this text.
             if (!/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName ?? '')) state.activeCellInput?.focus();
-            reportRefusal(`Save failed: ${session.refusal}. Correct the value, or press Escape to keep the stored one.`);
+            reportRefusal(`Save failed: ${asSentence(session.refusal)} Correct the value, or press Escape to keep the stored one.`);
         }
         return false;
     })();
@@ -379,9 +379,9 @@ async function openAfterLeaving(leaving, rowIdx, rowId, open) {
 /**
  * The page is loaded again under an open inline editor. One with a text typed
  * in it stays (holdCellEditor). `gone` says why it cannot; its text is then
- * told.
+ * told, once `reload`, whose status would take its place, has ended.
  */
-export function releaseCellEdit(gone = null) {
+export function releaseCellEdit(gone = null, reload = null) {
     const session = state.editingCellInfo;
     const draft = hasInlineDraft() ? state.activeCellInput.value : null;
     if (draft !== null && gone === null) return;
@@ -390,7 +390,7 @@ export function releaseCellEdit(gone = null) {
     state.activeCellInput = null;
     noteCellDraft();
     // One on its way tells its own end.
-    if (draft !== null && draft !== session.sent) tellNotChanged(session, gone, draft);
+    if (draft !== null && draft !== session.sent) tellNotChanged(session, gone, draft, reload);
 }
 
 /**
@@ -429,19 +429,22 @@ function mountCellInput(cellEl, input) {
 }
 
 /** As releaseCellEdit with a reason, for a cell preview the caller closes. */
-export function releaseCellPreview(gone) {
+export function releaseCellPreview(gone, reload = null) {
     const session = state.cellPreviewInfo;
     if (!hasPreviewDraft() || largeEditor.text() === session.sent) return;
     session.ended = true;
-    tellNotChanged(session, gone, largeEditor.text() ?? '');
+    tellNotChanged(session, gone, largeEditor.text() ?? '', reload);
 }
 
-function tellNotChanged({ table, columnName }, why, text) {
-    void tellText(`${table}.${columnName} was not changed: ${why}. ${typedText(text)}`);
+function tellNotChanged({ table, columnName }, why, text, reload) {
+    void tellText(`${table}.${columnName} was not changed: ${why}. ${typedText(text)}`, reload);
 }
 
 const typedText = (text) =>
     `Typed text: "${text.length > TOLD_TEXT_CODE_UNITS ? `${text.slice(0, TOLD_TEXT_CODE_UNITS)}…` : text}"`;
+
+/** A reason with a sentence behind it. */
+const asSentence = (reason) => (reason.endsWith('.') ? reason : `${reason}.`);
 
 /** A load under way, and what waits for it, end with a status of their own, which would take the place of one set now. */
 async function loadEnded() {
@@ -459,7 +462,8 @@ async function updateStatusAfterLoad(message) {
 const isTextTold = () => toldText !== '' && !!document.getElementById('statusText')?.textContent.startsWith(toldText);
 
 /** Tells a typed text that no editor shows any more, beside one the status line tells already. */
-async function tellText(message) {
+async function tellText(message, reload = null) {
+    await reload;
     await loadEnded();
     toldText = isTextTold() && !toldText.includes(message) ? `${toldText} ${message}` : message;
     updateStatus(toldText);
@@ -602,7 +606,7 @@ async function saveCellEditOnce() {
             reportRefusal(`Save failed: ${errorMessage}`);
         } else {
             if (state.editingCellInfo === editSession) cleanupCellEdit();
-            await tellText(`Save failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}.${columnName}: ${errorMessage}. ${typedText(newValue)}`);
+            await tellText(`Save failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}.${columnName}: ${asSentence(errorMessage)} ${typedText(newValue)}`);
         }
         return false;
     } finally {
@@ -1207,7 +1211,7 @@ async function saveCellPreviewOnce() {
             reportRefusal(`Save failed: ${errorMessage}`);
             showModalError('cellPreviewModal', `Save failed: ${errorMessage}`);
         } else {
-            await tellText(`Save failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}.${columnName}: ${errorMessage}${valueMode === 'null' ? '' : `. ${typedText(newValue)}`}`);
+            await tellText(`Save failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}.${columnName}: ${asSentence(errorMessage)}${valueMode === 'null' ? '' : ` ${typedText(newValue)}`}`);
         }
         return false;
     } finally {

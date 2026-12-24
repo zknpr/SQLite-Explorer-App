@@ -32,7 +32,7 @@ import { getErrorMessage } from './utils.js';
 import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-change-guard.js';
 import { keepEnterSingleLine, pasteWithoutTrailingLineBreak } from './text-editor.js';
 import { operationDatabase } from './operation-database.js';
-import { leaveCellEdit } from './edit.js';
+import { leaveCellEdit, releaseCellEdit, releaseCellPreview } from './edit.js';
 
 let isApplyingBatchUpdate = false;
 let activeSchemaLoadToken = 0;
@@ -943,6 +943,8 @@ export async function reloadFromDisk() {
     // the reload was asked for — the incoming database's own switch reload is
     // already on its way and owns the status line from here.
     const requestedDbId = state.dbId;
+    let reloadEnded;
+    const reload = new Promise(resolve => { reloadEnded = resolve; });
 
     try {
         // A text still in a cell editor is an edit like any other: stored, it
@@ -959,8 +961,11 @@ export async function reloadFromDisk() {
             updateStatus('Reload cancelled');
             return;
         }
+        // What was typed since, over the rows the reload replaces.
+        releaseCellEdit('the database was read again', reload);
         if (connectionResult?.connected === true) {
             applyConnectionResult(connectionResult);
+            releaseCellPreview('the database was read again', reload);
             closeDatabaseTargetModals({ connectionReplaced: true });
         }
         // The successful reopen has replaced the logical database even when
@@ -977,8 +982,6 @@ export async function reloadFromDisk() {
         state.gridReadOnlyRowReasons = {};
         state.keysetAnchors = null;
         state.renderedTable = null;
-        state.editingCellInfo = null;
-        state.activeCellInput = null;
         showLoading();
         updateToolbarButtons();
         persistState();
@@ -1019,5 +1022,6 @@ export async function reloadFromDisk() {
         }
     } finally {
         isReloadingFromDisk = false;
+        reloadEnded();
     }
 }

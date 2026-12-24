@@ -71,7 +71,7 @@ describe('leaving a cell editor', () => {
                 if (!elements.has(id)) elements.set(id, element());
                 return elements.get(id);
             },
-            querySelector: () => null, querySelectorAll: () => [], createElement: element, createTextNode: () => element()
+            querySelector: () => null, querySelectorAll: () => [], createElement: element, createDocumentFragment: element, createTextNode: () => element()
         };
         ({ state } = await import(modules + 'state.js'));
         ({ backendApi } = await import(modules + 'api.js'));
@@ -105,9 +105,14 @@ describe('leaving a cell editor', () => {
 
     it('stores the text before another table is opened, and stays when it is refused', async () => {
         const { selectTableItem } = await import(modules + 'sidebar.js');
-        const refusal = new Error('CHECK constraint failed: name');
+        let refusal = new Error('A refusal that is a sentence.');
         answer = () => { throw refusal; };
         const input = typeInline('typed');
+        await selectTableItem('notes', 'table');
+        assert.equal(status(), 'Save failed: A refusal that is a sentence. Correct the value, or press Escape to keep the stored one.');
+        writes = [];
+        input.focused = 0;
+        refusal = new Error('CHECK constraint failed: name');
         await selectTableItem('notes', 'table');
         assert.deepEqual(writes, [['people', 1, 'name', 'typed']]);
         assert.equal(state.selectedTable, 'people');
@@ -274,6 +279,31 @@ describe('leaving a cell editor', () => {
         state.activeCellInput.value = text;
         return state.activeCellInput;
     }
+
+    it('tells a text typed while the file is read again, after the status of the reload', async () => {
+        const { reloadFromDisk } = await import(modules + 'sidebar.js');
+        for (const large of [false, true]) {
+            const read = createDeferred<unknown>();
+            stub('refreshFile', () => read.promise);
+            stub('fetchSchema', async () => ({ tables: [{ identifier: 'people', identity: { kind: 'rowid' } }], views: [], indexes: [] }));
+            stub('getTableInfo', async () => [{ ordinal: 0, identifier: 'name', declaredType: 'TEXT', isRequired: 0, defaultExpression: null, primaryKeyPosition: 0 }]);
+            stub('fetchTableCount', async () => 1);
+            stub('fetchTableData', async () => { await settle(5); return { rows: [[1, 'read again']] }; });
+            state.selectedTable = 'people';
+            const reload = reloadFromDisk();
+            if (large) {
+                await editor.openCellPreview(0, 0, 1);
+                elements.get('cellPreviewTextarea').value = 'typed meanwhile';
+                state.cellPreviewInfo.dirty = true;
+            } else typeInline('typed meanwhile');
+            read.resolve({ connected: true, readOnly: false });
+            await reload;
+            await settle(5);
+            assert.deepEqual([state.editingCellInfo, state.cellPreviewInfo, state.gridData], [null, null, [[1, 'read again']]]);
+            assert.equal(status(), 'people.name was not changed: the database was read again. Typed text: "typed meanwhile"');
+            assert.deepEqual(writes, []);
+        }
+    });
 
     it('stores what was typed on in a cell whose earlier text is still on its way, by Enter, a leave or a Save', async () => {
         for (const goOn of [enter, editor.leaveCellEdit, editor.finishCellEdit]) {

@@ -116,9 +116,7 @@ const transientStateDefaults = () => ({
     // (edit.js startCellEdit). Carrying the descriptor per database while its
     // input is transient would restore a non-null editingCellInfo with a null
     // activeCellInput on the way back, and the codebase reads that pair as "an
-    // editor is live": loadTableData would skip renderDataGrid (leaving the
-    // OUTGOING database's rows on screen over the incoming one's gridData),
-    // grid-render's editorHoldsWindow() would return true forever so the
+    // editor is live": grid-render's editorHoldsWindow() would return true forever so the
     // virtual window stops updating, and clicks/Enter/shortcuts would be
     // swallowed. So the descriptor is transient too — an inline edit simply
     // cannot survive a switch, because its DOM cannot.

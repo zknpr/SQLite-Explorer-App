@@ -5074,9 +5074,8 @@ test('two concurrent opens of one path resolve to a single database, not two sid
 // descriptor were per-database while its input is transient, switching BACK to
 // a database left mid-edit would restore a non-null editingCellInfo with a null
 // activeCellInput — a state the codebase reads as "an editor is live":
-// loadTableData skips renderDataGrid (leaving the OUTGOING database's rows on
-// screen over the incoming one's gridData), editorHoldsWindow() returns true so
-// the virtual window freezes, and grid clicks/Enter/shortcuts are swallowed.
+// editorHoldsWindow() returns true so the virtual window freezes, and grid
+// clicks/Enter/shortcuts are swallowed.
 // Reachable with no tab strip at all — Open Recent and the open-dedupe switch
 // both call setActiveDb.
 test('an inline edit does not survive a database switch in either direction', async () => {

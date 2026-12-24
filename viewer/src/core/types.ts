@@ -203,6 +203,8 @@ export interface ColumnMetadata {
   isRowidAlias?: boolean;
   /** The collation a WITHOUT ROWID primary key compares this member with. */
   primaryKeyCollation?: string;
+  /** True for a STRICT table's ANY column, which stores a text as it was typed. */
+  isStrictAny?: boolean;
 }
 
 /**
