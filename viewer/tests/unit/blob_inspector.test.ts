@@ -1488,8 +1488,13 @@ describe('BlobInspector oversized containment', () => {
         };
         const utf8 = (text: string) => new TextEncoder().encode(text);
 
-        /** Replace one TEXT cell through uploadFile; `encoding` is the database's, `known` whether the cell was read from it. */
-        async function replace(file: Uint8Array, { current = utf8('old'), encoding = 'utf-8', known = true } = {}) {
+        /**
+         * Replace one TEXT cell through uploadFile; `encoding` is the database's, `known` whether the cell was
+         * read from it, `loaded` how many of its bytes the inspector holds, `preview` whether it holds the
+         * decoded text the grid gave it instead of stored bytes.
+         */
+        async function replace(file: Uint8Array, { current = utf8('old'), encoding = 'utf-8', known = true, loaded = current.byteLength, preview = false }:
+            { current?: Uint8Array, encoding?: string, known?: boolean, loaded?: number, preview?: boolean } = {}) {
             const { BlobInspector } = await import(inspectorModulePath);
             const { backendApi } = await import(apiModulePath);
             const { state } = await import(stateModulePath);
@@ -1515,7 +1520,8 @@ describe('BlobInspector oversized containment', () => {
             (globalThis as any).document = { getElementById: (id: string) => (id === 'statusText' ? status : null) };
             const inspector = Object.create(BlobInspector.prototype);
             Object.assign(inspector, {
-                currentData: current, currentType: { type: 'text' }, currentStorageClass: 'text', currentRowId: 1, currentColName: 'body',
+                currentData: preview ? utf8(new TextDecoder(encoding, { ignoreBOM: true }).decode(current).slice(0, loaded)) : current.slice(0, loaded),
+                currentHexNeedsSnapshot: preview, currentType: { type: 'text' }, currentStorageClass: 'text', currentRowId: 1, currentColName: 'body',
                 currentCellInfo: { rowIdx: 0, colIdx: 0 }, isUploading: false, setUploadState() {}, inspect() {},
                 currentOversizedMetadata: known
                     ? { storageClass: 'text', byteLength: current.byteLength, textEncoding: encoding } : null
@@ -1562,10 +1568,86 @@ describe('BlobInspector oversized containment', () => {
         it('keeps UTF-8 text, with or without NUL characters, as it is', async () => {
             for (const encoding of ['utf-8', 'utf-16le', 'utf-16be']) {
                 for (const text of ['caff\u00e8', 'first\0second\0', 'a\0', '']) {
-                    if (text === 'a\0' && encoding === 'utf-16le') continue; // the bytes of 'a' in that database
+                    // The bytes of 'a' in UTF-16LE: that text in such a database, and refused in a UTF-16BE one (below).
+                    if (text === 'a\0' && encoding !== 'utf-8') continue;
+                    assert.deepStrictEqual((await replace(utf8(text), { encoding })).stored, [text]);
+                }
+                for (const text of ['first\0seconds\0', 'id,name\n1,\0\n2,abcd\0\n']) {
                     assert.deepStrictEqual((await replace(utf8(text), { encoding })).stored, [text]);
                 }
             }
+        });
+
+        // The first article of the Universal Declaration of Human Rights, and a line with emoji.
+        const PROSE = {
+            English: 'All human beings are born free and equal in dignity and rights. They are endowed with reason and conscience and should act towards one another in a spirit of brotherhood.\n',
+            Russian: 'Все люди рождаются свободными и равными в своем достоинстве и правах. Они наделены разумом и совестью и должны поступать в отношении друг друга в духе братства.\n',
+            Arabic: 'يولد جميع الناس أحرارا متساوين في الكرامة والحقوق. وقد وهبوا عقلا وضميرا وعليهم أن يعامل بعضهم بعضا بروح الإخاء.\n',
+            Hindi: 'सभी मनुष्यों को गौरव और अधिकारों के मामले में जन्मजात स्वतन्त्रता और समानता प्राप्त है। उन्हें बुद्धि और अन्तरात्मा की देन प्राप्त है और परस्पर उन्हें भाईचारे के भाव से बर्ताव करना चाहिए।\n',
+            Thai: 'มนุษย์ทั้งหลายเกิดมามีอิสระและเสมอภาคกันในเกียรติศักดิ์และสิทธิ ต่างมีเหตุผลและมโนธรรม และควรปฏิบัติต่อกันด้วยเจตนารมณ์แห่งภราดรภาพ\n',
+            Greek: 'Όλοι οι άνθρωποι γεννιούνται ελεύθεροι και ίσοι στην αξιοπρέπεια και τα δικαιώματα. Είναι προικισμένοι με λογική και συνείδηση, και οφείλουν να συμπεριφέρονται μεταξύ τους με πνεύμα αδελφοσύνης.\n',
+            Chinese: '人人生而自由，在尊严和权利上一律平等。他们赋有理性和良心，并应以兄弟关系的精神相对待。\n',
+            Japanese: '　すべての人間は、生まれながらにして自由であり、かつ、尊厳と権利とについて平等である。人間は、理性と良心とを授けられており、互いに同胞の精神をもって行動しなければならない。\n',
+            Korean: '모든 인간은 태어날 때부터 자유로우며 그 존엄과 권리에 있어 동등하다. 인간은 천부적으로 이성과 양심을 부여받았으며 서로 형제애의 정신으로 행동하여야 한다.\n',
+            emoji: 'Fête 🎉 👩‍👩‍👧 🦀 👍🏽 🇮🇹 ❤️ 😀\n'
+        };
+
+        for (const encoding of ['utf-16le', 'utf-16be'] as const) {
+            for (const [language, sentence] of Object.entries(PROSE)) {
+                const text = sentence.repeat(40);
+                it(`stores the ${language} text of a cell's own saved file in a ${encoding} database`, async () => {
+                    const file = utf16(text, encoding);
+                    for (const loaded of [file.byteLength, 1001]) {
+                        assert.deepStrictEqual((await replace(file, { current: file, encoding, loaded })).stored, [text]);
+                    }
+                });
+                it(`stores the ${language} text of a file saved from another value in a ${encoding} database`, async () => {
+                    const file = utf16(text, encoding);
+                    for (const known of [true, false]) assert.deepStrictEqual((await replace(file, { encoding, known })).stored, [text]);
+                });
+                it(`keeps ${language} text, CSV and JSON in UTF-8 as they are in a ${encoding} database`, async () => {
+                    const line = sentence.trim();
+                    for (const saved of [text, `id,body\n1,"${line}"\n2,\n`, JSON.stringify([{ id: 1, body: line }]), `[${JSON.stringify(line)}]`]) {
+                        assert.deepStrictEqual((await replace(utf8(saved), { encoding })).stored, [saved]);
+                    }
+                });
+                it(`refuses ${language} UTF-16 text in the byte order a ${encoding} database does not use`, async () => {
+                    const { stored, status } = await replace(utf16(text, encoding === 'utf-16le' ? 'utf-16be' : 'utf-16le'), { encoding });
+                    assert.deepStrictEqual(stored, []);
+                    assert.match(status, /byte order mark/);
+                });
+            }
+
+            it(`stores a short value's own saved file in a ${encoding} database, whatever its bytes read as`, async () => {
+                // Several of these are printable ASCII byte for byte.
+                for (const text of ['你好', '再见', '一', 'これは', 'привет', 'हिन्दी', '5\n', 'a\u0001b', '\ufeff你好', '😀']) {
+                    const file = utf16(text, encoding);
+                    assert.deepStrictEqual((await replace(file, { current: file, encoding })).stored, [text]);
+                    // The inspector shows a value it has just stored, which was not read back from the database.
+                    assert.deepStrictEqual((await replace(file, { current: utf8(text), encoding, known: false })).stored, [text]);
+                }
+            });
+        }
+
+        it('knows a value\'s own saved file by the part of its text the grid showed', async () => {
+            for (const encoding of ['utf-16le', 'utf-16be'] as const) {
+                const text = 'раздел\u001e'.repeat(400);
+                const file = utf16(text, encoding);
+                assert.deepStrictEqual((await replace(file, { current: file, encoding, loaded: 300, preview: true })).stored, [text]);
+            }
+        });
+
+        it('stores the value the inspector shows from its own UTF-8 file, control characters included', async () => {
+            const text = 'a\0b!';
+            for (const encoding of ['utf-8', 'utf-16le', 'utf-16be']) {
+                assert.deepStrictEqual((await replace(utf8(text), { current: utf8(text), encoding, known: false })).stored, [text]);
+            }
+        });
+
+        it('refuses in words a file that could be UTF-8 or UTF-16', async () => {
+            const { stored, status } = await replace(utf8('a\0'), { encoding: 'utf-16be' });
+            assert.deepStrictEqual(stored, []);
+            assert.strictEqual(status, 'Replace failed: t.txt could be UTF-8 or UTF-16 and cannot replace a TEXT cell. Save it with a byte order mark.');
         });
 
         it('shows the new value in the grid, on the row its new key names', async () => {

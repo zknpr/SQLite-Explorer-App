@@ -230,31 +230,65 @@ function byteOrderMarkEncoding(bytes) {
     return bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 'utf-8' : null;
 }
 
+/** A control character other than white space. */
+const CONTROL_CHARACTER = /[\0-\x08\x0e-\x1f]/;
+
 /**
- * Whether bytes decoded as UTF-16 read as text in that byte order: no control
- * characters but white space, and more characters below U+0100 than ones that
- * would be below it in the other order. For bytes that are valid UTF-8 too,
- * more than half must be below U+0100.
+ * The reading that is text of a file without a byte order mark, in a UTF-16
+ * database: `utf8` (null where the bytes are not UTF-8), `utf16`, or null where
+ * that cannot be told. It judges the bytes, not the letters, so it holds in any
+ * script: UTF-16 that is valid UTF-8 has a control character or white space in
+ * the same half of most byte pairs, and the high byte of a pair names a
+ * character's block, so a text has no more different high bytes than low ones
+ * unless it is read in the wrong byte order.
  */
-function readsAsUtf16(text, validUtf8) {
-    let low = 0;
-    let swapped = 0;
-    for (let i = 0; i < text.length; i++) {
-        const unit = text.charCodeAt(i);
-        if (unit < 0x20 && !(unit >= 0x09 && unit <= 0x0d)) return false;
-        if (unit < 0x100) low++;
-        else if ((unit & 0xff) === 0) swapped++;
+function textReading(utf8, utf16) {
+    const highBytes = new Set();
+    const lowBytes = new Set();
+    let highControls = 0;
+    let lowControls = 0;
+    for (let i = 0; i < utf16.length; i++) {
+        const unit = utf16.charCodeAt(i);
+        highBytes.add(unit >> 8);
+        lowBytes.add(unit & 0xff);
+        if (unit < 0x2000) highControls++;
+        if ((unit & 0xff) < 0x20) lowControls++;
     }
-    return validUtf8 ? low * 2 > text.length : low > swapped;
+    const half = utf16.length / 2;
+    if (utf8 !== null && highControls <= half) return lowControls > half ? null : utf8;
+    return CONTROL_CHARACTER.test(utf16) || highBytes.size > lowBytes.size ? null : utf16;
+}
+
+/**
+ * The text of a file that is the inspected value itself, as Save Full and
+ * Download write it, or null for any other file. The inspector holds the value,
+ * or the first part of it and its stored length.
+ */
+function inspectedValueIn(bytes, operation, decode) {
+    let shown;
+    try {
+        shown = decodeCellTextPrefix(operation.originalValue, operation.originalEncoding, false);
+    } catch {
+        return null; // Stored bytes that are no text: no file can be told by them.
+    }
+    const storedLength = operation.originalByteLength;
+    if (!shown || (storedLength !== undefined && storedLength !== bytes.byteLength)) return null;
+    for (const encoding of operation.textEncoding ? [operation.textEncoding] : CELL_TEXT_ENCODINGS) {
+        const text = decode(encoding);
+        if (storedLength === undefined ? text === shown : text?.startsWith(shown)) return text;
+    }
+    return null;
 }
 
 /**
  * The text of a file that replaces a TEXT cell. Save Full and Download write
  * the stored bytes, so in a UTF-16 database such a file is UTF-16 without a
- * byte order mark. Every other file is UTF-8, or UTF-16 with a mark. A mark is
- * dropped unless the value being replaced starts with one as well.
+ * byte order mark. The value's own file is known by its bytes; every other one
+ * is UTF-8, UTF-16 with a mark, or UTF-16 that cannot be UTF-8 text, and is
+ * refused where that cannot be told. A mark is dropped unless the value being
+ * replaced starts with one as well.
  */
-async function decodeReplacementText(bytes, fileName, currentBytes, readStoredEncoding) {
+async function decodeReplacementText(bytes, fileName, operation, readStoredEncoding) {
     const decode = (encoding) => {
         try {
             return new TextDecoder(encoding, { fatal: true, ignoreBOM: true }).decode(bytes);
@@ -262,18 +296,24 @@ async function decodeReplacementText(bytes, fileName, currentBytes, readStoredEn
             return null; // Not valid in this encoding.
         }
     };
+    const own = inspectedValueIn(bytes, operation, decode);
+    if (own !== null) return own;
     const marked = byteOrderMarkEncoding(bytes);
-    let text = decode(marked ?? 'utf-8');
-    if (!marked && bytes.includes(0)) {
+    const decoded = decode(marked ?? 'utf-8');
+    let text = decoded;
+    // Without a NUL, bytes that are not UTF-8 are as likely in an 8-bit encoding as in UTF-16.
+    if (!marked && (decoded === null ? bytes.includes(0) : CONTROL_CHARACTER.test(decoded))) {
         const stored = await readStoredEncoding();
         const utf16 = stored === 'utf-8' ? null : decode(stored);
-        if (utf16 !== null && readsAsUtf16(utf16, text !== null)) text = utf16;
+        if (utf16 !== null) text = textReading(decoded, utf16);
     }
     if (text === null) {
-        throw new Error(`${fileName} is not valid UTF-8 and cannot replace a TEXT cell. `
-            + 'Save it as UTF-8, or as UTF-16 with a byte order mark.');
+        throw new Error(decoded === null
+            ? `${fileName} is not valid UTF-8 and cannot replace a TEXT cell. `
+                + 'Save it as UTF-8, or as UTF-16 with a byte order mark.'
+            : `${fileName} could be UTF-8 or UTF-16 and cannot replace a TEXT cell. Save it with a byte order mark.`);
     }
-    return marked && !byteOrderMarkEncoding(currentBytes ?? []) ? text.slice(1) : text;
+    return marked && !byteOrderMarkEncoding(operation.originalValue ?? []) ? text.slice(1) : text;
 }
 
 function validateCellReadMetadata(metadata) {
@@ -568,6 +608,11 @@ export class BlobInspector {
             targetColumn: this.currentColName,
             targetCell: { ...this.currentCellInfo },
             originalValue: this.currentData,
+            // What originalValue is encoded in (stored bytes, or a preview of the
+            // decoded text), and the length of the stored value it is the start of.
+            originalEncoding: this.currentOversizedMetadata && !this.currentHexNeedsSnapshot
+                ? this.currentOversizedMetadata.textEncoding : 'utf-8',
+            originalByteLength: this.currentOversizedMetadata?.byteLength,
             textEncoding: this.currentOversizedMetadata?.textEncoding,
             targetStorageClass:
                 this.currentOversizedMetadata?.storageClass
@@ -774,7 +819,7 @@ export class BlobInspector {
                 replacementValue = await decodeReplacementText(
                     uint8Array,
                     file.name,
-                    originalValue,
+                    operation,
                     () => this.readStoredTextEncoding(operation)
                 );
                 if (!this.isReplacementOperationCurrent(operation)) return this.reportReplacementAbandoned(operation);
