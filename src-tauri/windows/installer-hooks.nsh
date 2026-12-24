@@ -57,21 +57,72 @@
   ${EndIf}
 !macroend
 
+; In an update: 1 while the installer waits for the app to be closed, 2 once Cancel was
+; clicked meanwhile.
+Var AppWait
+
+; NSIS would end the installer under its running section: the wait ends it instead.
+!define MUI_CUSTOMFUNCTION_ABORT StopTheWait
+Function StopTheWait
+  ${If} $AppWait <> 0
+    StrCpy $AppWait 2
+    Abort
+  ${EndIf}
+FunctionEnd
+
+!macro EnableCancel enable
+  GetDlgItem $0 $HWNDPARENT 2
+  EnableWindow $0 ${enable}
+!macroend
+
+; This window above the other programs' windows, once: -1 is topmost, -2 not topmost,
+; 0x13 no move, no size, no activation. Windows can refuse the installer the front (the
+; app that started it has hidden its windows), and then opens any new window of it, a
+; message box too, behind the active one. It does not refuse this. Another program
+; comes in front again when the user turns to it; the one that stayed active meanwhile
+; only by its title bar or close button (Windows raises a window when it activates it).
+!macro ShowInFront
+  System::Call 'user32::SetWindowPos(p $HWNDPARENT, p -1, i 0, i 0, i 0, i 0, i 0x13)'
+  System::Call 'user32::SetWindowPos(p $HWNDPARENT, p -2, i 0, i 0, i 0, i 0, i 0x13)'
+!macroend
+
 ; In an update, the app that started it asked about its own unsaved work and is
-; exiting: gives it about twelve seconds to go. A file opened from Explorer runs in a
-; process of its own, which nobody has asked: what is open after that is asked about.
+; exiting. A file opened from Explorer runs in a process of its own, which nobody has
+; asked: after about three seconds this page says that the app is still open, and the
+; update goes on once it is closed, or ends with Cancel, before any file has changed.
 !macro WaitForTheUpdatedApp
   !insertmacro AppStartedThis
   ${If} $R5 = 1
   ${AndIfNot} ${Silent}
+    !insertmacro ShowInFront
     Push $5
-    ${For} $5 1 40
+    StrCpy $5 0
+    ${Do}
       !insertmacro AppIsOpen
       ${If} $R5 = 0
-        ${ExitFor}
+      ${OrIf} $AppWait = 2
+        ${ExitDo}
+      ${EndIf}
+      IntOp $5 $5 + 1
+      ${If} $5 = 10
+        !insertmacro MUI_HEADER_TEXT "SQLite Explorer is still open" "Save your changes and close it. The update then goes on by itself."
+        DetailPrint "Waiting for SQLite Explorer to be closed. To stop the update, click Cancel."
+        StrCpy $AppWait 1
+        !insertmacro EnableCancel 1
+        !insertmacro ShowInFront
+        System::Call 'user32::FlashWindow(p $HWNDPARENT, i 1)'
       ${EndIf}
       Sleep 250
-    ${Next}
+    ${Loop}
+    ${If} $AppWait <> 0
+      !insertmacro EnableCancel 0
+      ; Read after the button is off: no click can come any more.
+      ${If} $AppWait = 2
+        Quit
+      ${EndIf}
+      StrCpy $AppWait 0
+      !insertmacro MUI_HEADER_TEXT "$(MUI_TEXT_INSTALLING_TITLE)" "$(MUI_TEXT_INSTALLING_SUBTITLE)"
+    ${EndIf}
     Pop $5
   ${EndIf}
 !macroend
@@ -88,13 +139,12 @@ Function WaitUntilAppIsClosedAtStart
 FunctionEnd
 
 ; Again before files are replaced or removed: the app can have been opened since, and
-; the uninstaller has no check at its start.
+; the uninstaller has no check at its start. An update runs no uninstaller.
 !macro NSIS_HOOK_PREINSTALL
   !insertmacro WaitForTheUpdatedApp
   !insertmacro WaitUntilAppIsClosed 'Abort "SQLite Explorer is still open. Close it, then try again."'
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  !insertmacro WaitForTheUpdatedApp
   !insertmacro WaitUntilAppIsClosed 'Abort "SQLite Explorer is still open. Close it, then try again."'
 !macroend
