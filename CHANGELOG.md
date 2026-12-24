@@ -98,8 +98,8 @@
 - Closing a tab, a window or the app asks about a change that is still being
   made.
 - The Return key no longer discards unsaved changes in the question that asks
-  about them when you close a window, quit or update. Cancel is the first
-  button there.
+  about them when you close a window, quit or update. Only a press of the button
+  that says so does.
 - A click on a database tab counts also when the tabs change under the mouse,
   as after typing in a cell.
 - Closing a database without saving no longer leaves a journal file beside it,
@@ -116,9 +116,10 @@
 
 ### Opening files
 
-- A database opened by a symbolic link opens read-only and names the file to
-  open instead. On macOS, Finder and the Open dialog open the real file
-  themselves, and it can be edited as usual.
+- A database picked by a symbolic link in Open Database opens read-only and
+  names the file to open instead. The real file opens, and can be edited as
+  usual, from Finder and the Open dialog on macOS, and on Linux when the app is
+  started with the link.
 - When several files are opened at once, the line at the bottom names each one
   that could not be opened, also when others open after it.
 - Refresh From Disk opens the new file when the old one was replaced, and finds
@@ -153,8 +154,9 @@
 - A setting changed in one window applies in all of them, and saving one no
   longer puts back an older value of another. A `settings.json` that is not
   valid JSON is kept beside the new one.
-- Started from a terminal, the app keeps running after the terminal is closed
-  (macOS and Linux).
+- Started from a terminal in the background and left running after `exit`, the
+  app no longer stops at the next message it writes there (macOS and Linux).
+  Closing the terminal's window still ends an app that was started in it.
 
 ### Updates
 
