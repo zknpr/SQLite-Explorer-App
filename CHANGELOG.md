@@ -110,6 +110,8 @@
 
 - A database opened by a symbolic link opens read-only and names the file to
   open instead.
+- When several files are opened at once, the line at the bottom names each one
+  that could not be opened, also when others open after it.
 - Refresh From Disk opens the new file when the old one was replaced, and finds
   FTS3 and FTS4 tables that another program added.
 - On the WebAssembly engine, a database that another program writes while it is

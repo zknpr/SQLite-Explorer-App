@@ -1387,7 +1387,7 @@ try {
         await one.close();
 
         const none = await launch(['/nowhere/missing.db']);
-        await none.waitForFunction(() => document.querySelector('#statusText')?.textContent.startsWith('Open failed'));
+        await none.waitForFunction(() => document.querySelector('#statusText')?.textContent.startsWith('Could not open missing.db: '));
         assert.match(await status(none), /No such file: \/nowhere\/missing\.db/);
         assert.match(await none.locator('#gridContainer').innerText(), /Select a table/);
         assert.equal((await seen(none)).titles.at(-1), 'untitled.db — SQLite Explorer');

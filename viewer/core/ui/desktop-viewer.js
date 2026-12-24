@@ -911,30 +911,39 @@ if (!bridge) {
         //
         // Every link ends in a `.catch`, so the chain can never settle
         // rejected: a file that fails to open is reported and the next one is
-        // still attempted.
+        // still attempted. An open that succeeds ends in "Ready" on the same
+        // line, so what failed is said again once the last one is through.
         let shellOpenChain = Promise.resolve();
-        bridge.onOpenFile?.((path) => {
+        let shellOpensLeft = 0;
+        let shellOpenFailures = [];
+        const openShellPath = (path) => {
+            shellOpensLeft++;
             shellOpenChain = shellOpenChain
                 .then(() => host.openFromShellPath(path))
-                .catch(surface('Open failed'));
-        });
+                .catch((error) => {
+                    console.error(error);
+                    shellOpenFailures.push(`Could not open ${path.split(/[\\/]/).pop()}: ${error?.message ?? error}`);
+                    updateStatus(shellOpenFailures.join(' '));
+                })
+                .then(() => {
+                    if (--shellOpensLeft > 0 || shellOpenFailures.length === 0) return;
+                    updateStatus(shellOpenFailures.join(' '));
+                    shellOpenFailures = [];
+                });
+        };
+        bridge.onOpenFile?.(openShellPath);
 
         // Files dropped on the window. Tauri handles OS drag-and-drop natively,
         // so this arrives as PATHS from the shell rather than as an HTML5 drop
         // the page could see (dnd.js's cell-upload handlers are registered for
         // the VS Code and web builds and never fire here for that reason).
         //
-        // Sequential, not Promise.all: openFromPath dedupes by canonical path
-        // and each open activates the database it opened, so racing a multi-file
-        // drop would leave the last one to RESOLVE active rather than the last
-        // one dropped, and would boot every engine at once. (The cap itself no
-        // longer depends on this: the host counts in-flight opens, because two
-        // SEPARATE lanes racing each other cannot be serialised from inside
-        // either one.) Every file is attempted even if an earlier one fails.
-        bridge.onDragDropPaths?.(async (paths) => {
-            for (const path of paths ?? []) {
-                await host.openFromShellPath(path).catch(surface(`Could not open ${path}`));
-            }
+        // One after the other, in the line above: openFromPath dedupes by
+        // canonical path and each open activates the database it opened, so
+        // racing a multi-file drop would leave the last one to RESOLVE active
+        // rather than the last one dropped, and would boot every engine at once.
+        bridge.onDragDropPaths?.((paths) => {
+            for (const path of paths ?? []) openShellPath(path);
         });
 
         // VS Code intercepts these outside the webview; the desktop wires them here.
