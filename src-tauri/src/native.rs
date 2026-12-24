@@ -481,10 +481,11 @@ const KNOWN_METHODS: [&str; 43] = [
     "historyEntriesHeld",
     // `updateCellBatch(table, request, label, maxEditValueBytes,
     // historyReplayToken, answerToken, undoLimit)`: `request` is
-    // `{identity, keyColumns?, columns, edits, n, patch?}` (src/core/history-codec.ts
+    // `{identity, keyColumns?, columns, edits, n, patch?, shown?}` (src/core/history-codec.ts
     // encodeCellEdits): `columns` identifiers the worker validates and quotes,
     // `edits` one JSON text of tagged values bound as a value and expanded by
-    // SQLite (jsonb_each), never SQL text. The seventh argument is the undo limit
+    // SQLite (jsonb_each), never SQL text, and `shown` the tagged value a one-cell
+    // edit replaces, only compared. The seventh argument is the undo limit
     // (see insertRowWithHistory), covering the batch's prior values, which stay in
     // the sidecar's TEMP tables; the answer is the history handle and the rows a
     // key write moved.
