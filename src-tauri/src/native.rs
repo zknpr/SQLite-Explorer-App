@@ -10838,9 +10838,22 @@ mod tests {
         STAGED_ONLY.with(|staged| staged.set(false));
     }
 
+    /// Does `step`, on Windows for up to 5 s: a program that has a new file open for a moment
+    /// (a virus scanner, the search index) keeps its folder from being renamed or removed.
+    /// A handle the app kept is still there at the end.
+    fn once_let_go(step: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            match step() {
+                Err(_) if cfg!(windows) && Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+                done => return done,
+            }
+        }
+    }
+
     /// Removes a test's dest folder and the staging root beside it.
     fn remove_test_dir(dir: &Path) {
-        fs::remove_dir_all(dir).unwrap();
+        once_let_go(|| fs::remove_dir_all(dir)).unwrap();
         let _ = fs::remove_dir_all(staging_root_path(dir));
     }
 
@@ -12917,9 +12930,9 @@ mod tests {
         let (folder, folder_dacl, dest_renamed, folder_renamed) = seen.lock().unwrap().clone().expect("the sidecar wrote");
         let landed = fs::read(&dest).ok();
         let left: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| e.file_name()).collect();
-        let renamed_after = fs::rename(&dir, &moved).is_ok();
+        let renamed_after = once_let_go(|| fs::rename(&dir, &moved)).is_ok();
         if renamed_after {
-            fs::rename(&moved, &dir).unwrap();
+            once_let_go(|| fs::rename(&moved, &dir)).unwrap();
         }
         remove_test_dir(&dir);
         outcome.unwrap();
