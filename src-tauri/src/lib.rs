@@ -470,6 +470,22 @@ fn navigation_pin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .build()
 }
 
+/// macOS ended the process that runs a window's page (memory pressure, a crash):
+/// loads the page again, as tauri does by itself where nothing is unsaved. With
+/// unsaved work the pin refused that load, on the last report of a page that no
+/// longer exists, and the window stayed empty. The work went with the page: nothing
+/// is left to protect, so its report is dropped first and the user is told.
+#[cfg(target_os = "macos")]
+fn page_process_ended<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> UnsavedState {
+    let label = webview.window().label().to_string();
+    let lost = take_unsaved(&webview.state::<Windows>(), &label);
+    eprintln!("the page process of window {label} ended; loading the page again");
+    if let Err(e) = webview.reload() {
+        eprintln!("could not load the page of window {label} again: {e}");
+    }
+    lost
+}
+
 /// A webview without the request pin still has the navigation pin, so a failure
 /// here is reported, not fatal: closing the window would leave the app unusable
 /// on a WebView2 that lacks an API this needs.
@@ -3458,6 +3474,28 @@ fn set_unsaved_state(
     }
 }
 
+/// Takes what window `label`'s page last reported, leaving "nothing unsaved": for a
+/// page that is gone and cannot take its report back.
+#[cfg(any(target_os = "macos", test))]
+fn take_unsaved(windows: &Windows, label: &str) -> UnsavedState {
+    // The map's lock is released before the state's is taken.
+    let state = windows.states.lock().unwrap().get(label).cloned();
+    state.map_or_else(UnsavedState::default, |state| std::mem::take(&mut *state.unsaved.lock().unwrap()))
+}
+
+/// What the user reads after `page_process_ended`; `None` when nothing was unsaved.
+#[cfg(any(target_os = "macos", test))]
+fn lost_with_the_page(lost: UnsavedState) -> Option<String> {
+    let what = match lost.databases {
+        0 => return None,
+        1 => "the unsaved changes of 1 database are lost. Its file is as last saved: open it".to_string(),
+        databases => {
+            format!("the unsaved changes of {databases} databases are lost. Their files are as last saved: open them")
+        }
+    };
+    Some(format!("macOS ended the process that shows this window, and {what} again from File > Open Recent."))
+}
+
 /// Narrows a page-reported open-path list to paths the user actually picked
 /// this session.
 ///
@@ -5248,6 +5286,12 @@ pub fn run() {
         Err(error) => panic!("Invalid QA WebDriver port: {error}"),
     };
     let builder = builder.plugin(navigation_pin());
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_web_content_process_terminate(|webview| {
+        if let Some(sentence) = lost_with_the_page(page_process_ended(webview)) {
+            tell_user(webview.app_handle(), Some(webview.window().label()), "Unsaved Changes Lost", &[sentence]);
+        }
+    });
     // Ctrl+Q and Ctrl+Shift+N while a Windows webview has the keyboard; see
     // `shell_keys`. After the pin, so a webview gets its request pin first.
     #[cfg(windows)]
@@ -8969,6 +9013,34 @@ mod tests {
         let pin = &pin[..pin.find("\n}\n").expect("end of navigation_pin")];
         assert!(pin.contains("reported_unsaved(&windows, &label)"), "{pin}");
         assert!(pin.contains("navigation_refusal(url, &allowed, unsaved)"), "{pin}");
+    }
+
+    /// A page whose process macOS ended cannot take its report of unsaved work back, and
+    /// the pin refused the load that brings the window back: it stayed empty (seen in the
+    /// app with one unsaved edit). The report goes before the load, for that window alone,
+    /// and the user is told when it named unsaved work.
+    #[test]
+    fn a_page_whose_process_ended_loads_again_and_its_lost_work_is_told() {
+        let windows = Windows::default();
+        *window_state(&windows, "main").unsaved.lock().unwrap() = normalise_unsaved(true, 2);
+        *window_state(&windows, "db-1").unsaved.lock().unwrap() = normalise_unsaved(true, 1);
+        let page = served_origin().join("viewer.html").unwrap();
+        let refusal = |label| navigation_refusal(&page, &[served_origin()], reported_unsaved(&windows, label));
+        assert_eq!(refusal("main"), Some(NavigationRefusal::UnsavedChanges));
+        let lost = take_unsaved(&windows, "main");
+        assert_eq!(refusal("main"), None);
+        assert_eq!(refusal("db-1"), Some(NavigationRefusal::UnsavedChanges), "another window keeps its own");
+        assert!(lost_with_the_page(lost).unwrap().contains("the unsaved changes of 2 databases are lost. Their files are as last saved"));
+        assert!(lost_with_the_page(normalise_unsaved(true, 1)).unwrap().contains("the unsaved changes of 1 database are lost. Its file is as last saved"));
+        assert_eq!(lost_with_the_page(take_unsaved(&windows, "main")), None);
+        assert_eq!(take_unsaved(&windows, "never seen"), UnsavedState::default());
+
+        let source = include_str!("lib.rs");
+        let live = &source[..source.find("#[cfg(test)]\nmod tests").expect("tests module")];
+        let ended = live.split("fn page_process_ended<").nth(1).expect("page_process_ended");
+        let ended = &ended[..ended.find("\n}\n").expect("end of page_process_ended")];
+        assert!(ended.find("take_unsaved(").unwrap() < ended.find("webview.reload()").unwrap(), "{ended}");
+        assert!(live.contains("on_web_content_process_terminate(|webview|"));
     }
 
     /// Windows paths come back from `canonicalize` in the verbatim form, and the

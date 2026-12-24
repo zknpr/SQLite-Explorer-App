@@ -105,6 +105,8 @@
   program has the file open says so, instead of "Access is denied".
 - A long statement in the SQL console is no longer given up after ten minutes.
 - Point at the line at the bottom to read a message that is too long for it.
+- When macOS ends the process that shows a window with unsaved changes, the
+  window loads again and says that they are lost. Before, it stayed empty.
 
 ### Opening files
 

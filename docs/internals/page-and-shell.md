@@ -82,7 +82,9 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   refuses a document load on the app's own origin (a reload: WebView2's F5 and Ctrl+R, a
   context menu's Reload, `location.reload()`) while the window's page reports unsaved
   work (`navigation_refusal`): the document's heap is where every pending edit lives,
-  and the shell reaps the window's sidecars on the next page load.
+  and the shell reaps the window's sidecars on the next page load. On macOS, when the
+  system ends the page's own process, that report is dropped before the page is loaded
+  again, and the user is told what was lost (`page_process_ended`).
 
 - **Windows menu shortcuts** (`shell_keys.rs`): a focused WebView2 sends its keys to
   the browser process, so no menu accelerator fires. WebView2's `AcceleratorKeyPressed`
