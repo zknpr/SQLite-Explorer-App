@@ -131,7 +131,9 @@ export async function runTableReadCases({ binary, scratch, note }) {
     for (const [index, kase] of cases.entries()) {
         const dbPath = path.join(directory, `case-${index}.sqlite`);
         fs.rmSync(dbPath, { force: true });
-        const seed = new DatabaseSync(dbPath);
+        // Two cases rewrite sqlite_schema under writable_schema, which
+        // node:sqlite's defensive default (Node 24.20 on) refuses.
+        const seed = new DatabaseSync(dbPath, { defensive: false });
         seed.exec(kase.schema ?? TABLE_READ_SCHEMA);
         seed.close();
         const session = startSidecar(binary, dbPath, 'rw');
