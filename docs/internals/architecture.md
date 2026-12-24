@@ -97,17 +97,21 @@ I/O via the bridge.
   pager, a sort, a filter, the page size (`grid-actions.js` `loadOtherRows`, the only load there). The
   native engine holds an edit against what its page showed only until it reads the table's next page.
   A filter typed before the editor was opened waits until that is left. A refused value keeps the
-  user there with the reason in the status line, and Escape drops the text. What the open editor holds now is what is stored, also while
-  an earlier text is on its way (`storeEditor`): another cell's goes behind that one at once; the same
-  cell's waits for the answer, which says what row and value it goes over, and an editor typed on
-  meanwhile stays open. A text the status line tells is not replaced by the success of another edit
-  (`tellText`). Another database does not wait longer than a second
-  (`leaveDatabaseEdit`: a busy one takes no call), and a switch no click asked for (a file opened
-  from Finder) not at all: the host says `leavingDatabase` just before the swap, so the write still
-  goes to the database left. A refusal that comes later is told with the database, the cell and the
+  user there with the reason in the status line, and Escape drops the text. What the open editor holds
+  now is what is stored, also while an earlier text is on its way (`storeEditor`): another cell's goes
+  behind that one at once; the same cell's waits for the answer, which says what row and value it goes
+  over, and an editor typed on meanwhile stays open. A text the status line tells is not replaced by
+  the success of another edit, nor by the status of what drew the grid again (`tellText`). Another
+  database does not wait longer than a second (`leaveDatabaseEdit`: a busy one takes no call), and a
+  switch no click asked for (a file opened from Finder) not at all: the host says `leavingDatabase`
+  just before the swap, so the write still goes to the database left. A refusal that comes later is told with the database, the cell and the
   text. The commit a blur starts waits for the pointer to come up, since a stored value draws the
   database tabs anew under the press. A refresh leaves a typed text in its editor
   (`releaseCellEdit`); when its table or the connection is gone, the status line tells the text.
+  The rows of a load are always drawn, for a click acts on the rows in `state`: `renderDataGrid` takes
+  an open inline editor along to its record's new cell, with its text and the focus (`holdCellEditor`).
+  Where the page has that record or column no more, the editor ends and its text is told, so no text
+  that is not on the screen is sent later.
   A text field turns CRLF and CR into LF, so what it shows of a stored text is what an edit is
   compared with, and an edit is stored with the breaks the text had (`keepLineBreaks`).
 - **A typed cell text is unsaved work** before the engine holds it: from the first character that

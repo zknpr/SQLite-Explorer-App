@@ -13,6 +13,7 @@ import {
     getOrderedColumnIndices
 } from './data-utils.js';
 import { getMarkedCellIds, syncSelectedRowsDOM, syncSelectionDOM } from './grid-selection.js';
+import { holdCellEditor } from './edit.js';
 
 const OVERSIZED_BLOB_PREVIEW_BYTES = 16;
 export const MIN_COLUMN_WIDTH = 30;
@@ -956,10 +957,9 @@ function editorHoldsWindow() {
  * Revalidate the row and column windows against the live scroll position,
  * rebuilding the materialized slice when the visible range drifted near/past
  * its edges. No-ops while an inline cell edit is live — the DOM must stay
- * frozen so the editor's <textarea> survives (mirrors the render-skip in
- * loadTableData); cleanupCellEdit schedules a revalidation when the edit ends.
- * A grid rendered in full has no window, but is re-rendered here too when a
- * commit replaced its page under that render skip.
+ * frozen so the editor's <textarea> survives; cleanupCellEdit schedules a
+ * revalidation when the edit ends. A grid rendered in full has no window, but
+ * is re-rendered here too should its page have been replaced undrawn.
  * Returns true when it changed the DOM.
  */
 export function updateVirtualGridWindow() {
@@ -977,9 +977,8 @@ export function updateVirtualGridWindow() {
         return false;
     }
     if (editorHoldsWindow()) return false;
-    // A background commit replaced the page under a skipped render. Re-render
-    // from current state (captures the live scroll position, so the viewport
-    // does not move).
+    // The page was replaced undrawn. Re-render from current state (captures the
+    // live scroll position, so the viewport does not move).
     if (mounted.gridDataRef !== state.gridData) {
         renderDataGrid();
         return true;
@@ -1114,9 +1113,7 @@ export function scheduleVirtualGridUpdate() {
 export function ensureGridRowMaterialized(rowIdx) {
     let vw = virtualWindow;
     if (!vw) {
-        // Every row is built, but possibly from a page an inline edit kept off
-        // screen: render the committed one before the caller (the next editor,
-        // started before the frame cleanupCellEdit scheduled) addresses it.
+        // Every row is built, of this page: see updateVirtualGridWindow.
         if (fullGrid) updateVirtualGridWindow();
         return;
     }
@@ -1202,7 +1199,14 @@ export function noteColumnWidthsChanged() {
 // FULL GRID RENDER
 // ================================================================
 
+/** Every draw of the whole grid passes here, so that none leaves an open cell editor behind. */
 export function renderDataGrid(savedScrollTop = null, savedScrollLeft = null) {
+    const putEditorBack = holdCellEditor();
+    drawDataGrid(savedScrollTop, savedScrollLeft);
+    putEditorBack?.();
+}
+
+function drawDataGrid(savedScrollTop, savedScrollLeft) {
     const focusedCell = parkFocusForRender();
     // Whatever window described the previous DOM is invalid the moment we
     // rebuild (or bail before rebuilding).

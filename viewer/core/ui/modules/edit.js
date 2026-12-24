@@ -119,10 +119,9 @@ export function startCellEdit(rowIdx, colIdx, rowId) {
     // Scroll it into the window first; no-op on fully rendered pages.
     ensureGridCellMaterialized(rowIdx, colIdx);
 
-    // The caller read rowId from the grid as it was drawn. A page committed
-    // under an open editor is drawn only by the call above, so this position
-    // can now hold another record: an editor here would show that record's
-    // value and save it to the row the caller named.
+    // The caller read rowId from the grid as it was drawn. Should this position
+    // hold another record now, an editor here would show that record's value
+    // and save it to the row the caller named.
     const row = state.gridData[rowIdx];
     if (!row || String(getRowId(row, rowIdx)) !== String(rowId)) {
         updateStatus('The rows changed. Select the cell again.');
@@ -185,9 +184,6 @@ export function startCellEdit(rowIdx, colIdx, rowId) {
     // Replace cell content with input
     const currentText = state.editingCellInfo.originalText;
 
-    cellEl.innerHTML = '';
-    cellEl.classList.add('editing');
-
     // Create input element
     const input = document.createElement('textarea');
     input.className = 'cell-input';
@@ -198,7 +194,7 @@ export function startCellEdit(rowIdx, colIdx, rowId) {
     state.editingCellInfo.originalText = input.value;
     input.spellcheck = false;
 
-    cellEl.appendChild(input);
+    mountCellInput(cellEl, input);
     input.focus();
 
     state.activeCellInput = input;
@@ -382,8 +378,8 @@ async function openAfterLeaving(leaving, rowIdx, rowId, open) {
 
 /**
  * The page is loaded again under an open inline editor. One with a text typed
- * in it stays: the load leaves the grid as drawn until it closes
- * (grid-data.js). `gone` says why it cannot stay; its text is then told.
+ * in it stays (holdCellEditor). `gone` says why it cannot; its text is then
+ * told.
  */
 export function releaseCellEdit(gone = null) {
     const session = state.editingCellInfo;
@@ -395,6 +391,41 @@ export function releaseCellEdit(gone = null) {
     noteCellDraft();
     // One on its way tells its own end.
     if (draft !== null && draft !== session.sent) tellNotChanged(session, gone, draft);
+}
+
+/**
+ * Before the grid is drawn again, every cell of it new: null, or what takes the
+ * open inline editor to the new cell of its record, text, focus and all. Where
+ * the page has that no more, the editor ends and its text is told.
+ */
+export function holdCellEditor() {
+    const { editingCellInfo: session, activeCellInput: input } = state;
+    if (!session || !input) return null;
+    const focused = document.activeElement === input;
+    const { selectionStart, selectionEnd } = input;
+    // Off the page it loses the focus, which is not the user leaving it.
+    input.removeEventListener('blur', onCellInputBlur);
+    return () => {
+        const cell = resolveDisplayedCell(session.table, session.rowId, session.columnName);
+        if (cell) ensureGridCellMaterialized(cell.rowIdx, cell.colIdx);
+        const cellEl = cell && document.getElementById(`cell-${cell.rowIdx}-${cell.colIdx}`);
+        if (!cellEl) {
+            releaseCellEdit('its row is not on the page now');
+            return;
+        }
+        Object.assign(session, cell);
+        mountCellInput(cellEl, input);
+        input.addEventListener('blur', onCellInputBlur);
+        if (!focused) return;
+        input.focus({ preventScroll: true });
+        input.setSelectionRange?.(selectionStart, selectionEnd);
+    };
+}
+
+function mountCellInput(cellEl, input) {
+    cellEl.innerHTML = '';
+    cellEl.classList.add('editing');
+    cellEl.appendChild(input);
 }
 
 /** As releaseCellEdit with a reason, for a cell preview the caller closes. */
@@ -412,12 +443,12 @@ function tellNotChanged({ table, columnName }, why, text) {
 const typedText = (text) =>
     `Typed text: "${text.length > TOLD_TEXT_CODE_UNITS ? `${text.slice(0, TOLD_TEXT_CODE_UNITS)}…` : text}"`;
 
-/** A load under way ends with a status of its own, which would take the place of one set now. */
+/** A load under way, and what waits for it, end with a status of their own, which would take the place of one set now. */
 async function loadEnded() {
-    await null; // a refresh that calls this is not in contentRefreshPromise yet
-    while (state.contentRefreshPromise) {
+    do {
         try { await state.contentRefreshPromise; } catch { /* the refresh reports itself */ }
-    }
+        await new Promise(resolve => { setTimeout(resolve); });
+    } while (state.contentRefreshPromise);
 }
 
 async function updateStatusAfterLoad(message) {
@@ -672,7 +703,9 @@ export function cancelCellEdit() {
     state.editingCellInfo.ended = true;
     cleanupCellEdit();
     focusEditorCell(input);
-    updateCellDom(rowIdx, colIdx, originalValue);
+    // The page can have been read again under the editor.
+    const row = state.gridData[rowIdx];
+    updateCellDom(rowIdx, colIdx, row ? getCellValue(row, colIdx) : originalValue);
     clearSelection();
 }
 
@@ -698,7 +731,7 @@ function cleanupCellEdit() {
     noteCellDraft();
     // The virtualized window stays frozen while an inline edit is active so
     // the <textarea> can't be rebuilt away; catch up now in case the user
-    // scrolled during the edit or a background commit replaced the page.
+    // scrolled during the edit.
     scheduleVirtualGridUpdate();
 }
 

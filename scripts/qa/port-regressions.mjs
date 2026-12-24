@@ -459,6 +459,64 @@ try {
         for (let edits = 5; edits > 0; edits--) await page.keyboard.press('ControlOrMeta+z');
         await page.waitForFunction(() => document.querySelector('[data-rowid="3"] [data-colidx="1"]')?.textContent === 'row 3');
     });
+    await step('a refused text keeps the page as it is, and stays in its editor when the rows are drawn again', async () => {
+        const editor = page.locator('.cell-input');
+        const status = pattern => page.waitForFunction(pattern => new RegExp(pattern).test(document.querySelector('#statusText')?.textContent ?? ''), pattern);
+        const rows = () => page.evaluate(() => [...document.querySelectorAll('.data-row')].map(row => row.dataset.rowid));
+        const refuse = async () => {
+            await cell(2, 1).dblclick();
+            await editor.fill('by key');
+            await editor.press('Enter');
+            await status('^Save failed: UNIQUE');
+        };
+        const deleteRow = async (id, left) => {
+            await page.locator(`.data-row[data-rowid="${id}"] .row-select-button`).click();
+            await page.locator('#btnDeleteRows').click();
+            await page.locator('#btnSubmitDelete').click();
+            await page.waitForFunction(left => document.querySelectorAll('.data-row').length === left, left);
+        };
+        const undoDelete = async () => {
+            await page.locator('#statusText').click();
+            await page.keyboard.press('ControlOrMeta+z');
+            await page.waitForFunction(() => document.querySelectorAll('.data-row').length === 2);
+        };
+        await table('codes');
+        await refuse();
+        await page.locator('.header-cell[data-column="code"] .header-sort-button').click();
+        await status('press Escape to keep the stored one\\.$');
+        assert.deepEqual(await page.evaluate(() => [document.activeElement?.className, document.activeElement?.value]), ['cell-input', 'by key']);
+        assert.equal(await page.locator('.sort-indicator').count(), 0);
+        // A filter being typed keeps the focus, and has to wait for the text.
+        await page.locator('#filterInput').fill('on its');
+        await page.waitForTimeout(700);
+        assert.deepEqual([await rows(), await editor.inputValue()], [['1', '2'], 'by key']);
+        assert.equal(await page.evaluate(() => document.activeElement?.id), 'filterInput');
+        await page.locator('#filterInput').fill('');
+        await page.waitForTimeout(700);
+
+        await editor.evaluate(input => { input.focus(); input.setSelectionRange(2, 4); });
+        await page.evaluate(() => document.querySelector('#dateFormatSelect').dispatchEvent(new Event('change')));
+        await page.waitForTimeout(300);
+        assert.deepEqual(await cell(2, 1).locator('.cell-input').evaluateAll(inputs => inputs.map(input =>
+            [document.activeElement === input, input.value, input.selectionStart, input.selectionEnd])), [[true, 'by key', 2, 4]]);
+
+        await deleteRow(1, 1);
+        assert.equal(await cell(2, 1).locator('.cell-input').inputValue(), 'by key');
+        await editor.press('Escape');
+        assert.equal(await cell(2, 1).innerText(), 'on its way');
+        await undoDelete();
+
+        await refuse();
+        await deleteRow(2, 1);
+        await status('^codes\\.code was not changed: its row is not on the page now\\. Typed text: "by key"$');
+        // A cell takes no click in the first tenth of a second of an editor.
+        await page.waitForTimeout(200);
+        await cell(1, 1).click();
+        assert.equal(await page.locator('.data-cell.cell-selected').count(), 1, 'a click selects again');
+        await undoDelete();
+        assert.ok(errors.length > 0 && errors.every(error => /UNIQUE/.test(error)), errors.join('\n'));
+        errors.length = 0;
+    });
     await step('the console\'s completion list is readable in every theme', async () => {
         await menu('sql-console');
         try {

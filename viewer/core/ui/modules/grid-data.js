@@ -6,6 +6,7 @@ import { updatePagination, renderDataGrid } from './grid-render.js';
 // safe because the binding is a hoisted function declaration only called at
 // runtime — the same shape grid-actions.js already relies on.
 import { clearCellSelection } from './grid-selection.js';
+import { releaseCellEdit } from './edit.js';
 import { resetMatchNav } from './match-nav.js';
 import { getActiveFilterValue } from '../../../src/core/filter-utils.ts';
 import { getErrorMessage } from './utils.js';
@@ -518,23 +519,12 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             state.scrollPosition.top = container.scrollTop;
         }
 
-        // Optimization: If editing, skip render to avoid destroying the active editor
-        if (!showSpinner && state.editingCellInfo) {
-            // We updated gridData, so the data is fresh.
-            // We skip the DOM update to keep the <textarea> alive.
-            // updateCellDom in edit.js handles the visual update of the modified cell.
-        } else {
-            renderDataGrid(state.scrollPosition.top, state.scrollPosition.left);
-            // The on-screen grid now reflects this table; remember it so the next
-            // load can distinguish a same-table refetch from a table switch.
-            state.renderedTable = requestedTable;
-        }
-
-        if (container) {
-            container.scrollLeft = state.scrollPosition.left;
-            container.scrollTop = state.scrollPosition.top;
-        }
-
+        // Always: a click acts on the rows in `state`, so the ones on screen
+        // must be those. An open cell editor goes along (holdCellEditor).
+        renderDataGrid(state.scrollPosition.top, state.scrollPosition.left);
+        // The on-screen grid now reflects this table; remember it so the next
+        // load can distinguish a same-table refetch from a table switch.
+        state.renderedTable = requestedTable;
     };
 
     try {
@@ -1015,6 +1005,7 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
             // Background filters retain the last successful grid so the UI can
             // roll back atomically instead of replacing it with an error panel.
             if (!keepExistingGridOnError) {
+                releaseCellEdit('its rows could not be read');
                 showErrorState(message);
                 syncPageSizeNote(false);
             }

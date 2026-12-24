@@ -245,7 +245,8 @@ describe('leaving a cell editor', () => {
         editor.releaseCellEdit('its table is gone');
         assert.deepEqual([state.editingCellInfo, state.activeCellInput], [null, null]);
         state.contentRefreshPromise = null;
-        await settle();
+        refresh.resolve(undefined);
+        await settle(5);
         assert.equal(status(), 'people.name was not changed: its table is gone. Typed text: "typed"');
     });
 
