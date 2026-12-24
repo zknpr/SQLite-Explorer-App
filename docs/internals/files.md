@@ -513,8 +513,11 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   SQLite's lock bytes (RESERVED, PENDING, EXCLUSIVE; `write_lock_refusal`,
   `ERR_DATABASE_LOCKED`; Windows leaves PENDING out, which a reader takes for a moment) and
   then at the generation once more, for a program that wrote the file and committed. It holds
-  no lock itself, so a write begun between that look and the rename is not seen. Export and
-  Save As still go ahead. `a_save_is_refused_while_another_program_writes_the_file` holds this.
+  no lock itself, so a write begun between that look and the rename is not seen. Windows
+  replaces no file another program has open without sharing its deletion, as SQLite opens a
+  database, even one that only reads it: there the rename fails, and the save says so
+  (`in_place_write_error`, `windows_security::held_open`), also as `ERR_DATABASE_LOCKED`.
+  Export and Save As still go ahead. `a_save_is_refused_while_another_program_writes_the_file` holds this.
 
 - **A file this process may not write opens read-only on both engines.** The native engine
   finds out from SQLite. For WebAssembly, which holds a copy, the page asks the shell beside

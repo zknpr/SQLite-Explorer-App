@@ -101,6 +101,8 @@
 - On the WebAssembly engine a save is refused, and your edits stay, while
   another program is writing the file or has just opened it in WAL mode, and
   when another program changed the file at the moment of your last save.
+- On Windows, a save on the WebAssembly engine that fails because another
+  program has the file open says so, instead of "Access is denied".
 - A long statement in the SQL console is no longer given up after ten minutes.
 
 ### Opening files

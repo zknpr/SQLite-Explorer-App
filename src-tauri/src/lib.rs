@@ -2791,6 +2791,25 @@ fn write_over_database(state: &WindowState, path: &Path, bytes: &[u8]) -> Result
             None => assert_generation_current(state, path),
         }
     })
+    .map_err(|error| in_place_write_error(path, error))
+}
+
+/// What a failed in-place write is reported as: a refusal in words as it is, and on Windows
+/// the bare "Access is denied" of a rename over a file another program has open, even only
+/// to read it, as the reason and the way out.
+fn in_place_write_error(path: &Path, error: String) -> String {
+    #[cfg(windows)]
+    if !error.starts_with("ERR_") && windows_security::held_open(path) {
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        return format!(
+            "ERR_DATABASE_LOCKED: Another program has \"{name}\" open, and Windows does not let an open file be \
+             replaced, so it was not saved. Your unsaved changes remain available: save again once that program \
+             has closed it, or use File > Export Database to save them to a different file."
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    error
 }
 
 /// The WASM lane's open/refresh read. `max_bytes` is the page's configured maxFileSize
@@ -6242,12 +6261,21 @@ mod tests {
             assert_eq!(rows(&db), want, "{name}");
         }
 
-        // Controls: a program that only reads, or has the file open, does not stop a save.
+        // Controls: a program that only reads, or has the file open, does not stop a save,
+        // except on Windows, which replaces no open file: refused in words until it is closed.
         for (name, held) in [("reading.db", "BEGIN; SELECT count(*) FROM t;"), ("open.db", "SELECT count(*) FROM t;")] {
             let (db, state) = opened(name);
             let holder = hold(&db, held);
-            write_over_database(&state, &db, &image).expect(name);
+            let mut saved = write_over_database(&state, &db, &image);
             finish(holder, "");
+            if cfg!(windows) {
+                let refused = saved.expect_err(name);
+                assert!(refused.starts_with(&format!("ERR_DATABASE_LOCKED: Another program has \"{name}\" open")), "{refused}");
+                assert!(refused.contains("Your unsaved changes remain available") && refused.contains("Export Database"), "{refused}");
+                assert_eq!(rows(&db), "one", "{name}: the file is as it was");
+                saved = write_over_database(&state, &db, &image);
+            }
+            saved.expect(name);
             assert_eq!(rows(&db), "one,mine", "{name}");
         }
         let left: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().contains(".tmp-")).collect();
