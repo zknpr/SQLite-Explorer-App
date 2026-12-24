@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -1615,6 +1615,29 @@ fn bounded_descriptor(path: &Path, file: File, max_bytes: Option<u64>) -> Result
     Ok((file, generation))
 }
 
+/// Where a test may act inside a database read, playing a program that writes the file:
+/// `Read` once the bytes are in and before the file is looked at again, `Again` before each
+/// further look at the file.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ReadStep {
+    Read,
+    Again,
+}
+
+#[cfg(test)]
+type ReadHook = Box<dyn FnMut(ReadStep)>;
+
+#[cfg(test)]
+thread_local! {
+    static READ_HOOK: std::cell::RefCell<Option<ReadHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn read_hook(step: ReadStep) {
+    READ_HOOK.with(|hook| hook.borrow_mut().iter_mut().for_each(|hook| hook(step)));
+}
+
 /// The bytes of a file `open_database_bounded` opened, still bounded by `max_bytes`.
 fn read_opened_bounded(file: &File, generation: &WasmGeneration, max_bytes: Option<u64>) -> Result<Vec<u8>, String> {
     use std::io::Read;
@@ -3000,8 +3023,22 @@ fn admit_database_read(
     }
 }
 
+/// How often one read looks at a file another program writes, the pause before each further
+/// look, in which a transaction can end, and how long after the first look the last may
+/// begin: a large file on a slow volume is refused after fewer.
+const DATABASE_READS: usize = 4;
+const DATABASE_READ_PAUSE: Duration = Duration::from_millis(50);
+const DATABASE_READS_WITHIN: Duration = Duration::from_secs(5);
+
+fn reads_again(reads: usize, spent: Duration) -> bool {
+    reads < DATABASE_READS && spent < DATABASE_READS_WITHIN
+}
+
 /// `read_database_bytes`'s body: the gate, the bounded read, and the record of what
-/// it read under the spelling the page asked for.
+/// it read under the spelling the page asked for. SQLite's locks are not taken, so another
+/// program can write the file while it is read, and the bytes then hold one part from before
+/// its transaction and one from after: they are dropped and the file is read again, then
+/// refused, and the record stays the one of the last read the page was handed.
 fn read_database(
     allowlist: &SessionAllowlist,
     files: &OpenFiles,
@@ -3011,13 +3048,57 @@ fn read_database(
     max_bytes: Option<u64>,
 ) -> Result<Vec<u8>, String> {
     let path = PathBuf::from(requested);
-    let taken = SystemTime::now();
-    let (file, generation) = admit_database_read(allowlist, files, window, &path, max_bytes)?;
-    let bytes = read_opened_bounded(&file, &generation, max_bytes)?;
-    // A generation that moved during the read is not the file's any more, so the next check
-    // compares the file with these bytes, whatever of a write they hold.
-    record_read(state, &path, requested, generation, taken, &bytes);
-    Ok(bytes)
+    let started = Instant::now();
+    let mut reads = 0;
+    loop {
+        let taken = SystemTime::now();
+        let refusal = match admit_database_read(allowlist, files, window, &path, max_bytes) {
+            Ok((file, generation)) => {
+                let bytes = read_opened_bounded(&file, &generation, max_bytes)?;
+                #[cfg(test)]
+                read_hook(ReadStep::Read);
+                match written_while_read(&path, &file, &generation) {
+                    Some(refusal) => refusal,
+                    None => {
+                        // A change time that moved during the read is not the file's any more,
+                        // so the next check compares the file with these bytes.
+                        record_read(state, &path, requested, generation, taken, &bytes);
+                        return Ok(bytes);
+                    }
+                }
+            }
+            // The transaction that spoiled the last read can still have its journal there.
+            Err(refusal) if reads > 0 => refusal,
+            Err(refusal) => return Err(refusal),
+        };
+        reads += 1;
+        if !reads_again(reads, started.elapsed()) {
+            return Err(refusal);
+        }
+        std::thread::sleep(DATABASE_READ_PAUSE);
+        #[cfg(test)]
+        read_hook(ReadStep::Again);
+    }
+}
+
+/// Why the bytes just read from `file`, whose generation was `before` then, may hold part
+/// of another program's write: a log is beside the file now, or its size or write time
+/// moved. In this order: a transaction keeps its journal until its last page is in the file,
+/// so one whose journal is gone by the first look has moved the write time by the second. A
+/// change time alone is no write (LaunchServices sets an attribute on each open it delivers).
+fn written_while_read(path: &Path, file: &File, before: &WasmGeneration) -> Option<String> {
+    if let Some(refusal) = snapshot_refusal(path) {
+        return Some(refusal);
+    }
+    match file.metadata().map_err(|e| e.to_string()).and_then(|meta| WasmGeneration::of_file(file, &meta)) {
+        Ok(now) if now.same_but_change_time(before) => None,
+        Ok(_) => Some(format!(
+            "ERR_DATABASE_LOCKED: Another program is writing \"{}\": the file changed while it was being read, so it \
+             was not loaded. Try again once that program has finished.",
+            path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+        )),
+        Err(e) => Some(e),
+    }
 }
 
 /// `database_unchanged`'s body: the read's gate, then whether this window's record of
@@ -11126,6 +11207,144 @@ mod tests {
         }
         fs::remove_dir_all(&dir).unwrap();
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A database read with a program that writes the file played by `other`, which is called
+    /// at each `ReadStep` with how often that step came: what the page is handed, and how
+    /// often the file was read.
+    fn read_beside(state: &WindowState, db: &Path, mut other: impl FnMut(ReadStep, usize) + 'static) -> (Result<Vec<u8>, String>, usize) {
+        let allowlist = SessionAllowlist::default();
+        allowlist.add_picked(db.to_path_buf());
+        let files = native::OpenFiles::default();
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (counted, mut again) = (reads.clone(), 0);
+        let hook = move |step| {
+            let nth = match step {
+                ReadStep::Read => counted.replace(counted.get() + 1) + 1,
+                ReadStep::Again => {
+                    again += 1;
+                    again
+                }
+            };
+            other(step, nth)
+        };
+        READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        let read = read_database(&allowlist, &files, state, "main", db.to_str().unwrap(), None);
+        READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+        (read, reads.get())
+    }
+
+    /// The journal of a transaction under way beside `db`.
+    fn put_journal(db: &Path) {
+        let mut hot = JOURNAL_MAGIC.to_vec();
+        hot.resize(512, 0);
+        fs::write(db.with_extension("db-journal"), &hot).unwrap();
+    }
+
+    /// Another program writes the file while it is read for the WebAssembly engine: the page
+    /// is handed the file as it is after that write, never the bytes read meanwhile. A file
+    /// nobody writes, or whose attributes alone change, is read once and not hashed again.
+    #[test]
+    fn a_database_written_while_it_is_read_is_read_again() {
+        use ReadStep::{Again, Read};
+        const BEFORE: &[u8] = b"SQLite format 3\0before";
+        const AFTER: &[u8] = b"SQLite format 3\0after.";
+        const LONGER: &[u8] = b"SQLite format 3\0after, and longer";
+        let dir = scratch_dir("written-while-read");
+        let db = dir.join("x.db");
+        let write = |bytes: &'static [u8]| {
+            let db = db.clone();
+            move || fs::OpenOptions::new().write(true).open(&db).unwrap().write_all(bytes).unwrap()
+        };
+        type Other = Box<dyn FnMut(ReadStep, usize)>;
+        let (same_size, longer) = (write(AFTER), write(LONGER));
+        let cases: [(&str, Other, &[u8], usize); 5] = [
+            ("nobody writes", Box::new(|_, _| ()), BEFORE, 1),
+            ("an attribute changes", {
+                let db = db.clone();
+                Box::new(move |_, _| assert!(move_change_time_only(&db)))
+            }, BEFORE, 1),
+            ("written at the same size", {
+                let db = db.clone();
+                Box::new(move |step, nth| if (step, nth) == (Read, 1) {
+                    same_size();
+                    move_write_time(&db);
+                })
+            }, AFTER, 2),
+            ("written longer, its write time put back", {
+                let db = db.clone();
+                Box::new(move |step, nth| if (step, nth) == (Read, 1) {
+                    let modified = fs::metadata(&db).unwrap().modified().unwrap();
+                    longer();
+                    fs::OpenOptions::new().write(true).open(&db).unwrap().set_modified(modified).unwrap();
+                })
+            }, LONGER, 2),
+            // Nothing of the transaction is in the file yet; its journal is still there at the
+            // second look, and gone at the third.
+            ("a transaction begins and ends", {
+                let db = db.clone();
+                Box::new(move |step, nth| match (step, nth) {
+                    (Read, 1) => put_journal(&db),
+                    (Again, 2) => fs::remove_file(db.with_extension("db-journal")).unwrap(),
+                    _ => (),
+                })
+            }, BEFORE, 2),
+        ];
+        let mut wrong = Vec::new();
+        for (case, other, want, times) in cases {
+            fs::write(&db, BEFORE).unwrap();
+            let state = WindowState::default();
+            let digested = FILES_DIGESTED.with(|files| files.get());
+            let (read, reads) = read_beside(&state, &db, other);
+            let digested = FILES_DIGESTED.with(|files| files.get()) - digested;
+            let _ = fs::remove_file(db.with_extension("db-journal"));
+            // What was handed over is what the record is of.
+            let saved = assert_generation_current(&state, &db);
+            if read.as_deref() != Ok(want) || (reads, digested) != (times, 0) || saved.is_err() {
+                let read = read.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                wrong.push(format!("{case}: {read:?}, {reads} reads, {digested} hashed again, the next save {saved:?}"));
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A program that writes the file all the time, or whose transaction does not end: the
+    /// read ends in a sentence, soon (none begins once the ones before it took long), and what
+    /// this window read before stays what its next save is checked against.
+    #[test]
+    fn a_database_that_is_written_all_the_time_is_refused_in_words() {
+        let dir = scratch_dir("written-all-the-time");
+        let db = dir.join("x.db");
+        let mut wrong = Vec::new();
+        for (case, code, times, saves) in [
+            ("written at every read", "ERR_DATABASE_LOCKED: Another program is writing \"x.db\"", 4, false),
+            ("a journal that stays", "ERR_DATABASE_HAS_JOURNAL: \"x.db\"", 1, true),
+        ] {
+            fs::write(&db, b"SQLite format 3\0before").unwrap();
+            let state = WindowState::default();
+            read_beside(&state, &db, |_, _| ()).0.unwrap();
+            let theirs = db.clone();
+            let (read, reads) = read_beside(&state, &db, move |step, _| {
+                if step == ReadStep::Read {
+                    if saves {
+                        put_journal(&theirs);
+                    } else {
+                        fs::OpenOptions::new().write(true).open(&theirs).unwrap().write_all(b"SQLite format 3\0theirs").unwrap();
+                        move_write_time(&theirs);
+                    }
+                }
+            });
+            let _ = fs::remove_file(db.with_extension("db-journal"));
+            let saved = assert_generation_current(&state, &db);
+            if !read.as_ref().is_err_and(|e| e.starts_with(code)) || reads != times || saved.is_ok() != saves {
+                wrong.push(format!("{case}: {read:?}, {reads} reads, the next save {saved:?}"));
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(reads_again(1, Duration::ZERO) && !reads_again(DATABASE_READS, Duration::ZERO));
+        assert!(!reads_again(1, DATABASE_READS_WITHIN));
     }
 
     /// `database_unchanged`'s answer: true only while this window's record of the file

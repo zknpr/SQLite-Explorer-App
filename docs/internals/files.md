@@ -492,8 +492,19 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   itself cannot answer is different: a failed `F_GETLK`, or a `LockFileEx` try that fails
   with anything but a lock violation (logged on stderr), reads as "no lock held", because
   SQLite needs those same locks to run a connection there, so no WAL-mode or EXCLUSIVE
-  connection can be holding one. A save asks more than a read: a program inside a
-  transaction that writes, or one that keeps a rollback-journal file in EXCLUSIVE locking
+  connection can be holding one. The read takes none of SQLite's locks, so another program's
+  transaction can change the file under it. With the bytes in, it looks again
+  (`written_while_read`): for a log beside the file, then at the length and write time of the
+  descriptor, in that order, since a transaction keeps its journal until its last page is in
+  the file. If either shows a write, the bytes may be part of one state and part of the next:
+  the page never gets them, and the file is read again after `DATABASE_READ_PAUSE`, looked at
+  `DATABASE_READS` times in all and no more once `DATABASE_READS_WITHIN` has passed. Then the
+  open, reopen or Refresh From Disk is refused, with the log's sentence or as
+  `ERR_DATABASE_LOCKED`, and the record stays that of the last read the page was handed. A
+  change time alone is no write, and a file nobody writes is read once
+  (`a_database_written_while_it_is_read_is_read_again`,
+  `a_database_that_is_written_all_the_time_is_refused_in_words`). A save asks more than a
+  read: a program inside a transaction that writes, or one that keeps a rollback-journal file in EXCLUSIVE locking
   mode, leaves a file that can be read, but the save puts a new file at the name and what
   that program commits goes to the old one. So right before the rename, with the image
   written and flushed, the save (`write_over_database`) looks again for a log beside the
