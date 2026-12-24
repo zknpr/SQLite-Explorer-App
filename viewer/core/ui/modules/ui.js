@@ -11,7 +11,11 @@ let contentStatus = null;
 
 export function updateStatus(message, { clearOnRefresh = false } = {}) {
     const el = document.getElementById('statusText');
-    if (el) el.textContent = message;
+    if (el) {
+        el.textContent = message;
+        // The line cuts a long message off, often before what to do about it.
+        el.title = message;
+    }
     contentStatus = clearOnRefresh && el ? { element: el, message } : null;
 }
 
