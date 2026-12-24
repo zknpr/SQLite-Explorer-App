@@ -86,6 +86,8 @@
   writing when nothing is unsaved.
 - Closing a tab, a window or the app asks about a change that is still being
   made.
+- A click on a database tab counts also when the tabs change under the mouse,
+  as after typing in a cell.
 - Closing a database without saving no longer leaves a journal file beside it,
   except where taking back a very large change does not end in time.
 - On the WebAssembly engine a save is refused, and your edits stay, while

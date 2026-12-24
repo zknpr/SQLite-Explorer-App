@@ -2016,6 +2016,18 @@ input[type="checkbox"]:focus-visible {
     line-height: 1;
 }
 
+/* A tab keeps the mark's place free (10px and the gap) while it has none: the
+   mark comes and goes with an edit, and would move the tabs after it, and this
+   tab's close button, under the pointer mid-click. */
+.db-tab-dirty {
+    width: 10px;
+    text-align: center;
+}
+
+.db-tab-engine:last-child {
+    margin-right: 16px;
+}
+
 .db-tab-close {
     display: flex;
     align-items: center;

@@ -37,10 +37,13 @@ function messageText(message: ConfirmationMessage): string {
 
 /** Every node scrollIntoView() was called on, in order. */
 let scrolledInto: FakeNode[] = [];
+/** Every node taken out of its parent, also to be put back: a press on one gets no click. */
+let taken: FakeNode[] = [];
 
 class FakeNode {
     readonly tagName: string;
     children: FakeNode[] = [];
+    parent: FakeNode | null = null;
     className = '';
     textContent = '';
     title = '';
@@ -67,16 +70,34 @@ class FakeNode {
         if (!(node instanceof FakeNode)) {
             throw new TypeError(`appendChild requires a node, got ${String(node)}`);
         }
-        this.children.push(node);
+        return this.insertBefore(node, null);
+    }
+
+    insertBefore(node: FakeNode, before: FakeNode | null) {
+        node.remove();
+        this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, node);
+        node.parent = this;
         return node;
     }
 
+    remove() {
+        if (!this.parent) return;
+        this.parent.children.splice(this.parent.children.indexOf(this), 1);
+        this.parent = null;
+        taken.push(this);
+    }
+
     replaceChildren(...nodes: FakeNode[]) {
-        this.children = [...nodes];
+        for (const child of [...this.children]) child.remove();
+        for (const node of nodes) this.appendChild(node);
     }
 
     setAttribute(name: string, value: string) {
         this.attributes[name] = value;
+    }
+
+    removeAttribute(name: string) {
+        delete this.attributes[name];
     }
 
     getAttribute(name: string): string | null {
@@ -308,6 +329,43 @@ test('a switch scrolls the newly active tab into view; an ordinary re-render doe
     void elements;
 });
 
+test('a tab and a sidebar row stay the same elements while their database is open', async () => {
+    const elements = installDocument();
+    const host = makeHost([db('a', { isActive: true }), db('b'), db('c')]);
+    const { initDatabaseTabs, renderDatabaseTabs } = await import(dbTabsModulePath);
+    initDatabaseTabs({ host });
+    renderDatabaseTabs(host.listDatabases());
+    const buttons = () => ['db-tab-select', 'db-tab-close', 'list-item-select']
+        .flatMap(role => [elements.dbTabStrip, elements.openDatabasesList].flatMap(list => findAllByClass(list, role)));
+    const before = buttons();
+    assert.equal(before.length, 9);
+
+    // A press on any of them, then what a render can bring before the release.
+    taken = [];
+    Object.assign(host.rows[0], { isDirty: true, isActive: false });
+    Object.assign(host.rows[1], { isActive: true, engine: 'native', name: 'saved as.db', path: '/tmp/saved as.db' });
+    renderDatabaseTabs(host.listDatabases());
+    assert.deepEqual(taken, []);
+    assert.ok(buttons().every((button, index) => button === before[index]));
+    const shown = (list: FakeNode) => list.children.map(textOf);
+    assert.deepEqual(shown(elements.dbTabStrip), ['a.dbwasm●', 'saved as.dbnative', 'c.dbwasm']);
+    assert.deepEqual(shown(elements.openDatabasesList), ['a.dbwasm●', 'saved as.dbnative', 'c.dbwasm']);
+    assert.deepEqual(elements.dbTabStrip.children.map(tab => hasClass(tab, 'active')), [false, true, false]);
+    assert.deepEqual(elements.openDatabasesList.children.map(row => hasClass(row, 'selected')), [false, true, false]);
+    assert.deepEqual(findAllByClass(elements.openDatabasesList, 'list-item-select').map(row => row.getAttribute('aria-current')), [null, 'true', null]);
+    assert.deepEqual(findAllByClass(elements.dbTabStrip, 'db-tab-close').map(close => close.title), ['Close a.db', 'Close saved as.db', 'Close c.db']);
+
+    // Only the closed one goes, a new one comes last, and a mark goes with its change.
+    host.rows.splice(1, 1);
+    host.rows[0].isDirty = false;
+    host.rows[1].isActive = true;
+    host.rows.push(db('d'));
+    renderDatabaseTabs(host.listDatabases());
+    assert.deepEqual(shown(elements.dbTabStrip), ['a.dbwasm', 'c.dbwasm', 'd.dbwasm']);
+    assert.deepEqual(shown(elements.openDatabasesList), ['a.dbwasm', 'c.dbwasm', 'd.dbwasm']);
+    assert.equal(findAllByClass(elements.dbTabStrip, 'db-tab-select')[1], before[2]);
+});
+
 test('keyboard focus in the strip survives a re-render, and falls back when its tab is gone', async () => {
     const elements = installDocument();
     const host = makeHost([db('a', { isActive: true }), db('b'), db('c')]);
@@ -319,15 +377,15 @@ test('keyboard focus in the strip survives a re-render, and falls back when its 
     findAllByClass(elements.dbTabStrip, 'db-tab-close')[2].focus();
     assert.equal(activeElement()?.dataset.dbId, 'c');
 
-    // A re-render replaces the whole subtree, and they are FREQUENT — the host
-    // notifies on every dirty-flag flip, i.e. on every edit. Focus must not be
+    // Re-renders are FREQUENT — the host notifies on every dirty-flag flip,
+    // i.e. on every edit. Focus must not be
     // silently dropped on the body by an edit somewhere else.
     host.rows[1].isDirty = true;
     renderDatabaseTabs(host.listDatabases());
     const refocused = activeElement();
     assert.equal(refocused?.dataset.dbId, 'c');
     assert.equal(refocused?.className, 'db-tab-close');
-    // Restored onto the NEW node, not a detached one.
+    // On a node of the strip, not a detached one.
     assert.equal(findAllByClass(elements.dbTabStrip, 'db-tab-close')[2], refocused);
 
     // Its database is closed (which is what pressing Enter on that button
