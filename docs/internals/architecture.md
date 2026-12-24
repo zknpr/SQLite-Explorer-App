@@ -94,7 +94,11 @@ I/O via the bridge.
 - **Leaving a cell stores what was typed in it** (`edit.js` `leaveCellEdit`). A click on another cell,
   table or database, Refresh and Reload finish the open editor, inline or large, before they go on
   (`finishCellEdit`, as Save does); a refused value keeps the user there with the reason in the
-  status line, and Escape drops the text. Another database does not wait longer than a second
+  status line, and Escape drops the text. What the open editor holds now is what is stored, also while
+  an earlier text is on its way (`storeEditor`): another cell's goes behind that one at once; the same
+  cell's waits for the answer, which says what row and value it goes over, and an editor typed on
+  meanwhile stays open. A text the status line tells is not replaced by the success of another edit
+  (`tellText`). Another database does not wait longer than a second
   (`leaveDatabaseEdit`: a busy one takes no call), and a switch no click asked for (a file opened
   from Finder) not at all: the host says `leavingDatabase` just before the swap, so the write still
   goes to the database left. A refusal that comes later is told with the database, the cell and the

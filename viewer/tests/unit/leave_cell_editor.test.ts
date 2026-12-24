@@ -248,6 +248,227 @@ describe('leaving a cell editor', () => {
         assert.equal(status(), 'people.name was not changed: its table is gone. Typed text: "typed"');
     });
 
+    /** The engine is busy: each write waits for its own answer, given in turn. */
+    function busyEngine() {
+        const answers: Array<ReturnType<typeof createDeferred<unknown>>> = [];
+        answer = () => {
+            answers.push(createDeferred<unknown>());
+            return answers.at(-1)!.promise;
+        };
+        return {
+            answers,
+            /** Answers every write there is and those that follow, in order. */
+            async free(value: unknown = 1) {
+                answer = () => value;
+                for (const waiting of answers) { waiting.resolve(value); await settle(); }
+            }
+        };
+    }
+    const enter = () => editor.onCellInputKeydown({ key: 'Enter', preventDefault() {} });
+    const escape = () => editor.onCellInputKeydown({ key: 'Escape', preventDefault() {} });
+    /** Opens the inline editor on `rowId` as a double click does, and types `text`. */
+    function typeInRow(rowId: number, text: string) {
+        editor.startCellEdit(rowId - 1, 0, rowId);
+        state.activeCellInput.value = text;
+        return state.activeCellInput;
+    }
+
+    it('stores what was typed on in a cell whose earlier text is still on its way, by Enter, a leave or a Save', async () => {
+        for (const goOn of [enter, editor.leaveCellEdit, editor.finishCellEdit]) {
+            writes = [];
+            state.gridData = [[1, 'one'], [2, 'two']];
+            const shown: unknown[] = [];
+            const { answers, free } = busyEngine();
+            stub('updateCell', async (...args: unknown[]) => { writes.push(args.slice(0, 4)); shown.push(args[4]); return answer(); });
+            const input = typeInRow(1, 'first');
+            enter();
+            input.value = 'first and more';
+            const done = goOn();
+            await settle();
+            assert.deepEqual(writes, [['people', 1, 'name', 'first']], 'the next text goes over the one stored before it');
+            answers[0].resolve(7);
+            await settle();
+            assert.deepEqual(writes, [['people', 1, 'name', 'first'], ['people', 7, 'name', 'first and more']]);
+            assert.deepEqual(shown, ['one', 'first'], 'the value the text was typed over');
+            assert.equal(state.activeCellInput, input, 'the editor stays until its text is stored');
+            await free();
+            await done;
+            if (goOn !== enter) assert.equal(await done, true);
+            assert.equal(state.editingCellInfo, null);
+            assert.equal(state.gridData[0][1], 'first and more');
+            assert.equal(state.isSavingCell, false);
+        }
+    });
+
+    it('sends a text once, however often it is asked to be stored', async () => {
+        const { free } = busyEngine();
+        typeInRow(1, 'typed');
+        enter();
+        enter();
+        const left = editor.leaveCellEdit();
+        const saved = editor.finishCellEdit();
+        await free();
+        assert.deepEqual([await left, await saved], [true, true]);
+        assert.deepEqual(writes, [['people', 1, 'name', 'typed']]);
+    });
+
+    it('keeps typing that goes on while the text is stored, in its editor', async () => {
+        const { free } = busyEngine();
+        const input = typeInRow(1, 'first');
+        const saved = editor.finishCellEdit();
+        input.value = 'first and';
+        await free();
+        assert.equal(await saved, true, 'the Save has the text that was there when it was asked for');
+        assert.equal(state.activeCellInput, input);
+        assert.equal(input.value, 'first and');
+        const left = editor.leaveCellEdit();
+        input.value = 'first and last';
+        assert.equal(await left, true);
+        assert.deepEqual(writes.map(write => write[3]), ['first', 'first and', 'first and last']);
+        assert.equal(state.editingCellInfo, null);
+    });
+
+    it('stores the text of a second cell while the first one is on its way, by Enter, a leave or a Save', async () => {
+        for (const goOn of [enter, editor.leaveCellEdit, editor.leaveDatabaseEdit, editor.finishCellEdit]) {
+            writes = [];
+            state.gridData = [[1, 'one'], [2, 'two']];
+            const { free } = busyEngine();
+            typeInRow(1, 'first');
+            enter();
+            escape();
+            typeInRow(2, 'second');
+            const done = goOn();
+            assert.deepEqual(writes, [['people', 1, 'name', 'first'], ['people', 2, 'name', 'second']], 'sent at once, behind the first');
+            await free();
+            if (goOn !== enter) assert.equal(await done, true);
+            assert.equal(state.editingCellInfo, null);
+            assert.deepEqual(state.gridData, [[1, 'first'], [1, 'second']]);
+            assert.equal(state.isSavingCell, false);
+        }
+    });
+
+    it('does not let a Save go on when the first of two texts was refused, and leaves its text in the status line', async () => {
+        const { answers } = busyEngine();
+        typeInRow(1, 'first');
+        enter();
+        escape();
+        typeInRow(2, 'second');
+        const saved = editor.finishCellEdit();
+        answers[0].reject(new Error('CHECK constraint failed'));
+        answers[1].resolve(2);
+        assert.equal(await saved, false);
+        await settle();
+        assert.equal(status(), 'Save failed for people.name: CHECK constraint failed. Typed text: "first"');
+        answer = () => 1;
+        assert.equal(await editor.finishCellEdit(), true);
+
+        // Both refused: the second one's reason comes beside the first one's text.
+        const second = busyEngine();
+        typeInRow(1, 'third');
+        enter();
+        escape();
+        typeInRow(2, 'fourth');
+        const left = editor.leaveCellEdit();
+        second.answers[0].reject(new Error('CHECK constraint failed'));
+        await settle(5);
+        second.answers[1].reject(new Error('NOT NULL constraint failed'));
+        assert.equal(await left, false);
+        assert.equal(status(), 'Save failed for people.name: CHECK constraint failed. Typed text: "third" '
+            + 'Save failed: NOT NULL constraint failed. Correct the value, or press Escape to keep the stored one.');
+        assert.equal(state.activeCellInput.value, 'fourth');
+    });
+
+    it('sends a corrected text after a refusal that comes late, and the refused one not again', async () => {
+        const { answers } = busyEngine();
+        const input = typeInRow(1, 'first');
+        enter();
+        input.value = 'corrected';
+        enter();
+        answers[0].reject(new Error('CHECK constraint failed'));
+        await settle();
+        assert.deepEqual(writes.map(write => write.slice(1)), [[1, 'name', 'first'], [1, 'name', 'corrected']]);
+        const again = editor.leaveCellEdit();
+        answers[1].reject(new Error('CHECK constraint failed'));
+        assert.equal(await again, false);
+        assert.equal(writes.length, 2);
+        assert.equal(state.activeCellInput, input);
+    });
+
+    it('leaves the editor of a cell alone when an earlier text of that cell is answered', async () => {
+        const { free } = busyEngine();
+        typeInRow(1, 'first');
+        enter();
+        escape();
+        const cell = elements.get('cell-0-0');
+        typeInRow(1, 'second');
+        cell.textContent = 'the editor';
+        await free();
+        assert.equal(cell.textContent, 'the editor');
+        assert.equal(await editor.leaveCellEdit(), true);
+        assert.deepEqual(writes.map(write => write[3]), ['first', 'second']);
+    });
+
+    it('tells a text typed on when another database took the place of its editor first', async () => {
+        for (const back of [false, true]) {
+            writes = [];
+            const { free } = busyEngine();
+            const input = typeInRow(1, 'first');
+            enter();
+            input.value = 'first and more';
+            const left = editor.leaveDatabaseEdit();
+            Object.assign(state, { dbId: 'db-b', editingCellInfo: null, activeCellInput: null, isSavingCell: false });
+            if (back) state.dbId = 'db-a';
+            await free();
+            await left;
+            await settle(5);
+            assert.deepEqual(writes, [['people', 1, 'name', 'first']]);
+            assert.match(status(), /people\.name.* Typed text: "first and more"$/);
+            state.dbId = 'db-a';
+        }
+    });
+
+    it('stores the texts of the large editor the same way', async () => {
+        const large = () => elements.get('cellPreviewTextarea');
+        const typeLarge = (rowId: number, text: string) => {
+            editor.openCellPreview(rowId - 1, 0, rowId);
+            large().value = text;
+            large().oninput();
+        };
+        const { closeModal } = await import(modules + 'modals.js');
+        // The same cell: what was typed on waits for the first answer.
+        for (const goOn of [editor.saveCellPreview, editor.leaveCellEdit, editor.finishCellEdit]) {
+            writes = [];
+            state.gridData = [[1, 'one'], [2, 'two']];
+            const { free } = busyEngine();
+            typeLarge(1, 'first');
+            void editor.saveCellPreview();
+            large().value = 'first and more';
+            large().oninput();
+            const done = goOn();
+            await settle();
+            assert.equal(writes.length, 1);
+            await free();
+            assert.equal(await done, true);
+            assert.deepEqual(writes, [['people', 1, 'name', 'first'], ['people', 1, 'name', 'first and more']]);
+            assert.equal(state.cellPreviewInfo, null);
+        }
+        // Another cell, opened after the first one's editor was closed: sent at once behind it.
+        for (const goOn of [editor.saveCellPreview, editor.leaveDatabaseEdit, editor.finishCellEdit]) {
+            writes = [];
+            state.gridData = [[1, 'one'], [2, 'two']];
+            const { free } = busyEngine();
+            typeLarge(1, 'first');
+            void editor.saveCellPreview();
+            closeModal('cellPreviewModal');
+            typeLarge(2, 'second');
+            const done = goOn();
+            assert.deepEqual(writes, [['people', 1, 'name', 'first'], ['people', 2, 'name', 'second']]);
+            await free();
+            assert.equal(await done, true);
+            assert.equal(state.cellPreviewInfo, null);
+        }
+    });
+
     it('tells the host when a typed text starts and stops being unsaved work', async () => {
         const told: Array<[string, boolean]> = [];
         // As the host does: only a change of the answer counts.
