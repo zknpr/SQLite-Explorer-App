@@ -352,6 +352,20 @@ export async function updateExtensionSetting(key, value) {
     }
 }
 
+/** What a pragma that SQLite kept as it was, without an error, would need. */
+const KEPT_PRAGMA_NEEDS = {
+    auto_vacuum: 'SQLite switches between NONE and the other modes only while VACUUM rebuilds the file',
+    foreign_keys: 'SQLite ignores the change while a transaction is open'
+};
+
+/** The sentence for a change SQLite did not take (worker.js setPragma answers its value before and after), else null. */
+function keptPragmaMessage(name, asked, result) {
+    if (result?.value === undefined || result.value === null) return null;
+    const [wanted, previous, value] = [asked, result.previous, result.value].map(each => String(each).toLowerCase());
+    if (value === wanted || value !== previous) return null;
+    return `${name} not changed: ${KEPT_PRAGMA_NEEDS[name] ?? `SQLite kept ${result.value}`}`;
+}
+
 export async function updatePragma(name, value) {
     showModalError('settingsModal', '');
     try {
@@ -359,7 +373,10 @@ export async function updatePragma(name, value) {
         const result = await backendApi.setPragma(name, value);
         // Reload to verify (some pragmas normalize values)
         await loadPragmas();
-        updateStatus(result?.cancelled ? `${name} not changed` : `Updated ${name}`);
+        const kept = keptPragmaMessage(name, value, result);
+        updateStatus(kept ?? (result?.cancelled ? `${name} not changed` : `Updated ${name}`));
+        // The Configuration dialog stays open over the status bar.
+        if (kept) showModalError('settingsModal', kept);
     } catch (err) {
         console.error(`Failed to set ${name}:`, err);
         updateStatus(`Error: ${getErrorMessage(err)}`);

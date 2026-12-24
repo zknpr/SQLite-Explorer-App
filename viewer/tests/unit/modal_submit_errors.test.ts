@@ -400,6 +400,29 @@ describe('submit modals keep a refused submission visible inside the dialog', ()
         });
     });
 
+    it('says inside the open Configuration dialog that SQLite kept a PRAGMA as it was', async () => {
+        const { elements } = installModalDocument(['settingsModal'], { pragmaSettingsContainer: node() });
+        elements.settingsModal.classList.remove('hidden');
+        await prepareState();
+        const { backendApi } = await import(apiModulePath);
+        const originals = { setPragma: backendApi.setPragma, getPragmas: backendApi.getPragmas, getExtensionSettings: backendApi.getExtensionSettings };
+        const originalConsoleError = console.error;
+        console.error = () => {};
+        backendApi.setPragma = async () => ({ previous: 0, value: 0 });
+        backendApi.getPragmas = async () => { throw new Error('reload probe'); };
+        backendApi.getExtensionSettings = async () => ({});
+        const { updatePragma } = await import(settingsModulePath);
+        try {
+            await updatePragma('auto_vacuum', 1);
+        } finally {
+            console.error = originalConsoleError;
+            Object.assign(backendApi, originals);
+        }
+
+        assert.match(errorLine(elements, 'settingsModal').text, /^auto_vacuum not changed: /);
+        assert.strictEqual(errorLine(elements, 'settingsModal').hidden, false);
+    });
+
     it('shows a failed Replace and a failed Download inside the open inspector', async () => {
         const { elements } = installModalDocument(['blob-inspector-modal']);
         elements['blob-inspector-modal'].classList.remove('hidden');

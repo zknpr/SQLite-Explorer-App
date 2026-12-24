@@ -158,6 +158,39 @@ describe('pragma settings', () => {
         }
     });
 
+    it('says what a pragma needs when SQLite kept its old value', async () => {
+        const { status } = installSettingsDocument();
+        const { backendApi } = await import(apiModulePath);
+        const { updatePragma } = await import(settingsModulePath);
+        const originals = {
+            setPragma: backendApi.setPragma, getPragmas: backendApi.getPragmas, getExtensionSettings: backendApi.getExtensionSettings
+        };
+        backendApi.getPragmas = async () => ({ ...effectivePragmas });
+        backendApi.getExtensionSettings = async () => ({ autoCommit: false, cellEditBehavior: 'inline' });
+
+        try {
+            // Asked, what SQLite reported before and after, and what the status line says.
+            for (const [name, asked, previous, value, said] of [
+                ['auto_vacuum', 1, 0, 0, /^auto_vacuum not changed: .*VACUUM/],
+                ['auto_vacuum', 0, 2, 2, /^auto_vacuum not changed: .*VACUUM/],
+                ['auto_vacuum', 1, 2, 1, /^Updated auto_vacuum$/],
+                ['auto_vacuum', 0, 0, 0, /^Updated auto_vacuum$/],
+                ['foreign_keys', 0, 1, 1, /^foreign_keys not changed: .*transaction/],
+                ['foreign_keys', 0, 1, 0, /^Updated foreign_keys$/],
+                ['locking_mode', 'NORMAL', 'exclusive', 'exclusive', /^locking_mode not changed: SQLite kept exclusive$/],
+                ['journal_mode', 'WAL', 'delete', 'wal', /^Updated journal_mode$/],
+                ['journal_mode', 'WAL', 'wal', 'wal', /^Updated journal_mode$/],
+                ['cache_size', 500, -2000, undefined, /^Updated cache_size$/]
+            ] as const) {
+                backendApi.setPragma = async () => ({ previous, value });
+                await updatePragma(name, asked);
+                assert.match(status.textContent, said);
+            }
+        } finally {
+            Object.assign(backendApi, originals);
+        }
+    });
+
     it('offers no Journal Mode OFF, and shows it where the connection is in it', async () => {
         const { container } = installSettingsDocument();
         const { backendApi } = await import(apiModulePath);
