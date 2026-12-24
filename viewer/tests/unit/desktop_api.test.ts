@@ -103,6 +103,38 @@ test('backendApi methods route through host.invoke with the web-api payload shap
   assert.equal(update.args.length, 6); // table,rowId,column,value,original,DEFAULT_MAX_CELL_EDIT_BYTES
 });
 
+test('an action that takes several requests stays with the database it was started in', async () => {
+  const actions: Array<[string, () => Promise<unknown>]> = [
+    ['updateCell', () => backendApi.updateCell('people', 1, 'name', 'x', 'y')],
+    ['deleteColumns', () => backendApi.deleteColumns('people', ['name'])],
+    ['editView', () => backendApi.editView('v', 'SELECT 1', false, 'CREATE VIEW v AS SELECT 2')],
+    ['dropView', () => backendApi.dropView('v')]
+  ];
+  for (const [last, start] of actions) {
+    let active = 'db#1';
+    const sent: Array<[string, unknown]> = [];
+    initDesktopApi({
+      activeDatabaseId: () => active,
+      invoke: async (method: string, _args: unknown[], dbId?: string) => {
+        sent.push([method, dbId]);
+        active = 'db#2';
+        if (method === 'getCellMetadata') return { storageClass: 'text', byteLength: 10 };
+        if (method === 'findDependentIndexes') return [];
+        if (method === 'getViewDefinition') return { sql: 'CREATE VIEW v AS SELECT 2', triggers: [] };
+        return 1;
+      }
+    } as never);
+    const action = start();
+    if (last === 'deleteColumns' || last === 'dropView') {
+      await presentedConfirmation();
+      answerConfirmation(true);
+    }
+    await action;
+    assert.equal(sent.at(-1)![0], last);
+    assert.deepEqual(sent.map(([, dbId]) => dbId), ['db#1', 'db#1'], last);
+  }
+});
+
 test('the VS Code view-state seam is inert on the desktop, and writes NOTHING', () => {
   // It used to write persistState()'s snapshot into localStorage that nothing
   // read back (getVsCodeState has exactly one caller, the VS Code entry), so

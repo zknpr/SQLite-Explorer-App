@@ -1556,16 +1556,17 @@ const NATIVE_SESSION_RESERVE_BYTES = 8192;
  * runConsole). Its answer is sent as the text worker.js measured it as
  * (consoleReply), and a run on a writable database carries its session
  * transaction with it: `options.nativeSession = { begin }` asks for what the
- * host used to send as three more round trips around the run. `begin` is the
- * host's "no session transaction is open" (its beganForThisRun):
+ * host used to send as three more round trips around the run. The host always
+ * asks for `begin`: a Save queued ahead of the run may end the transaction it
+ * still takes for open.
  *
  *   - before the run, a BEGIN when none is open; an open one is adopted, as
  *     the host's BEGIN adopted one ("cannot start a transaction within a
  *     transaction"), without asking SQLite to refuse it;
  *   - after it, `inTransaction` (sqlite3_get_autocommit) in place of the
  *     host's probe, a BEGIN that failed exactly when a transaction was open;
- *   - and when `begin` was asked and the run changed nothing, the COMMIT of the
- *     transaction still open (the host's endSessionTxn after its probe).
+ *   - and when this frame began the transaction and the run changed nothing, its
+ *     COMMIT (the host's endSessionTxn after its probe).
  *
  * The answer's content carries `nativeSession: { open }` (and `commitError`
  * when that COMMIT failed), on a refusal too, so the host's flag is always the

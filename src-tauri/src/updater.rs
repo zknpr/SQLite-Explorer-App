@@ -2009,20 +2009,26 @@ mod tests {
         let windows = config(include_str!("../tauri.windows.conf.json"));
         assert_eq!(windows["bundle"]["windows"]["nsis"]["installerHooks"], "windows/installer-hooks.nsh");
         let hooks = include_str!("../windows/installer-hooks.nsh");
-        for step in [
-            "!define MUI_CUSTOMFUNCTION_GUIINIT WaitUntilAppIsClosedAtStart\nFunction WaitUntilAppIsClosedAtStart\n",
-            "!macro NSIS_HOOK_PREINSTALL\n",
-            "!macro NSIS_HOOK_PREUNINSTALL\n",
-        ] {
-            assert!(hooks.contains(&format!("{step}  !insertmacro WaitUntilAppIsClosed ")), "{step}");
+        assert!(hooks.contains(
+            "!define MUI_CUSTOMFUNCTION_GUIINIT WaitUntilAppIsClosedAtStart\nFunction WaitUntilAppIsClosedAtStart\n  \
+             !insertmacro AppStartedThis\n  ${If} $R5 = 0\n    !insertmacro WaitUntilAppIsClosed "
+        ));
+        // Asked in an update too, once the app that started it had time to exit: the
+        // app's other processes have unsaved edits of their own.
+        for step in ["PREINSTALL", "PREUNINSTALL"] {
+            let hook = format!("!macro NSIS_HOOK_{step}\n  !insertmacro WaitForTheUpdatedApp\n  !insertmacro WaitUntilAppIsClosed ");
+            assert!(hooks.contains(&hook), "{step}");
         }
+        let question = &hooks[hooks.find("!macro WaitUntilAppIsClosed onCancel\n").unwrap()..];
+        let question = &question[..question.find("!macroend").unwrap()];
+        assert!(question.starts_with("!macro WaitUntilAppIsClosed onCancel\n  ${IfNot} ${Silent}\n    ${Do}\n"), "only a silent run is not asked");
         // The names the template has not set yet where it includes the hooks.
         let app = config(include_str!("../tauri.conf.json"));
         assert!(app["mainBinaryName"].is_null() && windows["mainBinaryName"].is_null(), "the executable has the package's name");
         assert!(hooks.contains(concat!("!define APP_EXECUTABLE \"", env!("CARGO_PKG_NAME"), ".exe\"\n")));
         assert!(hooks.contains(&format!("\"{} is open.", app["productName"].as_str().unwrap())));
-        // An update the app starts asks about unsaved work itself: the plugin passes
-        // /P in this mode, and /UPDATE always.
+        // How the hooks know an update the app started: the plugin passes /P in this
+        // mode, and /UPDATE always.
         assert_eq!(app["plugins"]["updater"]["windows"]["installMode"], "passive");
         for option in ["/P", "/UPDATE"] {
             assert!(hooks.contains(&format!("${{GetOptions}} $CMDLINE \"{option}\" ")), "{option}");

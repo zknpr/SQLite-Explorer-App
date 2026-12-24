@@ -287,7 +287,8 @@ export interface DesktopHost {
     start(): Promise<void>;
     /** Whether the shell writes grid copies itself (bridge.copyTicket and bridge.writeCopy). */
     readonly writesCopies: boolean;
-    invoke(method: string, args: unknown[]): Promise<unknown>;
+    /** On the active database, or on `dbId`; refused when that one is closed. */
+    invoke(method: string, args: unknown[], dbId?: string | null): Promise<unknown>;
     /**
      * Registers webview-side callbacks the host notifies. Beyond
      * `refreshContent` / `updateCellEditBehavior` / `updateColorScheme`, two
@@ -333,12 +334,12 @@ export interface DesktopHost {
     closeDatabase(dbId: string): Promise<boolean>;
 
     /**
-     * Saves the ACTIVE database, routing one with no file on disk yet (the boot
+     * Saves the active database, or `dbId`, routing one with no file on disk yet (the boot
      * placeholder, a dropped file) to a Save As dialog and adopting the chosen
      * path. Never a silent no-op: a genuine failure REJECTS, and
      * `success: false` always carries the `reason` the page reports.
      */
-    saveToDisk(): Promise<SaveResult>;
+    saveToDisk(dbId?: string | null): Promise<SaveResult>;
     /**
      * Re-reads the ACTIVE database from disk, discarding pending edits. With
      * any, it asks first (`confirmAction`); declined, nothing changes and it

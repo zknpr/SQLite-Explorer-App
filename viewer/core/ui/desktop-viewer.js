@@ -54,6 +54,7 @@ import {
     updatePagination
 } from './modules/grid.js';
 import {
+    finishCellEdit,
     initEdit
 } from './modules/edit.js';
 import {
@@ -779,8 +780,17 @@ if (!bridge) {
             // initializeApp has already put that on screen.
         };
         // ⌘S / File > Save. A database with no file yet routes to Save As
-        // inside the host, so this one call covers both.
-        const saveActiveDatabase = () => host.saveToDisk().then(reportSave, surface('Save failed'));
+        // inside the host, so this one call covers both. A value still in a cell
+        // editor is written first; refused, it stops the save and its own message
+        // stays. A switch meanwhile does not change which database is saved.
+        const saveActiveDatabase = async () => {
+            const database = host.activeDatabaseId();
+            try {
+                if (await finishCellEdit()) reportSave(await host.saveToDisk(database));
+            } catch (error) {
+                surface('Save failed')(error);
+            }
+        };
 
         // A refused undo/redo is not a failure, so it never rejects — and until
         // this reported it, ⌘Z after a column drop or a mutating console script

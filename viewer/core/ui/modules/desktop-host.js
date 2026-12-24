@@ -395,6 +395,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return entry;
     }
 
+    /** The open database with this id, which need not be the active one. */
+    function requireOpenEntry(dbId) {
+        const entry = databases.get(dbId);
+        if (!entry) throw new Error('The database was closed before the change was made. Nothing was changed.');
+        return entry;
+    }
+
     /**
      * @param {object} init
      * @returns {object} a DbEntry — the complete per-database state.
@@ -3725,11 +3732,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             restorePerDbState(entry.uiState);
             updateTitle();
         },
-        async invoke(method, args) {
+        /** Runs on the active database, or on `dbId` when the caller names one. */
+        async invoke(method, args, dbId = null) {
             const global = globalMethods[method];
             if (global) return global(...args);
 
-            const entry = requireActiveEntry();
+            const entry = dbId === null ? requireActiveEntry() : requireOpenEntry(dbId);
             if (entry.invalidatedError && !RETIRED_ENTRY_METHODS.has(method)) {
                 // The engine is gone. Every engine-bound method answers with
                 // the reason — the VS Code host throws its invalidated error
@@ -3780,8 +3788,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // when none is open, the engine's transaction state after
                     // the run in place of the probe, and the COMMIT of a run
                     // that changed nothing, which were three more round trips
-                    // each. `begin` is beganForThisRun, the condition both of
-                    // them were sent on.
+                    // each. `begin` is always asked: only the frame, at its turn,
+                    // knows whether one is open. nativeTxnOpen is still true while
+                    // a Save's COMMIT is on its way.
                     const inFrame = bracketed && entry.engine === 'native' && isPlainRunOptions(args[1] ?? {});
                     if (bracketed && !inFrame) await ensureSessionTxn(entry);
                     let session;
@@ -3798,7 +3807,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         : null;
                     try {
                         const call = callWorker(entry, method, inFrame
-                            ? [runArgs[0], { ...(runArgs[1] ?? {}), nativeSession: { begin: beganForThisRun } }, ...runArgs.slice(2)]
+                            ? [runArgs[0], { ...(runArgs[1] ?? {}), nativeSession: { begin: true } }, ...runArgs.slice(2)]
                             : runArgs, {
                             ...(inFrame ? { nativeContent: (content) => { session = content.nativeSession; } } : {}),
                             onMessageId: (id) => { run.messageId = id; },
@@ -4162,8 +4171,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // exportTable / saveFile so the page has one shape to report, plus a
         // `reason` for the two ways nothing gets written. `success:false` is
         // never a failure — a genuine failure REJECTS.
-        async saveToDisk() {
-            const entry = activeEntry();
+        // `dbId` names the database Save was asked for, which a switch since then
+        // does not change; without it, the active one.
+        async saveToDisk(dbId = null) {
+            const entry = dbId === null ? activeEntry() : databases.get(dbId) ?? null;
             if (!entry) return { success: false, reason: 'no-database' };
             // A database with no file on disk yet (the boot placeholder, a
             // dropped file) goes to the save dialog instead of quietly doing

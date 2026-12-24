@@ -35,11 +35,13 @@ CREATE TABLE formulas(id INTEGER PRIMARY KEY, a TEXT, b TEXT, c BLOB);
 INSERT INTO formulas VALUES(1,'=1+1','x',X'6E6F74650A3D312B310962'),(2,'p','q',NULL);
 CREATE TABLE cells(id INTEGER PRIMARY KEY, body TEXT, computed TEXT GENERATED ALWAYS AS ('value ' || id) STORED);
 INSERT INTO cells(id,body) VALUES(1,'${longText}');
+CREATE TABLE codes(id INTEGER PRIMARY KEY, code TEXT UNIQUE, doc TEXT);
+INSERT INTO codes VALUES(1,'a','{"k":1}'),(2,'b','plain');
 CREATE TABLE bulk(id INTEGER PRIMARY KEY, value TEXT);
 WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1100)
 INSERT INTO bulk SELECT x,'row '||x FROM n;
 `);
-sqlite(secondaryDb, "CREATE TABLE people(id INTEGER PRIMARY KEY,name TEXT); INSERT INTO people VALUES(9,'Second database');");
+sqlite(secondaryDb, "CREATE TABLE people(id INTEGER PRIMARY KEY,name TEXT); INSERT INTO people VALUES(1,'Its own row one'),(9,'Second database');");
 // Names a file can give its columns and indexes, for the confirmations: sixty
 // indexes named in U+FDFD, one of the widest glyphs, a column named in 3,000
 // characters with two hundred indexes, and an ordinary column with one
@@ -287,6 +289,57 @@ try {
         await page.keyboard.press(saveKey);
         await saved('Bob');
         assert.equal(await page.locator('#filterInput').inputValue(), '');
+    });
+    await step('Save takes the value typed in an open cell editor, and writes nothing when that value is refused', async () => {
+        const saveKey = process.platform === 'darwin' ? 'Meta+s' : 'Control+s';
+        const stored = (column, id) => sqlite(primaryDb, `SELECT ${column} FROM codes WHERE id=${id};`);
+        const settled = () => page.waitForFunction(() => document.querySelector('#statusText')?.textContent === 'Saved primary.sqlite');
+        const type = async (id, text) => {
+            await page.evaluate(() => { document.querySelector('#statusText').textContent = ''; });
+            await cell(id, 1).dblclick();
+            await page.locator('.cell-input').fill(text);
+        };
+        await table('codes');
+        await type(1, 'by key');
+        await page.keyboard.press(saveKey);
+        await settled();
+        assert.equal(stored('code', 1), 'by key');
+        assert.equal(await page.locator('.cell-input').count(), 0);
+        assert.doesNotMatch(await page.title(), /Edited/);
+        await type(2, 'by menu');
+        await menu('save-db');
+        await settled();
+        assert.equal(stored('code', 2), 'by menu');
+        // The value is on its way to the engine when Save is pressed.
+        await type(2, 'on its way');
+        await page.evaluate(() => {
+            document.querySelector('.cell-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+            return window.__QA_MENU__('save-db');
+        });
+        await settled();
+        assert.equal(stored('code', 2), 'on its way');
+        assert.doesNotMatch(await page.title(), /Edited/);
+        // The large editor, which a JSON value opens in.
+        await page.evaluate(() => { document.querySelector('#statusText').textContent = ''; });
+        await cell(1, 2).dblclick();
+        await page.locator('#cellPreviewTextarea').fill('{"k":2}');
+        await page.keyboard.press(saveKey);
+        await settled();
+        assert.equal(stored('doc', 1), '{"k":2}');
+        await page.locator('#cellPreviewModal').waitFor({ state: 'hidden' });
+        // UNIQUE refuses the value: the reason stays, the editor stays, no file is written.
+        const before = saves.length;
+        await type(2, 'by key');
+        await page.keyboard.press(saveKey);
+        await page.waitForFunction(() => /^Save failed: .*UNIQUE/.test(document.querySelector('#statusText')?.textContent ?? ''));
+        await page.waitForTimeout(300);
+        assert.match(await page.locator('#statusText').innerText(), /^Save failed: .*UNIQUE/);
+        assert.equal(saves.length, before);
+        assert.equal(await page.locator('.cell-input').inputValue(), 'by key');
+        assert.ok(errors.length > 0 && errors.every(error => /UNIQUE/.test(error)), errors.join('\n'));
+        errors.length = 0;
+        await page.locator('.cell-input').press('Escape');
+        assert.equal(await cell(2, 1).innerText(), 'on its way');
     });
     await step('the console\'s completion list is readable in every theme', async () => {
         await menu('sql-console');
@@ -594,6 +647,29 @@ try {
         await page.locator('.cell-input').fill('Pending tab close');
         await page.locator('.cell-input').press('Enter');
         await page.waitForFunction(() => document.querySelector('.db-tab-dirty'));
+        // An edit, and a Save with a value still in the editor, stay with the database
+        // they were made in when another one is opened before they are done: row 1 of
+        // people is in both.
+        const switchAfter = (act) => page.evaluate((act) => {
+            const done = act === 'enter'
+                ? document.querySelector('.cell-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+                : window.__QA_MENU__('save-db');
+            [...document.querySelectorAll('.db-tab-select')].find(tab => tab.textContent.includes('secondary.sqlite')).click();
+            return done;
+        }, act);
+        for (const act of ['enter', 'save']) {
+            await page.locator('.db-tab-select').filter({ hasText: 'primary.sqlite' }).click();
+            await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Alice'));
+            await cell(1, 1).dblclick();
+            await page.locator('.cell-input').fill(`Alice, then ${act}`);
+            const written = saves.length;
+            await switchAfter(act);
+            await page.waitForFunction(() => document.querySelector('#gridContainer')?.textContent.includes('Pending tab close'));
+            assert.equal(await cell(1, 1).innerText(), 'Its own row one');
+            assert.deepEqual(saves.slice(written).map(save => save.path), act === 'save' ? [primaryDb] : []);
+            assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=1;'), act === 'save' ? 'Alice, then save' : 'Alice edited');
+        }
+        assert.equal(sqlite(secondaryDb, 'SELECT group_concat(name) FROM people;'), 'Its own row one,Second database');
         await page.keyboard.press('ControlOrMeta+w');
         const prompt = page.locator('#destructiveConfirmModal');
         await prompt.waitFor({ state: 'visible' });
@@ -605,7 +681,7 @@ try {
         await prompt.getByRole('button', { name: 'Close without saving', exact: true }).click();
         await page.waitForFunction(() => document.querySelectorAll('.db-tab-select').length === 1);
         assert.equal(sqlite(secondaryDb, 'SELECT name FROM people WHERE id=9;'), 'Second database');
-        assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=1;'), 'Alice edited');
+        assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=1;'), 'Alice, then save');
     });
     await step('a file marked read-only opens read-only with the reason, and edits and saves once it is writable', async () => {
         const saveKey = process.platform === 'darwin' ? 'Meta+s' : 'Control+s';

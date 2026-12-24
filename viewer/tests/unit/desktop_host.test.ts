@@ -1,5 +1,6 @@
 import { before, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createDeferred } from './helpers/deferred';
 import { createDesktopHost, MAX_OPEN_DATABASES } from '../../core/ui/modules/desktop-host.js';
 import { estimateUndoMemoryBytes as estimateEntryBytes } from '../../src/core/undo-history.ts';
 import { MAX_FRAME_BYTES as FRAME_CAP, encodeFrameValue as encodeWire, decodeFrameValue as decodeWire } from '../../core/native/frame-codec.js';
@@ -517,6 +518,25 @@ test('a refused read leaves the spare as it was; a spare that failed is not take
   assert.equal(workers[1].terminated, true);
   assert.deepEqual(rpcTargets(messages[2]), ['initializeDatabase']);
   assert.equal(workers.length, 3);
+});
+
+test('a call and a Save that name their database go there, whichever one is active', async () => {
+  const { host, saved } = makeHost({ updateCell: () => 1, exportDatabase: (args) => new Uint8Array([args[0] === 'a.db' ? 1 : 2]) });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/a.db');
+  const a = host.activeDatabaseId()!;
+  await host.openFromShellPath('/tmp/b.db');
+  const dirty = () => host.listDatabases().filter(entry => entry.isDirty).map(entry => entry.name);
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576], a);
+  assert.deepEqual(dirty(), ['a.db']);
+  assert.deepEqual(await host.saveToDisk(a), { success: true, savedAs: 'a.db' });
+  assert.deepEqual([saved.path, saved.bytes, dirty()], ['/tmp/a.db', new Uint8Array([1]), []]);
+  await host.closeDatabase(a);
+  // Closed: refused by name, never run on the active one.
+  await assert.rejects(host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576], a), /was closed before the change was made/);
+  assert.deepEqual(await host.saveToDisk(a), { success: false, reason: 'no-database' });
+  assert.deepEqual(dirty(), []);
 });
 
 test('a boot placeholder kept as a tab is not taken by an open made from another database', async () => {
@@ -1641,8 +1661,8 @@ class WithContent {
 /**
  * The sidecar's runConsoleInFrame (core/native/native-host.js) over the txn
  * fake: a run that carries `nativeSession: { begin }` gets the BEGIN when none
- * is open before it, the COMMIT of a still-open transaction after a run that
- * changed nothing, and the engine's state after the frame in the response
+ * is open before it, the COMMIT of that transaction after a run that changed
+ * nothing, and the engine's state after the frame in the response
  * content, refusal or not. The handler sees the options without nativeSession,
  * as the worker does.
  */
@@ -1657,14 +1677,18 @@ function inFrameConsole(
     if (session === undefined) return run(args, dbId);
     const { nativeSession: _session, ...runOptions } = options!;
     let data: unknown;
+    let began = false;
     try {
-      if (session.begin && !txn.open) exec('BEGIN');
+      if (session.begin && !txn.open) {
+        exec('BEGIN');
+        began = true;
+      }
       data = run([args[0], runOptions, ...args.slice(2)], dbId);
     } catch (error) {
       throw Object.assign(error instanceof Error ? error : new Error(String(error)), { more: { nativeSession: { open: txn.open } } });
     }
     let state: Record<string, unknown> = { open: txn.open };
-    if (session.begin && !(data as { mutated?: boolean } | undefined)?.mutated && txn.open) {
+    if (began && !(data as { mutated?: boolean } | undefined)?.mutated && txn.open) {
       try {
         exec('COMMIT');
         state = { open: txn.open };
@@ -2083,13 +2107,42 @@ test('a native console run is one round trip: its session transaction rides the 
   await host.invoke('runConsole', ['SELECT 2', {}]);
   const sent = nativeLog.envelopes.slice(sentBefore);
   assert.deepEqual(sent.map(e => e.content.targetMethod), ['runConsole', 'runConsole', 'runConsole']);
-  // begin is the host's "no session transaction": asked for the first two,
-  // not once the write left one open; the page's own options ride along.
-  assert.deepEqual(sent.map(e => (e.content.payload[1] as Record<string, unknown>).nativeSession), [{ begin: true }, { begin: true }, { begin: false }]);
+  // Every run asks for a transaction, and the frame begins one only where none
+  // is open; the page's own options ride along.
+  assert.deepEqual(sent.map(e => (e.content.payload[1] as Record<string, unknown>).nativeSession), [{ begin: true }, { begin: true }, { begin: true }]);
   assert.equal((sent[0].content.payload[1] as Record<string, unknown>).maxRows, 10);
   assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT', 'BEGIN']);
   assert.equal(txn.open, true);
   assert.equal(host.hasUnsavedChanges(), true);
+});
+
+test('a native console write asked for while a Save is on its way stays pending until the next Save', async () => {
+  const committed = createDeferred<void>();
+  let first = true;
+  const pendingWhenRun: boolean[] = [];
+  const made: ReturnType<typeof makeNativeHost> = makeNativeHost({
+    runConsole: () => { pendingWhenRun.push(made.txn.open); return { results: [], mutated: true, changes: 1, durationMs: 1 }; },
+    runQuery: async ([sql]) => {
+      if (sql === 'COMMIT' && first) { first = false; await committed.promise; }
+      return made.execTxnSql(sql);
+    }
+  });
+  const { host, txn } = made;
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  await host.invoke('runConsole', ['UPDATE t SET v = 1', {}]);
+  const save = host.saveToDisk();
+  const run = host.invoke('runConsole', ['UPDATE t SET v = 2', {}]);
+  committed.resolve();
+  assert.equal((await save).success, true);
+  await run;
+  // The second write ran in a transaction of its own, which the next Save commits.
+  assert.deepEqual(pendingWhenRun, [true, true]);
+  assert.equal(host.hasUnsavedChanges(), true);
+  assert.equal((await host.saveToDisk()).success, true);
+  assert.deepEqual(txn.applied, ['BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+  assert.equal(host.hasUnsavedChanges(), false);
 });
 
 test('a refused native console run keeps the transaction its frame opened, as the host-sent BEGIN was kept', async () => {
