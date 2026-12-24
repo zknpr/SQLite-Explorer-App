@@ -682,11 +682,12 @@ pub fn write_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
     write_published(target, bytes).map(|_| ())
 }
 
-/// The file an atomic write put in place, by device and inode, where the platform's write
-/// says (Unix): its folder can be moved while it writes, and the path then names another.
-type Published = Option<(u64, u128)>;
+/// The file an atomic write put in place, as it was right before the rename (`None`: it could
+/// not be looked at). From then on another program can write it, and its folder can have been
+/// moved while it was written, so that the path names another file.
+type Published = Option<WasmGeneration>;
 
-/// `write_atomically`, answering which file it put in place (`record_written`).
+/// `write_atomically`, answering what it put in place (`record_written`).
 fn write_published(target: &Path, bytes: &[u8]) -> Result<Published, String> {
     write_atomically_to(target, &temp_path_for(target), bytes, &|| Ok(()))
 }
@@ -802,12 +803,12 @@ fn write_atomically_to(
     }
     let made = folder::identity(&file)
         .map_err(|e| cleanup(&file, format!("could not examine temp file {}: {e}", tmp.display())))?;
+    let written = file.metadata().ok().and_then(|meta| WasmGeneration::of_file(&file, &meta).ok());
     ready().map_err(|e| cleanup(&file, e))?;
     folder.rename(tmp_name, made, &folder, name).map_err(|e| cleanup(&file, e.to_string()))?;
     // Best effort: flush the folder so the rename itself survives a crash.
     let _ = folder.sync();
-    #[allow(clippy::unnecessary_cast)] // the fields' widths differ by system
-    Ok(Some((made.0 as u64, made.1 as u128)))
+    Ok(written)
 }
 
 /// The atomic write itself, with the temp path injected so tests can plant a file
@@ -850,6 +851,9 @@ fn write_atomically_to(
         let _ = file.set_permissions(meta.permissions());
     }
     drop(file);
+    // Opened again for it: Windows settles a file's write time when the handle that wrote it
+    // is closed.
+    let written = WasmGeneration::of_path(tmp).ok();
     ready().map_err(cleanup)?;
     fs::rename(tmp, target).map_err(|e| cleanup(e.to_string()))?;
     // Best effort: fsync the directory so the rename itself survives a crash. Not
@@ -858,7 +862,7 @@ fn write_atomically_to(
     if let Ok(dir_handle) = File::open(dir) {
         let _ = dir_handle.sync_all();
     }
-    Ok(None)
+    Ok(written)
 }
 
 /// Windows: makes the temp file of a write, exclusively, and says whether it is this
@@ -1348,8 +1352,8 @@ pub(crate) struct GenerationRecord {
     read_as: Option<String>,
     digest: Option<ContentDigest>,
     /// Whether another write could still be given this generation's write time when it was
-    /// taken (`WasmGeneration::tick_open_at`), or the file at the path was not the one the
-    /// save published (`record_written`): an equal generation is then no proof.
+    /// taken (`WasmGeneration::tick_open_at`), or the file at the path was not known to be as
+    /// the save published it (`record_written`): an equal generation is then no proof.
     tick_open: bool,
 }
 
@@ -1403,6 +1407,12 @@ impl WasmGeneration {
     /// The same file at the same size, whatever its times.
     fn same_but_times(&self, other: &Self) -> bool {
         (self.dev, self.ino, self.len) == (other.dev, other.ino, other.len)
+    }
+
+    /// The same file at the same size and write time, so not written since, whatever its
+    /// change time: a rename and a change to the metadata alone move that one too.
+    fn same_but_change_time(&self, other: &Self) -> bool {
+        self.same_but_times(other) && self.mtime == other.mtime
     }
 
     /// Whether a write after `taken`, the moment before this generation was read, could be
@@ -1894,16 +1904,17 @@ fn record_generation(state: &WindowState, path: &Path, generation: Option<WasmGe
 /// it): the generation there now, with no spelling, and the digest of the bytes it wrote.
 /// Keyed by the canonical path, like every other per-file registry here; a file the stat
 /// cannot describe, or a path that cannot be resolved any more (raced by a delete),
-/// drops the record, and the next in-place save then fails closed. A file other than the
-/// one the write `published` (the folder moved while it wrote, and another took its path;
-/// or a volume that gives a file a new number) counts only while it holds those bytes.
+/// drops the record, and the next in-place save then fails closed. A file that is not as the
+/// write `published` it (another program wrote it since the rename; the folder moved while
+/// it was written, and another file took its path; a volume that gives a file a new number
+/// or moves its times) counts only while it holds those bytes.
 fn record_written(state: &WindowState, path: &Path, written: &[u8], published: Published) {
     let taken = SystemTime::now();
     let entry = WasmGeneration::of_path(path).ok().map(|generation| GenerationRecord {
         generation,
         read_as: None,
         digest: (generation.len == written.len() as u64).then(|| content_digest(written)),
-        tick_open: generation.tick_open_at(taken) || published.is_some_and(|file| file != (generation.dev, generation.ino)),
+        tick_open: generation.tick_open_at(taken) || !published.is_some_and(|file| file.same_but_change_time(&generation)),
     });
     record(state, path, entry);
 }
@@ -2825,7 +2836,7 @@ async fn save_database(
             return Err(refusal);
         }
         let published = write_over_database(&state, &path, &bytes)?;
-        // The rename made a new inode at the path: what is there NOW is what this
+        // The rename made a new inode at the path: that file, as it was then, is what this
         // window's image describes. An unverifiable post-write stat drops the record, so
         // the next save fails closed rather than trusting a stale one.
         record_written(&state, &path, &bytes, published);
@@ -10555,6 +10566,52 @@ mod tests {
         }
     }
 
+    /// Another program sees the file a save has just put in place and writes it before the
+    /// save has recorded it: the next save finds that, whatever the size, after a Save and
+    /// after a Save As that adopts its file. An attribute alone changed, or nothing, keeps
+    /// the next save.
+    #[test]
+    fn a_write_between_the_rename_and_the_record_of_a_save_is_found_by_the_next() {
+        const MINE: &[u8] = b"SQLite format 3\0mine";
+        let writes = |db: &Path, theirs: &[u8]| {
+            fs::OpenOptions::new().write(true).open(db).unwrap().write_all(theirs).unwrap();
+            // As a later write would, however coarse this volume's clock.
+            move_write_time(db);
+        };
+        type Meanwhile<'a> = &'a dyn Fn(&Path);
+        let cases: [(&str, Meanwhile, bool); 4] = [
+            ("written at the same size", &|db| writes(db, b"SQLite format 3\0your"), false),
+            ("written longer", &|db| writes(db, b"SQLite format 3\0theirs, longer"), false),
+            ("an attribute changed", &|db| assert!(move_change_time_only(db)), true),
+            ("untouched", &|_| (), true),
+        ];
+        type Write<'a> = &'a dyn Fn(&WindowState, &Path) -> Result<Published, String>;
+        let saves: [(&str, Write); 2] = [
+            ("Save", &|state, db| write_over_database(state, db, MINE)),
+            ("Save As", &|_, db| write_published(db, MINE)),
+        ];
+        let dir = scratch_dir("written-before-the-record");
+        let mut wrong = Vec::new();
+        for (save, write) in saves {
+            for (case, meanwhile, passes) in cases {
+                let db = dir.join("x.db");
+                fs::write(&db, b"SQLite format 3\0read").unwrap();
+                let state = WindowState::default();
+                let (_bytes, generation) = read_regular_file_bounded(&db, None).unwrap();
+                record_generation(&state, &db, Some(generation));
+                let published = write(&state, &db).unwrap();
+                meanwhile(&db);
+                record_written(&state, &db, MINE, published);
+                let next = assert_generation_current(&state, &db);
+                if next.is_ok() != passes || next.as_ref().is_err_and(|e| !e.starts_with("ERR_FILE_CHANGED: ")) {
+                    wrong.push(format!("{save}, {case}: {next:?}"));
+                }
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// Both times can move after this window's save with nothing written: a CIFS client
     /// closes the saved file up to a second later. The next save and the reopen go through
     /// and take the times the file has now; a rewrite of the same size is still refused.
@@ -10665,20 +10722,21 @@ mod tests {
             FILES_DIGESTED.with(|files| files.get()) - before
         };
         // Written until its time has a part below a second, which any one write can lack.
-        let finely = |write: &dyn Fn()| loop {
+        let finely = |write: &mut dyn FnMut()| loop {
             write();
             if WasmGeneration::of_path(&db).unwrap().tick_open_at(UNIX_EPOCH) {
                 continue;
             }
             break;
         };
-        finely(&|| fs::write(&db, bytes).unwrap());
+        finely(&mut || fs::write(&db, bytes).unwrap());
         read();
         let quick = reads_for(&|| {
             for _ in 0..3 {
                 assert_generation_current(&state, &db).unwrap();
-                finely(&|| write_atomically(&db, bytes).unwrap());
-                record_written(&state, &db, bytes, None);
+                let mut published = None;
+                finely(&mut || published = write_published(&db, bytes).unwrap());
+                record_written(&state, &db, bytes, published);
             }
             read();
             assert!(database_still_read(&allowlist, &files, &state, "main", &spelled, None).unwrap());

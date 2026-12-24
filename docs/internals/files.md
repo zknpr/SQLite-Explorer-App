@@ -458,9 +458,13 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   `COARSE_TICK` (10 s: FAT32's 2, and room for a server's clock) of a write time in whole
   seconds, since a volume that keeps such times can give a later write the same one
   (`GenerationRecord::tick_open`); a volume with finer times reads nothing for it
-  (`an_untouched_file_is_not_read_again_where_its_times_answer`). So is, on Unix, a save
-  after one whose folder was moved while it wrote and whose path names another file since
-  (`Published`, `record_written`). The
+  (`an_untouched_file_is_not_read_again_where_its_times_answer`). So is a save after one
+  that found, when it recorded the file at the path, another file, size or write time than
+  the written file had right before the rename (`Published`, `record_written`; taken from the
+  descriptor on Unix, and on Windows from the closed temp file opened again, since the write
+  time settles at the close): another program wrote the new file at once, or the folder was
+  moved while it was written and the path names another
+  (`a_write_between_the_rename_and_the_record_of_a_save_is_found_by_the_next`). The
   connection is not retired there; Export and Reload are the remedies. A WAL writer
   changes only its `-wal` until it checkpoints, which no generation sees, so the WASM
   read and save also refuse a file with a log beside it (`log_beside`: a `-wal` holding
