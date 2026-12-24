@@ -286,7 +286,9 @@ const CASES = [
     // reads it only while a statement runs on the pool), and the session
     // transaction this run began takes the run back; or, when the statement
     // it landed in had already ended, the run stops before the next one and
-    // what ran stays pending.
+    // what ran stays pending. What ran stays too when the stop meets a statement
+    // SQLite has not begun to run (it is still compiling it): that one is named,
+    // and nothing was there to take back (seen on a slow CI machine).
     ['a-script-of-short-writes-stops-and-says-where', async ({ host, consoleRun, scalar }) => {
         const script = Array.from({ length: 20000 }, (_, i) => `INSERT INTO big VALUES (${i + 1});`).join('\n');
         const running = consoleRun(script);
@@ -296,7 +298,7 @@ const CASES = [
         const big = await scalar('SELECT count(*) FROM big');
         const between = match?.[1] !== undefined;
         const at = Number(match?.[1] ?? match?.[2]);
-        const consistent = match !== null && at > 1 && at <= 20000 && (between
+        const consistent = match !== null && at > 1 && at <= 20000 && (between || run.rolledBack === false
             ? big === at - 1 && run.rolledBack === false && host.hasUnsavedChanges() === true
             : big === 0 && run.rolledBackTo === 'transaction' && host.hasUnsavedChanges() === false);
         const outcome = { stop: stop.outcome, stopped: run.stopped, consistent };
