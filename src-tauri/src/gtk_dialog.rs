@@ -14,25 +14,34 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 
-/// Shows `message` on `window` and waits for the answer: `Ok(true)` only for the
-/// OK button. `buttons` is `(ok, cancel)` for a question, `None` for a message
-/// with one OK button. Return answers OK and Escape cancels, as the macOS sheet
-/// does. Blocks, so it is called off the main thread only.
+/// The button of a question that Return presses.
+#[derive(Clone, Copy)]
+pub(crate) enum Return {
+    Ok,
+    Cancel,
+}
+
+/// Shows `message` on `window`, or with `None` as a window of its own, and waits for the
+/// answer: `Ok(true)` only for the OK button. `buttons` is `(ok, cancel)` for a question, `None` for a message
+/// with one OK button. Return presses the button `on_return` names and Escape cancels.
+/// Blocks, so it is called off the main thread only.
 pub(crate) fn ask(
-    window: &tauri::Window,
+    app: &tauri::AppHandle,
+    window: Option<&tauri::Window>,
     title: &str,
     message: &str,
     warning: bool,
     buttons: Option<(&str, &str)>,
+    on_return: Return,
 ) -> Result<bool, String> {
     let (answer, answered) = mpsc::channel::<Result<bool, String>>();
-    let target = window.clone();
+    let target = window.cloned();
     let title = title.to_string();
     let message = message.to_string();
     let buttons = buttons.map(|(ok, cancel)| (ok.to_string(), cancel.to_string()));
-    window
+    app
         .run_on_main_thread(move || {
-            if let Err(e) = present(&target, &title, &message, warning, buttons, answer.clone()) {
+            if let Err(e) = present(target.as_ref(), &title, &message, warning, buttons, on_return, answer.clone()) {
                 let _ = answer.send(Err(e));
             }
         })
@@ -43,18 +52,19 @@ pub(crate) fn ask(
 }
 
 fn present(
-    window: &tauri::Window,
+    window: Option<&tauri::Window>,
     title: &str,
     message: &str,
     warning: bool,
     buttons: Option<(String, String)>,
+    on_return: Return,
     answer: mpsc::Sender<Result<bool, String>>,
 ) -> Result<(), String> {
     use gtk::prelude::*;
-    let parent = window.gtk_window().map_err(|e| e.to_string())?;
+    let parent = window.map(|window| window.gtk_window()).transpose().map_err(|e| e.to_string())?;
     let kind = if warning { gtk::MessageType::Warning } else { gtk::MessageType::Info };
     let dialog = gtk::MessageDialog::new(
-        Some(&parent),
+        parent.as_ref(),
         gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
         kind,
         gtk::ButtonsType::None,
@@ -62,14 +72,18 @@ fn present(
     );
     dialog.set_title(title);
     dialog.set_secondary_text(Some(message));
-    let ok = match &buttons {
+    let (focused, default) = match &buttons {
         Some((ok, cancel)) => {
-            dialog.add_button(cancel, gtk::ResponseType::Cancel);
-            dialog.add_button(ok, gtk::ResponseType::Ok)
+            let cancel = dialog.add_button(cancel, gtk::ResponseType::Cancel);
+            let ok = dialog.add_button(ok, gtk::ResponseType::Ok);
+            match on_return {
+                Return::Ok => (ok, gtk::ResponseType::Ok),
+                Return::Cancel => (cancel, gtk::ResponseType::Cancel),
+            }
         }
-        None => dialog.add_button("OK", gtk::ResponseType::Ok),
+        None => (dialog.add_button("OK", gtk::ResponseType::Ok), gtk::ResponseType::Ok),
     };
-    dialog.set_default_response(gtk::ResponseType::Ok);
+    dialog.set_default_response(default);
     let answer = RefCell::new(Some(answer));
     dialog.connect_response(move |dialog, response| {
         // Taken before the destroy, so a response the destroy itself emits finds
@@ -83,7 +97,7 @@ fn present(
     });
     dialog.show_all();
     dialog.present();
-    ok.grab_focus();
+    focused.grab_focus();
     Ok(())
 }
 

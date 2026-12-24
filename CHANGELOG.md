@@ -94,6 +94,9 @@
   writing when nothing is unsaved.
 - Closing a tab, a window or the app asks about a change that is still being
   made.
+- The Return key no longer discards unsaved changes in the question that asks
+  about them when you close a window, quit or update. Cancel is the first
+  button there.
 - A click on a database tab counts also when the tabs change under the mouse,
   as after typing in a cell.
 - Closing a database without saving no longer leaves a journal file beside it,
@@ -111,7 +114,8 @@
 ### Opening files
 
 - A database opened by a symbolic link opens read-only and names the file to
-  open instead.
+  open instead. On macOS, Finder and the Open dialog open the real file
+  themselves, and it can be edited as usual.
 - When several files are opened at once, the line at the bottom names each one
   that could not be opened, also when others open after it.
 - Refresh From Disk opens the new file when the old one was replaced, and finds

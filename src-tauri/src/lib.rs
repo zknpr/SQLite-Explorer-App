@@ -1915,7 +1915,7 @@ fn answer_on(
 ) -> bool {
     #[cfg(target_os = "linux")]
     if let Some(window) = window {
-        match gtk_dialog::ask(window, title, message, warning, buttons) {
+        match gtk_dialog::ask(window.app_handle(), Some(window), title, message, warning, buttons, gtk_dialog::Return::Ok) {
             Ok(answer) => return answer,
             Err(e) => eprintln!(
                 "could not show \"{title}\" on window {}: {e}; asking unattached",
@@ -1926,6 +1926,72 @@ fn answer_on(
     #[cfg(not(target_os = "linux"))]
     let _ = (window, title, message, warning, buttons);
     rfd_dialog()
+}
+
+/// The buttons of an unsaved-changes question, Cancel first: the first one is what Return
+/// presses on Windows. On macOS AppKit gives a first button named Cancel Escape and no
+/// button Return.
+#[cfg(not(target_os = "linux"))]
+fn discard_buttons(discard: &str) -> rfd::MessageButtons {
+    rfd::MessageButtons::OkCancelCustom("Cancel".into(), discard.into())
+}
+
+/// Whether `answer` is a press of the button named `discard`. Escape, a closed dialog and
+/// one that could not be shown are rfd's plain `Cancel`.
+#[cfg(not(target_os = "linux"))]
+fn is_discard(answer: &rfd::MessageDialogResult, discard: &str) -> bool {
+    matches!(answer, rfd::MessageDialogResult::Custom(pressed) if pressed == discard)
+}
+
+/// Asks on `window` whether unsaved changes may go: `true` only when the button named
+/// `discard` was pressed, so no other answer and no failure loses work. Asked of rfd
+/// itself, not through the dialog plugin, which answers Escape and a failed dialog as the
+/// second button, here the one that discards. On Linux rfd's own answer is the same for
+/// both, so the shell's GTK dialog asks there, again without the window if it cannot be
+/// attached. Blocks: called off the main thread only.
+fn agrees_to_discard(app: &AppHandle, window: Option<&tauri::Window>, text: &str, discard: &str) -> bool {
+    const TITLE: &str = "Unsaved Changes";
+    #[cfg(target_os = "linux")]
+    let agreed = {
+        let ask = |on: Option<&tauri::Window>| {
+            gtk_dialog::ask(app, on, TITLE, text, true, Some((discard, "Cancel")), gtk_dialog::Return::Cancel)
+        };
+        match (window, ask(window)) {
+            (Some(window), Err(e)) => {
+                eprintln!("could not show \"{TITLE}\" on window {}: {e}; asking unattached", window.label());
+                ask(None)
+            }
+            (_, answer) => answer,
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let agreed = {
+        let (answer, answered) = std::sync::mpsc::channel();
+        let (window, text, buttons) = (window.cloned(), text.to_string(), discard_buttons(discard));
+        // The dialog is made on the main thread and waited for on another, as the plugin does.
+        let asked = app.run_on_main_thread(move || {
+            let mut dialog = rfd::AsyncMessageDialog::new()
+                .set_title(TITLE)
+                .set_description(text)
+                .set_level(rfd::MessageLevel::Warning)
+                .set_buttons(buttons);
+            if let Some(window) = &window {
+                dialog = dialog.set_parent(window);
+            }
+            let shown = dialog.show();
+            std::thread::spawn(move || {
+                let _ = answer.send(tauri::async_runtime::block_on(shown));
+            });
+        });
+        asked
+            .map_err(|e| e.to_string())
+            .and_then(|()| answered.recv().map_err(|e| e.to_string()))
+            .map(|answer| is_discard(&answer, discard))
+    };
+    agreed.unwrap_or_else(|e| {
+        eprintln!("could not ask about unsaved changes, keeping them: {e}");
+        false
+    })
 }
 
 /// A record of `generation` with no digest of its bytes: a change to its times alone
@@ -3567,27 +3633,11 @@ fn confirm_then_close(window: &tauri::Window, databases: u32) {
     // which is what the spawn is for.
     std::thread::spawn(move || {
         // Attached to the window being closed, the prompt is that window's
-        // sheet: the keyboard reaches it (Return = Close Anyway, Escape =
-        // Cancel) and it goes away with the app. Unattached, rfd hands it to
-        // UserNotificationCenter, which the keyboard never reaches, whose first
-        // click only focuses it, and which stays on screen after a crash.
-        let text = unsaved_prompt(databases);
-        let buttons = Some(("Close Anyway", "Cancel"));
-        let confirmed = answer_on(Some(&window), "Unsaved Changes", &text, true, buttons, || {
-            window
-                .clone()
-                .dialog()
-                .message(text.clone())
-                .parent(&window)
-                .title("Unsaved Changes")
-                .kind(tauri_plugin_dialog::MessageDialogKind::Warning)
-                .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
-                    "Close Anyway".into(),
-                    "Cancel".into(),
-                ))
-                .blocking_show()
-        });
-        if !confirmed {
+        // sheet: the keyboard reaches it and it goes away with the app.
+        // Unattached, rfd hands it to UserNotificationCenter, which the keyboard
+        // never reaches, whose first click only focuses it, and which stays on
+        // screen after a crash.
+        if !agrees_to_discard(window.app_handle(), Some(&window), &unsaved_prompt(databases), "Close Anyway") {
             return;
         }
         if let Err(e) = window.destroy() {
@@ -3665,23 +3715,7 @@ fn confirm_then_quit(app: &AppHandle, databases: u32) {
             }
         }
         let attached = parent.as_ref().map(|window| window.as_ref().window());
-        let buttons = Some(("Quit Anyway", "Cancel"));
-        let confirmed = answer_on(attached.as_ref(), "Unsaved Changes", &text, true, buttons, || {
-            let mut prompt = app
-                .clone()
-                .dialog()
-                .message(text.clone())
-                .title("Unsaved Changes")
-                .kind(tauri_plugin_dialog::MessageDialogKind::Warning)
-                .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
-                    "Quit Anyway".into(),
-                    "Cancel".into(),
-                ));
-            if let Some(window) = &parent {
-                prompt = prompt.parent(window);
-            }
-            prompt.blocking_show()
-        });
+        let confirmed = agrees_to_discard(&app, attached.as_ref(), &text, "Quit Anyway");
         // The dialog has returned, so the slot is free again — on BOTH buttons,
         // and before the exit. Cancel has to leave a later ⌘Q able to ask, and
         // `app.exit(0)` is the call after which nothing on this thread is
@@ -9104,8 +9138,8 @@ mod tests {
     /// its first click only focuses it, and it stays on screen after the app is
     /// gone (measured with the File Not Found message of Open Recent). On
     /// Windows an unowned message box can sit behind the window. So a message is
-    /// shown only by the two unsaved-changes prompts and `inform`, and each of
-    /// them attaches its dialog.
+    /// shown only by `inform` and the unsaved-changes question (`agrees_to_discard`),
+    /// and both attach their dialog.
     #[test]
     fn every_message_dialog_is_attached_to_a_window() {
         let source = include_str!("lib.rs");
@@ -9124,27 +9158,23 @@ mod tests {
             let name = &line[line.find("fn ").unwrap() + 3..];
             name[..name.find(['(', '<']).unwrap()].to_string()
         };
-        let owners: std::collections::BTreeSet<String> =
-            live.match_indices(".message(").map(|(at, _)| owner(at)).collect();
-        let allowed = ["confirm_then_close", "confirm_then_quit", "inform"];
-        for name in &owners {
-            assert!(allowed.contains(&name.as_str()), "{name} shows a message of its own");
-        }
-        for name in allowed {
+        // Who shows a message, the call that makes it, the one that attaches it and the
+        // one that builds it transient for the window on Linux, where rfd's GTK backend
+        // passes no parent.
+        for (name, makes, attaches, on_linux) in [
+            ("inform", ".message(", ".parent(", "answer_on("),
+            ("agrees_to_discard", "rfd::AsyncMessageDialog::new(", ".set_parent(", "gtk_dialog::ask("),
+        ] {
+            let owners: Vec<String> = live.match_indices(makes).map(|(at, _)| owner(at)).collect();
+            assert_eq!(owners, [name], "{makes} is called outside {name}");
             let body = live.split(&format!("fn {name}(")).nth(1).expect(name);
             let body = &body[..body.find("\n}\n").expect("end of function")];
-            assert!(body.contains(".parent("), "{name} does not attach its dialog");
+            assert!(body.contains(attaches), "{name} does not attach its dialog");
+            assert!(body.contains(on_linux), "{name} skips the Linux route");
         }
         assert!(!live.contains(".show(|_| {})"), "a message shown without a window to attach to");
-        // Each of them asks through `answer_on`, which on Linux builds the dialog
-        // transient for the window itself: rfd's GTK backend passes no parent.
-        for name in allowed {
-            let body = live.split(&format!("fn {name}(")).nth(1).expect(name);
-            let body = &body[..body.find("\n}\n").expect("end of function")];
-            assert!(body.contains("answer_on("), "{name} skips the Linux route");
-        }
         let gtk = include_str!("gtk_dialog.rs");
-        assert!(gtk.contains("gtk::MessageDialog::new(\n        Some(&parent),"), "the GTK dialog has the window as its parent");
+        assert!(gtk.contains("gtk::MessageDialog::new(\n        parent.as_ref(),"), "the GTK dialog has the window as its parent");
         assert!(gtk.contains("gtk::DialogFlags::MODAL"));
         // The Linux session's logout message is one of these too.
         let session = include_str!("linux_session.rs");
@@ -9619,8 +9649,8 @@ mod tests {
             .find("thread::spawn")
             .expect("the dialog still runs off the main thread");
         let shown = body
-            .find("blocking_show()")
-            .expect("the blocking dialog is what the claim covers");
+            .find("agrees_to_discard(")
+            .expect("the question, which blocks, is what the claim covers");
         let released = body
             .find("drop(asking)")
             .expect("the claim must be released when the dialog returns");
@@ -9636,6 +9666,37 @@ mod tests {
         );
     }
 
+    /// Unsaved work goes only by a press of the button that says so. That button is never
+    /// the first one, which Return presses.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn only_the_button_that_says_so_discards_unsaved_work() {
+        use rfd::{MessageButtons, MessageDialogResult as Answer};
+        for discard in ["Close Anyway", "Quit Anyway"] {
+            let MessageButtons::OkCancelCustom(first, second) = discard_buttons(discard) else {
+                panic!("the question has two buttons with names of their own");
+            };
+            assert_eq!((first.as_str(), second.as_str()), ("Cancel", discard));
+            assert!(is_discard(&Answer::Custom(second), discard));
+            for kept in [Answer::Custom(first), Answer::Cancel, Answer::Ok, Answer::Yes, Answer::No] {
+                assert!(!is_discard(&kept, discard), "{kept:?} discarded unsaved work");
+            }
+        }
+    }
+
+    /// On Linux the unsaved-changes question is the shell's own dialog on every route: rfd's
+    /// GTK backend gives one answer for the second button and for Escape.
+    #[test]
+    fn the_linux_unsaved_question_never_asks_rfd() {
+        let source = include_str!("lib.rs");
+        let body = source.split("fn agrees_to_discard(").nth(1).expect("agrees_to_discard");
+        let body = &body[..body.find("\n}\n").expect("end of function")];
+        let (linux, others) = body.split_once("#[cfg(not(target_os = \"linux\"))]").expect("a route of its own for Linux");
+        assert!(linux.contains("#[cfg(target_os = \"linux\")]") && !linux.contains("rfd::"), "{linux}");
+        assert!(linux.contains("ask(window)") && linux.contains("ask(None)"), "attached first, then as a window of its own");
+        assert!(others.contains("rfd::AsyncMessageDialog::new("));
+    }
+
     /// Both unsaved-changes prompts are sheets on a window. Unattached, rfd
     /// hands the alert to UserNotificationCenter: the keyboard never reaches
     /// it (Return and Escape go to the app), the first click only focuses it,
@@ -9645,18 +9706,24 @@ mod tests {
     #[test]
     fn the_unsaved_prompts_are_sheets_on_a_window() {
         let source = include_str!("lib.rs");
-        for name in ["fn confirm_then_close", "fn confirm_then_quit"] {
-            let body = source.split(name).nth(1).expect(name);
-            let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
-            let body: String = body
+        let body_of = |name: &str| -> String {
+            let body = source.split(name).nth(1).unwrap_or_else(|| panic!("{name} is gone"));
+            body[..body.find("\n}\n").unwrap_or(body.len())]
                 .lines()
                 .filter(|line| !line.trim_start().starts_with("//"))
                 .collect::<Vec<_>>()
-                .join("\n");
-            let parent = body.find(".parent(").unwrap_or_else(|| panic!("{name}: the prompt is not attached to a window"));
-            let shown = body.find("blocking_show()").expect("the prompt is still shown");
-            assert!(parent < shown, "{name}: the window must be set before the prompt is shown");
+                .join("\n")
+        };
+        for (name, window) in [
+            ("fn confirm_then_close", "agrees_to_discard(window.app_handle(), Some(&window),"),
+            ("fn confirm_then_quit", "agrees_to_discard(&app, attached.as_ref(),"),
+        ] {
+            assert!(body_of(name).contains(window), "{name}: the prompt is not attached to a window");
         }
+        let asks = body_of("fn agrees_to_discard");
+        let parent = asks.find(".set_parent(window)").expect("the prompt is attached to its window");
+        let shown = asks.find("dialog.show()").expect("the prompt is still shown");
+        assert!(parent < shown, "the window must be set before the prompt is shown");
         let quit = source.split("fn confirm_then_quit").nth(1).expect("confirm_then_quit");
         let quit = &quit[..quit.find("\n}\n").unwrap_or(quit.len())];
         assert!(

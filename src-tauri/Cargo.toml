@@ -84,6 +84,13 @@ rustls = { version = "0.23", default-features = false, features = ["ring"] }
 minisign-verify = "0.3"
 base64 = "0.23"
 
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+# The unsaved-changes question (src/lib.rs `agrees_to_discard`), asked without the
+# dialog plugin, whose answer does not tell Escape from the second button. Already in
+# the lock at 0.17.2 underneath the plugin, declared as the plugin declares it, so this
+# adds no package and no feature. On Linux src/gtk_dialog.rs asks.
+rfd = { version = "0.17", default-features = false, features = ["common-controls-v6"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # `applicationShouldTerminate:` — the only veto macOS offers on an OS-initiated
 # quit, and the one selector tao's app delegate does not implement (see
