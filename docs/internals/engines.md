@@ -234,7 +234,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   reaches WebAssembly while the native engine is there, takes its worker the same way. A file in
   WAL mode stays native, where those tables cannot be read, so Configuration asks before it puts
   such a database in WAL mode (`desktop-api.js` `setPragma`, `walHidesTables`); the console's
-  `PRAGMA journal_mode` does not ask. That worker also keeps the bytes the shell's read handed the open, which a clean
+  `PRAGMA journal_mode` does not ask. Configuration offers no Journal Mode OFF and the worker's `setPragma`
+  refuses it on both engines, since a savepoint, a ROLLBACK and so Save, undo and discard take a change back
+  from the journal; the console can set it, and Configuration then shows it. That worker also keeps the bytes the shell's read handed the open, which a clean
   close hands back to the page for a reopen of the unchanged file (`keptImages`, below).
   A native console read's rows come back as JSON lines SQLite writes (`core/native/console-json-rows.js`):
   in a UTF-8 database each line is the runtime's `sqlite_explorer_console_row` (`src/runtime/query-plan.c`,

@@ -6644,6 +6644,11 @@ async function setPragma(pragma, value) {
   if (!allowedPragmas.includes(pragma)) {
     throw new Error(`Invalid or disallowed PRAGMA: ${pragma}`);
   }
+  // Every savepoint and ROLLBACK takes a change back from the journal. SQLite
+  // takes a mode by the start of its name, and `false` is written as OFF.
+  if (pragma === 'journal_mode' && /^of?f?$/i.test(value === false ? 'OFF' : String(value))) {
+    throw new Error('Journal Mode cannot be OFF here: Save, undo and discard need a journal.');
+  }
 
   let sql;
   if (typeof value === 'string') {

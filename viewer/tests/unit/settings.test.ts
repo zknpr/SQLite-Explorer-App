@@ -158,6 +158,31 @@ describe('pragma settings', () => {
         }
     });
 
+    it('offers no Journal Mode OFF, and shows it where the connection is in it', async () => {
+        const { container } = installSettingsDocument();
+        const { backendApi } = await import(apiModulePath);
+        const { openSettingsModal } = await import(settingsModulePath);
+        const originalGetPragmas = backendApi.getPragmas;
+        const originalGetExtensionSettings = backendApi.getExtensionSettings;
+        backendApi.getExtensionSettings = async () => ({ autoCommit: false, cellEditBehavior: 'inline' });
+
+        try {
+            for (const [mode, offered, selected] of [
+                ['delete', ['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL'], 'DELETE'],
+                ['off', ['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL', 'OFF'], 'OFF']
+            ] as const) {
+                backendApi.getPragmas = async () => ({ ...effectivePragmas, journal_mode: mode });
+                await openSettingsModal();
+                const journal = findElement(container, element => element.dataset.name === 'journal_mode');
+                assert.deepStrictEqual(journal?.children.map(option => option.value), offered);
+                assert.deepStrictEqual(journal?.children.filter(option => option.selected).map(option => option.value), [selected]);
+            }
+        } finally {
+            backendApi.getPragmas = originalGetPragmas;
+            backendApi.getExtensionSettings = originalGetExtensionSettings;
+        }
+    });
+
     it('labels connection-scoped pragmas as session only', async () => {
         const { container } = installSettingsDocument();
         const { backendApi } = await import(apiModulePath);

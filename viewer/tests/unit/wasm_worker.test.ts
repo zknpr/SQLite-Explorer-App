@@ -6059,6 +6059,24 @@ describe('WASM worker views', () => {
         );
     });
 
+    it('refuses journal_mode OFF, in every spelling SQLite takes, and leaves it to the console', async () => {
+        const worker = await createWorkerHarness();
+        await worker.invoke('runQuery', 'CREATE TABLE t (id INTEGER PRIMARY KEY)');
+        for (const value of ['OFF', 'off', 'Of', 'o', false]) {
+            await assert.rejects(
+                worker.invoke('setPragma', 'journal_mode', value),
+                /Journal Mode cannot be OFF here: Save, undo and discard need a journal/
+            );
+        }
+        assert.strictEqual((await worker.invoke('getPragmas')).journal_mode, 'delete');
+        await worker.invoke('runConsole', 'PRAGMA journal_mode = OFF');
+        assert.strictEqual((await worker.invoke('getPragmas')).journal_mode, 'off');
+        assert.deepStrictEqual(
+            { ...await worker.invoke('setPragma', 'journal_mode', 'MEMORY') },
+            { previous: 'off', value: 'memory' }
+        );
+    });
+
     it('fails the pragma snapshot when a pragma cannot be read, naming it', async () => {
         let failing = false;
         const worker = await createWorkerHarness({

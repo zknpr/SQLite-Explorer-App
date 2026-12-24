@@ -255,7 +255,10 @@ function renderPragmaForm(pragmaResult, settingsResult) {
     const journalSelect = document.createElement('select');
     journalSelect.className = 'setting-pragma';
     journalSelect.dataset.name = 'journal_mode';
-    createOptions(['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL', 'OFF'], pragmas.journal_mode).forEach(opt => journalSelect.appendChild(opt));
+    // OFF is no choice here (worker.js setPragma refuses it), but a console can have set it.
+    const journalModes = ['DELETE', 'TRUNCATE', 'PERSIST', 'MEMORY', 'WAL'];
+    if (String(pragmas.journal_mode).toUpperCase() === 'OFF') journalModes.push('OFF');
+    createOptions(journalModes, pragmas.journal_mode).forEach(opt => journalSelect.appendChild(opt));
     appendField('Journal Mode', journalSelect, 'Database journaling mode (WAL is recommended for concurrency)');
 
     // Foreign Keys

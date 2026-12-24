@@ -239,6 +239,12 @@ const SWEEP = [
             && body(survived).data?.[0]?.rows?.[0]?.[0] === 3,
             'sweep/setPragma/error-injection-in-a-string-value-is-refused-and-inert',
             detail(injected));
+
+        const noJournal = [];
+        for (const value of ['OFF', 'off', 'o', false]) noJournal.push(await s.invoke('setPragma', ['journal_mode', value]));
+        const journal = body(await s.invoke('getPragmas', [])).data?.journal_mode;
+        check(noJournal.every((answer) => failed(answer, /Save, undo and discard need a journal/)) && journal !== 'off',
+            'sweep/setPragma/error-journal-mode-off-is-refused', `mode=${journal}, ${noJournal.map(detail).join(' ')}`);
     }],
 
     // ---- data reads ------------------------------------------------------
