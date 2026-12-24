@@ -67,10 +67,11 @@
 - Format JSON and Compact JSON change white space only.
 - Batch Update keeps what you typed when an update is refused or cancelled, and
   an emptied field says that it stores an empty string.
-- Replace takes a UTF-16 text file, shows the new value in the grid, and can be
-  tried again after its file chooser is cancelled. In a UTF-16 database it takes
-  a cell's own saved file in every language, and asks for a byte order mark
-  where a file could be UTF-8 or UTF-16.
+- Replace can be used again after you cancel its file chooser. Before, its
+  button stayed on "Selecting..." until the inspector was closed.
+- Replace takes a UTF-16 text file and shows the new value in the grid. In a
+  UTF-16 database it takes a cell's own saved file in every language, and asks
+  for a byte order mark where a file could be UTF-8 or UTF-16.
 - An import that ends after you switched to another database says how it ended,
   and in which database.
 - An edit is refused, with the reason, when another program changed the cell

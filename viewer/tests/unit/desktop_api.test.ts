@@ -733,10 +733,11 @@ test('copyTicket and writeCopy are there only where the shell writes copies, and
   assert.deepEqual(writing.calls.at(-1), { method: 'writeCopy', args: [body, 7] });
 });
 
-test('a cancelled file chooser answers that nothing was chosen, also after the input left the page', async () => {
-  for (const afterRemoval of [false, true]) {
-    const timers: Array<() => void> = [];
+// WebKit may collect an input that left the page, and its answer with it.
+test('a file chooser keeps its input in the page until it has answered, however long that takes', async () => {
+  for (const chosen of [undefined, { name: 'new.bin', size: 2, arrayBuffer: async () => Uint8Array.of(1, 2).buffer }]) {
     const originalSetTimeout = globalThis.setTimeout;
+    const timers: Array<() => void> = [];
     (globalThis as any).setTimeout = (callback: () => void) => { timers.push(callback); return 0; };
     let chooser: any;
     const createElement = dom.createElement.bind(dom);
@@ -756,16 +757,17 @@ test('a cancelled file chooser answers that nothing was chosen, also after the i
     try {
       void backendApi.selectFile().then((file: unknown) => { answer = file; });
       assert.ok(chooser, 'the chooser opened');
-      if (afterRemoval) timers.forEach(run => run());
-      assert.equal(chooser.parentNode === null, afterRemoval);
-      chooser.oncancel?.();
+      timers.forEach(run => run());
+      assert.notEqual(chooser.parentNode, null, 'the input waits in the page');
+      if (chosen) await chooser.onchange({ target: { files: [chosen] } });
+      else chooser.oncancel();
     } finally {
       globalThis.setTimeout = originalSetTimeout;
       dom.createElement = createElement as typeof dom.createElement;
       delete (dom.body as any).removeChild;
     }
     await flush();
-    assert.equal(answer, undefined);
-    assert.equal(chooser.parentNode, null, 'the input is removed once');
+    assert.deepEqual(answer, chosen && { name: 'new.bin', data: Uint8Array.of(1, 2) });
+    assert.equal(chooser.parentNode, null, 'the input leaves with the answer');
   }
 });

@@ -596,9 +596,10 @@ export const backendApi = {
                 cleanup();
                 resolve(undefined);
             };
+            // It stays in the page until the chooser answers: WebKit may collect an
+            // input that left it, and the chosen file is then never reported.
             parent.appendChild(input);
             input.click();
-            setTimeout(cleanup, 1000);
         });
     }
 };
