@@ -53,7 +53,7 @@ function nativeMembers(log: string[]) {
 }
 
 /** Fake sql.js workers, numbered in the order they are made; each logs the opens it is sent. */
-function fakeWorkers(log: string[], { failInit = '' } = {}) {
+function fakeWorkers(log: string[], { failInit = '', whileOpening = async (_name: string) => {} } = {}) {
     const made: any[] = [];
     const createWorker = () => {
         const index = made.length;
@@ -63,7 +63,8 @@ function fakeWorkers(log: string[], { failInit = '' } = {}) {
                 if (message?.channel !== 'rpc') return;
                 const { messageId, targetMethod, payload } = message.content;
                 if (targetMethod === 'initializeDatabase') log.push(`worker ${index} opens ${payload[0]}`);
-                queueMicrotask(() => {
+                const ready = targetMethod === 'initializeDatabase' ? whileOpening(payload[0]) : Promise.resolve();
+                void ready.then(() => {
                     if (worker.terminated) return;
                     const fails = targetMethod === 'initializeDatabase' && failInit && payload[0] === failInit;
                     const data = targetMethod === 'initializeDatabase' ? { isReadOnly: false, storage: 'memory' }
@@ -82,7 +83,7 @@ function fakeWorkers(log: string[], { failInit = '' } = {}) {
     return { made, createWorker };
 }
 
-function handoverHost(options: Record<string, unknown> = {}, workerOptions: { failInit?: string } = {}) {
+function handoverHost(options: Record<string, unknown> = {}, workerOptions: { failInit?: string; whileOpening?: (name: string) => Promise<void> } = {}) {
     const log: string[] = [];
     const { made, createWorker } = fakeWorkers(log, workerOptions);
     const bridge: any = {
@@ -162,6 +163,27 @@ describe('the FTS3/FTS4 handover to WebAssembly', () => {
             await host.invoke('fetchSchema', []);
             const left = log.filter(line => line.startsWith('native open')).length - log.filter(line => line.startsWith('native close')).length;
             assert.equal(left, engine === 'native' ? 1 : 0, log.join('\n'));
+        }
+    });
+
+    it('leaves no engine behind when the database is closed during it', async () => {
+        for (const during of ['the read', 'the open in the worker']) {
+            let close = async () => {};
+            const { host, log, made, engines, bridge } = handoverHost({}, { whileOpening: async name => { if (name === 'later.db' && during === 'the open in the worker') await close(); } });
+            await host.start();
+            await host.openFromShellPath('/tmp/later.db');
+            const dbId = host.activeDatabaseId();
+            await host.openFromShellPath('/tmp/other.db');
+            await host.setActiveDb(dbId);
+            close = () => host.closeDatabase(dbId);
+            const { readDatabaseBytes } = bridge;
+            if (during === 'the read') bridge.readDatabaseBytes = async (filePath: string) => { await close(); return readDatabaseBytes(filePath); };
+            FTS.add('/tmp/later.db');
+            await assert.rejects(host.refreshFromDisk(), /"later\.db" (is|was) closed/).finally(() => FTS.delete('/tmp/later.db'));
+            assert.deepEqual(engines(), [['other.db', 'native']], during);
+            const count = (start: string) => log.filter(line => line.startsWith(start)).length;
+            assert.equal(count('native open /tmp/later.db') - count('native close /tmp/later.db'), 0, during);
+            assert.equal(made.filter(worker => !worker.terminated).length, 0, during);
         }
     });
 

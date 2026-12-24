@@ -35,11 +35,15 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   after an undo or redo waits for it (`desktop-host.js` `takeTurn`, per database). A grid edit reads its
   cell before it asks for the change, and says so first (`host.changeComing`), so they wait for it too.
   So does a console run, which would otherwise be sent ahead of a change that still waits for that read, or for
-  its own `BEGIN`.
+  its own `BEGIN`. While it waits it is announced as they are (`announceChange`), or a Save asked for after it
+  would take its turn first.
   What waited is refused if the database was closed, retired or reloaded meanwhile. Refresh From Disk
   discards every change, so it waits for them as well before it asks, and what is asked for after it waits
   until the engine holds the file again: a WebAssembly Save sent while the file is read would write the old
-  image over it, and the shell, which has just recorded that read, would admit it. A Save on every change
+  image over it, and the shell, which has just recorded that read, would admit it. Opening a retired file
+  again takes the same turn, as both bind an engine to the one entry. A tab's close waits for no turn: a
+  reload looks after each wait whether its database is still open, and ends what it bound if not
+  (`endReloadIfClosed`). A Save on every change
   is part of that change and waits for no other.
   The session begins with
   a deferred `BEGIN`, the page's (`desktop-host.js` `ensureSessionTxn`) or the frame's, as on

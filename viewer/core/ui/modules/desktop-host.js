@@ -846,6 +846,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
     }
 
+    /** What is about to take its turn as a change or a run (inTurn waits for it); the answer says it has. */
+    function announceChange(entry) {
+        let asked;
+        const coming = new Promise(resolve => { asked = resolve; });
+        entry.comingChanges.add(coming);
+        watchChangesOnTheirWay(entry);
+        return () => {
+            entry.comingChanges.delete(coming);
+            watchChangesOnTheirWay(entry);
+            asked();
+        };
+    }
+
     /**
      * `run` in its turn (takeTurn): called at once when nothing is waited for,
      * and `onWaiting` when something is. A step and a Save first wait for the
@@ -3276,7 +3289,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // rather than leaving an empty "untitled.db" behind every open. One the
         // user actually edited is KEPT — it has no path, so it cannot be saved
         // and dropping it would silently destroy work.
-        if (previous && previous.isScratch && !previous.tracker.hasUncommittedChanges()) {
+        if (previous && previous.isScratch && !hasUnsavedWork(previous)) {
             await removeEntry(previous);
             notifyDatabasesChanged();
         }
@@ -3578,6 +3591,17 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     /**
+     * After each wait of a reload: a database closed meanwhile takes no engine.
+     * Its close found none to end, so what the reload just bound or started ends
+     * here; left, it would hold the file with no tab to close.
+     */
+    async function endReloadIfClosed(entry) {
+        if (databases.get(entry.dbId) === entry) return;
+        await disposeEntryTransport(entry);
+        throw closedEntryError(entry, 'Refresh From Disk');
+    }
+
+    /**
      * The reload of a retired database takes the same engine choice as an
      * open (wasmEntryForMissingModules), on the entry it reuses. That entry
      * cannot hold both transports, so native is closed first (the entry's
@@ -3591,6 +3615,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         await disposeEntryTransport(entry);
         try {
             const bytes = await readFile(path, wasmSwitchBound());
+            await endReloadIfClosed(entry);
             entry.engine = 'wasm';
             bootWorkerFor(entry);
             await initializeWorkerDatabase(entry, name, { content: bytes, ...(readOnly === true ? { readOnlyMode: true, readOnlyReason } : {}) });
@@ -3599,6 +3624,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             console.info(`"${name}" opened with the WebAssembly engine, which can read these tables: ${tables}`);
         } catch (error) {
             if (entry.engine === 'wasm') await disposeEntryTransport(entry);
+            await endReloadIfClosed(entry);
             console.warn(`"${name}" stays on the native engine (the WebAssembly engine could not take it: ${messageOf(error)}); these tables cannot be read there: ${tables}`);
             const again = await bindNativeSidecar(path);
             if (!again) throw error;
@@ -3606,6 +3632,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             entry.worker = null;
             entry.nativeDbId = again.dbId;
             entry.nativeBoundPath = entry.canonicalPath = again.boundPath;
+            await endReloadIfClosed(entry);
             try {
                 await initializeWorkerDatabase(entry, name, { path: again.boundPath, readOnlyMode: false });
             } catch (initError) {
@@ -3626,13 +3653,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 entry.worker = null;
                 entry.nativeDbId = opened.dbId;
                 entry.nativeBoundPath = entry.canonicalPath = opened.boundPath;
+                await endReloadIfClosed(entry);
                 let initialized = false;
                 try {
                     await initializeWorkerDatabase(entry, name, { path: opened.boundPath, readOnlyMode: false });
                     initialized = true;
                 } catch (error) {
-                    console.warn(`Native initializeDatabase failed for ${path}; falling back to the WASM engine:`, error);
                     await disposeEntryTransport(entry);
+                    await endReloadIfClosed(entry);
+                    console.warn(`Native initializeDatabase failed for ${path}; falling back to the WASM engine:`, error);
                 }
                 if (initialized) {
                     await reopenOnWasmForMissingModules(entry, path, name);
@@ -3641,6 +3670,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             }
         }
         const [bytes, access] = await Promise.all([readDatabaseBytes(path), writeAccess(path)]);
+        await endReloadIfClosed(entry);
         entry.engine = 'wasm';
         entry.nativeDbId = null;
         entry.nativeBoundPath = entry.canonicalPath = null;
@@ -3738,8 +3768,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 }
             }
             // Opening a RETIRED database again is the user asking for it back:
-            // reopen it in place rather than switching to its error state.
-            if (alreadyOpen.invalidatedError) await reopenRetiredEntry(alreadyOpen);
+            // reopen it in place rather than switching to its error state. In a
+            // refresh's turn, since both bind an engine to the one entry.
+            if (alreadyOpen.invalidatedError) {
+                await inTurn(alreadyOpen, 'refresh', 'Open', async () => {
+                    if (alreadyOpen.invalidatedError) await reopenRetiredEntry(alreadyOpen);
+                });
+            }
             await activateEntry(alreadyOpen, { snapshotOutgoing: true });
             return true;
         }
@@ -4414,21 +4449,26 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // (stopConsoleRun): it answers at once, and nothing is sent.
                 const takenOut = new Promise((resolve) => { run.takeOutOfQueue = () => resolve(QUEUED_RUN_STOPPED); });
                 let turn = null;
+                let tookTurn = () => {};
                 const stoppedBeforeSent = {
                     results: [], error: 'Stopped before statement 1', stopped: true, rolledBack: false,
                     committed: false, mutated: false, changes: 0,
                     notice: 'Stopped. The run was waiting for an earlier call on this database, and none of it ran.'
                 };
                 try {
-                    // The changes the page is about to ask for, as in inTurn.
+                    // The changes the page is about to ask for, as in inTurn; what
+                    // is asked for after the run waits for it as for them.
                     if (entry.comingChanges.size > 0) {
                         const generation = entry.connectionGeneration;
-                        if (await Promise.race([Promise.all(entry.comingChanges), takenOut]) === QUEUED_RUN_STOPPED) return stoppedBeforeSent;
+                        const before = Promise.all(entry.comingChanges);
+                        tookTurn = announceChange(entry);
+                        if (await Promise.race([before, takenOut]) === QUEUED_RUN_STOPPED) return stoppedBeforeSent;
                         assertSameConnection(entry, generation, 'console', method);
                         run.unsaved = entry.tracker.hasUncommittedChanges();
                     }
                     turn = takeTurn(entry, 'console', method,
                         args[1]?.explain !== true && entry.connectionInfo.isReadOnly !== true && !ONLY_READS.test(args[0]));
+                    tookTurn();
                     if (turn.ready) {
                         if (await Promise.race([turn.ready, takenOut]) === QUEUED_RUN_STOPPED) {
                             turn.ready.catch(() => {});
@@ -4576,6 +4616,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 } catch (error) {
                     throw await retireIfSessionEnded(entry, error, issuedTo);
                 } finally {
+                    tookTurn();
                     endConsoleRun(run);
                     turn?.end();
                 }
@@ -4908,16 +4949,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
          */
         changeComing() {
             const entry = activeEntry();
-            if (!entry) return () => {};
-            let asked;
-            const coming = new Promise(resolve => { asked = resolve; });
-            entry.comingChanges.add(coming);
-            watchChangesOnTheirWay(entry);
-            return () => {
-                entry.comingChanges.delete(coming);
-                watchChangesOnTheirWay(entry);
-                asked();
-            };
+            return entry ? announceChange(entry) : () => {};
         },
         async refreshFromDisk() {
             const entry = activeEntry();

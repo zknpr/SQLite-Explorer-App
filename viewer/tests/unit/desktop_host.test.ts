@@ -6710,6 +6710,66 @@ for (const unsaved of [false, true]) {
   });
 }
 
+for (const during of ['the open of its engine', 'the engine\'s first call']) {
+  test(`a database closed while it is reloaded, in ${during}, leaves no engine behind`, async () => {
+    const { host, nativeLog, shell, bridge, workers, reads } = makeReplaceableNativeHost();
+    await host.start();
+    await host.openFromShellPath('/tmp/a.db');
+    const dbId = host.activeDatabaseId()!;
+    await host.openFromShellPath('/tmp/b.db');
+    await host.setActiveDb(dbId);
+    shell.replaced = nativeLog.openedIds[0];
+    await assert.rejects(() => host.invoke('fetchSchema', []), { name: 'DatabaseFileChangedError' });
+    await settle();
+    const native = bridge as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    const held = createDeferred<void>();
+    const method = during === 'the open of its engine' ? 'nativeOpen' : 'nativeRpc';
+    const real = native[method];
+    native[method] = async (...args) => {
+      if (method === 'nativeOpen' || (args[0] === nativeLog.openedIds[2] && String(args[1]).includes('initializeDatabase'))) await held.promise;
+      return real(...args);
+    };
+    const [booted, read] = [workers.length, reads.length];
+    const reload = host.invoke('refreshFile', []).then(() => 'reloaded', (error: Error) => error.message);
+    await settle();
+    await host.closeDatabase(dbId);
+    held.resolve();
+    assert.match(await reload, /"a\.db" (is|was) closed/);
+    assert.deepEqual(host.listDatabases().map(d => d.name), ['b.db']);
+    assert.deepEqual(nativeLog.openedIds.filter(id => !nativeLog.closedIds.includes(id)), [nativeLog.openedIds[1]]);
+    assert.deepEqual([workers.length - booted, reads.length - read], [0, 0], 'nor the file in a worker of its own');
+  });
+}
+
+for (const first of ['the open', 'the reload']) {
+  test(`a replaced file opened again and reloaded at once, ${first} first, keeps its tab and one engine`, async () => {
+    const { host, nativeLog, shell, bridge } = makeReplaceableNativeHost();
+    await host.start();
+    await host.openFromShellPath('/tmp/a.db');
+    const dbId = host.activeDatabaseId();
+    shell.replaced = nativeLog.openedIds[0];
+    await assert.rejects(() => host.invoke('fetchSchema', []), { name: 'DatabaseFileChangedError' });
+    await settle();
+    const native = bridge as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    const held = createDeferred<void>();
+    const { nativeOpen } = native;
+    native.nativeOpen = async (...args) => { await held.promise; return nativeOpen(...args); };
+    const asked = [() => host.openFromShellPath('/tmp/a.db'), () => host.refreshFromDisk()];
+    if (first === 'the reload') asked.reverse();
+    const answers: Promise<unknown>[] = [];
+    for (const ask of asked) {
+      answers.push(ask());
+      await settle();
+    }
+    held.resolve();
+    await Promise.all(answers);
+    assert.deepEqual(host.listDatabases().map(d => [d.dbId, d.name]), [[dbId, 'a.db']]);
+    assert.equal(nativeLog.openedIds.length - nativeLog.closedIds.length, 1);
+    assert.equal((await host.invoke('initialize', []) as Record<string, unknown>).reloadRequiredReason, undefined);
+    await host.invoke('fetchSchema', []);
+  });
+}
+
 test('a failed reopen keeps the database retired with the NEW reason; a later Reload can still succeed (and may land on WASM)', async () => {
   const nativeOpts: { available?: boolean; openError?: string } = {};
   const { host, nativeLog, shell, reads } = makeReplaceableNativeHost(nativeOpts);
@@ -8079,6 +8139,39 @@ for (const engine of ENGINES) {
     assert.deepEqual([questions.length, isDirty()], [2, false]);
   });
 }
+
+for (const engine of ENGINES) {
+  test(`a console run that waits for a cell edit still comes before the Save or undo asked for after it (${engine})`, async () => {
+    for (const next of ['save', 'undo']) {
+      const { host, cell, hold, tick, undo, isDirty } = await cellHost(engine);
+      initDesktopApi(host as Parameters<typeof initDesktopApi>[0]);
+      const read = hold('metadata');
+      const edited = backendApi.updateCell('t', 1, 'c', 'typed', null);
+      const run = host.invoke('runConsole', ['from the console', {}]);
+      await tick();
+      const after = next === 'save' ? host.saveToDisk() : undo();
+      await tick();
+      read();
+      await Promise.all([edited, run]);
+      const answer = await after as { success?: boolean; performed?: boolean };
+      assert.equal(cell.value, 'from the console');
+      if (next === 'save') assert.deepEqual([answer.success, cell.file, isDirty()], [true, 'from the console', false]);
+      else assert.equal(answer.performed, false, 'nothing undoes what a console run did');
+    }
+  });
+}
+
+test('opening a file keeps the empty database while a console run is making something in it', async () => {
+  const made = createDeferred<unknown>();
+  const { host } = makeHost({ runConsole: () => made.promise });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  const run = host.invoke('runConsole', ['CREATE TABLE made AS SELECT 1', {}]);
+  await host.openFromShellPath('/tmp/a.db');
+  made.resolve({ results: [], mutated: true, rolledBack: false, changes: 1 });
+  assert.equal((await run as { mutated: boolean }).mutated, true);
+  assert.deepEqual(host.listDatabases().map(d => [d.name, d.isDirty]), [['untitled.db', true], ['a.db', false]]);
+});
 
 test('a console run waits for a change whose BEGIN is still on its way', async () => {
   const { host, cell, hold, tick, editTo } = await cellHost('native');
