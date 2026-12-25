@@ -21,7 +21,8 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   `is_looked_into`, `starts_by_a_link`) does it on a thread of its own and comes back for the
   grant, the recents and the open (`hand_over`). Each window opens in the order things came: what
   comes after a look waits for it (`handed_over::Queue`), `LOOK_WAIT` (10 s) at most; a look that
-  answers later opens its file then. A window closed meanwhile gets nothing (`is_current`). A SQLite database is taken whatever
+  answers later opens its file then. A look keeps its threads until it ends, so at most
+  `MAX_PARKED_OPENS` run for one window, the overdue ones included; past that the user is told. A window closed meanwhile gets nothing (`is_current`). A SQLite database is taken whatever
   its name, and an empty file, a new database, if its own name has a database's extension.
   Anything else reached by a link is refused in a sentence with the link and the file it leads
   to (a link to nothing, to a folder or a pipe, and one whose file cannot be read as well). So

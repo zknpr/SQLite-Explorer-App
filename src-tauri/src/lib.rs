@@ -5123,8 +5123,11 @@ fn hand_over(
         return open_due(app, target, due);
     }
     let Some(id) = state.handed_over.lock().unwrap().ask(MAX_PARKED_OPENS) else {
-        eprintln!("not opening what was handed over to window {target}: {MAX_PARKED_OPENS} others are still being looked into");
-        return;
+        let waiting = format!(
+            "SQLite Explorer is still waiting for {MAX_PARKED_OPENS} files opened before, as on a network drive that does \
+             not answer. Open this one again later."
+        );
+        return tell_user(app, Some(target), "Could Not Open", &[waiting]);
     };
     let (app, target) = (app.clone(), target.to_string());
     look_apart(LOOK_WAIT, look, move |look| {
@@ -12247,11 +12250,13 @@ mod tests {
                 allowlist.add_picked(path.clone());
                 read_database(&allowlist, &files, &state, "main", path.to_str().unwrap(), None).unwrap();
             }
-            for (saves, refused) in [(&db, other), (other, &db)] {
+            // Each round saves bytes of its own: a new file can be given the number of one just
+            // deleted (ext4), and one with the recorded number and bytes is the recorded one.
+            for (saves, refused, twice) in [(&db, other, b"SQLite format 3\0twice"), (other, &db, b"SQLite format 3\0again")] {
                 assert_eq!(save(saves, b"SQLite format 3\0once"), Ok(()), "{}", saves.display());
-                assert_eq!(save(saves, b"SQLite format 3\0twice"), Ok(()), "{}", saves.display());
+                assert_eq!(save(saves, twice), Ok(()), "{}", saves.display());
                 assert_eq!(save(refused, b"SQLite format 3\0older"), Err(file_changed_error()), "{}", refused.display());
-                assert_eq!(fs::read(&db).unwrap(), b"SQLite format 3\0twice");
+                assert_eq!(fs::read(&db).unwrap(), twice);
                 read_database(&allowlist, &files, &state, "main", refused.to_str().unwrap(), None).unwrap();
             }
             // A Save As that adopts the path, then saves.

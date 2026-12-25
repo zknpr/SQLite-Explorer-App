@@ -67,6 +67,8 @@ pub(crate) fn look_apart<T: Send + 'static>(
 #[derive(Default)]
 pub(crate) struct Queue<T> {
     asked: u64,
+    /// The looks that have not ended. One that is overdue has given up its place and still runs.
+    looking: usize,
     /// `None` while it is looked into.
     waiting: VecDeque<(u64, Option<T>)>,
 }
@@ -79,12 +81,14 @@ impl<T> Queue<T> {
         self.due()
     }
 
-    /// Takes the place of what is about to be looked into; `looked` fills it. `None` with `most`
-    /// of them there already.
+    /// Takes the place of what is about to be looked into; `looked` fills it. `None` while `most`
+    /// looks run already: each keeps its threads until it ends, so files on a volume that never
+    /// answers would add up.
     pub(crate) fn ask(&mut self, most: usize) -> Option<u64> {
-        if self.waiting.iter().filter(|(_, handed)| handed.is_none()).count() >= most {
+        if self.looking >= most {
             return None;
         }
+        self.looking += 1;
         self.asked += 1;
         self.waiting.push_back((self.asked, None));
         Some(self.asked)
@@ -92,6 +96,9 @@ impl<T> Queue<T> {
 
     /// What became of the look `id`. An answer whose place was given up is due by itself.
     pub(crate) fn looked(&mut self, id: u64, look: Look<T>) -> Vec<T> {
+        if !matches!(look, Look::Overdue) {
+            self.looking -= 1;
+        }
         let place = self.waiting.iter().position(|(asked, _)| *asked == id);
         match (place, look) {
             (Some(place), Look::Answered(handed)) => self.waiting[place].1 = Some(handed),
@@ -188,15 +195,22 @@ mod tests {
         assert_eq!(queue.looked(failing, look), ["later"]);
     }
 
-    /// Only so many looks run at once for one window; what needs none is always taken.
+    /// Only so many looks run at once for one window, the overdue ones included, which run on;
+    /// what needs none is always taken.
     #[test]
     fn looks_at_once_are_bounded() {
         let mut queue = Queue::default();
         let first = queue.ask(2).unwrap();
-        queue.ask(2).unwrap();
+        let second = queue.ask(2).unwrap();
         assert_eq!(queue.ask(2), None);
         assert_eq!(queue.known("file"), NONE);
+        assert_eq!(queue.looked(first, Look::Overdue), NONE);
+        assert_eq!(queue.looked(second, Look::Overdue), ["file"]);
+        assert_eq!(queue.ask(2), None, "both still run");
+        assert_eq!(queue.known("another"), ["another"]);
         assert_eq!(queue.looked(first, Look::Failed), NONE);
-        assert!(queue.ask(2).is_some());
+        assert_eq!(queue.looked(second, Look::Answered("second")), ["second"]);
+        assert!(queue.ask(2).is_some() && queue.ask(2).is_some(), "both have ended");
+        assert_eq!(queue.ask(2), None);
     }
 }
