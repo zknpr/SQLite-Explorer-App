@@ -3644,13 +3644,13 @@ pub(crate) fn admit_wasm_read(files: &OpenFiles, requested: &Path, window: &str)
     hold_for_read(files, requested, window)
 }
 
-/// After `window` was handed the bytes of the file `spelling` leads to: where its pushes named
-/// that path before, they mean this file from now on, since a push looks up no path it knows
-/// (`sync_reported_at`). Both files stay held until the next push. Only for a read that went
-/// through: after one that failed the page still has the file from before. Runs with the read, on
-/// the blocking pool; the path is resolved before the lock is taken.
-pub(crate) fn follow_read(files: &OpenFiles, spelling: &Path, window: &str) {
-    let crate::Resolved::Canonical(canonical) = crate::resolve_for_guard(spelling) else { return };
+/// After `window` was handed the bytes of the file at `opened`, which `spelling` led to when it was
+/// read: where its pushes named that path before, they mean this file from now on, since a push
+/// looks up no path it knows (`sync_reported_at`). Both files stay held until the next push. Only
+/// for a read that went through: after one that failed the page still has the file from before.
+/// Runs with the read, on the blocking pool; the path is resolved before the lock is taken.
+pub(crate) fn follow_read(files: &OpenFiles, spelling: &Path, opened: &Path, window: &str) {
+    let crate::Resolved::Canonical(canonical) = crate::resolve_for_guard(opened) else { return };
     let mut inner = files.0.lock().unwrap();
     if let Some(known) = inner.reported.get_mut(window).and_then(|known| known.get_mut(spelling)) {
         *known = canonical;

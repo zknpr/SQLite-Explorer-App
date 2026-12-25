@@ -262,7 +262,8 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   close-then-reopen-elsewhere for the session. A push looks up no path the window named before, on the main thread as it is; a WASM read that
   went through does, and the window's next push holds the file read there (`follow_read`,
   `a_window_holds_the_file_it_read_last_under_a_path_it_has_open`): a folder link on the path can
-  have moved since the open. The registry and the WASM save's
+  have moved since the open. Hold and record name the file the read opened (`admit_database_read`), not
+  where the path leads once it is done. The registry and the WASM save's
   generations go by the canonical path, so a file whose location the volume will not
   resolve (`canonicalize` failing with anything but NotFound: some Windows RAM disks never
   answer) cannot be guarded and is refused by name (`resolved_for_guard`,

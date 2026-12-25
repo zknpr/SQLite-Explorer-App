@@ -2226,7 +2226,7 @@ fn agrees_to_discard(app: &AppHandle, window: Option<&tauri::Window>, text: &str
 /// refuses.
 #[cfg(test)]
 fn record_generation(state: &WindowState, path: &Path, generation: Option<WasmGeneration>) {
-    record(state, path, |file| {
+    record(state, path, path, |file| {
         generation.map(|generation| GenerationRecord { generation, file, read_as: None, digest: None, tick_open: false })
     });
 }
@@ -2242,7 +2242,7 @@ fn record_generation(state: &WindowState, path: &Path, generation: Option<WasmGe
 fn record_written(state: &WindowState, path: &Path, written: &[u8], published: Published) {
     let taken = SystemTime::now();
     let there = WasmGeneration::of_path(path).ok();
-    record(state, path, |file| {
+    record(state, path, path, |file| {
         there.or(published).map(|generation| GenerationRecord {
             generation,
             file,
@@ -2255,12 +2255,20 @@ fn record_written(state: &WindowState, path: &Path, written: &[u8], published: P
     });
 }
 
-/// Records what this window's WebAssembly read of `path` took: its generation, the path
-/// exactly as the page asked for it (`requested`), which `database_unchanged` answers
-/// for and nothing else does, and the digest of the bytes it handed the page. `taken` is
-/// from before the generation was read.
-fn record_read(state: &WindowState, path: &Path, requested: &str, generation: WasmGeneration, taken: SystemTime, bytes: &[u8]) {
-    record(state, path, |file| {
+/// Records what this window's WebAssembly read of `path` took from the file it opened, at
+/// `opened`: its generation, the path exactly as the page asked for it (`requested`), which
+/// `database_unchanged` answers for and nothing else does, and the digest of the bytes it
+/// handed the page. `taken` is from before the generation was read.
+fn record_read(
+    state: &WindowState,
+    path: &Path,
+    opened: &Path,
+    requested: &str,
+    generation: WasmGeneration,
+    taken: SystemTime,
+    bytes: &[u8],
+) {
+    record(state, path, opened, |file| {
         Some(GenerationRecord {
             generation,
             file,
@@ -2326,11 +2334,11 @@ fn holds_recorded_bytes(state: &WindowState, path: &Path, recorded: &GenerationR
     Ok(false)
 }
 
-/// Puts what `entry` makes for the file `path` leads to in place of `path`'s record. That file
+/// Puts what `entry` makes for the file `at` leads to in place of `path`'s record. That file
 /// is now the one read or written last under this spelling: its records under others are no
 /// longer a read's answer (`GenerationRecord::read_as`), and hold for a save as before.
-fn record(state: &WindowState, path: &Path, entry: impl FnOnce(PathBuf) -> Option<GenerationRecord>) {
-    let file = match fs::canonicalize(path) {
+fn record(state: &WindowState, path: &Path, at: &Path, entry: impl FnOnce(PathBuf) -> Option<GenerationRecord>) {
+    let file = match fs::canonicalize(at) {
         Ok(file) => file,
         // The next in-place save then says why it is refused (`assert_generation_current`).
         Err(e) => {
@@ -3323,20 +3331,22 @@ fn urlencoding_decode(s: &str) -> Result<String, String> {
 /// the refusal was for. Same window is fine: that is a refresh, or a re-open the host
 /// dedupes. The gate also refuses a file with a log beside it, which this engine cannot
 /// read with the file.
+/// Answers with where the file was opened: a link on `path` can lead elsewhere once it is read.
 fn admit_database_read(
     allowlist: &SessionAllowlist,
     files: &OpenFiles,
     window: &str,
     path: &Path,
     max_bytes: Option<u64>,
-) -> Result<(File, WasmGeneration), String> {
+) -> Result<(File, WasmGeneration, PathBuf), String> {
     assert_allowlisted(allowlist, path)?;
     native::admit_wasm_read(files, path, window)?;
     // Where the picked file must be (`PickedRoute`); the open reaches it with no link
     // followed on the way, or refuses.
     match picked_location(allowlist, path)? {
-        Some(location) => open_database_at(path, &location, max_bytes, allowlist.picked_file(path)),
-        None => open_database_bounded(path, max_bytes),
+        Some(location) => open_database_at(path, &location, max_bytes, allowlist.picked_file(path))
+            .map(|(file, generation)| (file, generation, location)),
+        None => open_database_bounded(path, max_bytes).map(|(file, generation)| (file, generation, path.to_path_buf())),
     }
 }
 
@@ -3370,7 +3380,7 @@ fn read_database(
     loop {
         let taken = SystemTime::now();
         let refusal = match admit_database_read(allowlist, files, window, &path, max_bytes) {
-            Ok((file, generation)) => {
+            Ok((file, generation, opened)) => {
                 let bytes = read_opened_bounded(&file, &generation, max_bytes)?;
                 #[cfg(test)]
                 read_hook(ReadStep::Read);
@@ -3379,8 +3389,8 @@ fn read_database(
                     None => {
                         // A change time that moved during the read is not the file's any more,
                         // so the next check compares the file with these bytes.
-                        record_read(state, &path, requested, generation, taken, &bytes);
-                        native::follow_read(files, &path, window);
+                        record_read(state, &path, &opened, requested, generation, taken, &bytes);
+                        native::follow_read(files, &path, &opened, window);
                         return Ok(bytes);
                     }
                 }
@@ -3437,7 +3447,7 @@ fn database_still_read(
     max_bytes: Option<u64>,
 ) -> Result<bool, String> {
     let path = PathBuf::from(requested);
-    let (_file, current) = admit_database_read(allowlist, files, window, &path, max_bytes)?;
+    let (_file, current, _) = admit_database_read(allowlist, files, window, &path, max_bytes)?;
     let Ok(canonical) = fs::canonicalize(&path) else {
         return Ok(false);
     };
@@ -12165,6 +12175,22 @@ mod tests {
         assert_eq!((push(), held(&first), held(&second)), (1, false, true), "the file it read");
         assert!(native::claim_native(&files, &second, "db-2").is_err(), "another window is refused it");
         assert!(native::claim_native(&files, &first, "db-2").is_ok(), "and may open the other");
+
+        // The link moves on while the file is read: the window has the file the bytes came from.
+        let (link, away) = (current.clone(), dir.join("v1"));
+        let moves = move |_| {
+            fs::remove_file(&link).unwrap();
+            symlink(&away, &link).unwrap();
+        };
+        READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(moves)));
+        let during = read(None);
+        READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(during.unwrap(), b"SQLite format 3\0two");
+        assert_eq!((push(), held(&first), held(&second)), (1, false, true), "the file it was handed");
+        assert_eq!(assert_generation_current(&state, &through), Err(file_changed_error()), "the link leads elsewhere");
+        fs::remove_file(&current).unwrap();
+        symlink(dir.join("v2"), &current).unwrap();
+        assert_eq!(assert_generation_current(&state, &through), Ok(()), "and there again");
         fs::remove_dir_all(&dir).unwrap();
     }
 
