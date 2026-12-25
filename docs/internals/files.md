@@ -17,9 +17,9 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   real file a link leads to for every one of those routes, before anything is granted, listed or opened, by one
   read of 16 bytes that waits for no pipe (`contents_of`). A volume can take seconds to answer
   that, so no look into a file is on the main thread: the dialog's is on the blocking pool, and a
-  drop, a delivery by macOS or a start that has to look into one (`names_a_link`,
-  `is_looked_into`, `starts_by_a_link`) does it on a thread of its own and comes back for the
-  grant, the recents and the open (`hand_over`). Each window opens in the order things came: what
+  drop or a start that has a link in it (`names_a_link`, `starts_by_a_link`) and a delivery by
+  macOS of any path the session does not hold (`is_looked_into`) does it on a thread of its own and
+  comes back for the grant, the recents and the open (`hand_over`). Each window opens in the order things came: what
   comes after a look waits for it (`handed_over::Queue`), `LOOK_WAIT` (10 s) at most; a look that
   answers later opens its file then. A look keeps its threads until it ends, so at most
   `MAX_PARKED_OPENS` run for one window, the overdue ones included; past that the user is told. A window closed meanwhile gets nothing (`is_current`). A SQLite database is taken whatever

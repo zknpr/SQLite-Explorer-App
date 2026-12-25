@@ -5087,10 +5087,11 @@ fn delivered_files(allowlist: &SessionAllowlist, paths: &[PathBuf]) -> (Vec<Path
     (files.collect(), refused)
 }
 
-/// Whether `opened_file` would look into a file for `path`.
+/// Whether `opened_file` would ask the volume about `path`: about any path the session does not
+/// hold, if only whether it is a link. That alone can wait for a server that is gone.
 #[cfg(any(test, target_os = "macos"))]
 fn is_looked_into(allowlist: &SessionAllowlist, path: &Path) -> bool {
-    assert_allowlisted(allowlist, path).is_err() && (!has_database_extension(path) || is_link(path).unwrap_or(false))
+    assert_allowlisted(allowlist, path).is_err()
 }
 
 /// Whether a link is among the paths of a drop, the only ones it looks into (`droppable_paths`).
@@ -12018,10 +12019,10 @@ mod tests {
         let looked = files_looked_into();
         let missing = dir.join("missing.db");
         for (path, by_macos, elsewhere) in [
-            (&database, false, false),
+            (&database, true, false),
             (&unnamed, true, false),
             (&held, false, false),
-            (&missing, false, false),
+            (&missing, true, false),
             (&link, true, true),
             (&dangling, true, true),
         ] {

@@ -32,8 +32,8 @@ What the parts are, every command with its details, and how the repository came 
   `deliver_opens` — a QUEUE bounded by `MAX_PARKED_OPENS`, because a cold-start Finder
   multi-selection admits every path before the page is ready and a single slot kept only
   the last (overflow is refused on stderr, never dropped silently). A link, and a file macOS delivers
-  without a database extension, is looked into first, off the main thread, and keeps its turn (`hand_over`,
-  `files.md`); the page is not told that one is coming, so it starts its empty database, which the open replaces. The page asks once, as it
+  that the session does not hold, is looked at first, off the main thread, and keeps its turn (`hand_over`,
+  `files.md`); the page is not told that one is coming, so where the look is slow it starts its empty database, which the open replaces. The page asks once, as it
   starts, whether an open is parked for its window (`opens_waiting`), and then does not start
   the empty first database (`untitled.db`: a worker, sql.js and a connection the open would
   throw away; it was half of the page's work in such a launch). The window ends as before: a
