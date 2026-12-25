@@ -46,6 +46,8 @@ const perDbStateDefaults = () => ({
     // invalidate what B's open modal captured, or carry B's content revision
     // into A's guards.
     connectionGeneration: 0,
+    // Compared with connectionGeneration (ui.js tellOpenNotice), so per database with it.
+    openNoticeGeneration: null,
     contentGeneration: 0,
     // The content revision this database's last completed refresh drew
     // (rpc.js refreshContent). Compared with contentGeneration above, so it is

@@ -38,7 +38,7 @@ type Page = ReturnType<typeof makePage>;
  * A page around the shipped refreshContentOnce: a plain state object and
  * recording stubs for every module function it calls.
  */
-function makePage(options: { hasTriggers?: boolean } = {}) {
+function makePage(options: { hasTriggers?: boolean; moreOpensWait?: boolean } = {}) {
   const calls: Array<[string, ...unknown[]]> = [];
   const record = (name: string) => (...args: unknown[]) => { calls.push([name, ...args]); };
   const state: Record<string, any> = {
@@ -91,6 +91,8 @@ function makePage(options: { hasTriggers?: boolean } = {}) {
       },
       updateEngineBadge: record('updateEngineBadge'),
       reportReadOnlyReason: record('reportReadOnlyReason'),
+      tellOpenNotice: record('tellOpenNotice'),
+      moreOpensWait: () => options.moreOpensWait === true,
       closeDatabaseTargetModals: record('closeDatabaseTargetModals'),
       releaseCellPreview: record('releaseCellPreview'),
       releaseCellEdit: record('releaseCellEdit'),
@@ -115,7 +117,7 @@ function makePage(options: { hasTriggers?: boolean } = {}) {
     } as Record<string, unknown>
   };
   const names = Object.keys(page.deps);
-  const refreshContentOnce = new Function(...names, `${refreshContentOnceSource()}\nreturn refreshContentOnce;`)(
+  const refreshContentOnce = new Function(...names, `let heldOpen = null;\n${refreshContentOnceSource()}\nreturn refreshContentOnce;`)(
     ...names.map(name => page.deps[name])
   ) as (filename: string, connectionResult?: unknown, contentChange?: unknown) => Promise<Record<string, unknown>>;
   return { ...page, refreshContentOnce };
@@ -291,6 +293,27 @@ test('the desktop refresh keeps its connection-only behaviour: badge, read-only 
     { success: false, reloadRequired: true });
   assert.equal(retired.names().includes('refreshSchema'), false);
   assert.equal(retired.state.refreshedContentGeneration, 0);
+});
+
+test('what an open has to say is told after its rows have loaded, on the line their count uses', async () => {
+  const opened = { ...CONNECTION, connectionGeneration: 2, openNotice: 'a copy' };
+  const told = (page: Page) => page.calls.filter(([name]) => name === 'tellOpenNotice');
+  const page = makePage();
+  await page.refreshContentOnce('qa.db', opened);
+  assert.deepEqual(told(page), [['tellOpenNotice', opened]]);
+  assert.ok(page.names().indexOf('tellOpenNotice') > page.names().indexOf('loadTableData'));
+
+  // Not where the load failed or a newer one took its place: that line stands,
+  // and the next refresh of the same open tells it.
+  page.calls.length = 0;
+  page.setLoadTableData(false);
+  await page.refreshContentOnce('qa.db', opened);
+  assert.deepEqual(told(page), []);
+
+  // Nor while more files wait to be opened, whose opens use the same line.
+  const several = makePage({ moreOpensWait: true });
+  await several.refreshContentOnce('qa.db', opened);
+  assert.deepEqual(told(several), []);
 });
 
 test('a refresh expires a completed action\'s status before its first read, as rpc.js does', async () => {

@@ -422,7 +422,7 @@ describe('a WebAssembly reopen of an unchanged file', () => {
         await close();
         shell.bridge.databaseUnchanged = async () => { throw new Error('ERR_DATABASE_HAS_JOURNAL: a journal'); };
         shell.bridge.readDatabaseBytes = async () => { throw new Error('ERR_DATABASE_HAS_JOURNAL: a journal'); };
-        await assert.rejects(host.openFromShellPath(A), /ERR_DATABASE_HAS_JOURNAL: a journal/);
+        await assert.rejects(host.openFromShellPath(A), { message: 'a journal', code: 'ERR_DATABASE_HAS_JOURNAL' });
     });
 });
 

@@ -4372,9 +4372,9 @@ async function runWalWatchdogCase(binary, scratch, note) {
  * busy handler and sleep schedule the sidecar's connection uses. The handler
  * counts the sleeps it asks for, not the time they take, so where the OS
  * oversleeps, one wait lasts well past 600 ms of wall time. The single-wait
- * ceilings in runLockWaitCase scale with this, so they still tell one wait from
- * two on such a machine. The longest of three: on GitHub's macOS runner single
- * waits took 1.0 to 2.0 s.
+ * ceilings in runLockWaitCase scale with this (singleWaitCeiling), so they still
+ * tell one wait from two on such a machine. The longest of three: on GitHub's
+ * macOS runner single waits took 1.0 to 2.0 s.
  *
  * @returns {number} milliseconds
  */
@@ -4407,6 +4407,22 @@ function measureOneBusyWait(scratch) {
 }
 
 /**
+ * The time under which an answer has waited once and not twice, from one wait
+ * measured on the same machine (measureOneBusyWait). Two waits take 2 times
+ * that; an answer that waited once took up to 1.56 times on a slow GitHub
+ * runner (1737 ms where one wait had measured 1117), as the machine's delays
+ * vary from one wait to the next. So the ceiling stands near the two waits, at
+ * 1.8 times (2011 ms there, where two take 2234), not halfway between. On an
+ * idle Mac one wait takes about 690 ms, which makes it 1242, where two take 1380.
+ *
+ * @param {number} oneWaitMs
+ * @returns {number} milliseconds
+ */
+export function singleWaitCeiling(oneWaitMs) {
+    return Math.round(1.8 * oneWaitMs);
+}
+
+/**
  * busy_timeout against a second connection on the same file. In
  * rollback-journal mode a SHARED lock elsewhere blocks this session's COMMIT
  * and an EXCLUSIVE one blocks its reads. The second connection is node:sqlite
@@ -4425,10 +4441,8 @@ async function runLockWaitCase(binary, scratch, note) {
     seed.exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, payload BLOB);
         INSERT INTO t VALUES (1, 'one', X'00010203'), (2, 'two', NULL);`);
     seed.close();
-    // At least 1100 ms (well below two waits on an idle machine), more where one
-    // wait takes longer here; two waits still exceed it.
     const oneWaitMs = measureOneBusyWait(scratch);
-    const singleWaitCeilingMs = Math.max(1100, Math.round(1.5 * oneWaitMs));
+    const singleWaitCeilingMs = singleWaitCeiling(oneWaitMs);
     const waitNote = `(one wait here: ${oneWaitMs} ms; ceiling ${singleWaitCeilingMs} ms)`;
     const lockers = [];
     const timedReleases = [];
@@ -4467,6 +4481,25 @@ async function runLockWaitCase(binary, scratch, note) {
             if (opener.exitCode === null) opener.child.kill('SIGKILL');
         }
         await Promise.all(timedReleases);
+    }
+
+    // One that is never released refuses the open under the code the page's
+    // host tells it by (desktop-host.js lockedByAnotherProgram).
+    {
+        const release = takeLock('exclusive');
+        const opener = startSidecar(binary, dbPath, 'rw');
+        try {
+            const opened = await opener.invoke('initializeDatabase', [path.basename(dbPath), {
+                path: dbPath, readOnlyMode: false, queryTimeout: 30000
+            }]);
+            check(opened.content?.success === false && opened.content?.error?.code === 'ERR_NATIVE_DATABASE_LOCKED',
+                'sidecar/lock-wait/an-open-refused-by-a-held-lock-says-so-in-its-code', show(opened));
+            opener.endStdin();
+            await opener.untilExit();
+        } finally {
+            if (opener.exitCode === null) opener.child.kill('SIGKILL');
+            release();
+        }
     }
 
     const s = startSidecar(binary, dbPath, 'rw');

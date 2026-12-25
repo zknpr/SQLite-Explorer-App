@@ -328,7 +328,7 @@ test('a WebAssembly open whose read the shell refuses ends the worker it started
     throw new Error('ERR_DATABASE_LOG_BESIDE: a log beside the database');
   });
   const postedBefore = posted.length;
-  await assert.rejects(host.openFromShellPath('/tmp/refused.db'), /ERR_DATABASE_LOG_BESIDE/);
+  await assert.rejects(host.openFromShellPath('/tmp/refused.db'), { message: 'a log beside the database', code: 'ERR_DATABASE_LOG_BESIDE' });
   assert.equal(workers.length, 2);
   assert.equal(workers[1].terminated, true);
   assert.equal(workers[0].terminated, false);
@@ -394,7 +394,7 @@ test("a refused read leaves the boot placeholder its worker; an open that fails 
     }
   });
   await host.start();
-  await assert.rejects(host.openFromShellPath('/tmp/changed.db'), /ERR_FILE_CHANGED/);
+  await assert.rejects(host.openFromShellPath('/tmp/changed.db'), { message: 'the file changed on disk', code: 'ERR_FILE_CHANGED' });
   assert.equal(workers.length, 1);
   assert.equal(workers[0].terminated, false);
   assert.equal(posted.filter(envelope => envelope.content.targetMethod === 'initializeDatabase').length, 1);
@@ -517,7 +517,7 @@ test('a refused read leaves the spare as it was; a spare that failed is not take
   await host.start();
   await host.openFromShellPath('/tmp/a.db');
   refuse = true;
-  await assert.rejects(host.openFromShellPath('/tmp/refused.db'), /ERR_DATABASE_LOG_BESIDE/);
+  await assert.rejects(host.openFromShellPath('/tmp/refused.db'), { message: 'a log beside the database', code: 'ERR_DATABASE_LOG_BESIDE' });
   // The open's own worker was never started: the spare was there to take.
   assert.equal(workers.length, 2);
   assert.equal(workers[1].terminated, false);
@@ -2083,6 +2083,315 @@ test('native initializeDatabase refusal closes the sidecar and falls back to WAS
   assert.equal(nativeLog.closes, 1);                    // never leave a half-open sidecar
   const init = await host.invoke('initialize', []) as Record<string, unknown>;
   assert.equal(init.engine, 'wasm');
+});
+
+const LOCKED_COPY = 'Another program has this database locked. This copy may hold its unfinished changes. Close that program, then use File > Refresh From Disk.';
+/** The sidecar's refusal of an open while another program holds the file's lock (worker.js, native-sidecar-lane.mjs runLockWaitCase). */
+const lockedOpen = () => Object.assign(new Error('database is locked (SQLITE_BUSY: another connection holds a write lock on this file)'),
+  { more: { error: { code: 'ERR_NATIVE_DATABASE_LOCKED' } } });
+
+test('a database another program has locked opens as a copy that says so, and no other fallback does', async () => {
+  const openedAs = async (native: Parameters<typeof makeNativeHost>[0], bridge: Record<string, unknown> = {}, opts: { available?: boolean; openError?: string } = {}) => {
+    const { host, nativeLog } = makeNativeHost(native, {
+      initializeDatabase: (args) => ({ isReadOnly: (args[1] as Record<string, unknown>)?.readOnlyMode === true, storage: 'memory' })
+    }, bridge, opts);
+    await host.start();
+    const refreshes = recordRefreshes(host);
+    await host.openFromShellPath('/tmp/x.db');
+    const shown = refreshes.at(-1)![1] as Record<string, unknown>;
+    assert.equal(shown.engine, 'wasm');
+    return { host, nativeLog, shown };
+  };
+  const locked = { initializeDatabase: () => { throw lockedOpen(); } };
+  assert.equal((await openedAs(locked)).shown.openNotice, LOCKED_COPY);
+
+  // A file this process cannot write either says both.
+  const readOnly = (await openedAs(locked, { databaseWritable: async () => false })).shown;
+  assert.equal(readOnly.openNotice, `${LOCKED_COPY} ${readOnly.readOnlyReason}`);
+  assert.match(String(readOnly.readOnlyReason), /open read-only/);
+
+  // Told by the refusal's code, never by its words.
+  for (const other of [
+    await openedAs({ initializeDatabase: () => { throw new Error('database is locked'); } }),
+    await openedAs({}, {}, { openError: 'database is locked' }),
+    await openedAs({}, {}, { available: false })
+  ]) {
+    assert.equal('openNotice' in other.shown, false);
+    // Refresh From Disk reads such a copy's file again and asks for no native session.
+    const asked = other.nativeLog.opens.length;
+    await other.host.refreshFromDisk();
+    assert.equal(other.nativeLog.opens.length, asked);
+    assert.deepEqual(other.host.listDatabases().map(d => d.engine), ['wasm']);
+  }
+});
+
+/** /tmp/x.db, open as the copy another program's lock made it. `file` says what the shell and the user answer from then on. */
+async function lockedCopyHost(native: Record<string, (args: unknown[]) => unknown> = {}, bridge: Record<string, unknown> = {}) {
+  const file = { locked: true, failRead: false, discard: true, questions: 0 };
+  const titles: string[] = [];
+  const lists: Array<Array<{ engine: string }>> = [];
+  const refreshes: unknown[][] = [];
+  const made = makeNativeHost({
+    updateCell: () => 1,
+    ...native,
+    initializeDatabase: () => { if (file.locked) throw lockedOpen(); return { isReadOnly: false, storage: 'memory' }; }
+  }, {
+    updateCell: () => 1,
+    undoModification: () => ({ success: true }),
+    fetchSchema: () => NO_REPLY
+  }, {
+    readDatabaseBytes: async () => {
+      if (file.failRead) throw new Error('EACCES: read refused');
+      return new Uint8Array([1, 2, 3]);
+    },
+    setTitle: async (title: string) => { titles.push(title); },
+    ...bridge
+  }, {}, { confirmAction: async () => { file.questions++; return file.discard; } });
+  await made.host.start();
+  made.host.setWebviewMethods({
+    refreshContent: async (...args: unknown[]) => { refreshes.push(args); return { success: true }; },
+    databasesChanged: async (list: unknown) => { lists.push(list as Array<{ engine: string }>); return { success: true }; }
+  });
+  await made.host.openFromShellPath('/tmp/x.db');
+  const shown = () => refreshes.at(-1)![1] as Record<string, unknown>;
+  assert.deepEqual([shown().engine, shown().openNotice], ['wasm', LOCKED_COPY]);
+  return { ...made, file, titles, lists, shown, edit: () => made.host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]) };
+}
+
+test('Refresh From Disk of the copy of a locked database is a new copy while the lock is held, and the live file once it is gone', async () => {
+  const { host, nativeLog, workers, file, titles, lists, shown, edit } = await lockedCopyHost();
+  const opened = shown().connectionGeneration as number;
+  await host.refreshFromDisk();
+  assert.deepEqual([shown().engine, shown().openNotice, shown().connectionGeneration], ['wasm', LOCKED_COPY, opened + 1]);
+  // The sidecar the lock refused is ended each time.
+  assert.deepEqual([nativeLog.openedIds, nativeLog.closedIds], [['db_0', 'db_1'], ['db_0', 'db_1']]);
+
+  await edit();
+  const inFlight = assert.rejects(host.invoke('fetchSchema', []), /was reloaded meanwhile/);
+  file.locked = false;
+  const answer = await host.invoke('refreshFile', []) as Record<string, unknown>;
+  assert.equal(file.questions, 1);
+  assert.deepEqual([answer.connected, answer.readOnly, 'openNotice' in answer, answer.connectionGeneration], [true, false, false, opened + 2]);
+  // The tab, its title and the engine the page is told.
+  assert.deepEqual(host.listDatabases().map(d => [d.name, d.path, d.engine, d.isDirty]), [['x.db', '/tmp/x.db', 'native', false]]);
+  assert.deepEqual(lists.at(-1)!.map(d => d.engine), ['native']);
+  assert.equal(titles.at(-1), 'x.db — SQLite Explorer');
+  await host.openFromShellPath('/tmp/x.db');
+  assert.deepEqual([shown().engine, 'openNotice' in shown()], ['native', false]);
+  // The copy is over: its worker, what was asked of it, and its history.
+  await inFlight;
+  assert.equal(workers.at(-1)!.terminated, true);
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
+
+  // From here it is as any database on its sidecar, and a Refresh keeps that one.
+  await edit();
+  assert.equal(nativeLog.envelopeIds.at(-1), 'db_2');
+  await host.saveToDisk();
+  await host.refreshFromDisk();
+  assert.deepEqual([nativeLog.openedIds, nativeLog.closedIds], [['db_0', 'db_1', 'db_2'], ['db_0', 'db_1']]);
+  await host.closeDatabase(host.listDatabases()[0].dbId);
+  assert.deepEqual(nativeLog.closedIds, ['db_0', 'db_1', 'db_2']);
+});
+
+test('Refresh From Disk of the copy of a locked database leaves it as it was when the file cannot be read or the question is answered no', async () => {
+  const { host, nativeLog, workers, file, shown, edit } = await lockedCopyHost();
+  const { connectionGeneration } = shown();
+  await edit();
+  const asItWas = async () => {
+    assert.deepEqual(host.listDatabases().map(d => [d.engine, d.isDirty]), [['wasm', true]]);
+    await host.openFromShellPath('/tmp/x.db');
+    assert.deepEqual([shown().connectionGeneration, shown().openNotice, 'reloadRequiredReason' in shown()], [connectionGeneration, LOCKED_COPY, false]);
+    assert.equal(workers.at(-1)!.terminated, false);
+    assert.deepEqual(nativeLog.closedIds, nativeLog.openedIds);
+  };
+  file.discard = false;
+  assert.deepEqual(await host.refreshFromDisk(), { cancelled: true });
+  assert.equal(nativeLog.opens.length, 1, 'nothing is asked of the native engine before the answer');
+  await asItWas();
+
+  file.discard = true;
+  file.failRead = true;
+  await assert.rejects(() => host.refreshFromDisk(), /EACCES/);
+  assert.equal(nativeLog.opens.length, 2);
+  await asItWas();
+  assert.equal((await host.invoke('triggerUndo', []) as { performed: boolean }).performed, true);
+});
+
+test('the copy of a locked database asks the native engine at every refresh until that engine takes the file, whatever refused it in between', async () => {
+  const refusal = { now: '' };
+  const { host, bridge, nativeLog, file, shown } = await lockedCopyHost();
+  const shell = bridge as unknown as { nativeOpen: (...args: unknown[]) => Promise<unknown> };
+  const nativeOpen = shell.nativeOpen;
+  shell.nativeOpen = async (...args: unknown[]) => {
+    if (refusal.now) throw new Error(refusal.now);
+    return nativeOpen(...args);
+  };
+  for (const other of ['ERR_NATIVE_TOO_MANY_OPEN: 16 databases are open', 'ERR_NATIVE_UNAVAILABLE: spawn failed']) {
+    refusal.now = other;
+    await host.refreshFromDisk();
+    // A copy still, but not for a lock this time.
+    assert.deepEqual([shown().engine, 'openNotice' in shown()], ['wasm', false], other);
+  }
+  refusal.now = '';
+  await host.refreshFromDisk();
+  assert.deepEqual([shown().engine, shown().openNotice], ['wasm', LOCKED_COPY], 'locked again, and said again');
+  refusal.now = 'ERR_NATIVE_UNAVAILABLE: spawn failed';
+  await host.refreshFromDisk();
+  refusal.now = '';
+  file.locked = false;
+  await host.refreshFromDisk();
+  assert.deepEqual([shown().engine, 'openNotice' in shown()], ['native', false]);
+  assert.deepEqual([nativeLog.openedIds, nativeLog.closedIds], [['db_0', 'db_1', 'db_2'], ['db_0', 'db_1']]);
+});
+
+test('Refresh From Disk of the copy of a locked database stays on WebAssembly when only that engine can read its tables', async () => {
+  const check = moduleCheckNative({ tables: ['docs'], errors: { docs: 'no such module: fts4' } });
+  const { host, nativeLog, file, shown } = await lockedCopyHost(check.handlers);
+  assert.equal(host.walHidesTables(), false);
+  file.locked = false;
+  await host.refreshFromDisk();
+  assert.deepEqual([shown().engine, 'openNotice' in shown(), host.walHidesTables()], ['wasm', false, true]);
+  assert.deepEqual([nativeLog.openedIds, nativeLog.closedIds], [['db_0', 'db_1'], ['db_0', 'db_1']]);
+  // Settled: a later refresh reads the file and asks the native engine no more.
+  await host.refreshFromDisk();
+  assert.deepEqual([shown().engine, nativeLog.openedIds], ['wasm', ['db_0', 'db_1']]);
+});
+
+test('a tab closed while Refresh From Disk asks the native engine again takes no sidecar', async () => {
+  let closing: Promise<unknown> | null = null;
+  let closeOn = '';
+  const { host, nativeLog, file } = await lockedCopyHost({
+    executeReadQuery: () => {
+      if (closeOn === 'check') closing = host.closeDatabase(host.listDatabases()[0].dbId);
+      return { headers: ['1'], rows: [] };
+    }
+  });
+  file.locked = false;
+  closeOn = 'check';
+  await assert.rejects(() => host.refreshFromDisk(), /Cannot run Refresh From Disk: the database "x\.db" is closed/);
+  await closing;
+  assert.deepEqual(nativeLog.closedIds, nativeLog.openedIds);
+  assert.deepEqual(host.listDatabases().map(d => d.name), ['untitled.db']);
+});
+
+test('Refresh From Disk of a live database another program has locked keeps the tab: a copy that says so, or the reason beside Reload Database', async () => {
+  for (const failRead of [false, true]) {
+    const file = { locked: false, failRead: false };
+    const { host, nativeLog } = makeNativeHost({
+      initializeDatabase: () => { if (file.locked) throw lockedOpen(); return { isReadOnly: false, storage: 'memory' }; },
+      updateCell: () => 1
+    }, {}, {
+      readDatabaseBytes: async () => {
+        if (file.failRead) throw new Error('EACCES: read refused');
+        return new Uint8Array([1, 2, 3]);
+      }
+    });
+    await host.start();
+    const refreshes = recordRefreshes(host);
+    const shown = () => refreshes.at(-1)![1] as Record<string, unknown>;
+    await host.openFromShellPath('/tmp/x.db');
+    const { dbId } = host.listDatabases()[0];
+    await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+    file.locked = true;
+    file.failRead = failRead;
+    if (failRead) {
+      await assert.rejects(() => host.refreshFromDisk(), /EACCES/);
+      assert.equal(shown().reloadRequiredReason,
+        'Another program has this database locked, so it could not be read again. Close that program, then use Reload Database.');
+    } else {
+      await host.refreshFromDisk();
+      assert.deepEqual([shown().engine, shown().openNotice, 'reloadRequiredReason' in shown()], ['wasm', LOCKED_COPY, false]);
+    }
+    assert.deepEqual(host.listDatabases().map(d => [d.dbId, d.name, d.isDirty]), [[dbId, 'x.db', false]]);
+    assert.deepEqual(nativeLog.closedIds, nativeLog.openedIds);
+
+    // The program closed: the same command (Reload Database is it, too) opens the file itself.
+    file.locked = file.failRead = false;
+    await host.refreshFromDisk();
+    assert.deepEqual([shown().engine, 'openNotice' in shown(), 'reloadRequiredReason' in shown()], ['native', false, false]);
+    assert.deepEqual(host.listDatabases().map(d => [d.dbId, d.engine]), [[dbId, 'native']]);
+  }
+});
+
+test('reloading a database whose file was replaced opens the copy that says so while another program has the new one locked', async () => {
+  const shell = { locked: false };
+  const { members } = makeNativeBridgeMembers({
+    initializeDatabase: () => { if (shell.locked) throw lockedOpen(); return { isReadOnly: false, storage: 'memory' }; }
+  });
+  const { host } = makeHost({ initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }) }, {
+    ...members,
+    nativeRpc: async (dbId: string, json: string) => {
+      if ((JSON.parse(json) as Envelope).content.targetMethod === 'fetchSchema') throw new Error(FILE_CHANGED_REFUSAL);
+      return members.nativeRpc(dbId, json);
+    }
+  });
+  await host.start();
+  const refreshes = recordRefreshes(host);
+  await host.openFromShellPath('/tmp/x.db');
+  assert.equal('openNotice' in (refreshes.at(-1)![1] as object), false);
+  await assert.rejects(() => host.invoke('fetchSchema', []), { name: 'DatabaseFileChangedError' });
+  shell.locked = true;
+  const reloaded = await host.invoke('refreshFile', []) as Record<string, unknown>;
+  assert.equal(reloaded.connected, true);
+  assert.equal(reloaded.openNotice, LOCKED_COPY);
+  assert.deepEqual(host.listDatabases().map(d => d.engine), ['wasm']);
+  // Until the page has shown it, any refresh of the same open may.
+  await host.openFromShellPath('/tmp/x.db');
+  assert.equal((refreshes.at(-1)![1] as Record<string, unknown>).openNotice, LOCKED_COPY);
+});
+
+test('an open, a Refresh From Disk and a reload the shell refuses say its sentence, and the code stays on the error', async () => {
+  const shell = { read: '', native: '', replaced: false };
+  const { members } = makeNativeBridgeMembers({ initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }) });
+  const { host } = makeHost({ initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }) }, {
+    ...members,
+    nativeOpen: async (path: string, readOnly: boolean) => {
+      if (shell.native) throw new Error(shell.native);
+      return members.nativeOpen(path, readOnly);
+    },
+    nativeRpc: async (dbId: string, json: string) => {
+      if (shell.replaced) throw new Error(FILE_CHANGED_REFUSAL);
+      return members.nativeRpc(dbId, json);
+    },
+    readDatabaseBytes: async () => {
+      if (shell.read) throw new Error(shell.read);
+      return new Uint8Array([1, 2, 3]);
+    }
+  });
+  await host.start();
+  const names = () => host.listDatabases().map(entry => entry.name);
+  const refused = async (code: string, act: () => Promise<unknown>) => {
+    const sentence = '"x.db" cannot be opened: the reason, and what to do.';
+    shell[code === 'ERR_NATIVE_DB_ALREADY_OPEN' ? 'native' : 'read'] = `${code}: ${sentence}`;
+    await assert.rejects(act, { message: sentence, code }, code);
+    shell.read = '';
+  };
+
+  shell.native = 'spawn failed';
+  for (const code of ['ERR_DATABASE_HAS_JOURNAL', 'ERR_DATABASE_HAS_WAL', 'ERR_DATABASE_LOG_UNCHECKED', 'ERR_DATABASE_LOCKED',
+    'ERR_FILE_CHANGED', 'ERR_FILE_LINKED', 'ERR_FILE_UNRESOLVABLE', 'ERR_FILE_TOO_LARGE', 'ERR_NATIVE_DB_ALREADY_OPEN']) {
+    await refused(code, () => host.openFromShellPath('/tmp/x.db'));
+  }
+  // The copy a refresh reads again, which stays as it was.
+  shell.native = 'spawn failed';
+  await host.openFromShellPath('/tmp/x.db');
+  await refused('ERR_DATABASE_HAS_JOURNAL', () => host.refreshFromDisk());
+  assert.deepEqual([names(), host.listDatabases()[0].engine], [['x.db'], 'wasm']);
+  await host.closeDatabase(host.listDatabases()[0].dbId);
+
+  // The reload of a database whose file was replaced: the tab keeps the reason.
+  shell.native = '';
+  await host.openFromShellPath('/tmp/x.db');
+  shell.replaced = true;
+  await assert.rejects(() => host.invoke('fetchSchema', []), { name: 'DatabaseFileChangedError' });
+  for (const code of ['ERR_NATIVE_DB_ALREADY_OPEN', 'ERR_DATABASE_HAS_JOURNAL']) {
+    await refused(code, () => host.invoke('refreshFile', []));
+    const { reloadRequiredReason } = await host.invoke('initialize', []) as Record<string, unknown>;
+    assert.equal(reloadRequiredReason, '"x.db" cannot be opened: the reason, and what to do.');
+    shell.native = 'spawn failed';
+  }
+  await host.invoke('refreshFile', []);
+  assert.deepEqual(names(), ['x.db']);
 });
 
 test('nativeAvailable=false goes straight to WASM without attempting nativeOpen', async () => {
@@ -4892,7 +5201,7 @@ test('a native ownership refusal never falls back to a second WASM copy', async 
     readDatabaseBytes: async () => { reads++; return new Uint8Array([1, 2, 3]); }
   });
   await host.start();
-  await assert.rejects(host.openFromShellPath('/tmp/alias.db'), /ERR_NATIVE_DB_ALREADY_OPEN/);
+  await assert.rejects(host.openFromShellPath('/tmp/alias.db'), { message: 'close the existing database first', code: 'ERR_NATIVE_DB_ALREADY_OPEN' });
   assert.equal(reads, 0);
   assert.deepEqual(host.listDatabases().map(db => db.name), ['untitled.db']);
 });
@@ -6053,29 +6362,6 @@ test('a sidecar that exits during a reload\'s initializeDatabase still falls bac
   assert.deepEqual(log.openedIds, ['db_0', 'db_1']);
 });
 
-test('a database opened by a link to it is read-only, and the file to open instead is named', async () => {
-  const { members } = makeNativeBridgeMembers({});
-  const { host, saved } = makeHost({
-    initializeDatabase: (args) => ({ isReadOnly: (args[1] as Record<string, unknown>)?.readOnlyMode === true, storage: 'memory' }),
-    fetchSchema: () => ({ tables: [], views: [], indexes: [] })
-  }, {
-    ...members,
-    nativeOpen: async () => { throw new Error('ERR_NATIVE_PATH_NOT_ALLOWED: the final path component is a symlink'); },
-    databaseWritable: async () => '/data/real.db'
-  });
-  const shown: Array<Record<string, unknown> | undefined> = [];
-  host.setWebviewMethods({
-    refreshContent: async (...args: unknown[]) => { shown.push(args[1] as Record<string, unknown> | undefined); return { success: true }; }
-  });
-  await host.start();
-  await host.openFromShellPath('/tmp/shortcut.db');
-  const reason = 'This is a link to /data/real.db, so it is open read-only. Open that file itself to edit the database.';
-  assert.equal(shown.at(-1)?.isReadOnly, true);
-  assert.equal(shown.at(-1)?.readOnlyReason, reason);
-  assert.deepEqual(await host.saveToDisk(), { success: false, reason: 'read-only', savedAs: 'shortcut.db', message: reason });
-  assert.equal(saved.path, undefined);
-});
-
 test('a file the shell reports as replaced at a reload\'s initializeDatabase still falls back to WebAssembly', async () => {
   const shell = { initRefused: false };
   const { members, log } = makeNativeBridgeMembers({
@@ -6856,7 +7142,7 @@ test('retirement is per database: the other open databases keep serving, and clo
 test('a WASM save the shell refuses as stale (ERR_FILE_CHANGED) surfaces the sentence and leaves the edits pending and the connection live', async () => {
   const refusal = 'ERR_FILE_CHANGED: The database file changed on disk since it was opened or last saved. '
     + 'Your unsaved changes remain available. Use File > Export Database to save them to a different file, '
-    + 'or Reload Database to open the current file.';
+    + 'then File > Refresh From Disk to open the current file without them.';
   let stale = true;
   let writes = 0;
   const { host } = makeHost(
@@ -6906,6 +7192,24 @@ test('a WASM save refused while another program writes the file is told in words
   locked = false;
   assert.deepEqual(await host.saveToDisk(), { success: true, savedAs: 'w.db' });
   assert.equal(host.hasUnsavedChanges(), false);
+});
+
+test('a WASM save whose file the shell could not look at is told in words and keeps the edits', async () => {
+  for (const code of ['ERR_FILE_UNCHECKED', 'ERR_FILE_UNRESOLVABLE']) {
+    const sentence = 'SQLite Explorer could not look at "w.db" (Permission denied), so it cannot check that the file is '
+      + 'unchanged before writing over it. Your unsaved changes remain available: use File > Export Database to save '
+      + 'them to a different file.';
+    const { host } = makeHost(
+      { updateCell: () => 1, exportDatabase: () => new Uint8Array([9]) },
+      { saveDatabase: async () => { throw new Error(`${code}: ${sentence}`); } }
+    );
+    await host.start();
+    host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+    await host.openFromShellPath('/tmp/w.db');
+    await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+    await assert.rejects(() => host.saveToDisk(), { message: sentence });
+    assert.equal(host.hasUnsavedChanges(), true);
+  }
 });
 
 test('the reload-required reason is per-database UI state', () => {

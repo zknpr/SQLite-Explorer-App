@@ -7,6 +7,7 @@ import { updateStatus } from './ui.js';
 import { openModal, closeModal, registerModalCloseHandler, showModalError, showNotice } from './modals.js';
 import { escapeHtml, getErrorMessage } from './utils.js';
 import { getSelectedRowActionEligibility } from './data-utils.js';
+import { getActiveFilterValue } from '../../../src/core/filter-utils.ts';
 
 let exportSession = null;
 let isSubmittingExport = false;
@@ -28,7 +29,11 @@ function snapshotExportSession() {
         hadSelectedRows: state.selectedTableType === 'table' && state.selectedRowIds.size > 0,
         rowIds: state.selectedTableType === 'table' ? [...eligibility.rowIds] : [],
         readOnlyCount: state.selectedTableType === 'table' ? eligibility.readOnlyCount : 0,
-        readOnlyReason: eligibility.readOnlyReason
+        readOnlyReason: eligibility.readOnlyReason,
+        filtered: [state.filterQuery, ...Object.values(state.columnFilters)]
+            .some(value => getActiveFilterValue(value) !== undefined),
+        // The dialog's choice while rows are selected (onExportRowsChange).
+        wholeTable: false
     };
 }
 
@@ -40,6 +45,7 @@ export function initExport() {
     document.getElementById('btnExport')?.addEventListener('click', openExportModal);
     document.getElementById('btnSubmitExport')?.addEventListener('click', submitExport);
     document.getElementById('exportFormat')?.addEventListener('change', onExportFormatChange);
+    document.getElementById('exportRows')?.addEventListener('change', onExportRowsChange);
 }
 
 export function openExportModal() {
@@ -87,6 +93,7 @@ export function openExportModal() {
 
     // Update options based on default format
     onExportFormatChange();
+    renderRowsChoice(exportSession);
 
     openModal('exportModal');
 }
@@ -140,11 +147,39 @@ export function onExportFormatChange() {
         label.appendChild(document.createTextNode(' Include Table Name'));
         optionsContainer.appendChild(label);
     }
+}
 
-    const eligibility = exportSession ?? snapshotExportSession();
-    const hasSelectedRows = eligibility.hadSelectedRows;
-    const selectedExportBlocked = hasSelectedRows
-        && eligibility.rowIds.length === 0;
+/**
+ * The choice between the selected rows and the whole table, shown while rows
+ * are selected. The whole table is what an export without a selection takes:
+ * every row, whatever page or filter is on screen.
+ */
+function renderRowsChoice(session) {
+    const field = document.getElementById('exportRowsField');
+    if (field) field.hidden = !session.hadSelectedRows;
+    const select = document.getElementById('exportRows');
+    if (select) {
+        const option = (value, text) => Object.assign(document.createElement('option'), { value, textContent: text });
+        select.replaceChildren(
+            option('selected', selectedRowsLabel(session.rowIds.length + session.readOnlyCount)),
+            option('all', session.filtered ? 'Whole table, with the rows the filter hides' : 'Whole table')
+        );
+        select.value = 'selected';
+    }
+    renderRowsNotices(session);
+}
+
+export function onExportRowsChange() {
+    if (!exportSession) return;
+    exportSession.wholeTable = document.getElementById('exportRows').value === 'all';
+    renderRowsNotices(exportSession);
+}
+
+function renderRowsNotices(session) {
+    const takesSelection = session.hadSelectedRows && !session.wholeTable;
+    const selectedExportBlocked = takesSelection && session.rowIds.length === 0;
+    const container = document.getElementById('exportRowsNotice');
+    container?.replaceChildren();
     const addNotice = (text) => {
         const notice = document.createElement('div');
         notice.className = 'selection-notice';
@@ -154,22 +189,22 @@ export function onExportFormatChange() {
             fontSize: '12px'
         });
         notice.textContent = text;
-        optionsContainer.appendChild(notice);
+        container?.appendChild(notice);
     };
     // The selection outlives scrolling and filtering, so its rows may be out of sight.
-    if (eligibility.rowIds.length > 0) {
-        addNotice(`Only the ${selectedRowsLabel(eligibility.rowIds.length)} will be exported.`);
+    if (takesSelection && !selectedExportBlocked) {
+        addNotice(`Only the ${selectedRowsLabel(session.rowIds.length)} will be exported.`);
     }
-    if (hasSelectedRows && eligibility.readOnlyCount > 0) {
+    if (takesSelection && session.readOnlyCount > 0) {
         addNotice(selectedExportBlocked
-            ? `Selected-row export unavailable: ${eligibility.readOnlyReason} Deselect the row to export the full table.`
-            : `${eligibility.readOnlyCount} read-only selected row${eligibility.readOnlyCount === 1 ? '' : 's'} will be skipped: ${eligibility.readOnlyReason}`);
+            ? `Selected-row export unavailable: ${session.readOnlyReason} Choose the whole table to export every row.`
+            : `${session.readOnlyCount} read-only selected row${session.readOnlyCount === 1 ? '' : 's'} will be skipped: ${session.readOnlyReason}`);
     }
     const submitButton = document.getElementById('btnSubmitExport');
     if (submitButton) {
         submitButton.disabled = selectedExportBlocked;
         submitButton.title = selectedExportBlocked
-            ? `Selected-row export unavailable: ${eligibility.readOnlyReason}`
+            ? `Selected-row export unavailable: ${session.readOnlyReason}`
             : '';
     }
 }
@@ -242,7 +277,7 @@ async function submitExportOnce(session) {
 
     let skippedReadOnlyRows = 0;
     // Check for row selection (only for tables)
-    if (session.tableType === 'table') {
+    if (session.tableType === 'table' && !session.wholeTable) {
         if (session.hadSelectedRows && session.rowIds.length === 0) {
             const message = `Selected-row export unavailable: ${session.readOnlyReason}`;
             updateStatus(message);

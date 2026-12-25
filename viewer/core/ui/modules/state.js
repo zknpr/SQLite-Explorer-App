@@ -86,6 +86,9 @@ export const state = {
     // Host connection identity. Async UI intents capture this so a reload
     // cannot retarget them to an unrelated row with the same table/rowid.
     connectionGeneration: 0,
+    // The connectionGeneration whose open had something to say (its connection
+    // result's openNotice) and has said it (ui.js tellOpenNotice). Desktop-only.
+    openNoticeGeneration: null,
     // Advances for every external content broadcast, including same-engine
     // edits. Row identities can be deleted and reused without changing the
     // connection generation, so delayed destructive intents bind to both.

@@ -7,9 +7,54 @@ Which paths may be read or written, how a save is made, how a replaced file is n
 - **No arbitrary-path FS.** The webview renders untrusted DB content; a webview compromise
   must not become an arbitrary file read/write. Reads and in-place writes are restricted to
   session-allowlisted (dialog-picked) paths; `save_file_as` writes only where the user picks.
-  Each allowlisted path keeps the route it reached its file by (`PickedRoute`: the deepest
+  A path handed over to be opened (the Open dialog, a drop, a start argument, Finder and
+  Apple Events) is the file itself from then on: where its last part is a link,
+  `real_file` resolves it once, before anything keeps it, and the real file's canonical path
+  is what the allowlist, the recents, the title, both engines and a save have. The link is
+  not granted, not looked at again and never written or replaced. The dialogs of GTK and
+  Windows hand over the link, macOS's dialog and Finder the real file; so does macOS's
+  `open`, but an Apple Event hands over the link (both measured). The same function judges the
+  real file a link leads to for every one of those routes, before anything is granted, listed or opened, by one
+  read of 16 bytes that waits for no pipe (`contents_of`). A volume can take seconds to answer
+  that, so no look into a file is on the main thread: the dialog's is on the blocking pool, and a
+  drop, a delivery by macOS or a start that has to look into one (`names_a_link`,
+  `is_looked_into`, `starts_by_a_link`) does it on a thread of its own and comes back for the
+  grant, the recents and the open (`hand_over`). Each window opens in the order things came: what
+  comes after a look waits for it (`handed_over::Queue`), `LOOK_WAIT` (10 s) at most; a look that
+  answers later opens its file then. A window closed meanwhile gets nothing (`is_current`). A SQLite database is taken whatever
+  its name, and an empty file, a new database, if its own name has a database's extension.
+  Anything else reached by a link is refused in a sentence with the link and the file it leads
+  to (a link to nothing, to a folder or a pipe, and one whose file cannot be read as well). So
+  is a file at its own name without that extension that the dialog or macOS hands over: they often resolve the link before
+  the shell sees the path. In a drop and among the start arguments such a file, which is no link, is left alone:
+  named on stderr, not looked into and not told (`droppable_paths`, `startup_database_paths`,
+  `other_files_in_a_drop_or_at_a_start_are_left_alone`), as the `-wal` and `-shm` dropped with a
+  database are. A file whose own name has the extension is not read here on any route and opens
+  as before: the engine says what is wrong with it. A folder or a pipe at its own name goes on
+  too, and a drop and a start argument leave it out, on stderr. One message names `TOLD_AT_ONCE`
+  refused files and counts the rest. A path the
+  session holds is delivered as it is, never resolved or judged again (`opened_file`): a link
+  there now was put there since, and is refused with its route; only a pick in the Open dialog
+  starts over. A path kept from before is never resolved: an Open Recent entry is an earlier pick and names
+  the file itself, so where it is a link at the click, the link was put there since and the user
+  has not chosen what it leads to. Nothing opens, nothing is granted, the list stays, and a
+  message names the link, its target and File > Open Database (`recent_link_refusal`; the same
+  once for an entry 0.5.1 made for a link, which looks no different). A link to nothing is
+  told as any entry whose file is gone, "no longer exists", and its entry goes. A new session
+  holds no path yet, so the rule cannot rest on the allowlist. A parked open is parked resolved and
+  delivered as it is. No command resolves a path the page sends.
+  `what_a_path_handed_over_leads_to_is_a_database_or_is_refused_by_name`,
+  `a_folder_a_pipe_and_a_file_that_cannot_be_read_are_told_apart_when_handed_over`,
+  `a_database_handed_over_by_a_link_is_opened_as_the_real_file`,
+  `a_link_put_at_a_path_after_it_was_handed_over_is_not_resolved`,
+  `what_has_to_be_looked_into_is_known_without_opening_it`, `a_look_that_does_not_answer_holds_nobody`,
+  `an_open_recent_entry_that_is_a_link_now_opens_nothing` and
+  `a_link_is_resolved_before_the_path_is_kept_and_never_for_the_page` hold this. A link in a
+  folder further up is not resolved but part of the route:
+  each allowlisted path keeps the route it reached its file by (`PickedRoute`: the deepest
   component that was a link, and the real names below it), recorded at the pick, or at the
-  first read or native open of an OS-delivered path (`picked_location`). A read or native
+  first read or native open of an OS-delivered path (`picked_location`; a link at the file's
+  own name by then is refused). A read or native
   open follows the links the path had then, wherever they point now, and no link swapped in
   since: the path must still resolve where its route says (`ERR_FILE_LINKED`), the WASM read
   opens that canonical location with no link followed on the way (`open_unlinked`:
@@ -213,8 +258,11 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   pair). A push can only ever narrow or widen its OWN window's set, never touch another's,
   and never the native flag. Never claim on a read without an expiry: the shell has no
   "the page closed this database" signal, and a hold with no release breaks
-  close-then-reopen-elsewhere for the session. The registry and the WASM save's
-  generations are keyed by canonical path, so a file whose location the volume will not
+  close-then-reopen-elsewhere for the session. A push looks up no path the window named before, on the main thread as it is; a WASM read that
+  went through does, and the window's next push holds the file read there (`follow_read`,
+  `a_window_holds_the_file_it_read_last_under_a_path_it_has_open`): a folder link on the path can
+  have moved since the open. The registry and the WASM save's
+  generations go by the canonical path, so a file whose location the volume will not
   resolve (`canonicalize` failing with anything but NotFound: some Windows RAM disks never
   answer) cannot be guarded and is refused by name (`resolved_for_guard`,
   `ERR_FILE_UNRESOLVABLE`) at the WASM read, its in-place save and a Save As adoption; a
@@ -432,14 +480,19 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   would see reported as saved. The page retires the database on that refusal and offers Reload Database;
   a refused `initializeDatabase` retires nothing, since the open or reload that sent it falls
   back to WebAssembly. Refresh From Disk, whose `ROLLBACK` or `initializeDatabase` may be the first to
-  meet that refusal, retires the database and opens the new file at once (`refreshFile`).
+  meet that refusal, retires the database and opens the new file at once (`refreshFile`), as it does
+  when another program has the file locked (`engines.md`, `openNotice`).
   Device + inode ONLY: size and mtime change on every ordinary SQLite write (another
   process's DML, a WAL checkpoint, VACUUM), none of which orphan the handle. The WASM
   lane is the opposite by design: it holds a SNAPSHOT, so `read_database_bytes` records
-  the descriptor's full generation (dev, ino, size, mtime, ctime) per window, with the path
-  as the page spelled it (`GenerationRecord`; a Save or Save As adoption records none), and
-  `save_database` refuses (`ERR_FILE_CHANGED`) unless the file is still exactly that
-  generation — writing a stale image back would discard another writer's changes — or
+  the descriptor's full generation (dev, ino, size, mtime, ctime) per window
+  (`GenerationRecord`; a Save or Save As adoption records what it wrote, as no read's). The
+  record is kept under the path the page asked with, and holds the canonical path that led to
+  then: a save asks with the same path, and finds what was read or written under it wherever a
+  folder link on the path leads now. `save_database` refuses (`ERR_FILE_CHANGED`) unless the path leads to that same
+  file (`a_save_writes_only_over_the_file_its_database_was_read_from`; one file open under two
+  spellings: `a_save_under_another_spelling_of_the_file_does_not_undo_the_last`) and the file
+  is still exactly that generation — writing a stale image back would discard another writer's changes — or
   differs from it in its times alone and still holds the bytes it describes, the VS Code
   host's rule for ctime, here for mtime as well: a change to the metadata alone (an extended
   attribute, which LaunchServices writes on each open it delivers; a permission) moves
@@ -465,7 +518,20 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   time settles at the close): another program wrote the new file at once, or the folder was
   moved while it was written and the path names another
   (`a_write_between_the_rename_and_the_record_of_a_save_is_found_by_the_next`). The
-  connection is not retired there; Export and Reload are the remedies. A WAL writer
+  connection is not retired there; Export, then Refresh From Disk, are the remedies. Only a file gone
+  from its name, or something other than a file there, is said to have changed when the look
+  at it fails (`unlooked_error`, on the `io::Error`): a sharing violation on Windows (a
+  program that opened the file sharing it with no one) is that program's hold, in the words
+  of `held_open_error`, and any other failure is `ERR_FILE_UNCHECKED`, since the advice to
+  reload would drop the edits for a file nobody changed. On Windows a network share that
+  cannot be reached is one of those, though Rust calls it `NotFound` (`gone`). That holds for every look of a save:
+  the generation, the bytes behind times that moved, and the one for a write lock right before
+  the rename. The log check that comes before that one has its own words
+  (`ERR_DATABASE_LOG_UNCHECKED`). A look that fails right after a save (`record_written`) records the file as the
+  write left it, and the next save goes by its bytes. `database_unchanged` answers false
+  for one, and the page's read then says why
+  (`a_save_that_cannot_look_at_the_file_does_not_call_it_changed`,
+  `a_save_names_a_program_that_shares_the_file_with_no_one` on Windows). A WAL writer
   changes only its `-wal` until it checkpoints, which no generation sees, so the WASM
   read and save also refuse a file with a log beside it (`log_beside`: a `-wal` holding
   frames, another process's WAL-mode connection — its shared lock on byte 128 of the
@@ -512,11 +578,20 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   its log, and leaves the file and its generation as they were), then for any write lock on
   SQLite's lock bytes (RESERVED, PENDING, EXCLUSIVE; `write_lock_refusal`,
   `ERR_DATABASE_LOCKED`; Windows leaves PENDING out, which a reader takes for a moment) and
-  then at the generation once more, for a program that wrote the file and committed. It holds
-  no lock itself, so a write begun between that look and the rename is not seen. Windows
+  then at the generation once more, for a program that wrote the file and committed. Those looks
+  go by the path. The last one is in the folder the save writes in: what is at the name there,
+  looked up without following a link, has to be the file the record names (device and inode, or
+  volume and file id; `assert_replaces`,
+  `a_save_replaces_only_the_recorded_file_in_the_folder_it_opened`), else the save is refused as for
+  a changed file. On Unix that
+  folder is the open descriptor; on Windows the save holds it as the pinned export does and
+  writes by the path the system resolves from the handle (`hold_save_folder`), or by its path as
+  given on a network share and where the folder cannot be held. Save As, exports and the shell's
+  own files replace what is at the name. The save holds no lock itself, so a write begun between
+  that look and the rename is not seen. Windows
   replaces no file another program has open without sharing its deletion, as SQLite opens a
   database, even one that only reads it: there the rename fails, and the save says so
-  (`in_place_write_error`, `windows_security::held_open`), also as `ERR_DATABASE_LOCKED`.
+  (`in_place_write_error`, `windows_security::held_open`, `held_open_error`), also as `ERR_DATABASE_LOCKED`.
   Export and Save As still go ahead. `a_save_is_refused_while_another_program_writes_the_file` holds this.
 
 - **A file this process may not write opens read-only on both engines.** The native engine
@@ -533,13 +608,13 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   at an existing read-only file (`adoption_refusal`), both as `ERR_FILE_READ_ONLY`. A plain
   export over such a file is not checked: the user picked it in the system's dialog and the
   database does not stay there. A folder that cannot be written is found only by the save,
-  which then writes nothing. A database picked by a link to the file itself opens read-only
-  too: the native engine binds no such path (`resolve_bound_path`), and a save puts a new file
-  at the name rather than write through the link, so it would leave the database as it was and
-  a second one in place of the link. `database_writable` answers the file the link leads to
-  (`linked_file`), which the page shows as the one to open; it opens nothing, since the
-  allowlist holds the path that was picked. A link in a folder further up is resolved as
-  before. `a_database_reached_by_a_link_to_it_is_not_saved_over_the_link` holds this.
+  which then writes nothing. No database is opened by a link to it (`real_file`, above), but
+  one can be put at an open database's name. The native engine binds no such path
+  (`resolve_bound_path`), and the WebAssembly save refuses it as a changed file, since the path
+  leads to another one than it did. The save's own look for a link (`read_only_refusal`: it
+  would put a new file in place of the link and leave the file it leads to as it was) is
+  behind that, for a path whose route could not be worked out
+  (`a_link_put_at_an_open_databases_name_is_not_saved_over`).
   `a_read_only_file_is_known_before_an_edit_and_never_replaced_in_place` and
   `wasm_reopen.test.ts` hold this.
 
