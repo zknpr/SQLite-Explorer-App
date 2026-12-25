@@ -260,6 +260,43 @@ try {
         assert.equal(sqlite(primaryDb, 'SELECT name FROM people WHERE id=1;'), 'Alice edited');
         assert.equal(sqlite(primaryDb, 'PRAGMA integrity_check;'), 'ok');
     });
+    await step('an export with rows selected takes them, or the whole table with the rows a filter hides', async () => {
+        await page.locator('#filterInput').fill('Alice edited');
+        await page.locator('#btnApplyFilter').click();
+        await page.waitForFunction(() => document.querySelectorAll('.data-row').length === 1);
+        const names = async (format, rows) => {
+            await page.locator('#btnExport').click();
+            assert.equal(await page.locator('#exportRowsField').isVisible(), rows !== null);
+            await page.locator('#exportFormat').selectOption(format);
+            if (rows !== null) {
+                assert.equal(await page.locator('#exportRows').inputValue(), 'selected');
+                assert.deepEqual(await page.locator('#exportRows option').allTextContents(),
+                    ['1 selected row', 'Whole table, with the rows the filter hides']);
+                await page.locator('#exportRows').selectOption(rows);
+                assert.equal(await page.locator('#exportRowsNotice').innerText(), rows === 'all' ? '' : 'Only the 1 selected row will be exported.');
+                if (format === 'csv') await page.screenshot({ path: join(evidence, `02-export-${rows}.png`) });
+            }
+            const before = saves.length;
+            await page.locator('#btnSubmitExport').click();
+            await page.waitForFunction(() => /^Exported /.test(document.querySelector('#statusText')?.textContent ?? ''));
+            assert.equal(saves.length, before + 1);
+            const text = await readFile(saves.at(-1).path, 'utf8');
+            await page.evaluate(() => { document.querySelector('#statusText').textContent = 'Ready'; });
+            return ['Alice edited', 'Chärlie'].filter(name => text.includes(name));
+        };
+        const every = await names('csv', null);
+        assert.deepEqual(every, ['Alice edited', 'Chärlie'], 'without a selection the filter does not narrow an export');
+        for (const format of ['csv', 'json', 'sql', 'excel']) {
+            for (const [rows, taken] of [['selected', ['Alice edited']], ['all', every]]) {
+                await page.locator('#statusText').click();
+                // Its number, left of its pin.
+                await page.locator('.data-row[data-rowid="1"] .row-number').click({ position: { x: 14, y: 10 } });
+                assert.deepEqual(await names(format, rows), taken, `${format}, ${rows}`);
+            }
+        }
+        await page.locator('#btnClearFilter').click();
+        await page.waitForFunction(() => document.querySelectorAll('.data-row').length === 3);
+    });
     await step('SQL parameters, Explain, and CSV export', async () => {
         await sql('SELECT name FROM people WHERE age > ? ORDER BY id', '[25]');
         assert.match(await page.locator('#consoleResults').innerText(), /Alice edited/);
@@ -1342,7 +1379,7 @@ try {
     await step('a launch opens the files the shell held, with the empty database only when none of them opens', async () => {
         // As the shell delivers them: held until viewerReady, then one event a
         // file, before that call's answer.
-        async function launch(paths) {
+        async function launch(paths, locked = false) {
             const launched = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
             launched.setDefaultTimeout(15_000);
             launched.on('pageerror', error => errors.push(error.stack ?? error.message));
@@ -1350,13 +1387,13 @@ try {
                 if (!allowed.has(path)) throw new Error(`No such file: ${path}`);
                 return (await readFile(path)).toString('base64');
             });
-            await launched.addInitScript(held => {
-                const seen = window.__QA_LAUNCH__ = { opens: 0, titles: [] };
+            await launched.addInitScript(([held, locked]) => {
+                const seen = window.__QA_LAUNCH__ = { opens: 0, titles: [], locked, readable: true };
                 let openFile;
                 let menuHandler;
                 window.__SQLITE_DESKTOP__ = {
                     pickDatabase: async () => null,
-                    readDatabaseBytes: async path => { seen.opens++; return Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)); },
+                    readDatabaseBytes: async path => { seen.opens++; if (!seen.readable) throw new Error(`Cannot read ${path}`); return Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)); },
                     databaseWritable: async () => true,
                     loadSettings: async () => ({}),
                     saveSettings: async () => {},
@@ -1366,8 +1403,40 @@ try {
                     opensWaiting: async () => held.length > 0,
                     viewerReady: async () => { for (const path of held.splice(0)) openFile(path); }
                 };
+                // A native engine that finds every file locked by another program, as native-sidecar-lane.mjs has its answer.
+                // Once seen.locked is false it serves the file: a worker of this page behind the native route's JSON.
+                const engines = new Map();
+                const serve = async (dbId, { content }) => {
+                    if (content.targetMethod === 'initializeDatabase') {
+                        const { path, ...config } = content.payload[1];
+                        content.payload[1] = { ...config, content: Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)) };
+                        if (!engines.has(dbId)) engines.set(dbId, new Worker('worker.js'));
+                    }
+                    const engine = engines.get(dbId);
+                    const answer = await new Promise(resolve => {
+                        const heard = ({ data }) => {
+                            if (data?.content?.messageId !== content.messageId) return;
+                            engine.removeEventListener('message', heard);
+                            resolve(data);
+                        };
+                        engine.addEventListener('message', heard);
+                        engine.postMessage({ channel: 'rpc', content });
+                    });
+                    return JSON.stringify(answer, (key, value) => (value instanceof Uint8Array
+                        ? { __type: 'Uint8Array', base64: btoa(String.fromCharCode(...value)) } : value));
+                };
+                if (locked) Object.assign(window.__SQLITE_DESKTOP__, {
+                    nativeAvailable: async () => true,
+                    nativeOpen: async path => ({ dbId: `native:${path}`, boundPath: path }),
+                    nativeRpc: async (dbId, text) => (seen.locked && JSON.parse(text).content.targetMethod === 'initializeDatabase'
+                        ? JSON.stringify({ channel: 'rpc', content: {
+                            kind: 'response', messageId: JSON.parse(text).content.messageId, success: false,
+                            errorMessage: 'database is locked', error: { code: 'ERR_NATIVE_DATABASE_LOCKED' }
+                        } }) : serve(dbId, JSON.parse(text))),
+                    nativeClose: async dbId => { engines.get(dbId)?.terminate(); engines.delete(dbId); }
+                });
                 window.__QA_MENU__ = id => menuHandler(id);
-            }, paths);
+            }, [paths, locked]);
             await launched.goto(`${baseUrl}/viewer.html`);
             return launched;
         }
@@ -1405,6 +1474,67 @@ try {
         assert.equal((await seen(several)).opens, 3, 'each file once');
         assert.deepEqual(await tabs(several), ['dialogs.sqlite', 'secondary.sqlite']);
         await several.close();
+
+        // Each database another program has locked says once that it is a copy, and says it where it can be read.
+        const copies = await launch([dialogsDb, secondaryDb], true);
+        const copy = 'Another program has this database locked. This copy may hold its unfinished changes. Close that program, then use File > Refresh From Disk.';
+        const toldCopy = () => copies.waitForFunction(copy => document.querySelector('#statusText')?.textContent === copy, copy);
+        await copies.waitForFunction(() => window.__QA_LAUNCH__.titles.at(-1) === 'secondary.sqlite — SQLite Explorer');
+        await toldCopy();
+        assert.equal(await copies.locator('#engineBadge').innerText(), 'WASM');
+        await copies.screenshot({ path: join(evidence, '09-locked-copy.png') });
+        await copies.locator('.list-item[data-name="people"]').click();
+        await copies.waitForFunction(() => document.querySelectorAll('.data-row').length === 2);
+        const counted = await status(copies);
+        assert.notEqual(counted, copy);
+        await copies.locator('.db-tab-select', { hasText: 'dialogs.sqlite' }).click();
+        await toldCopy();
+        await copies.locator('.db-tab-select', { hasText: 'secondary.sqlite' }).click();
+        await copies.waitForFunction(counted => document.querySelector('#statusText')?.textContent === counted, counted);
+        // Refresh From Disk while it is still locked: a new copy, which says so again.
+        const set = change => copies.evaluate(change => Object.assign(window.__QA_LAUNCH__, change), change);
+        const shows = (badge, rows) => copies.waitForFunction(([badge, rows]) => document.querySelector('#engineBadge').textContent === badge
+            && document.querySelectorAll('.data-row').length === rows, [badge, rows]);
+        await copies.evaluate(() => window.__QA_MENU__('refresh-db'));
+        await toldCopy();
+        await shows('wasm', 2);
+        assert.equal((await seen(copies)).opens, 3);
+        // The lock gone, the tab is on the native engine, and nothing says copy any more.
+        await set({ locked: false });
+        await copies.evaluate(() => window.__QA_MENU__('refresh-db'));
+        await shows('native', 2);
+        await copies.waitForFunction(counted => document.querySelector('#statusText')?.textContent === counted, counted);
+        assert.equal((await seen(copies)).opens, 3, 'the page read no copy');
+        // Locked again under the live database: the tab stays, as the copy that says so.
+        await set({ locked: true });
+        await copies.locator('#btnReload').click();
+        await toldCopy();
+        await shows('wasm', 2);
+        await set({ locked: false });
+        await copies.locator('#btnReload').click();
+        await shows('native', 2);
+        await copies.waitForFunction(() => document.querySelector('#statusText')?.textContent === 'Reloaded');
+        // And where the file cannot be read for a copy either, it stays with the reason and the way out.
+        await set({ locked: true, readable: false });
+        await copies.evaluate(() => window.__QA_MENU__('refresh-db'));
+        await copies.waitForFunction(() => document.querySelector('#statusText')?.textContent.startsWith('Refresh failed: Cannot read '));
+        assert.match(await copies.locator('#gridContainer').innerText(),
+            /Another program has this database locked, so it could not be read again\. Close that program, then use Reload Database\./);
+        await copies.screenshot({ path: join(evidence, '09-locked-reload.png') });
+        await set({ locked: false, readable: true });
+        await copies.locator('#btnReloadDatabase').click();
+        await shows('native', 2);
+        assert.deepEqual(await tabs(copies), ['dialogs.sqlite', 'secondary.sqlite']);
+        assert.equal((await seen(copies)).titles.at(-1), 'secondary.sqlite — SQLite Explorer');
+        await copies.close();
+
+        // Beside a file that did not open, before it or after, the one line says both.
+        for (const paths of [['/nowhere/missing.db', secondaryDb], [secondaryDb, '/nowhere/missing.db']]) {
+            const both = await launch(paths, true);
+            await both.waitForFunction(copy => /^Could not open missing\.db: /.test(document.querySelector('#statusText')?.textContent)
+                && document.querySelector('#statusText').textContent.endsWith(` ${copy}`), copy);
+            await both.close();
+        }
     });
     await writeFile(join(evidence, 'results.json'), JSON.stringify({ viewerDir, artifacts, saves, errors }, null, 2));
     console.log(`Evidence: ${evidence}`);

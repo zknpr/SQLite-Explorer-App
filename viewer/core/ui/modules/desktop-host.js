@@ -312,17 +312,23 @@ const isShellError = (error, code) => {
     return text === code || text.startsWith(`${code}:`);
 };
 /** A save the shell refused with the edits kept, as its sentence alone, which names the remedies; any other error as it came. */
-const saveError = (error) => (['ERR_FILE_CHANGED', 'ERR_FILE_READ_ONLY', 'ERR_DATABASE_LOCKED'].some(code => isShellError(error, code))
+const saveError = (error) => (['ERR_FILE_CHANGED', 'ERR_FILE_READ_ONLY', 'ERR_DATABASE_LOCKED', 'ERR_FILE_UNCHECKED', 'ERR_FILE_UNRESOLVABLE'].some(code => isShellError(error, code))
     ? new Error(shellErrorText(error), { cause: error })
     : error);
 /** Why a WebAssembly database is open read-only when the shell says so (writeAccess); the native engine words its own (worker.js classifyWriteRefusal). */
 const FILE_READ_ONLY_REASON = 'This database file cannot be written by this process, so it is open read-only.';
-const fileLinkReason = (file) => `This is a link to ${file}, so it is open read-only. Open that file itself to edit the database.`;
-/** The configured maxFileSize refusal, with the shell's sentence and a stable code for callers. */
-const sizeRefusal = (error) => Object.assign(
-    new Error(shellErrorText(error), { cause: error }),
-    { code: 'ERR_FILE_TOO_LARGE' }
-);
+/**
+ * A WebAssembly open of a file whose native open another program's lock refused (lockedByAnotherProgram), for the
+ * page. That program may have written changes it has not finished into the file already, which the copy then shows.
+ */
+const LOCKED_COPY_NOTICE = 'Another program has this database locked. This copy may hold its unfinished changes. Close that program, then use File > Refresh From Disk.';
+/** Why a live database is without an engine after a Refresh From Disk that such a lock refused, when its copy cannot be read either. */
+const LOCKED_RELOAD_REASON = 'Another program has this database locked, so it could not be read again. Close that program, then use Reload Database.';
+/** An open or a reload the shell refused, as its sentence alone, which the page shows, with its code on the error for callers; any other error as it came. */
+const shellRefusal = (error) => {
+    const code = SHELL_ERROR_CODE.exec(errorText(error))?.[0].split(':')[0];
+    return code ? Object.assign(new Error(shellErrorText(error), { cause: error }), { code }) : error;
+};
 
 // The two host methods a RETIRED database (its engine is gone — see
 // retireEntry) still answers: one reports the reason, the other is the
@@ -547,6 +553,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // On WebAssembly for its FTS3/FTS4 tables (wasmEntryForMissingModules),
             // which a file in WAL mode does not get (wasmOnlyTables).
             leftNativeForTables: false,
+            // On WebAssembly because another program had the file locked: Refresh From
+            // Disk asks the native engine again (refreshFile), until that engine takes
+            // the file or cannot read its tables, whatever refuses it in between.
+            copyOfLocked: false,
             // Advances on every (re)initialisation of this database's engine
             // session — open, refresh, fallback — and rides every connection
             // result. The page's async intents (a confirmation left open, an
@@ -613,6 +623,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         created.tracker = newTracker(created);
         return created;
     }
+
+    /** What an engine and its open session give an entry (createEntry, initializeWorkerDatabase); the rest is the tab's own. */
+    const ENGINE_SESSION_FIELDS = ['engine', 'worker', 'sharedWords', 'nativeDbId', 'nativeBoundPath', 'canonicalPath',
+        'connectionInfo', 'leftNativeForTables', 'copyOfLocked', 'moduleCandidates', 'queryTimeoutMs', 'rowPageTables',
+        'cellReadSessionOpen', 'nativeTxnOpen', 'sessionBegin', 'failedCommit'];
 
     const hasNativeBridge = () =>
         typeof bridge.nativeAvailable === 'function'
@@ -685,6 +700,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     // The code of a rejected call's in-band response, for its outcome
     // (runOutcomeUnknown); native-transfer.js marks a lost answer.
     const inBandRefusalCodes = new WeakMap();
+    /** Whether `error` is a native open refused because another program holds the file's lock (worker.js names it). */
+    const lockedByAnotherProgram = (error) => inBandRefusalCodes.get(error) === 'ERR_NATIVE_DATABASE_LOCKED';
     /** The errors of a Save that left its changes pending, so the next one writes them (saveOnChange). */
     const keptPending = new WeakSet();
 
@@ -1083,10 +1100,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * process cannot write it (bridge.databaseWritable): a read-only session, as
      * the native engine opens such a file by itself. That engine finds out by
      * writing; this one holds a copy, so the shell is asked, beside every read
-     * and every reopen of a kept image, never after it. A link to the file is
-     * open read-only as well, since a save would replace the link and not the
-     * file it leads to, which the shell then names. No answer adds nothing: the
-     * shell checks again at a Save.
+     * and every reopen of a kept image, never after it. No answer adds nothing:
+     * the shell checks again at a Save.
      */
     async function writeAccess(path) {
         if (typeof bridge.databaseWritable !== 'function') return {};
@@ -1097,7 +1112,6 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             console.warn(`Whether ${path} can be written is not known:`, error);
             return {};
         }
-        if (typeof writable === 'string') return { readOnlyMode: true, readOnlyReason: fileLinkReason(writable) };
         return writable === false ? { readOnlyMode: true, readOnlyReason: FILE_READ_ONLY_REASON } : {};
     }
 
@@ -1506,8 +1520,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         });
     }
 
-    /** `readOnlyReason`: why the caller opens it read-only, for the page; the engine's own reason goes first. */
-    async function initializeWorkerDatabase(entry, name, { readOnlyReason, ...config }) {
+    /**
+     * `readOnlyReason`: why the caller opens it read-only, for the page; the engine's own reason goes first.
+     * `locked`: it is the copy a database another program has locked opens as, which the page says once
+     * (ui.js tellOpenNotice), with the read-only reason, whose line it takes.
+     */
+    async function initializeWorkerDatabase(entry, name, { readOnlyReason, locked = false, ...config }) {
         // A new connection replaces the image the old one kept.
         releaseImage(entry);
         const keepImage = config.content instanceof Uint8Array && typeof entry.currentPath === 'string'
@@ -1546,6 +1564,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
         const isReadOnly = result?.isReadOnly === true;
         entry.connectionInfo = { isReadOnly, readOnlyReason: result?.readOnlyReason ?? (isReadOnly ? readOnlyReason : undefined) };
+        entry.copyOfLocked = entry.engine === 'wasm' && (locked || entry.copyOfLocked);
+        if (locked) entry.connectionInfo.openNotice = [LOCKED_COPY_NOTICE, entry.connectionInfo.readOnlyReason].filter(Boolean).join(' ');
         // Natively, how many tables of the file might use a module only the
         // WebAssembly engine has (worker.js countModuleCandidates); null when
         // the engine did not say.
@@ -3264,8 +3284,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         try {
             await initializeWorkerDatabase(entry, entry.currentName, config);
         } catch (error) {
-            // The file was replaced: refreshFile opens the new one.
-            if (error instanceof DatabaseFileChangedError) throw error;
+            // The file was replaced, or another program has it locked: refreshFile opens it again.
+            if (error instanceof DatabaseFileChangedError || lockedByAnotherProgram(error)) throw error;
             const name = entry.currentName;
             try {
                 await closeDatabaseById(entry.dbId);
@@ -3463,7 +3483,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      */
     async function tryOpenNative(path, name) {
         const opened = await bindNativeSidecar(path);
-        if (!opened) return null;
+        if (!opened) return { entry: null, locked: false };
         const entry = createEntry({
             engine: 'native',
             nativeDbId: opened.dbId,
@@ -3473,12 +3493,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         });
         try {
             await initializeWorkerDatabase(entry, name, { path: opened.boundPath, readOnlyMode: false });
-            return entry;
+            return { entry, locked: false };
         } catch (error) {
             console.warn(`Native initializeDatabase failed for ${path}; falling back to the WASM engine:`, error);
             // Never leave a half-open sidecar behind the fallback.
             await disposeEntryTransport(entry);
-            return null;
+            return { entry: null, locked: lockedByAnotherProgram(error) };
         }
     }
 
@@ -3517,10 +3537,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // by the engine, not requested by the user).
             opened = await bridge.nativeOpen(path, false, maxFileSizeBytes());
         } catch (error) {
-            if (isShellError(error, 'ERR_FILE_TOO_LARGE')) throw sizeRefusal(error);
+            if (isShellError(error, 'ERR_FILE_TOO_LARGE')) throw shellRefusal(error);
             // Ownership applies to both engines. Falling back here can create a
             // second editable snapshot in this same window under another spelling.
-            if (isShellError(error, 'ERR_NATIVE_DB_ALREADY_OPEN')) throw error;
+            if (isShellError(error, 'ERR_NATIVE_DB_ALREADY_OPEN')) throw shellRefusal(error);
             // Allowlist refusal, symlinked final component, spawn/handshake
             // failure, the shell's open cap — all fall back to bytes. Nothing
             // was registered, so there is nothing to clean up.
@@ -3557,8 +3577,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         try {
             return await readFile(path, maxFileSizeBytes());
         } catch (error) {
-            if (isShellError(error, 'ERR_FILE_TOO_LARGE')) throw sizeRefusal(error);
-            throw error;
+            throw shellRefusal(error);
         }
     }
 
@@ -3627,7 +3646,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             await endReloadIfClosed(entry);
             console.warn(`"${name}" stays on the native engine (the WebAssembly engine could not take it: ${messageOf(error)}); these tables cannot be read there: ${tables}`);
             const again = await bindNativeSidecar(path);
-            if (!again) throw error;
+            if (!again) throw shellRefusal(error);
             entry.engine = 'native';
             entry.worker = null;
             entry.nativeDbId = again.dbId;
@@ -3646,6 +3665,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
 
     async function reopenEngineInPlace(entry) {
         const { currentPath: path, currentName: name } = entry;
+        let locked = false;
         if (hasNativeBridge()) {
             const opened = await bindNativeSidecar(path);
             if (opened) {
@@ -3659,6 +3679,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     await initializeWorkerDatabase(entry, name, { path: opened.boundPath, readOnlyMode: false });
                     initialized = true;
                 } catch (error) {
+                    locked = lockedByAnotherProgram(error);
                     await disposeEntryTransport(entry);
                     await endReloadIfClosed(entry);
                     console.warn(`Native initializeDatabase failed for ${path}; falling back to the WASM engine:`, error);
@@ -3676,11 +3697,42 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         entry.nativeBoundPath = entry.canonicalPath = null;
         bootWorkerFor(entry);
         try {
-            await initializeWorkerDatabase(entry, name, { content: bytes, ...access });
+            await initializeWorkerDatabase(entry, name, { content: bytes, ...access, locked });
         } catch (error) {
             await disposeEntryTransport(entry);
             throw error;
         }
+    }
+
+    /**
+     * Refresh From Disk of a copy that is one because another program had the
+     * file locked (copyOfLocked): asks the native engine again, as the open
+     * did, and moves the tab to it when it takes the file. The session opens on
+     * an entry of its own, so until it is there the copy, its edits and its
+     * worker are as they were. Resolves whether the tab `moved`; if not,
+     * whether the file is still `locked`, and the `tables` only the
+     * WebAssembly engine can read (wasmOnlyTables), for the read that follows.
+     */
+    async function moveCopyToNative(entry) {
+        const { currentPath: path, currentName: name } = entry;
+        const { entry: native, locked } = await tryOpenNative(path, name);
+        const tables = native ? await wasmOnlyTables(native, name) : null;
+        const closed = databases.get(entry.dbId) !== entry;
+        if (!native || tables !== null || closed || native.invalidatedError) {
+            if (native) await disposeEntryTransport(native);
+            if (closed) throw closedEntryError(entry, 'Refresh From Disk');
+            return { moved: false, locked, tables };
+        }
+        // Nothing waits between the old engine's end and the new one's fields:
+        // a call or a close in between would find neither. What the page asked
+        // of the copy meanwhile is over with it.
+        failEntryPendingCalls(entry, new Error(`The database "${name}" was reloaded meanwhile`));
+        const ended = disposeEntryTransport(entry);
+        for (const field of ENGINE_SESSION_FIELDS) entry[field] = native[field];
+        entry.connectionGeneration += 1;
+        replaceTracker(entry, { dropOld: false });
+        await ended;
+        return { moved: true };
     }
 
     /**
@@ -3802,8 +3854,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     async function openEngineFor(path, name) {
         // What was kept for this path serves this open or none: either engine.
         const kept = takeKeptImage(path);
+        let locked = false;
         if (hasNativeBridge()) {
-            const nativeEntry = await tryOpenNative(path, name);
+            const native = await tryOpenNative(path, name);
+            const nativeEntry = native.entry;
+            locked = native.locked;
             if (nativeEntry) {
                 // Second dedupe pass on the CANONICAL spelling: the same file
                 // reached as /tmp/x.db and /private/tmp/x.db only collides here.
@@ -3856,7 +3911,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // A worker that failed during the read: the open fails as when
             // the failure reached its first call.
             if (entry.workerFailure) throw entry.workerFailure;
-            await initializeWorkerDatabase(entry, name, { content: bytes, ...access });
+            await initializeWorkerDatabase(entry, name, { content: bytes, ...access, locked });
         } catch (error) {
             await disposeEntryTransport(entry);
             if (placeholder) await restorePlaceholder(placeholder);
@@ -4035,6 +4090,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     filename: entry.currentName,
                     readOnly: entry.connectionInfo.isReadOnly === true,
                     connectionGeneration: entry.connectionGeneration,
+                    ...(entry.connectionInfo.openNotice ? { openNotice: entry.connectionInfo.openNotice } : {}),
                     ...reloadRequired(entry)
                 });
                 // A retired database has no engine to roll back or re-init: the
@@ -4058,10 +4114,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         await reinitializeOrClose(entry, { path: entry.nativeBoundPath, readOnlyMode: false });
                     } catch (error) {
                         // Another file is at the path now, which this sidecar never
-                        // opens: reloaded as a retired database is, which it stays
-                        // when the new file cannot be opened.
-                        if (!(error instanceof DatabaseFileChangedError)) throw error;
-                        await retireEntry(entry, error);
+                        // opens, or another program has this one locked: reloaded as
+                        // a retired database is, which it stays when the file cannot
+                        // be opened. Under the lock that reload opens a copy.
+                        const locked = lockedByAnotherProgram(error);
+                        if (!locked && !(error instanceof DatabaseFileChangedError)) throw error;
+                        await retireEntry(entry, locked ? new Error(LOCKED_RELOAD_REASON, { cause: error }) : error);
                         await reopenRetiredEntry(entry);
                         return connectionResult();
                     }
@@ -4077,6 +4135,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     updateTitle();
                     return connectionResult();
                 }
+                let copy = { moved: false, locked: false, tables: null };
+                if (entry.copyOfLocked && hasNativeBridge()) copy = await moveCopyToNative(entry);
+                if (copy.moved) {
+                    updateTitle();
+                    return connectionResult();
+                }
                 // Read BEFORE the engine is touched: a read failure must leave the
                 // document exactly as it was, which is why this is not inside
                 // reinitializeOrClose's fail-closed handling. Bounded by
@@ -4089,7 +4153,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // image is there (takeTurn), and a close keeps none.
                 dropWorkerImage(entry);
                 const [bytes, access] = await Promise.all([readDatabaseBytes(entry.currentPath), writeAccess(entry.currentPath)]);
-                await reinitializeOrClose(entry, { content: bytes, ...access });
+                await reinitializeOrClose(entry, { content: bytes, ...access, locked: copy.locked });
+                if (copy.tables !== null) {
+                    entry.leftNativeForTables = true;
+                    entry.copyOfLocked = false;
+                }
                 updateTitle();
                 return connectionResult();
             });

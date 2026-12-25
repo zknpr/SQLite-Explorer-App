@@ -19,6 +19,20 @@ export function updateStatus(message, { clearOnRefresh = false } = {}) {
     contentStatus = clearOnRefresh && el ? { element: el, message } : null;
 }
 
+/**
+ * Says what an open had to say about its database (a connection result's
+ * openNotice, desktop-host.js), once for that open. Told after its load, whose
+ * record count uses the same line, and behind `before`, what else that line has
+ * to say. False where nothing was left to say.
+ */
+export function tellOpenNotice(connectionResult, before = '') {
+    const notice = connectionResult?.openNotice;
+    if (typeof notice !== 'string' || state.openNoticeGeneration === state.connectionGeneration) return false;
+    state.openNoticeGeneration = state.connectionGeneration;
+    updateStatus(before ? `${before} ${notice}` : notice);
+    return true;
+}
+
 export function clearContentStatus() {
     const previous = contentStatus;
     contentStatus = null;

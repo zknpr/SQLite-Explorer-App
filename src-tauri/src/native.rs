@@ -3015,7 +3015,8 @@ struct OpenFilesInner {
     /// canonical path → who has it open.
     holders: HashMap<PathBuf, Holder>,
     /// window label → the exact spellings that window's last push named, each
-    /// mapped to the canonical path it resolved to. It is both the record of
+    /// mapped to the canonical path it resolved to, then or at the window's last
+    /// read of it since (`follow_read`). It is both the record of
     /// what that window reports AND a `realpath` cache: an unchanged list
     /// re-pushed costs no filesystem I/O at all, which matters because the
     /// push lands on the main thread (see `set_unsaved_state`).
@@ -3155,7 +3156,7 @@ fn already_open_error(path: &Path, owner: &str, here: &str) -> String {
 /// A directory entry's identity, a link at the final component identified as itself
 /// rather than its target: device and inode on Unix, volume serial and 128-bit file id
 /// on Windows.
-fn entry_identity(path: &Path) -> io::Result<(u64, u128)> {
+pub(crate) fn entry_identity(path: &Path) -> io::Result<(u64, u128)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -3643,6 +3644,19 @@ pub(crate) fn admit_wasm_read(files: &OpenFiles, requested: &Path, window: &str)
     hold_for_read(files, requested, window)
 }
 
+/// After `window` was handed the bytes of the file at `opened`, which `spelling` led to when it was
+/// read: where its pushes named that path before, they mean this file from now on, since a push
+/// looks up no path it knows (`sync_reported_at`). Both files stay held until the next push. Only
+/// for a read that went through: after one that failed the page still has the file from before.
+/// Runs with the read, on the blocking pool; the path is resolved before the lock is taken.
+pub(crate) fn follow_read(files: &OpenFiles, spelling: &Path, opened: &Path, window: &str) {
+    let crate::Resolved::Canonical(canonical) = crate::resolve_for_guard(opened) else { return };
+    let mut inner = files.0.lock().unwrap();
+    if let Some(known) = inner.reported.get_mut(window).and_then(|known| known.get_mut(spelling)) {
+        *known = canonical;
+    }
+}
+
 /// `hold_for_read`'s refusal without its hold. The path is resolved before the lock is
 /// taken and the lock is released before anything is stat-ed: `set_unsaved_state`
 /// takes it on the main thread. Like `hold_for_read`, a file gone from its name adds
@@ -3718,7 +3732,8 @@ fn sync_reported_at(
     let mut inner = files.0.lock().unwrap();
     inner.prune(now);
     // Resolve through the previous push's spellings first, so a steady state
-    // costs no `realpath` at all. A spelling gone from its name is dropped: it
+    // costs no `realpath` at all; a read since then has put the file it took there
+    // (`follow_read`). A spelling gone from its name is dropped: it
     // names no file, so it can collide with nothing. One whose location cannot be
     // resolved is dropped too, since it cannot be keyed, and handed back so the
     // user is told that file is not guarded.
@@ -13870,6 +13885,18 @@ mod tests {
                 crate::write_atomically(&saved, b"second, longer").map_err(|e| format!("save over: {e}"))?;
                 if fs::read(&saved).map_err(|e| e.to_string())? != b"second, longer" {
                     return Err("the save over the file did not land".into());
+                }
+                // The in-place save of a file read there, an empty one first: what the read recorded
+                // is what the save finds at the name.
+                let state = crate::WindowState::default();
+                fs::write(&saved, b"").map_err(|e| e.to_string())?;
+                for bytes in [&b"in place"[..], b"in place again"] {
+                    let (_, generation) = crate::read_regular_file_bounded(&saved, None)?;
+                    crate::record_generation(&state, &saved, Some(generation));
+                    crate::write_over_database(&state, &saved, bytes).map_err(|e| format!("in-place save: {e}"))?;
+                    if fs::read(&saved).map_err(|e| e.to_string())? != bytes {
+                        return Err("the in-place save did not land".into());
+                    }
                 }
                 for round in ["new", "over"] {
                     export_to_dest(&core, "exportDatabase", None, &mount.join("db.sqlite"), Duration::from_secs(60), &root)

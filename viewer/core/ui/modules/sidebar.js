@@ -7,6 +7,7 @@ import {
     showErrorState,
     showEmptyState,
     showLoading,
+    tellOpenNotice,
     updateStatus,
     updateToolbarButtons
 } from './ui.js';
@@ -998,7 +999,7 @@ export async function reloadFromDisk() {
             showEmptyState();
             updateToolbarButtons();
             persistState();
-            updateStatus(connectionResult?.cancelled ? 'Reload cancelled' : 'Reloaded');
+            if (!tellOpenNotice(connectionResult)) updateStatus(connectionResult?.cancelled ? 'Reload cancelled' : 'Reloaded');
             return;
         }
         if (state.selectedTable) {
@@ -1007,7 +1008,7 @@ export async function reloadFromDisk() {
         } else {
             showEmptyState();
         }
-        updateStatus(connectionResult?.cancelled ? 'Reload cancelled' : 'Reloaded');
+        if (!tellOpenNotice(connectionResult)) updateStatus(connectionResult?.cancelled ? 'Reload cancelled' : 'Reloaded');
     } catch (err) {
         console.error('Reload failed:', err);
         const message = getErrorMessage(err);

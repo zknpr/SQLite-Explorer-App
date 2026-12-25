@@ -43,7 +43,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   image over it, and the shell, which has just recorded that read, would admit it. Opening a retired file
   again takes the same turn, as both bind an engine to the one entry. A tab's close waits for no turn: a
   reload looks after each wait whether its database is still open, and ends what it bound if not
-  (`endReloadIfClosed`). A Save on every change
+  (`endReloadIfClosed`, `moveCopyToNative`). A Save on every change
   is part of that change and waits for no other.
   The session begins with
   a deferred `BEGIN`, the page's (`desktop-host.js` `ensureSessionTxn`) or the frame's, as on
@@ -235,10 +235,34 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   WebAssembly open starts its worker while the shell reads the file unless it will take one
   of those. The FTS3/FTS4 handover (`wasmEntryForMissingModules`; in place, after a Refresh From Disk or a
   reload, `reopenOnWasmForMissingModules`), which is how a database
-  reaches WebAssembly while the native engine is there, takes its worker the same way. A file in
+  reaches WebAssembly while the native engine is there, takes its worker the same way. A native open that
+  is refused also falls back to it. Where the refusal is another program's lock, which the sidecar names in
+  its answer (`ERR_NATIVE_DATABASE_LOCKED`, for `SQLITE_BUSY` from `initializeDatabase` alone; the text is
+  never matched), the host gives the connection result an `openNotice` (`LOCKED_COPY_NOTICE`: the copy may show changes that
+  program has not finished, since one that keeps its journal in memory can have written them into the file
+  already, and nothing on disk tells that from a plain lock), and the page
+  says it once for that open in the status line, after the load whose count uses that line
+  (`tellOpenNotice`); where more files wait to be opened, when the database is next shown or, beside one that
+  did not open, at the end of those opens (`heldOpen`). The reload of a retired database takes the same
+  route, and so does Refresh From Disk of a native database whose `initializeDatabase` meets that lock
+  (`refreshFile`): it is retired and reloaded at once, so the tab stays as the copy with its notice, or, where
+  the file cannot be read for a copy either, retired with `LOCKED_RELOAD_REASON` beside Reload Database.
+  Refresh From Disk of such a copy asks the native engine again (`moveCopyToNative`), on an entry of its own,
+  so a file that cannot be read leaves the copy and its edits as they were. When the native engine takes the
+  file, the tab gets that session (`ENGINE_SESSION_FIELDS`): the copy's worker ends, with its kept image, its
+  stop words and the calls in flight on it, the history starts empty, the connection generation advances, and
+  `updateTitle` tells the page the engine and reconciles the spare worker. While the lock is still held, the
+  file is read again and the notice said again; where only WebAssembly can read its tables, it is read again
+  and nothing is said. Where that engine did not start this time for another reason (too many databases open), the file is
+  read again without the notice, and the next refresh asks once more: the tab stays such a copy (`copyOfLocked`)
+  until the native engine takes the file or cannot read its tables. A copy made for any other reason is read again on WebAssembly and asks for no native
+  session. A file in
   WAL mode stays native, where those tables cannot be read, so Configuration asks before it puts
   such a database in WAL mode (`desktop-api.js` `setPragma`, `walHidesTables`); the console's
-  `PRAGMA journal_mode` does not ask. Configuration offers no Journal Mode OFF and the worker's `setPragma`
+  `PRAGMA journal_mode` does not ask. On the WebAssembly engine Save writes the mode into the file's header, so
+  a console run that goes into WAL mode or out of it is an unsaved change (`trackConsoleTransaction`,
+  `savesInWalMode`), as Configuration's is (`pragmaChangePending`); natively the transaction a run begins
+  refuses it, and after a `COMMIT` in the run it is on the file at once. Configuration offers no Journal Mode OFF and the worker's `setPragma`
   refuses it on both engines, since a savepoint, a ROLLBACK and so Save, undo and discard take a change back
   from the journal; the console can set it, and Configuration then shows it. That worker also keeps the bytes the shell's read handed the open, which a clean
   close hands back to the page for a reopen of the unchanged file (`keptImages`, below).

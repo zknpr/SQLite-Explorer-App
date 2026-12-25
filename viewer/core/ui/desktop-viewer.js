@@ -36,6 +36,7 @@ import {
     showLoading,
     initSidebarResize,
     syncPageSizeSelect,
+    tellOpenNotice,
     updateToolbarButtons
 } from './modules/ui.js';
 import {
@@ -154,6 +155,11 @@ function reportReadOnlyReason(reason) {
     reportedReadOnlyReason = current;
     if (current) updateStatus(current);
 }
+
+/** Whether files the shell delivered still wait for their open, or failed theirs: both use the status line next (installed with that lane). */
+let moreOpensWait = () => false;
+/** The connection result whose notice (tellOpenNotice) the last refresh held back for them; the lane's end says it with what failed. */
+let heldOpen = null;
 
 // ============================================================================
 // SQL console (desktop only)
@@ -546,6 +552,9 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
         // skip their own row load when the newest refresh has reloaded.
         if (state.contentGeneration === contentGeneration) {
             state.refreshedContentGeneration = contentGeneration;
+            // Held back, it is told at the end of those opens or when its database is shown next.
+            heldOpen = moreOpensWait() ? connectionResult : null;
+            if (!heldOpen) tellOpenNotice(connectionResult);
         }
         return { success: true };
     } finally {
@@ -927,11 +936,13 @@ if (!bridge) {
                 })
                 .then(() => {
                     if (--shellOpensLeft > 0 || shellOpenFailures.length === 0) return;
-                    updateStatus(shellOpenFailures.join(' '));
+                    const failures = shellOpenFailures.join(' ');
                     shellOpenFailures = [];
+                    if (!tellOpenNotice(heldOpen, failures)) updateStatus(failures);
                 });
         };
         bridge.onOpenFile?.(openShellPath);
+        moreOpensWait = () => shellOpensLeft > 1 || shellOpenFailures.length > 0;
 
         // Files dropped on the window. Tauri handles OS drag-and-drop natively,
         // so this arrives as PATHS from the shell rather than as an HTML5 drop
