@@ -1953,9 +1953,10 @@ fn is_link(path: &Path) -> std::io::Result<bool> {
 }
 
 /// Whether `path` is a link whose target is gone: a link, looked up without
-/// following it, that a lookup following it reports as not there.
+/// following it, that a lookup following it reports as not there. Not one to a
+/// share that cannot be reached, where nobody knows (`says_gone`).
 fn is_dangling_link(path: &Path) -> std::io::Result<bool> {
-    Ok(is_link(path)? && fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+    Ok(is_link(path)? && fs::metadata(path).is_err_and(|e| says_gone(&e)))
 }
 
 /// `resolved_for_guard` for `path` as it is on disk now.
@@ -6178,6 +6179,19 @@ mod tests {
             assert!(!is_dangling_link(&dir.join("live.db")).unwrap(), "a link to a file that is there");
             assert!(is_dangling_link(&dir.join("dead.db")).unwrap(), "a link whose target is gone");
             assert!(!is_dangling_link(&dir.join("real.db")).unwrap(), "not a link");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        // Of a file on a share that is not there, nobody knows whether it exists.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_file;
+            let dir = scratch_dir("dangling-or-away");
+            symlink_file(dir.join("gone.db"), dir.join("dead.db")).expect("a link (Developer Mode, or run elevated)");
+            symlink_file(r"\\localhost\sqlx-no-such-share\x.db", dir.join("away.db")).unwrap();
+            assert!(is_dangling_link(&dir.join("dead.db")).unwrap(), "a link whose target is gone");
+            assert!(!is_dangling_link(&dir.join("away.db")).unwrap(), "a link to a share that cannot be reached");
+            let refusal = real_file(&dir.join("away.db")).unwrap_err();
+            assert!(refusal.contains("cannot resolve the location of \"away.db\""), "{refusal}");
             fs::remove_dir_all(&dir).unwrap();
         }
         // On disk: a link whose target is gone is there, and cannot be resolved.

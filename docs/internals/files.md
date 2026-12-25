@@ -16,16 +16,19 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   `open`, but an Apple Event hands over the link (both measured). The same function judges the
   real file a link leads to for every one of those routes, before anything is granted, listed or opened, by one
   read of 16 bytes that waits for no pipe (`contents_of`). A volume can take seconds to answer
-  that, so no look into a file is on the main thread: the dialog's is on the blocking pool, and a
+  that, so none of the shell's looks into a file is on the main thread (Tauri's own is: it asks `is_file` of every
+  dropped path before the drop handler runs, tauri 2.12.7 `manager/window.rs`, so a drop from a share that does not
+  answer holds the windows until the system gives up): the dialog's is on the blocking pool, and a
   drop or a start that has a link in it (`names_a_link`, `starts_by_a_link`) and a delivery by
   macOS of any path the session does not hold (`is_looked_into`) does it on a thread of its own and
   comes back for the grant, the recents and the open (`hand_over`). Each window opens in the order things came: what
   comes after a look waits for it (`handed_over::Queue`), `LOOK_WAIT` (10 s) at most; a look that
-  answers later opens its file then. A look keeps its threads until it ends, so at most
+  answers later opens its file then. What came at once is one look, and its files wait for each other. A look keeps its threads until it ends, so at most
   `MAX_PARKED_OPENS` run for one window, the overdue ones included; past that the user is told. A window closed meanwhile gets nothing (`is_current`). A SQLite database is taken whatever
   its name, and an empty file, a new database, if its own name has a database's extension.
   Anything else reached by a link is refused in a sentence with the link and the file it leads
-  to (a link to nothing, to a folder or a pipe, and one whose file cannot be read as well). So
+  to (a link to nothing, to a folder or a pipe, and one whose file cannot be read as well); one to a share that
+  cannot be reached is not called a link to nothing (`says_gone`). So
   is a file at its own name without that extension that the dialog or macOS hands over: they often resolve the link before
   the shell sees the path. In a drop and among the start arguments such a file, which is no link, is left alone:
   named on stderr, not looked into and not told (`droppable_paths`, `startup_database_paths`,
