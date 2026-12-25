@@ -11082,8 +11082,10 @@ mod tests {
     }
 
     /// Windows: a program that opened the file sharing it with no one keeps every other look
-    /// at it out. The save names that program's hold, as the failed rename over an open file
-    /// does, and goes through once the file is let go.
+    /// at it out. The save names that program's hold, leaves the file as it is, and goes
+    /// through once the file is let go. A process with the backup privilege turned on (Git Bash
+    /// gives it to what an administrator starts, as CI does) can look all the same
+    /// (`regular_read_options`): there the rename fails, and the words are the same.
     #[cfg(windows)]
     #[test]
     fn a_save_names_a_program_that_shares_the_file_with_no_one() {
@@ -11093,12 +11095,20 @@ mod tests {
         fs::write(&db, b"SQLite format 3\0mine").unwrap();
         let state = WindowState::default();
         record_written(&state, &db, b"SQLite format 3\0mine", None);
+        // As `save_database` runs them.
+        let save = || {
+            assert_generation_current(&state, &db)
+                .and_then(|()| write_over_database(&state, &db, b"SQLite format 3\0ours").map(|_| ()))
+        };
+        let there = || (fs::read(&db).unwrap(), fs::read_dir(&dir).unwrap().count());
         let held = fs::OpenOptions::new().read(true).share_mode(0).open(&db).unwrap();
-        let refused = assert_generation_current(&state, &db).unwrap_err();
-        assert!(refused.starts_with("ERR_DATABASE_LOCKED: Another program has \"x.db\" open"), "{refused}");
+        let refused = save().unwrap_err();
+        assert_eq!(refused, held_open_error(&db));
         assert!(refused.contains("Your unsaved changes remain available") && !refused.contains("Reload"), "{refused}");
         drop(held);
-        assert_eq!(assert_generation_current(&state, &db), Ok(()), "let go");
+        assert_eq!(there(), (b"SQLite format 3\0mine".to_vec(), 1), "the file as it was, and nothing beside it");
+        assert_eq!(save(), Ok(()), "let go");
+        assert_eq!(there(), (b"SQLite format 3\0ours".to_vec(), 1));
         fs::remove_dir_all(&dir).unwrap();
     }
 
