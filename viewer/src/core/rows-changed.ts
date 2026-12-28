@@ -42,14 +42,19 @@ export class ShownRowsNeededError extends Error {
 
 type RowsChangedFields = Omit<RowsChangedErrorData, 'name' | 'code' | 'message'>;
 
+type RowCounts = Pick<RowsChangedFields, 'rows' | 'changed'>;
+const rowsAskedAbout = ({ rows, changed }: RowCounts) =>
+  (rows === 1 ? 'This row' : `${changed.toLocaleString('en-US')} of ${rows.toLocaleString('en-US')} rows`);
+const countChanged = ({ rows, changed }: RowCounts) =>
+  `${rowsAskedAbout({ rows, changed })} no longer ${rows === 1 || changed === 1 ? 'holds' : 'hold'} what the page showed.`;
+
 /** What changed, in the app's words and, as `{ name }` parts, the file's (modals.js confirmDestructiveAction). */
 export function describeRowsChanged({ rows, changed, unknown, column, shown, now }: RowsChangedFields): Array<string | { name: string }> {
-  const count = rows === 1 ? 'This row' : `${changed.toLocaleString('en-US')} of ${rows.toLocaleString('en-US')} rows`;
   if (column === undefined) {
-    return [`${count} cannot be compared: the page has no values left that it showed ${rows === 1 ? 'of it' : 'of them'}.`];
+    return [`${rowsAskedAbout({ rows, changed })} cannot be compared: the page has no values left that it showed ${rows === 1 ? 'of it' : 'of them'}.`];
   }
   return [
-    `${count} no longer ${rows === 1 || changed === 1 ? 'holds' : 'hold'} what the page showed. ${changed > 1 ? 'The first difference: c' : 'C'}olumn "`,
+    `${countChanged({ rows, changed })} ${changed > 1 ? 'The first difference: c' : 'C'}olumn "`,
     { name: column }, '" showed ', { name: shown ?? '' }, ' and holds ', { name: now ?? '' }, ' now.',
     ...(unknown > 0 ? [` The page has no values left of ${unknown.toLocaleString('en-US')} of them.`] : [])
   ];
@@ -67,7 +72,8 @@ export class RowsChangedError extends Error implements RowsChangedErrorData {
   readonly now?: string;
 
   constructor(fields: RowsChangedFields) {
-    super(describeRowsChanged(fields).map(part => (typeof part === 'string' ? part : part.name)).join('') + ' Nothing was changed.');
+    // No value of a cell: the worker logs messages. The page tells them from the fields (describeRowsChanged).
+    super(fields.column === undefined ? `${describeRowsChanged(fields)[0]} Nothing was changed.` : `${countChanged(fields)} Nothing was changed.`);
     this.name = 'RowsChangedError';
     this.question = fields.question;
     this.rows = fields.rows;

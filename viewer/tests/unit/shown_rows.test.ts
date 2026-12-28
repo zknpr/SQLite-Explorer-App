@@ -142,7 +142,10 @@ test('a row that is gone is left to the change, and a malformed comparison is re
 
 test('both refusals cross the RPC as plain data, and a malformed one does not', () => {
   const error = new RowsChangedError({ question: 3, rows: 4, changed: 2, unknown: 1, column: 'b"', shown: '"x"', now: 'NULL' });
-  assert.equal(error.message, '2 of 4 rows no longer hold what the page showed. The first difference: column "b"" showed "x" and holds NULL now. The page has no values left of 1 of them. Nothing was changed.');
+  // The message is logged, so it names no value; the question does.
+  assert.equal(error.message, '2 of 4 rows no longer hold what the page showed. Nothing was changed.');
+  assert.equal(describeRowsChanged(error).map(part => (typeof part === 'string' ? part : part.name)).join(''),
+    '2 of 4 rows no longer hold what the page showed. The first difference: column "b"" showed "x" and holds NULL now. The page has no values left of 1 of them.');
   const data = toRowsChangedErrorData(error)!;
   assert.deepEqual(toRowsChangedErrorData(fromRowsChangedErrorData(JSON.parse(JSON.stringify(data)))), data);
   assert.equal((fromRowsChangedErrorData(toRowsChangedErrorData(new ShownRowsNeededError())) as any).code, 'ERR_SHOWN_ROWS_NEEDED');

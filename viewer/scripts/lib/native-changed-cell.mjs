@@ -9,6 +9,7 @@
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createDesktopHost } from '../../core/ui/modules/desktop-host.js';
+import { describeRowsChanged } from '../../src/core/rows-changed.ts';
 import { shownRowsGuard } from '../../src/core/shown-rows.ts';
 import { makeLaneBridge, scratchWorker } from './native-large-value-lane.mjs';
 
@@ -41,7 +42,9 @@ const expect = (condition, what) => { if (!condition) throw new Error(typeof wha
 const expectMade = (outcome) => expect(outcome.made, 'not made: ' + outcome.message);
 const expectAsked = (outcome, pattern = /./) => {
     expect(!outcome.made, 'made without a question');
-    expect(outcome.code === 'ERR_ROWS_CHANGED' && pattern.test(outcome.message), 'not asked: ' + outcome.message);
+    const told = outcome.code === 'ERR_ROWS_CHANGED'
+        && describeRowsChanged(outcome).map(part => (typeof part === 'string' ? part : part.name)).join('');
+    expect(told && pattern.test(told), 'not asked: ' + (told || outcome.message));
 };
 const at = (page, name) => page.rows.findIndex(row => row.includes(name));
 
@@ -84,7 +87,7 @@ const CASES = [
             const page = await read('p');
             other.exec("UPDATE p SET phone = '334' WHERE name = 'carol'");
             const asked = await del(page, [0, 2, 3]);
-            expectAsked(asked, /^1 of 3 rows no longer holds what the page showed\. Column "phone" showed "333" and holds "334" now\. Nothing was changed\.$/);
+            expectAsked(asked, /^1 of 3 rows no longer holds what the page showed\. Column "phone" showed "333" and holds "334" now\.$/);
             expect(asked.rows === 3 && asked.changed === 1 && asked.column === 'phone' && asked.shown === '"333"' && asked.now === '"334"', asked);
         }
     },
