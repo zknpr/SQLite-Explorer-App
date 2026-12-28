@@ -73,7 +73,7 @@ export class RowsChangedError extends Error implements RowsChangedErrorData {
 
   constructor(fields: RowsChangedFields) {
     // No value of a cell: the worker logs messages. The page tells them from the fields (describeRowsChanged).
-    super(fields.column === undefined ? `${describeRowsChanged(fields)[0]} Nothing was changed.` : `${countChanged(fields)} Nothing was changed.`);
+    super(fields.column === undefined ? `${describeRowsChanged(fields)[0]} Your change was not made.` : `${countChanged(fields)} Your change was not made.`);
     this.name = 'RowsChangedError';
     this.question = fields.question;
     this.rows = fields.rows;

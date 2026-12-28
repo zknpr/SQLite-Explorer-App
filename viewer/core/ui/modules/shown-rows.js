@@ -187,7 +187,7 @@ async function askAboutChangedRows(error, database, does, reloads) {
         title: error.rows === 1 ? 'Row changed' : 'Rows changed',
         message: [
             describeRowsChanged(error),
-            `Nothing was changed. Reload ${reloads}. Go on anyway ${does}.`
+            `Your change was not made. Reload ${reloads}. Go on anyway ${does}.`
         ],
         cancelLabel: 'Reload',
         cancelAnswer: 'reload',
@@ -201,6 +201,6 @@ export async function reloadChangedTable(table) {
     clearSelection();
     invalidateTableCounts(table);
     if (await loadTableData(false) !== true) return false;
-    updateStatus('Table loaded again. Nothing was changed.');
+    updateStatus('Table loaded again. Your change was not made.');
     return true;
 }

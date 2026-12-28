@@ -48,7 +48,7 @@ const expectAsked = (outcome, pattern = /./) => {
     expect(!outcome.made, 'made without a question');
     expect(outcome.code === 'ERR_ROWS_CHANGED' && pattern.test(told(outcome)), 'not asked: ' + told(outcome));
 };
-const expectHistoryRefused = (outcome) => expect(!outcome.made && /Cell changed outside SQLite Explorer history/.test(outcome.message), 'not refused: ' + (outcome.message ?? 'made'));
+const expectHistoryRefused = (outcome) => expect(!outcome.made && /(Cell|Row) changed outside SQLite Explorer history/.test(outcome.message), 'not refused: ' + (outcome.message ?? 'made'));
 const at = (page, name) => page.rows.findIndex(row => row.includes(name));
 
 /** Each: the tables, and what the page's user and the other program do. */

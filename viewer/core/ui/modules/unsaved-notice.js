@@ -38,7 +38,7 @@ export function showSaveProgress({ dbId, name, state, reason }) {
     notices.delete(dbId);
     render();
     if (state === 'saved') updateStatus(`Saved ${name}`);
-    else if (state === 'cancelled') updateStatus(`Save cancelled. Other programs cannot read ${name} until you save or undo its changes.`);
+    else if (state === 'cancelled') updateStatus(`Save cancelled. Save or undo to unlock ${name} for other programs.`);
     else if (state === 'failed') updateStatus(`${name} could not be saved: ${reason}`);
 }
 

@@ -71,7 +71,7 @@ test('a Save that waits for another program has a line that can cancel it, and s
   assert.deepEqual(cancelled, ['a']);
   progress('a', 'cancelled');
   assert.deepEqual([element.hidden, element.children.length, element.className], [true, 0, 'unsaved-notice']);
-  assert.equal(status(), 'Save cancelled. Other programs cannot read a.db until you save or undo its changes.');
+  assert.equal(status(), 'Save cancelled. Save or undo to unlock a.db for other programs.');
   progress('a', 'waiting');
   progress('a', 'changed');
   assert.deepEqual([element.textContent, element.children.length],

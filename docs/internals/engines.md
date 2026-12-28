@@ -401,7 +401,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     (`ShownRowsGuard.keep`), and the replay's request carries both (`replayPayload`). The engine compares the
     version in the replay's savepoint and, only where it moved, the rows (`refuseReplayOnOtherRows`): with more than
     half of a row's other columns different, the step is refused as for a changed cell
-    (`CellHistoryConflictError`) and stays where it is. Nothing is asked. Left out are the batch's edited columns
+    (`RowHistoryConflictError`) and stays where it is. Nothing is asked. Left out are the batch's edited columns
     and those that follow other cells: generated ones, and a foreign key that is updated with its parent. The
     user's own later edits are undone before this one, and any other trigger or foreign key action that could write
     the row from another table is refused with the edit that would run it.

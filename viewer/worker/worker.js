@@ -11111,7 +11111,7 @@ function refuseReplayOnOtherRows(table, identity, page, columns) {
   }
   const isLeftOut = (column) => leftOut.has(foldSqliteIdentifier(column))
     || (!stored.has(foldSqliteIdentifier(column)) && declaredTypeOf(column) !== undefined);
-  if (compareWithShown(table, identity, { page, editedColumns: [], isLeftOut }) !== null) throw new CellHistoryConflictError(table, columns);
+  if (compareWithShown(table, identity, { page, editedColumns: [], isLeftOut }) !== null) throw new RowHistoryConflictError(table);
 }
 
 /** differencesFromShown (src/core/shown-rows.ts) against the rows stored in `table`, the identity left out. */
