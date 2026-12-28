@@ -76,6 +76,8 @@ const perDbStateDefaults = () => ({
     filterQuery: '',
     selectedRowIds: new Set(),
     gridData: [],
+    gridSource: null,
+    selectedRowsShown: null,
     gridExactIntegerTexts: {},
     gridOversizedCells: {},
     gridReadOnlyRowReasons: {},

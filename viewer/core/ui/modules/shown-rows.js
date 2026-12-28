@@ -1,0 +1,157 @@
+/**
+ * What the page showed of the rows a change names (src/core/shown-rows.ts), and
+ * the question when they no longer hold it (docs/internals/engines.md). Every
+ * change of rows of the grid goes through changeShownRows.
+ */
+import { state } from './state.js';
+import { clearSelection } from './grid-selection.js';
+import { loadTableData } from './grid-data.js';
+import { invalidateTableCounts } from './count-cache.js';
+import { getRowId, getUnknownColumns } from './data-utils.js';
+import { confirmDestructiveAction, openConfirmation } from './modals.js';
+import { operationDatabase } from './operation-database.js';
+import { updateStatus } from './ui.js';
+import { describeRowsChanged, ROWS_CHANGED_CODE } from '../../../src/core/rows-changed.ts';
+import { shownRowsGuard } from '../../../src/core/shown-rows.ts';
+
+/**
+ * One row of the grid as the page shows it, read when the engine asks: the
+ * page writes its own edits into the row (its array, and the sparse records
+ * beside it), and what it shows then is what the change is held to.
+ */
+function shownRow(rowIdx) {
+    const { gridData, gridExactIntegerTexts: exactTexts, gridOversizedCells: oversized } = state;
+    const values = gridData[rowIdx];
+    const columns = state.gridSource?.columns ?? state.tableColumns;
+    return {
+        rowId: getRowId(values, rowIdx),
+        readAt: state.gridSource?.dataVersion ?? null,
+        columns,
+        values,
+        get exactTexts() { return exactTexts?.[rowIdx]; },
+        get oversized() { return oversized?.[rowIdx]; },
+        get unknownColumns() { return getUnknownColumns(values, columns); }
+    };
+}
+
+/**
+ * Before the grid takes other rows (grid-data.js commitRows): a selected row
+ * that leaves the page keeps what the page showed of it, under the version of
+ * the file that page was read at. A later page read says nothing about it.
+ */
+export function keepSelectedRowsShown() {
+    const { selectedRowIds, selectedRowsShown } = state;
+    const kept = new Map();
+    if (selectedRowIds.size > 0 && state.selectedTableType === 'table') {
+        const selected = new Set(Array.from(selectedRowIds, String));
+        for (const [id, row] of selectedRowsShown ?? []) if (selected.has(id)) kept.set(id, row);
+        state.gridData.forEach((row, rowIdx) => {
+            const id = String(getRowId(row, rowIdx));
+            if (selected.has(id)) kept.set(id, shownRow(rowIdx));
+        });
+    }
+    state.selectedRowsShown = kept;
+}
+
+/** The row at `rowIdx` of the grid, for a change that names it. */
+export const shownRowAt = (rowIdx) => guardOf([shownRow(rowIdx)]);
+
+/** The rows a change names, each as the page shows it, or showed it on the page it was selected on. */
+export function shownRowsOf(rowIds) {
+    const onPage = new Map(state.gridData.map((row, rowIdx) => [String(getRowId(row, rowIdx)), rowIdx]));
+    return guardOf([...new Set(rowIds)].map((rowId) => {
+        const rowIdx = onPage.get(String(rowId));
+        return (rowIdx === undefined ? state.selectedRowsShown?.get(String(rowId)) : shownRow(rowIdx)) ?? { rowId };
+    }));
+}
+
+function guardOf(rows) {
+    const columns = rows.find(row => row.columns)?.columns ?? [];
+    const names = columns.map(column => column.name);
+    // The table can have got other columns between two pages: such a row cannot be told beside the others.
+    const alike = new Map([[columns, true]]);
+    const isAlike = (others) => {
+        if (!alike.has(others)) alike.set(others, others.length === names.length && others.every((column, at) => column.name === names[at]));
+        return alike.get(others);
+    };
+    return shownRowsGuard(names, rows.map(row => (row.columns && isAlike(row.columns) ? row : { rowId: row.rowId })));
+}
+
+/** Changes on their way to the engine -> their database. */
+const sending = new Map();
+
+/**
+ * One request. A change asked for while others are on their way can be sent
+ * before they are made, and the engine then asks for its shown rows before the
+ * page shows what they wrote: these are read once each of them was answered.
+ */
+async function sendBehindOthers(guard, send) {
+    const { dbId } = state;
+    const others = [...sending.keys()].filter(sent => sending.get(sent) === dbId);
+    const sent = send(guard && others.length > 0 ? {
+        ...guard,
+        shown: async (maxUnits) => {
+            await Promise.allSettled(others);
+            // Its caller writes the answer into the grid in the same turn of the event loop.
+            await new Promise(resolve => setTimeout(resolve, 0));
+            return guard.shown(maxUnits);
+        }
+    } : guard);
+    sending.set(sent, dbId);
+    try {
+        return await sent;
+    } finally {
+        sending.delete(sent);
+    }
+}
+
+/**
+ * Makes a change of rows the page showed: `send` sends it with what goes along
+ * (`page`), `does` says in the question what "Go on anyway" does. Where the
+ * engine finds the rows changed, the user is asked, and their yes covers what
+ * the question was about: more found by then is asked about again. With any
+ * other answer nothing was changed, and the engine's refusal is thrown, with
+ * `answer` 'reload' when the user wants the table loaded again
+ * (reloadChangedTable), which is the caller's to do.
+ */
+export async function changeShownRows(guard, send, does) {
+    const database = operationDatabase();
+    for (let page = guard; ;) {
+        try {
+            return await sendBehindOthers(page, send);
+        } catch (error) {
+            if (error?.code !== ROWS_CHANGED_CODE || !database.isCurrent()) throw error;
+            const answer = await askAboutChangedRows(error, database, does);
+            if (!database.isCurrent()) throw error;
+            if (answer !== true) throw Object.assign(error, { answer });
+            page = { ...guard, anyway: error.question };
+        }
+    }
+}
+
+/** 'reload', true for "Go on anyway", or false: Escape, the close button, another database put in front. */
+async function askAboutChangedRows(error, database, does) {
+    // Two changes can be on their way: one question at a time.
+    while (openConfirmation()) await openConfirmation();
+    if (!database.isCurrent()) return false;
+    return confirmDestructiveAction({
+        title: error.rows === 1 ? 'Row changed' : 'Rows changed',
+        message: [
+            describeRowsChanged(error),
+            `Nothing was changed. Reload loads the table again. Go on anyway ${does}.`
+        ],
+        cancelLabel: 'Reload',
+        cancelAnswer: 'reload',
+        confirmLabel: 'Go on anyway'
+    });
+}
+
+/** The answer Reload: the table as it is now, with nothing selected in it. True when its rows are on screen. */
+export async function reloadChangedTable(table) {
+    if (state.selectedTable !== table) return false;
+    clearSelection();
+    invalidateTableCounts(table);
+    if (await loadTableData(false) !== true) return false;
+    updateStatus('Table loaded again. Nothing was changed.');
+    return true;
+}

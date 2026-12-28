@@ -1,0 +1,153 @@
+/**
+ * What a change carries of the rows its page showed, and which differences are
+ * asked about (src/core/shown-rows.ts). The same rules against a real engine
+ * are in scripts/lib/native-changed-cell.mjs.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { HISTORY_VALUE_TAG as TAG } from '../../src/core/history-codec';
+import { describeRowsChanged, fromRowsChangedErrorData, RowsChangedError, ShownRowsNeededError, toRowsChangedErrorData } from '../../src/core/rows-changed';
+import { assertShownRowsRequest, differencesFromShown, sendHeldToPage, shownRowsGuard, type ShownRow } from '../../src/core/shown-rows';
+
+const COLUMNS = ['id', 'a', 'b', 'c', 'd'];
+const rowsOf = (rows: ShownRow[], columns = COLUMNS, maxUnits?: number) => JSON.parse(shownRowsGuard(columns, rows).shown(maxUnits).rows);
+const encodedValue = (value: unknown, more: Partial<ShownRow> = {}) => rowsOf([{ rowId: 1, readAt: 'v', values: [1, value as never], ...more }], ['v'])[0][1];
+
+test('a shown value is sent where it is the stored one, and 0 where it need not be', () => {
+  assert.deepEqual(encodedValue(null), [TAG.NULL]);
+  assert.deepEqual(encodedValue(''), [TAG.TEXT, '']);
+  assert.deepEqual(encodedValue('a\ud83d\ude00'), [TAG.TEXT, 'a\ud83d\ude00']);
+  assert.deepEqual(encodedValue(Number.MAX_SAFE_INTEGER), [TAG.INTEGER, Number.MAX_SAFE_INTEGER]);
+  assert.equal(encodedValue(0.1)[0], TAG.REAL);
+  // Rounded, not decoded, bytes, or not known.
+  for (const value of [2 ** 53, -(2 ** 60), 'a\ufffd', 'a\ud83d', new Uint8Array([1]), undefined]) assert.equal(encodedValue(value), 0, String(value));
+  assert.equal(encodedValue('the start', { oversized: { 1: {} } }), 0);
+  assert.equal(encodedValue('a', { unknownColumns: new Set([0]) }), 0);
+  const exact = encodedValue(2 ** 60, { exactTexts: { 1: '1152921504606846977' } });
+  assert.ok(JSON.stringify(exact).includes('1152921504606846977'), 'an integer past 2^53 by its exact text');
+});
+
+test('the version goes along only where all rows were read under it and are known', () => {
+  const row = (rowId: number, readAt?: string): ShownRow => ({ rowId, readAt, values: [rowId, 'x'] });
+  assert.equal(shownRowsGuard(['v'], [row(1, 'p1'), row(2, 'p1')]).readAt, 'p1');
+  assert.equal(shownRowsGuard(['v'], [row(1, 'p1'), row(2, 'p2')]).readAt, null);
+  assert.equal(shownRowsGuard(['v'], [row(1, 'p1'), { rowId: 2 }]).readAt, null);
+  assert.equal(shownRowsGuard(['v'], [row(1)]).readAt, null);
+  assert.deepEqual(rowsOf([{ rowId: 2 }], ['v']), [[2]], 'a row that is not known goes by its identity');
+  // Past the bound a row goes as one that is not known.
+  const long = (rowId: number): ShownRow => ({ rowId, readAt: 'p', values: [rowId, 'x'.repeat(100)] });
+  assert.deepEqual(rowsOf([long(1), long(2)], ['v'], 150).map((sent: unknown[]) => sent.length), [2, 1]);
+});
+
+test('the shown rows are sent once the engine asks, and again with the answered question', async () => {
+  const guard = shownRowsGuard(['v'], [{ rowId: 1, readAt: 'p1', values: [1, 'x'] }]);
+  const sent: any[] = [];
+  const answers: Array<() => unknown> = [() => { throw new ShownRowsNeededError(); }, () => 'done'];
+  assert.equal(await sendHeldToPage(guard, async page => { sent.push(page); return answers.shift()!(); }), 'done');
+  assert.deepEqual(sent[0], { readAt: 'p1' }, 'nothing but the version while nobody asks');
+  assert.deepEqual(Object.keys(sent[1]), ['readAt', 'columns', 'rows']);
+  const answered: any[] = [];
+  await sendHeldToPage({ ...guard, anyway: 7 }, async page => { answered.push(page); });
+  assert.deepEqual(answered.map(page => [page.anyway, typeof page.rows]), [[7, 'string']]);
+  // Any other refusal is the caller's.
+  await assert.rejects(sendHeldToPage(guard, async () => { throw new Error('no such table: t'); }), /no such table/);
+});
+
+test('a malformed request is refused', () => {
+  const good = { readAt: 'v', columns: ['a'], rows: '[]' };
+  for (const page of [{ readAt: null }, { readAt: 'v' }, good, { ...good, anyway: 1 }]) assert.equal(assertShownRowsRequest(page), page);
+  for (const page of [
+    null, undefined, 'v', 1, [], {}, { readAt: 1 }, { readAt: '' }, { readAt: 'v'.repeat(65) }, { readAt: 'v', sql: 'x' }, { readAt: 'v', columns: ['a'] },
+    { readAt: 'v', rows: '[]' }, { ...good, columns: 'a' }, { ...good, columns: [1] }, { ...good, columns: Array(2001).fill('a') }, { ...good, rows: [] },
+    { readAt: 'v', anyway: 1 }, { ...good, anyway: 0 }, { ...good, anyway: 1.5 }, { ...good, anyway: true }, { ...good, anyway: '1' }
+  ]) assert.throws(() => assertShownRowsRequest(page), /Malformed shown rows/, JSON.stringify(page)?.slice(0, 80));
+});
+
+type Stored = Record<number, unknown[]>;
+/** Compares `shown` rows of COLUMNS (without the identity, repeated) with `stored`, as a delete or an edit of `cells`. */
+function compare(shown: Stored, stored: Stored, { cells, accepted, rows, columns = COLUMNS }: {
+  cells?: Array<[row: number, column: string]>; accepted?: any; rows?: string; columns?: string[]
+} = {}) {
+  const ids = Object.keys(shown).map(Number);
+  const guard = shownRowsGuard(columns, ids.map(rowId => ({ rowId, readAt: 'p', values: shown[rowId].length === 0 ? undefined : [rowId, rowId, ...shown[rowId]] as never })));
+  const editedColumns = cells && [...new Set(cells.map(([, column]) => column))];
+  const reads: string[][] = [];
+  const found = differencesFromShown({
+    page: { readAt: 'p', columns, rows: rows ?? guard.shown().rows },
+    targets: cells ? cells.map(([row, column]) => [row, editedColumns!.indexOf(column), 1]) : ids.map(id => [id]),
+    editedColumns,
+    isIdentity: name => name === 'id',
+    foldName: name => name.toLowerCase(),
+    decode: ([tag, value]) => (tag === TAG.NULL ? null : value as never),
+    read: (idsJson, names) => {
+      reads.push(names);
+      return (JSON.parse(idsJson) as number[][]).flatMap(([id], index) => (stored[id] === undefined ? [] : [[index, ...names.map(name => stored[id][COLUMNS.indexOf(name) - 1])]]));
+    },
+    accepted
+  });
+  return { found, reads };
+}
+
+test('a delete asks about any difference, an edit about its own cell or most of the others', () => {
+  const shown = { 1: ['a', 'b', 'c', 'd'] };
+  const asks = (now: unknown[], cells?: Array<[number, string]>) => compare(shown, { 1: now }, { cells }).found !== null;
+  assert.equal(asks(['a', 'b', 'c', 'd']), false);
+  assert.equal(asks(['a', 'b', 'c', 'X']), true, 'delete, one of four');
+  const edit: Array<[number, string]> = [[1, 'A']];
+  assert.equal(asks(['a', 'b', 'c', 'd'], edit), false);
+  assert.equal(asks(['X', 'b', 'c', 'd'], edit), true, 'the edited cell');
+  assert.equal(asks(['a', 'X', 'c', 'd'], edit), false, 'one of three others');
+  assert.equal(asks(['a', 'X', 'X', 'd'], edit), true, 'two of three others');
+  assert.equal(asks(['a', 'X', 'c', 'd'], [[1, 'a'], [1, 'c']]), false, 'half of the others is not most');
+  assert.equal(asks(['a', 'X', 'c', 'X'], [[1, 'a'], [1, 'c']]), true);
+  assert.equal(asks(['a', 'b', 'c', 'd'].map(() => undefined), edit), true, 'a column the table lacks is a difference');
+  // NULL both times does not count.
+  assert.equal(compare({ 1: ['a', null, null, 'd'] }, { 1: ['a', null, null, 'X'] }, { cells: edit }).found !== null, true);
+  // Nothing else to compare: the edited cell alone decides.
+  assert.equal(compare({ 1: ['a', null, null, null] }, { 1: ['a', null, null, null] }, { cells: edit }).found, null);
+});
+
+test('the finding counts the rows, and quotes the first difference shortened', () => {
+  const long = '\ud83d\ude00'.repeat(60);
+  const { found, reads } = compare({ 1: ['a', 1, 1, 1], 2: ['a', long, 1, 1], 3: [], 4: ['a', 1, 1, 1] }, { 1: ['a', 1, 1, 1], 2: ['a', null, 1, 2], 3: ['x', 1, 1, 1], 4: ['a', 1, 1, 1] });
+  assert.deepEqual(reads, [['a', 'b', 'c', 'd']], 'the identity is not read');
+  assert.deepEqual([found!.rows, found!.changed, found!.unknown, found!.column, found!.now], [4, 2, 1, 'b', 'NULL']);
+  assert.ok(found!.shown!.length <= 83 && found!.shown!.endsWith('…"') && !/[\ud800-\udbff](?![\udc00-\udfff])/.test(found!.shown!));
+  assert.deepEqual([...found!.differences], [['2', new Set(['b', 'd'])], ['3', null]]);
+  const quotes = (was: unknown, now: unknown) => { const { found } = compare({ 1: [was, 1, 1, 1] }, { 1: [now, 1, 1, 1] }); return [found!.shown, found!.now]; };
+  assert.deepEqual(quotes('NULL', null), ['"NULL"', 'NULL']);
+  assert.deepEqual(quotes(null, new Uint8Array(0)), ['NULL', 'bytes']);
+  assert.deepEqual(quotes(5, undefined), ['5', 'no value (the column is gone)']);
+});
+
+test('an answered question covers its own differences and no others', () => {
+  const shown = { 1: ['a', 1, 1, 1], 2: ['a', 1, 1, 1] };
+  const first = compare(shown, { 1: ['X', 1, 1, 1], 2: ['a', 1, 1, 1] }).found!;
+  const accepted = first.differences;
+  const again = (stored: Stored) => compare(shown, stored, { accepted }).found;
+  assert.equal(again({ 1: ['X', 1, 1, 1], 2: ['a', 1, 1, 1] }), null);
+  assert.equal(again({ 1: ['Y', 1, 1, 1], 2: ['a', 1, 1, 1] }), null, 'the same cell, changed once more');
+  assert.equal(again({ 1: ['X', 2, 1, 1], 2: ['a', 1, 1, 1] })?.column, 'b', 'another cell of the row');
+  assert.equal(again({ 1: ['X', 1, 1, 1], 2: ['X', 1, 1, 1] })?.changed, 2, 'another row');
+  // A row that was not known stays accepted, whatever it holds.
+  assert.equal(compare({ 1: [] }, { 1: ['X', 1, 1, 1] }, { accepted: new Map([['1', null]]) }).found, null);
+});
+
+test('a row that is gone is left to the change, and a malformed comparison is refused', () => {
+  assert.equal(compare({ 1: ['a', 1, 1, 1], 2: ['a', 1, 1, 1] }, { 1: ['X', 1, 1, 1] }).found, null);
+  for (const rows of ['{}', '[1]', '[[1,0]]', '[[1,0,"a",0,0,0]]', '[[1,0,[9,"a"],0,0,0]]', '[[1,0,[],0,0,0]]', '[[1,0,[[6,"a"]],0,0,0]]']) {
+    assert.throws(() => compare({ 1: ['a', 1, 1, 1] }, { 1: ['a', 1, 1, 1] }, { rows }), /Malformed shown rows/, rows);
+  }
+});
+
+test('both refusals cross the RPC as plain data, and a malformed one does not', () => {
+  const error = new RowsChangedError({ question: 3, rows: 4, changed: 2, unknown: 1, column: 'b"', shown: '"x"', now: 'NULL' });
+  assert.equal(error.message, '2 of 4 rows no longer hold what the page showed. The first difference: column "b"" showed "x" and holds NULL now. The page has no values left of 1 of them. Nothing was changed.');
+  const data = toRowsChangedErrorData(error)!;
+  assert.deepEqual(toRowsChangedErrorData(fromRowsChangedErrorData(JSON.parse(JSON.stringify(data)))), data);
+  assert.equal((fromRowsChangedErrorData(toRowsChangedErrorData(new ShownRowsNeededError())) as any).code, 'ERR_SHOWN_ROWS_NEEDED');
+  for (const bad of [{ question: 0 }, { rows: '4' }, { changed: 5 }, { unknown: 3 }, { shown: 5 }, { now: 'x'.repeat(2000) }]) {
+    assert.equal(toRowsChangedErrorData({ ...data, ...bad }), undefined, JSON.stringify(bad).slice(0, 40));
+  }
+  assert.deepEqual(describeRowsChanged({ question: 1, rows: 1, changed: 1, unknown: 1 }), ['This row cannot be compared: the page has no values left that it showed of it.']);
+});

@@ -16,6 +16,7 @@ import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-chan
 import { keepEnterSingleLine, pasteWithoutTrailingLineBreak } from './text-editor.js';
 import { noteEditIntent } from './edit-intent.js';
 import { operationDatabase } from './operation-database.js';
+import { changeShownRows, reloadChangedTable, shownRowsOf } from './shown-rows.js';
 
 let isSubmittingAddRow = false;
 let isSubmittingDelete = false;
@@ -414,6 +415,7 @@ export function openDeleteModal() {
             connectionGeneration: state.connectionGeneration,
             contentGeneration: state.contentGeneration,
             rowIds: [...eligibility.rowIds],
+            shown: shownRowsOf(eligibility.rowIds),
             readOnlyCount: eligibility.readOnlyCount,
             readOnlyReason: eligibility.readOnlyReason
         };
@@ -467,6 +469,7 @@ async function submitDeleteOnce() {
                         connectionGeneration: state.connectionGeneration,
                         contentGeneration: state.contentGeneration,
                         rowIds: [...eligibility.rowIds],
+                        shown: shownRowsOf(eligibility.rowIds),
                         readOnlyCount: eligibility.readOnlyCount,
                         readOnlyReason: eligibility.readOnlyReason
                     };
@@ -501,7 +504,11 @@ async function submitDeleteRows(session, isCurrentSession) {
         if (rowIds.length > LARGE_CHANGE_WARNING_THRESHOLD && !(await confirmLargeChange(rowIds.length, 'rows'))) return;
         updateStatus('Deleting rows...');
         const contentGenerationBeforeDelete = state.contentGeneration;
-        await backendApi.deleteRows(targetTable, rowIds);
+        await changeShownRows(
+            session.shown,
+            (page) => backendApi.deleteRows(targetTable, rowIds, page),
+            rowIds.length === 1 ? 'deletes the row as it is now' : `deletes the ${rowIds.length} rows as they are now`
+        );
         // VS Code retains this requested delta until its refreshContent echo.
         // The demo drops it because DELETE triggers can ignore/cascade rows.
         if (database.isCurrent()) noteRowCountChanged(targetTable, -rowIds.length);
@@ -538,6 +545,11 @@ async function submitDeleteRows(session, isCurrentSession) {
 
     } catch (err) {
         console.error('Delete rows failed:', err);
+        if (err?.answer === 'reload') {
+            if (isCurrentSession()) closeModal('deleteModal');
+            await reloadChangedTable(targetTable);
+            return;
+        }
         // The confirmation still on screen names this delete, whatever table
         // the grid shows behind it; the status bar keeps its table gate.
         const message = `Error: ${getErrorMessage(err)}`;

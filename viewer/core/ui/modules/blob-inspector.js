@@ -21,6 +21,7 @@ import {
 import { MAX_UNREPRESENTABLE_TEXT_PREVIEW_BYTES } from '../../../src/core/cell-containment.ts';
 import { MAX_CELL_READ_CHUNK_BYTES } from '../../../src/core/cell-read.ts';
 import { getErrorMessage, normalizeBinaryData, storedEditValue } from './utils.js';
+import { changeShownRows, reloadChangedTable, shownRowsOf } from './shown-rows.js';
 import { renameDisplayedRow, updateCellDom } from './edit.js';
 import { layoutJson } from './json-format.js';
 
@@ -836,13 +837,14 @@ export class BlobInspector {
             if (!this.isReplacementOperationCurrent(operation)) return this.reportReplacementAbandoned(operation);
             const { rowIdx, colIdx } = targetCell;
 
-            const updatedRowId = await backendApi.updateCell(
+            const updatedRowId = await changeShownRows(targetCell.shown, (page) => backendApi.updateCell(
                 targetTable,
                 targetRowId,
                 targetColumn,
                 replacementValue,
-                originalValue
-            );
+                originalValue,
+                { page }
+            ), 'stores the file all the same');
             // The replaced value may enter/leave an active filter's match
             // set, so the table's cached filtered counts can't be trusted.
             noteCellValuesChanged(targetTable);
@@ -886,6 +888,11 @@ export class BlobInspector {
 
         } catch (err) {
             console.error('Replace failed:', err);
+            if (err?.answer === 'reload') {
+                if (this.isReplacementOperationCurrent(operation)) this.close();
+                await reloadChangedTable(targetTable);
+                return;
+            }
             // Provide helpful error message for timeouts
             let errorMessage = getErrorMessage(err);
             if (errorMessage.includes('timeout')) {
@@ -1220,7 +1227,7 @@ export class BlobInspector {
         this.currentSnapshotUnavailable = this.currentTableType !== 'table' || !!getReadOnlyRowReason(rowIdx);
         this.currentRowId = rowId;
         this.currentColName = colName;
-        this.currentCellInfo = { rowIdx, colIdx };
+        this.currentCellInfo = { rowIdx, colIdx, shown: shownRowsOf([rowId]) };
         this.currentStorageClass = isText ? 'text' : 'blob';
         this.setUploadState(false);
 
@@ -1269,7 +1276,7 @@ export class BlobInspector {
         this.currentSnapshotUnavailable = false;
         this.currentRowId = rowId;
         this.currentColName = colName;
-        this.currentCellInfo = { rowIdx, colIdx };
+        this.currentCellInfo = { rowIdx, colIdx, shown: shownRowsOf([rowId]) };
         this.currentStorageClass = 'text';
         this.currentHexNeedsSnapshot = false;
         // The decoded grid string has no authoritative byte length or encoding.
@@ -1290,7 +1297,7 @@ export class BlobInspector {
         this.currentTable = state.selectedTable;
         this.currentRowId = rowId;
         this.currentColName = colName;
-        this.currentCellInfo = { rowIdx, colIdx };
+        this.currentCellInfo = { rowIdx, colIdx, shown: shownRowsOf([rowId]) };
         this.currentOversizedMetadata = metadata;
         this.currentStorageClass = metadata.storageClass;
         this.currentTableType = state.selectedTableType;

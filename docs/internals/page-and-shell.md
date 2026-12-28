@@ -311,6 +311,19 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   (`exchangeNativeCall`) and names the way through, a small value first and then an ordinary edit. History memory sits in the worker or the sidecar, bounded by `admitEntry` and
   `maxUndoMemory`, not in the page.
 
+- **What a page showed goes along with a change of rows, and only to be compared**
+  (`check_shown_rows_payload`; the rule is in `engines.md`). `page` of `updateCellBatch`, `deleteRows` and
+  `replaceOversizedCell` is `{readAt, columns?, rows?, anyway?}` and nothing else: a version of at most 64
+  units or null, at most 2,000 column names, the shown rows as one JSON text, and the number of a question
+  the engine asked. The gate checks the shape and the worker checks it again (`assertShownRowsRequest`,
+  `differencesFromShown`), since a request in pieces is assembled only in the sidecar. The size of `rows` and of
+  a name is bounded by the frame (`MAX_FRAME_BYTES`) or, in pieces, by `MAX_TRANSFER_UNITS`, like any other
+  argument's; the page sends at most `MAX_SHOWN_ROWS_UNITS` of values, and the rows past it as rows without any. Column names are quoted
+  identifiers of columns the table has, any other name is a difference; row identities are the one bound JSON
+  text; the values are compared in JavaScript and never reach SQL. The answer quotes one stored value, at
+  most 80 units, of a table the page can read whole. `anyway` gives a page nothing it cannot do today: a
+  change without `page` is made without the comparison. The comparison protects the user from another
+  program's commit, not from the page.
 - **The page's word that a table is about to be edited carries one name** (`startKeyOrderRead`,
   `check_key_order_intent_payload`). The gate admits exactly one string of 1 to 1,024 UTF-16
   units (`MAX_KEY_ORDER_TABLE_UNITS`), never `inSession` (the sidecar would open the session

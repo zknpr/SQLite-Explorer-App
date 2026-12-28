@@ -279,7 +279,9 @@ import {
   isEncodedImport
 } from '../src/core/import-request.ts';
 import { estimateUndoMemoryBytes } from '../src/core/undo-history.ts';
-import { encodeRowIds, HISTORY_VALUE_TAG, isShownValue, pushKeyMemberValue } from '../src/core/history-codec.ts';
+import { encodeRowIds, HISTORY_VALUE_TAG, pushKeyMemberValue } from '../src/core/history-codec.ts';
+import { RowsChangedError, ShownRowsNeededError } from '../src/core/rows-changed.ts';
+import { assertShownRowsRequest, differencesFromShown } from '../src/core/shown-rows.ts';
 import { assertHistoryId, createEngineHistory, hasNumericAffinity, HistoryEntryGoneError, negativeZeroSql } from './engine-history.js';
 
 // ============================================================================
@@ -5266,10 +5268,13 @@ function filteredSortOverIndex(table, key, plan, offset, limit, whereClauses, fi
 }
 
 /**
- * Table -> main's data_version as its last page was read, natively
- * (cellChangeCheck). A sidecar serves one database, so it is never emptied.
+ * The version of the file as this connection reads it, natively: a page's
+ * answer carries it and a change of its rows brings it back (refuseChangedRows).
+ * data_version counts for one connection alone, so another sidecar's never
+ * matches: the tag is this one's own.
  */
-const pageDataVersions = new Map();
+const FILE_VERSION_TAG = Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + '.';
+const fileVersion = () => FILE_VERSION_TAG + db.dataVersion();
 
 /**
  * Fetch table data with pagination and filtering.
@@ -5284,10 +5289,10 @@ async function fetchTableData(table, options = {}) {
   const read = async (uncollated) => {
     const snapshot = { open: false };
     // Before the read: a commit between the two leaves the page the older one.
-    const version = import.meta.env.DESKTOP_NATIVE_ENGINE ? db.dataVersion() : undefined;
+    const dataVersion = import.meta.env.DESKTOP_NATIVE_ENGINE ? fileVersion() : undefined;
     try {
       const page = await readTablePage(table, options, snapshot, uncollated);
-      if (version !== undefined) pageDataVersions.set(table, version);
+      if (dataVersion !== undefined) (page[NATIVE_PACKED_PAGE]?.head ?? page).dataVersion = dataVersion;
       return page;
     } finally {
       // It wrote nothing: this ends the read, as a statement's own end does.
@@ -5600,8 +5605,9 @@ async function readTablePage(table, options, snapshot, uncollated) {
         ? { keysetKey: { keyColumns: keysetKey.keyColumns, nullableSortKey: keysetKey.nullableSortKey }, keysetTag }
         : {})
     };
-    // The messageId the frame adds is at most 256 units, six bytes each as JSON.
-    const headBytes = utf8ByteLength(JSON.stringify(head)) + 1600;
+    // The messageId the frame adds is at most 256 units, six bytes each as JSON;
+    // the version fetchTableData adds is under 64 bytes.
+    const headBytes = utf8ByteLength(JSON.stringify(head)) + 1700;
     if (headBytes <= MAX_PACKED_PAGE_HEAD_BYTES
       && PACKED_PAGE_PREFIX_BYTES + headBytes + packedPageBodyBytes(read.rows.length, chunkCount, read.chunkBytes)
         <= frameCellWire.limitBytes) {
@@ -6805,7 +6811,8 @@ async function replaceOversizedCell(
   column,
   value,
   expected,
-  maxEditValueBytes
+  maxEditValueBytes,
+  page
 ) {
   const editLimitBytes = assertCellValuesWithinEditLimit(
     [value],
@@ -6863,6 +6870,7 @@ async function replaceOversizedCell(
   const savepointName = createViewSavepointName('sp_replace_oversized_cell');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   try {
+    refuseChangedRows(table, identity, page, () => JSON.stringify([[JSON.parse(encodeRowIds([rowId]).ids)[0][0], 0]]), [column]);
     assertUpdateHasNoTargetTableTriggerWrites(
       table,
       [column],
@@ -7608,6 +7616,7 @@ async function deleteRows(table, request, maxUndoSnapshotBytes) {
     insertableColumns, rowIds: [], rowCount, valueBytes
   }) + (budget?.limit?.reservedBytes ?? 0);
   const answer = engineHistory.deleteRows(request, {
+    refuseChangedRows: () => refuseChangedRows(table, identity, request.page, () => ids),
     table,
     identity,
     columns: insertableColumns,
@@ -10982,30 +10991,79 @@ function aliasedKeyProjection(identity, alias) {
 }
 
 /**
- * The check of a one-cell edit against the value the page showed, for
- * engine-history.js editCells; undefined where none is made. Another program
- * can delete, reload or renumber rows while a page is on screen (VACUUM gives
- * the rows of a table with no index new rowids, and a deleted last rowid is
- * given out again), and the identity the edit names is then another row, or
- * the cell has a newer value. That can be so for every edit of a page read
- * before such a commit, not for a session's first alone, though the write lock
- * keeps other programs out from there on. Only where data_version has moved
- * since the page was read; that alone refuses nothing, as any other program's
- * commit, in any table, moves it. Never on WebAssembly, which edits its own
- * copy of the file.
+ * The differences of the last questions about changed rows, by the id their
+ * refusal carries: the user's "Go on anyway" names one, and goes over those
+ * differences alone. A commit since, which made others, is asked about again.
  */
-function cellChangeCheck(table, request, textEncoding) {
-  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || request.n !== 1 || !Array.isArray(request.shown)) return undefined;
-  const readAt = pageDataVersions.get(table);
-  if (readAt === undefined) return undefined;
-  const shown = decodeHistoryValueForJs(request.shown, 0, textEncoding);
-  return (readPrior) => {
-    if (db.dataVersion() === readAt || isShownValue(readPrior(), shown)) return;
-    throw new Error(
-      'Another program changed this row after it was read: "' + request.columns[0] + '" no longer holds the value shown. ' +
-      'Nothing was changed. Select the table again to reload it, then edit the cell.'
-    );
-  };
+const rowQuestions = new Map();
+const MAX_ROW_QUESTIONS = 8;
+let lastRowQuestion = 0;
+/** Columns one read of refuseChangedRows takes: a statement answers SQLITE_MAX_RESULT_COLUMNS at most. */
+const COMPARED_COLUMNS = 500;
+
+/**
+ * Refuses a change whose rows no longer hold what its page showed, natively
+ * (src/core/shown-rows.ts; WebAssembly edits its own copy of the file). Another
+ * program can delete, reload or renumber rows while a page is on screen (VACUUM
+ * gives the rows of a table with no index new rowids, and a deleted last rowid
+ * is given out again), and an identity then names another row. `page` is the
+ * request's: absent, nothing is held to anything. Only where data_version is
+ * not the one the rows were read under are they read; that alone refuses
+ * nothing but a request without the shown rows, as any commit in any table
+ * moves it.
+ *
+ * Called inside the change's savepoint, before anything else of it. Reading
+ * data_version fixes the snapshot everything after it reads. A write that then
+ * goes through means no other program committed since: SQLite refuses one from
+ * an older snapshot, and under a rollback journal the read keeps every other
+ * commit out.
+ */
+function refuseChangedRows(table, identity, page, targetsJson, editedColumns) {
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || page === undefined) return;
+  const { readAt, rows, anyway } = assertShownRowsRequest(page);
+  if (readAt === fileVersion()) return;
+  if (rows === undefined) throw new ShownRowsNeededError();
+  const aliasColumn = identity.kind === 'rowid' ? factRowIdAliasColumn(table) : undefined;
+  const declaredTypeOf = factDeclaredColumnTypes(table);
+  const answered = rowQuestions.get(anyway);
+  const found = differencesFromShown({
+    page,
+    targets: JSON.parse(targetsJson()),
+    editedColumns,
+    isIdentity: (column) => (identity.kind === 'rowid'
+      ? aliasColumn !== undefined && sqliteIdentifiersEqual(column, aliasColumn)
+      : identity.columns.some(key => sqliteIdentifiersEqual(key.identifier, column))),
+    foldName: foldSqliteIdentifier,
+    decode: (element) => decodeHistoryValueForJs(element, 0),
+    read: (idsJson, columns, maxUnits) => {
+      // Bytes are not compared, and a text longer than every shown one is another: neither is copied out.
+      const selects = columns.map((column) => {
+        if (declaredTypeOf(column) === undefined) return null;
+        const cell = 't.' + escapeIdentifier(column);
+        return "CASE typeof(" + cell + ") WHEN 'blob' THEN x'' WHEN 'text' THEN CASE WHEN octet_length(" + cell + ") > ?2 THEN x'00' ELSE " +
+          cell + ' END ELSE ' + cell + ' END';
+      });
+      const stored = new Map();
+      for (let from = 0; from === 0 || from < columns.length; from += COMPARED_COLUMNS) {
+        const part = selects.slice(from, from + COMPARED_COLUMNS);
+        const read = part.filter(select => select !== null);
+        for (const [seq, ...values] of engineHistory.readNamedRows(table, identity, idsJson, read, 3 * maxUnits)) {
+          const row = stored.get(Number(seq)) ?? [Number(seq)];
+          let next = 0;
+          for (const select of part) row.push(select === null ? undefined : values[next++]);
+          stored.set(Number(seq), row);
+        }
+      }
+      return [...stored.values()];
+    },
+    accepted: answered?.table === table ? answered.differences : undefined
+  });
+  if (found === null) return;
+  const { differences, ...description } = found;
+  const question = ++lastRowQuestion;
+  rowQuestions.set(question, { table, differences });
+  if (rowQuestions.size > MAX_ROW_QUESTIONS) rowQuestions.delete(rowQuestions.keys().next().value);
+  throw new RowsChangedError({ question, ...description });
 }
 
 /**
@@ -11069,7 +11127,7 @@ async function updateCellBatchWithEngineHistory(table, request, maxEditValueByte
     ? changedIdentityUndoBytes(decodeCellEditsForJs(request, identity, textEncoding), identity, aliasColumn)
     : 0;
   const answer = engineHistory.editCells(request, {
-    refuseChangedCell: cellChangeCheck(table, request, textEncoding),
+    refuseChangedRows: () => refuseChangedRows(table, identity, request.page, () => request.edits, request.columns),
     table,
     identity,
     aliasColumn,
@@ -11176,6 +11234,7 @@ async function updateCellBatchKeepingJsHistory(table, request, identity, textEnc
   const savepointName = createViewSavepointName('sp_history_kept_edit');
   runSingleStatement('SAVEPOINT ' + savepointName);
   try {
+    refuseChangedRows(table, identity, request.page, () => request.edits, request.columns);
     const results = await updateCellBatch(
       table, updates, undefined, maxEditValueBytes, undefined, HISTORY_STATES_STAY_IN_WORKER, maxUndoSnapshotBytes
     );

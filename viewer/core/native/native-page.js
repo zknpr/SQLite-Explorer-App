@@ -37,7 +37,7 @@ const isSafeCount = (value, max) => Number.isSafeInteger(value) && value >= 0 &&
  * parameters and the keyset key, each checked. Throws on any other head.
  */
 function readHead(head, chunkCount) {
-    const { headers, inlineCellBytes, realTextChunks, maxPageResponseBytes, rowId, keysetKey, keysetTag } = head;
+    const { headers, inlineCellBytes, realTextChunks, maxPageResponseBytes, rowId, keysetKey, keysetTag, dataVersion } = head;
     if (!Array.isArray(headers) || headers.length < 1 || !headers.every((name) => typeof name === 'string')) {
         throw malformed('its columns are not a list of names');
     }
@@ -63,7 +63,10 @@ function readHead(head, chunkCount) {
         }
         key = { keyColumns: keysetKey.keyColumns, nullableSortKey: keysetKey.nullableSortKey };
     }
-    return { headers, inlineCellBytes, realTextChunks, maxPageResponseBytes, bigRowId, keysetKey: key, keysetTag };
+    if (dataVersion !== undefined && (typeof dataVersion !== 'string' || dataVersion.length < 1 || dataVersion.length > 64)) {
+        throw malformed('its version of the file is not one');
+    }
+    return { headers, inlineCellBytes, realTextChunks, maxPageResponseBytes, bigRowId, keysetKey: key, keysetTag, dataVersion };
 }
 
 /**
@@ -126,7 +129,10 @@ export function readPackedPage(payload, parsed = parsePackedPagePayload(payload)
     })) {
         return undefined;
     }
-    return plainPageAnswer(page, read.headers, read.keysetKey, read.keysetTag);
+    return {
+        ...plainPageAnswer(page, read.headers, read.keysetKey, read.keysetTag),
+        ...(read.dataVersion === undefined ? {} : { dataVersion: read.dataVersion })
+    };
 }
 
 /**

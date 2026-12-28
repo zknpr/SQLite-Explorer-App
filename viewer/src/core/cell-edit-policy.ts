@@ -1,4 +1,10 @@
 import { MAX_WEBVIEW_BINARY_VALUE_BYTES } from './webview-transport';
+import {
+  fromRowsChangedErrorData,
+  toRowsChangedErrorData,
+  type RowsChangedErrorData,
+  type ShownRowsNeededErrorData
+} from './rows-changed';
 import type {
   CellValue,
   OversizedCellMetadata,
@@ -40,7 +46,9 @@ export interface OversizedCellReplacementRequiredErrorData {
 
 export type CellEditRpcErrorData =
   | CellEditPolicyErrorData
-  | OversizedCellReplacementRequiredErrorData;
+  | OversizedCellReplacementRequiredErrorData
+  | RowsChangedErrorData
+  | ShownRowsNeededErrorData;
 
 /** Typed semantic refusal for a new value that would itself be oversized. */
 export class CellEditPolicyError extends Error {
@@ -265,12 +273,14 @@ export function fromOversizedCellReplacementRequiredErrorData(
 
 export function toCellEditRpcErrorData(error: unknown): CellEditRpcErrorData | undefined {
   return toCellEditPolicyErrorData(error)
-    ?? toOversizedCellReplacementRequiredErrorData(error);
+    ?? toOversizedCellReplacementRequiredErrorData(error)
+    ?? toRowsChangedErrorData(error);
 }
 
 export function fromCellEditRpcErrorData(error: unknown): Error | undefined {
   return fromCellEditPolicyErrorData(error)
-    ?? fromOversizedCellReplacementRequiredErrorData(error);
+    ?? fromOversizedCellReplacementRequiredErrorData(error)
+    ?? fromRowsChangedErrorData(error);
 }
 
 export function isOversizedCellReplacementRequiredError(

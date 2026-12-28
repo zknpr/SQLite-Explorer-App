@@ -1,22 +1,30 @@
 /**
- * An edit of a cell another program changed while its page was on screen,
+ * A change held against the rows its page showed (src/core/shown-rows.ts),
  * through the real desktop-host.js over the built sidecar bundle in the real
- * binary: refused where the row it names no longer holds the value the page
- * showed (worker.js cellChangeCheck), and never because another program
- * committed something else. WebAssembly edits its own copy of the file, so
- * only this engine has the check.
+ * binary, with another program committing while the page is on screen: asked
+ * about where the rows it names no longer hold what the page showed, and never
+ * because that program committed something else. WebAssembly edits its own copy
+ * of the file, so only this engine has the check.
  */
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createDesktopHost } from '../../core/ui/modules/desktop-host.js';
+import { shownRowsGuard } from '../../src/core/shown-rows.ts';
 import { makeLaneBridge, scratchWorker } from './native-large-value-lane.mjs';
 
 const EDIT_LIMIT = 1048576;
-const REFUSED = /^Another program changed this row after it was read: "(phone|v)" no longer holds the value shown\. Nothing was changed\./;
-const PEOPLE = "INSERT INTO p(name, phone) VALUES ('alice', '111'), ('bob', '222'), ('carol', '333'), ('dave', '444'), ('erin', '555');";
+const PEOPLE = "INSERT INTO p VALUES (1, 'alice', '111'), (2, 'bob', '222'), (3, 'carol', '333'), (4, 'dave', '444'), (5, 'erin', '555');";
 const PLAIN = 'CREATE TABLE p(name TEXT, phone TEXT);';
+const UNKEYED_PEOPLE = PEOPLE.replace(/\(\d, /g, '(');
 const KEYED = 'CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, phone TEXT);';
+const NO_ROWID = 'CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, phone TEXT) WITHOUT ROWID;';
 const RENUMBER = "DELETE FROM p WHERE name = 'alice'; VACUUM;";
+// The last row's id is given out again, to one whose phone is the same.
+const REUSE = "DELETE FROM p WHERE name = 'erin'; INSERT INTO p(id, name, phone) VALUES (5, 'zoe', '555');";
+const DEVICES = 'CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, phone TEXT, a, b, c, last_seen INTEGER);'
+    + "INSERT INTO p(name, phone, a, b, c, last_seen) VALUES ('alice', '111', 1, 2, 3, 100), ('bob', '222', 4, 5, 6, 100), ('carol', '333', 7, 8, NULL, 100);";
+const OTHER_TABLE = ' CREATE TABLE o(a);';
+const COMMIT_ELSEWHERE = 'INSERT INTO o VALUES (1)';
 
 /** Expressions of every kind of value a cell can show, in a column that keeps them as they are. */
 const VALUES = [
@@ -25,144 +33,374 @@ const VALUES = [
     '0.0', '-0.0', '1.0', '0.1', '-2.5', '1e20', '1e300', '4.9e-324', '9e999', '-9e999',
     "CAST(x'ff41' AS TEXT)", "x'00ff'", "x''", "printf('%.*c', 20000, 'x')", '\'{"a":[1,2]}\''
 ];
+const EVERY_KIND = 'CREATE TABLE z(id INTEGER PRIMARY KEY, v, t TEXT, i INTEGER, r REAL, n NUMERIC, g AS (v), s AS (i) STORED);' + OTHER_TABLE
+    + VALUES.map(value => `INSERT INTO z(v, t, i, r, n) VALUES (${value}, ${value}, ${value}, ${value}, ${value});`).join('');
 
-const phones = (other) => other.prepare("SELECT group_concat(name || ':' || phone, ' ') AS all_phones FROM p").get().all_phones;
+const people = (other) => other.prepare("SELECT group_concat(name || ':' || phone, ' ') AS people FROM p").get().people;
+const expect = (condition, what) => { if (!condition) throw new Error(typeof what === 'string' ? what : JSON.stringify(what)); };
+const expectMade = (outcome) => expect(outcome.made, 'not made: ' + outcome.message);
+const expectAsked = (outcome, pattern = /./) => {
+    expect(!outcome.made, 'made without a question');
+    expect(outcome.code === 'ERR_ROWS_CHANGED' && pattern.test(outcome.message), 'not asked: ' + outcome.message);
+};
+const at = (page, name) => page.rows.findIndex(row => row.includes(name));
 
 /** Each: the tables, and what the page's user and the other program do. */
 const CASES = [
+    // The rows a change names are not the ones shown, or not as shown.
     ...[
-        ['a table without a key whose rows VACUUM renumbered', PLAIN, RENUMBER, 'carol', true],
-        ['a row whose id was given to a new one', KEYED, "DELETE FROM p WHERE name = 'erin'; INSERT INTO p(name, phone) VALUES ('zoe', '777');", 'erin', true],
-        ['a cell the other program changed', KEYED, "UPDATE p SET phone = '334' WHERE name = 'carol';", 'carol', true],
-        ['a row whose id VACUUM keeps', KEYED, RENUMBER, 'carol', false],
-        ['a row of a WITHOUT ROWID table', 'CREATE TABLE p(name TEXT PRIMARY KEY, phone TEXT) WITHOUT ROWID;', RENUMBER, 'carol', false],
-        ['another cell of the row', KEYED, "UPDATE p SET name = 'caroline' WHERE name = 'carol';", 'carol', false]
-    ].map(([what, ddl, change, who, refused]) => ({
-        name: (refused ? 'refused: ' : 'made: ') + what,
-        ddl: ddl + PEOPLE,
-        async run({ page, edit, save, other }) {
-            const [id, , phone] = (await page('p', ['rowid', 'name', 'phone'])).find(row => row[1] === who);
-            other.exec(change);
-            const before = phones(other);
-            const outcome = await edit('p', id, 'phone', '999', phone);
-            if (!refused) {
-                await save();
-                if (outcome !== 'ok' || phones(other) !== before.replace(':' + phone, ':999')) throw new Error(outcome + ': ' + phones(other));
-                return;
-            }
-            if (!REFUSED.test(outcome)) throw new Error('not refused: ' + outcome);
-            if (await edit('p', id, 'phone', '999', phone) === 'ok') throw new Error('refused once, then made');
-            // Nothing is held against the other program, and the page read again shows its commits.
-            other.exec("INSERT INTO p(name, phone) VALUES ('frank', '666')");
-            const rows = await page('p', ['rowid', 'name', 'phone']);
-            if (rows.at(-1)[1] !== 'frank') throw new Error('the page read again is an old one: ' + JSON.stringify(rows));
-            const target = rows.find(row => row[1] === 'dave');
-            const again = await edit('p', target[0], 'phone', '999', target[2]);
+        ['a row whose id was given to a new one', KEYED, REUSE, 'erin'],
+        ['a row whose key was given to a new one, WITHOUT ROWID', NO_ROWID, REUSE, 'erin'],
+        ['a row VACUUM renumbered', PLAIN, RENUMBER, 'carol']
+    ].flatMap(([what, ddl, commit, who]) => [
+        ['delete', ({ del }, page) => (options) => del(page, [at(page, who)], options)],
+        ['batch edit', ({ batch }, page) => (options) => batch(page, [[0, 'phone', '1'], [at(page, who), 'phone', '9']], options)],
+        ['edit of one cell', ({ edit }, page) => (options) => edit(page, at(page, who), 'phone', '9', options)],
+        ['JSON merge', ({ batch }, page) => (options) => batch(page, [[0, 'phone', '{"a":1}', 'json_patch'], [at(page, who), 'phone', '{"a":1}', 'json_patch']], options)]
+    ].map(([action, prepare]) => ({
+        name: `asked: ${action} of ${what}`,
+        ddl: ddl + (ddl === PLAIN ? UNKEYED_PEOPLE : PEOPLE),
+        async run(lane) {
+            const { read, save, other } = lane;
+            const change = prepare(lane, await read('p'));
+            other.exec(commit);
+            const before = people(other);
+            const asked = await change();
+            expectAsked(asked);
+            // Nothing was changed, nothing is held against the other program, and the page read again shows its commits.
+            other.exec(ddl === PLAIN ? "INSERT INTO p VALUES ('frank', '666')" : "INSERT INTO p VALUES (6, 'frank', '666')");
+            expect(at(await read('p'), 'frank') >= 0, 'the page read again is an old one');
             await save();
-            if (again !== 'ok' || phones(other) !== before.replace('dave:444', 'dave:999') + ' frank:666') throw new Error(again + ': ' + phones(other));
-        }
-    })),
-    {
-        name: 'refused: a later edit of a page read before the other program renumbered its rows',
-        ddl: PLAIN + PEOPLE,
-        async run({ page, edit, save, other }) {
-            const rows = await page('p', ['rowid', 'name', 'phone']);
-            other.exec("DELETE FROM p WHERE name = 'bob'; VACUUM;");
-            // The first row did not move, so its edit holds the file from here on.
-            const outcomes = [await edit('p', rows[0][0], 'phone', '1', '111'), await edit('p', rows[2][0], 'phone', '999', '333')];
-            if (outcomes[0] !== 'ok' || !REFUSED.test(outcomes[1])) throw new Error(JSON.stringify(outcomes));
-            // The page read again names the row as it is now, and the first edit is still there.
-            const carol = (await page('p', ['rowid', 'name', 'phone'])).find(row => row[1] === 'carol');
-            const again = await edit('p', carol[0], 'phone', '999', carol[2]);
+            expect(people(other) === before + ' frank:666', people(other));
+            expectMade(await change({ anyway: asked.question }));
             await save();
-            if (again !== 'ok' || phones(other) !== 'alice:1 carol:999 dave:444 erin:555') throw new Error(again + ': ' + phones(other));
+            expect(people(other) !== before + ' frank:666', 'nothing was changed after all');
         }
-    },
+    }))),
     {
-        name: 'made: a second edit of the row, once the first holds the file',
+        name: 'asked: a delete of a row another program changed, with what is different',
         ddl: KEYED + PEOPLE,
-        async run({ page, edit, save, other }) {
-            const [id] = (await page('p', ['rowid', 'name', 'phone'])).find(row => row[1] === 'carol');
-            other.exec("INSERT INTO p(name, phone) VALUES ('frank', '666')");
-            for (const [value, shown] of [['1', '333'], ['2', '1']]) {
-                const outcome = await edit('p', id, 'phone', value, shown);
-                if (outcome !== 'ok') throw new Error(outcome);
-            }
-            await save();
-            if (!phones(other).includes('carol:2')) throw new Error(phones(other));
-        }
-    },
-    {
-        name: 'a refused edit keeps the undo of a saved one',
-        ddl: KEYED + PEOPLE,
-        async run({ host, page, edit, save, other }) {
-            const rows = await page('p', ['rowid', 'name', 'phone']);
-            if (await edit('p', rows[1][0], 'phone', '1', '222') !== 'ok') throw new Error('the first edit');
-            await save();
+        async run({ read, del, other }) {
+            const page = await read('p');
             other.exec("UPDATE p SET phone = '334' WHERE name = 'carol'");
-            const outcome = await edit('p', rows[2][0], 'phone', '999', '333');
-            if (!REFUSED.test(outcome)) throw new Error('not refused: ' + outcome);
-            const undone = await host.invoke('triggerUndo', []);
-            if (undone?.performed !== true) throw new Error('not undone: ' + JSON.stringify(undone));
-            await save();
-            if (!phones(other).includes('bob:222 carol:334')) throw new Error(phones(other));
+            const asked = await del(page, [0, 2, 3]);
+            expectAsked(asked, /^1 of 3 rows no longer holds what the page showed\. Column "phone" showed "333" and holds "334" now\. Nothing was changed\.$/);
+            expect(asked.rows === 3 && asked.changed === 1 && asked.column === 'phone' && asked.shown === '"333"' && asked.now === '"334"', asked);
         }
     },
     {
-        name: 'a refused edit keeps what the console made',
+        name: 'one column that changes is asked about by a delete and by its own edit, not by an edit beside it',
+        ddl: DEVICES,
+        async run({ read, del, batch, edit, save, other }) {
+            const page = await read('p');
+            other.exec('UPDATE p SET last_seen = last_seen + 1');
+            expectAsked(await del(page, [1]), /Column "last_seen" showed 100 and holds 101 now/);
+            expectAsked(await edit(page, 1, 'last_seen', 5), /Column "last_seen"/);
+            expectAsked(await batch(page, [[0, 'phone', '1'], [1, 'last_seen', 5]]), /^1 of 2 rows/);
+            expectMade(await edit(page, 0, 'phone', '1'));
+            expectMade(await batch(page, [[1, 'phone', '2'], [2, 'phone', '3']]));
+            await save();
+            expect(people(other) === 'alice:1 bob:2 carol:3', people(other));
+        }
+    },
+    {
+        name: 'an edit is asked about where more than half of the other columns that hold something changed',
+        ddl: DEVICES,
+        async run({ read, edit, other }) {
+            const page = await read('p');
+            // Bob: 3 of name, a, b, c, last_seen. Carol: 2 of the 4 that are not NULL both times.
+            other.exec("UPDATE p SET a = 0, b = 0, last_seen = 0 WHERE name = 'bob'; UPDATE p SET a = 0, b = 0 WHERE name = 'carol'");
+            expectAsked(await edit(page, 1, 'phone', '9'));
+            expectMade(await edit(page, 2, 'phone', '9'));
+        }
+    },
+    {
+        name: 'rows of two pages are each held to the page they were shown on',
+        ddl: KEYED + PEOPLE + OTHER_TABLE,
+        async run({ host, read, guardOf, save, other }) {
+            const first = await read('p', { limit: 2 });
+            other.exec(COMMIT_ELSEWHERE);
+            const second = await read('p', { limit: 2, offset: 2 });
+            const picks = [[first, 1], [second, 0]];
+            const del = (anyway) => host.invoke('deleteRows', ['p', picks.map(([page, index]) => page.rows[index][0]), guardOf(picks, { anyway })]).then(() => ({ made: true }), error => error);
+            other.exec("UPDATE p SET name = 'bobby' WHERE name = 'bob'");
+            await read('p', { limit: 2, offset: 2 });
+            expectAsked(await del(), /^1 of 2 rows.*Column "name" showed "bob" and holds "bobby" now/);
+            other.exec("UPDATE p SET name = 'bob' WHERE name = 'bobby'");
+            expectMade(await del());
+            await save();
+            expect(people(other) === 'alice:111 dave:444 erin:555', people(other));
+        }
+    },
+    {
+        name: 'asked: a row the page has no values of, though nobody committed',
         ddl: KEYED + PEOPLE,
-        async run({ host, page, edit, save, other }) {
-            const rows = await page('p', ['rowid', 'name', 'phone']);
+        async run({ host, read, guardOf }) {
+            const page = await read('p');
+            const guard = guardOf([[page, 0], [page, 1]], { unknown: [1] });
+            const asked = await host.invoke('deleteRows', ['p', [page.rows[0][0], page.rows[1][0]], guard]).then(() => ({ made: true }), error => error);
+            expectAsked(asked, /^1 of 2 rows cannot be compared/);
+        }
+    },
+    {
+        name: 'a commit between the question and its answer is asked about only where it changes more',
+        ddl: DEVICES,
+        async run({ read, del, save, other }) {
+            const page = await read('p');
+            other.exec("UPDATE p SET last_seen = 101 WHERE name = 'alice'");
+            const first = await del(page, [0, 1]);
+            expectAsked(first, /^1 of 2 rows/);
+            // The same column of the same row again: what the user agreed to go over.
+            other.exec("UPDATE p SET last_seen = 102 WHERE name = 'alice'; UPDATE p SET name = 'bobby' WHERE name = 'bob'");
+            const second = await del(page, [0, 1], { anyway: first.question });
+            expectAsked(second, /^2 of 2 rows.*olumn "name" showed "bob"/);
+            other.exec("UPDATE p SET last_seen = 103 WHERE name = 'alice'");
+            expectMade(await del(page, [0, 1], { anyway: second.question }));
+            await save();
+            expect(people(other) === 'carol:333', people(other));
+        }
+    },
+    {
+        name: 'a row that is gone is refused as before, also beside a changed one',
+        ddl: KEYED + PEOPLE,
+        async run({ read, del, edit, batch, other }) {
+            const page = await read('p');
+            other.exec("DELETE FROM p WHERE name = 'bob'; UPDATE p SET phone = '334' WHERE name = 'carol'");
+            for (const outcome of [await del(page, [1, 2]), await edit(page, 1, 'phone', '9'), await batch(page, [[1, 'phone', '9'], [2, 'phone', '9']])]) {
+                expect(!outcome.made && /row identit(y|ies) no longer exist|no longer exists/.test(outcome.message), outcome.message ?? 'made');
+            }
+        }
+    },
+    {
+        name: 'asked: replacing an oversized value in a row whose id was given to a new one',
+        ddl: "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, phone TEXT); INSERT INTO p VALUES (1, 'erin', printf('%.*c', 2000000, 'x'));",
+        async run({ host, read, guardOf, save, other }) {
+            const page = await read('p');
+            const replace = (anyway) => host.invoke('replaceOversizedCell', [
+                'p', page.rows[0][0], 'phone', '555', { storageClass: 'text', byteLength: 2000000 }, EDIT_LIMIT, guardOf([[page, 0]], { anyway })
+            ]).then(() => ({ made: true }), error => error);
+            other.exec("UPDATE p SET name = 'zoe'");
+            const asked = await replace();
+            expectAsked(asked, /Column "name" showed "erin" and holds "zoe" now/);
+            expectMade(await replace(asked.question));
+            await save();
+            expect(people(other) === 'zoe:555', people(other));
+        }
+    },
+    {
+        name: 'a question keeps the unsaved work, its undo and what the console made',
+        ddl: KEYED + PEOPLE,
+        async run({ host, read, edit, del, save, other }) {
+            const page = await read('p');
+            expectMade(await edit(page, 0, 'phone', '1'));
+            await save();
             other.exec("UPDATE p SET phone = '334' WHERE name = 'carol'");
             const console = async (sql) => {
                 const answer = await host.invoke('runConsole', [sql, { maxRows: 10 }]);
-                if (answer.error) throw new Error(sql + ': ' + JSON.stringify(answer.error));
+                expect(!answer.error, answer);
                 return JSON.stringify(answer);
             };
             await console('CREATE TEMP TABLE noted(kept)');
-            const outcome = await edit('p', rows[2][0], 'phone', '999', '333');
-            if (!REFUSED.test(outcome)) throw new Error('not refused: ' + outcome);
-            const noted = await console('SELECT * FROM noted');
-            if (!noted.includes('kept')) throw new Error(outcome + ': ' + noted);
+            expectAsked(await del(page, [2]));
+            expect((await console('SELECT * FROM noted')).includes('kept'), 'the console table is gone');
+            // Bob is as shown: his edit holds the file from here on, and stays through the next question.
+            expectMade(await edit(page, 1, 'phone', '2'));
+            const asked = await del(page, [2]);
+            expectAsked(asked);
+            expectMade(await del(page, [2], { anyway: asked.question }));
             await save();
+            expect(people(other) === 'alice:1 bob:2 dave:444 erin:555', people(other));
+            const undone = await host.invoke('triggerUndo', []);
+            expect(undone?.performed === true, undone);
+            await save();
+            expect(people(other) === 'alice:1 bob:2 carol:334 dave:444 erin:555', people(other));
         }
     },
-    ...['UTF-8', 'UTF-16le'].map(encoding => ({
-        name: 'made: every kind of value, the other program committing before each edit, ' + encoding,
-        encoding,
-        ddl: 'CREATE TABLE z(id INTEGER PRIMARY KEY, v, t TEXT, i INTEGER, r REAL, n NUMERIC); CREATE TABLE o(a);' +
-            VALUES.map(value => `INSERT INTO z(v, t, i, r, n) VALUES (${value}, ${value}, ${value}, ${value}, ${value});`).join(''),
-        async run({ fetch, edit, save, other }) {
-            const columns = ['v', 't', 'i', 'r', 'n'];
-            const { rows, oversizedCells = {} } = await fetch('z', ['rowid', ...columns]);
-            if (rows.length !== VALUES.length) throw new Error('read ' + rows.length + ' rows');
-            for (const [index, row] of rows.entries()) {
-                for (const [at, column] of columns.entries()) {
-                    other.exec('INSERT INTO o VALUES (1)');
-                    // The page opens no editor on a value it holds the start of.
-                    const shown = oversizedCells[index]?.[at + 1] ? undefined : row[at + 1];
-                    const outcome = await edit('z', row[0], column, 'edited', shown);
-                    if (outcome !== 'ok') throw new Error(VALUES[index] + ' in ' + column + ': ' + outcome);
+    {
+        name: 'Auto-Commit: a question writes nothing, its answer is saved at once',
+        ddl: KEYED + PEOPLE,
+        settings: { instantCommit: 'always' },
+        async run({ read, del, edit, other }) {
+            const page = await read('p');
+            other.exec("UPDATE p SET phone = '334' WHERE name = 'carol'");
+            const [made, asked] = await Promise.all([edit(page, 0, 'phone', '1'), del(page, [2])]);
+            expectMade(made);
+            expectAsked(asked);
+            expect(people(other) === 'alice:1 bob:222 carol:334 dave:444 erin:555', people(other));
+            expectMade(await del(page, [2], { anyway: asked.question }));
+            expect(people(other) === 'alice:1 bob:222 dave:444 erin:555', people(other));
+        }
+    },
+    {
+        name: 'made: the user\'s own edits, saved, undone and redone, while the other program commits elsewhere',
+        ddl: KEYED + PEOPLE + OTHER_TABLE,
+        async run({ host, read, edit, batch, del, save, other }) {
+            const page = await read('p');
+            for (const value of ['1', '2']) {
+                other.exec(COMMIT_ELSEWHERE);
+                expectMade(await batch(page, [[0, 'phone', value], [1, 'phone', value]]));
+                // As the page shows its own edits before it reads them again.
+                for (const index of [0, 1]) page.rows[index][3] = value;
+                await save();
+            }
+            other.exec(COMMIT_ELSEWHERE);
+            expectMade(await edit(page, 0, 'phone', '3'));
+            await save();
+            for (const [steps, shown, next] of [[['triggerUndo'], '2', '5'], [['triggerUndo', 'triggerRedo'], '5', '6']]) {
+                for (const step of steps) {
+                    expect((await host.invoke(step, []))?.performed === true, step);
                     await save();
                 }
+                for (const index of [0, 1]) page.rows[index][3] = shown;
+                other.exec(COMMIT_ELSEWHERE);
+                expectMade(await batch(page, [[0, 'phone', next], [1, 'phone', next]]));
+                for (const index of [0, 1]) page.rows[index][3] = next;
+                await save();
             }
-            const { n } = other.prepare("SELECT count(*) AS n FROM z WHERE 'edited' = v AND 'edited' = t AND 'edited' = i AND 'edited' = r AND 'edited' = n").get();
-            if (n !== VALUES.length) throw new Error(n + ' rows edited');
+            other.exec(COMMIT_ELSEWHERE);
+            expectMade(await del(page, [0, 1]));
+            await save();
+            expect(people(other) === 'carol:333 dave:444 erin:555', people(other));
         }
-    })),
+    },
+    ...['UTF-8', 'UTF-16le'].flatMap(encoding => [
+        {
+            name: 'made: edits over every kind of value, the other program committing before each, ' + encoding,
+            encoding,
+            ddl: EVERY_KIND,
+            async run({ read, edit, save, other }) {
+                const page = await read('z');
+                expect(page.rows.length === VALUES.length, 'read ' + page.rows.length + ' rows');
+                for (const index of page.rows.keys()) {
+                    for (const column of ['v', 't', 'i', 'r', 'n']) {
+                        other.exec(COMMIT_ELSEWHERE);
+                        const outcome = await edit(page, index, column, 'edited');
+                        expect(outcome.made, VALUES[index] + ' in ' + column + ': ' + outcome.message);
+                        // As the page shows it: the generated columns are not known until it is read again.
+                        page.rows[index][page.headers.indexOf(column)] = 'edited';
+                        for (const own of ['g', 's']) page.rows[index][page.headers.indexOf(own)] = undefined;
+                        await save();
+                    }
+                }
+                const { n } = other.prepare("SELECT count(*) AS n FROM z WHERE 'edited' = v AND 'edited' = t AND 'edited' = i AND 'edited' = r AND 'edited' = n").get();
+                expect(n === VALUES.length, n + ' rows edited');
+            }
+        },
+        {
+            name: 'made: deletes of every kind of value, the other program committing before each, ' + encoding,
+            encoding,
+            ddl: EVERY_KIND,
+            async run({ read, del, save, other }) {
+                const page = await read('z');
+                for (const index of page.rows.keys()) {
+                    other.exec(COMMIT_ELSEWHERE);
+                    const outcome = await del(page, [index]);
+                    expect(outcome.made, VALUES[index] + ': ' + outcome.message);
+                    await save();
+                }
+                expect(other.prepare('SELECT count(*) AS n FROM z').get().n === 0, 'rows left');
+            }
+        },
+        {
+            name: 'asked: a delete where any kind of value became another one, ' + encoding,
+            encoding,
+            ddl: EVERY_KIND,
+            async run({ read, del, other }) {
+                const page = await read('z');
+                // Not compared: bytes, text the page has as bytes or as its start only.
+                const compared = VALUES.map((value, index) => index).filter(index => !/^(CAST|x'|printf)|char\(0\)/.test(VALUES[index]));
+                for (const index of compared) {
+                    other.exec(`UPDATE z SET v = ${VALUES[index] === 'NULL' ? "'x'" : 'NULL'} WHERE id = ${page.rows[index][0]}`);
+                    const outcome = await del(page, [index]);
+                    expect(!outcome.made && /Column "v"/.test(outcome.message), VALUES[index] + ': ' + (outcome.message ?? 'made'));
+                }
+                // One past 2^53 to its neighbour, which the page holds as the same number.
+                const big = VALUES.indexOf('9007199254740993');
+                other.exec(`UPDATE z SET v = 9007199254740992 WHERE id = ${page.rows[big][0]}`);
+                expectAsked(await del(page, [big]), /Column "v" showed 9007199254740993 and holds 9007199254740992 now/);
+            }
+        }
+    ]),
     {
         name: 'made: a cell shown as it was typed, not yet as it is stored',
-        ddl: 'CREATE TABLE z(id INTEGER PRIMARY KEY, t TEXT, i INTEGER, r REAL); INSERT INTO z VALUES (1, NULL, NULL, NULL); CREATE TABLE o(a);',
-        async run({ page, edit, save, other }) {
-            await page('z', ['rowid', 't', 'i', 'r']);
-            for (const [column, typed] of [['t', 12], ['t', 1.5], ['i', '007'], ['i', '1e3'], ['r', '2'], ['r', 7]]) {
-                let outcome = await edit('z', 1, column, typed, undefined);
-                await save();
-                other.exec('INSERT INTO o VALUES (1)');
-                if (outcome === 'ok') outcome = await edit('z', 1, column, null, typed);
-                if (outcome !== 'ok') throw new Error(typed + ' in ' + column + ': ' + outcome);
-                await save();
+        ddl: 'CREATE TABLE z(id INTEGER PRIMARY KEY, t TEXT, i INTEGER, r REAL); INSERT INTO z VALUES (1, NULL, NULL, NULL);' + OTHER_TABLE,
+        async run({ read, edit, save, other }) {
+            const page = await read('z');
+            for (const [column, typed] of [['t', 12], ['t', 1.5], ['i', '007'], ['i', '1e3'], ['i', '9007199254740993'], ['r', '2'], ['r', 7]]) {
+                const index = page.headers.indexOf(column);
+                for (const value of [typed, null]) {
+                    const outcome = await edit(page, 0, column, value);
+                    expect(outcome.made, typed + ' in ' + column + ': ' + outcome.message);
+                    page.rows[0][index] = value;
+                    await save();
+                    other.exec(COMMIT_ELSEWHERE);
+                }
             }
+        }
+    },
+    {
+        name: 'asked: a delete of a row the user edited, where the other program changed another column',
+        ddl: 'CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, phone TEXT, last_seen INTEGER);' + PEOPLE.replace('p VALUES', 'p(id, name, phone) VALUES') + OTHER_TABLE,
+        async run({ read, edit, del, save, other }) {
+            const page = await read('p');
+            expectMade(await edit(page, 0, 'phone', '9'));
+            await save();
+            // As the page has the row until it reads it again.
+            page.rows[0][3] = '9';
+            other.exec('UPDATE p SET last_seen = 1 WHERE id = 1');
+            expectAsked(await del(page, [0, 1]), /^1 of 2 rows.*Column "last_seen" showed NULL and holds 1 now/);
+        }
+    },
+    {
+        name: 'refused as before: an edit with a trigger that writes its table, which alone could change a cell beside it unseen',
+        ddl: KEYED + PEOPLE + ' CREATE TRIGGER other AFTER UPDATE OF phone ON p BEGIN UPDATE p SET name = upper(name) WHERE id = NEW.id; END;' + OTHER_TABLE,
+        async run({ read, edit }) {
+            const page = await read('p');
+            const outcome = await edit(page, 0, 'phone', '9');
+            expect(!outcome.made && /trigger can write the target table/.test(outcome.message), outcome.message ?? 'made');
+        }
+    },
+    {
+        name: 'the shown rows of a large selection cross in pieces',
+        ddl: "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, phone TEXT); INSERT INTO p(name, phone) SELECT printf('%.*c', 15000, 'n') || value, value FROM (WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 1500) SELECT value FROM n);" + OTHER_TABLE,
+        async run({ host, read, guardOf, save, other }) {
+            const picks = [];
+            for (let offset = 0; offset < 1500; offset += 250) {
+                const page = await read('p', { limit: 250, offset });
+                picks.push(...page.rows.map((_, index) => [page, index]));
+            }
+            const del = (anyway) => host.invoke('deleteRows', ['p', picks.map(([page, index]) => page.rows[index][0]), guardOf(picks, { anyway })]).then(() => ({ made: true }), error => error);
+            other.exec("UPDATE p SET phone = 'changed' WHERE id = 1400");
+            expectAsked(await del(), /^1 of 1,500 rows.*Column "phone" showed "1400" and holds "changed" now/);
+            other.exec("UPDATE p SET phone = '1400' WHERE id = 1400");
+            expectMade(await del());
+            await save();
+            expect(other.prepare('SELECT count(*) AS n FROM p').get().n === 0, 'rows left');
+        }
+    },
+    {
+        name: 'malformed shown rows are refused and change nothing',
+        ddl: KEYED + PEOPLE,
+        async run({ host, read, other, save }) {
+            const page = await read('p');
+            other.exec("UPDATE p SET phone = '334' WHERE name = 'carol'");
+            const id = page.rows[2][0];
+            const send = (shown, more = {}) => host.invoke('deleteRows', ['p', [id], { readAt: null, shown: () => shown, ...more }]);
+            for (const [shown, more] of [
+                [{ columns: ['name'], rows: '{}' }], [{ columns: ['name'], rows: '[1]' }], [{ columns: ['name'], rows: 'no JSON' }], [{ columns: 'name', rows: '[]' }],
+                [{ columns: ['name'] }], [{ rows: '[]' }], [{ columns: ['name'], rows: '[[3,[8,"00"]]]' }], [{ columns: ['name'], rows: '[[3,[6,1]]]' }],
+                [{ columns: ['name'], rows: '[[3,[6,"carol"],[6,"333"]]]' }], [{ columns: ['name'], rows: '[]', sql: 'x' }],
+                [{ columns: ['name'], rows: '[]' }, { anyway: 'yes' }], [{ columns: ['name'], rows: '[]' }, { readAt: 5 }]
+            ]) {
+                const outcome = await send(shown, more).then(() => 'made', error => String(error?.message ?? error));
+                expect(outcome !== 'made' && !/ERR_|no longer/.test(outcome), JSON.stringify([shown, more]) + ': ' + outcome);
+            }
+            // A row left out, a column the table lacks and an answer to no question of this row are each asked about.
+            for (const [shown, more] of [
+                [{ columns: ['name'], rows: '[]' }], [{ columns: ['name"; DROP TABLE p; --'], rows: '[[3,[6,"carol"]]]' }], [{ columns: ['phone'], rows: '[[3,[6,"333"]]]' }, { anyway: 77 }]
+            ]) expectAsked(await send(shown, more).then(() => ({ made: true }), error => error));
+            await save();
+            expect(people(other) === 'alice:111 bob:222 carol:334 dave:444 erin:555', people(other));
         }
     }
 ];
@@ -171,13 +409,14 @@ const CASES = [
 export async function runChangedCellCases({ binary, scratch, note, only }) {
     let checks = 0;
     for (const journal of ['WAL', 'DELETE']) {
-        for (const [index, { name, ddl, encoding = 'UTF-8', run }] of CASES.entries()) {
+        for (const [index, { name, ddl, encoding = 'UTF-8', settings = {}, run }] of CASES.entries()) {
             const label = `changed-cell/${name}, ${journal}`;
             if (only && !only.test(label)) continue;
             checks++;
             const dbPath = path.join(scratch, `changed-cell-${journal}-${index}.db`);
             const other = new DatabaseSync(dbPath);
             const { bridge, sidecars } = makeLaneBridge(binary, { maxUndoMemory: 52428800 });
+            bridge.loadSettings = async () => ({ maxUndoMemory: 52428800, ...settings });
             const host = createDesktopHost({ bridge, createWorker: scratchWorker });
             try {
                 other.exec(`PRAGMA encoding = '${encoding}'; PRAGMA journal_mode = ${journal}; ${ddl}`);
@@ -186,14 +425,36 @@ export async function runChangedCellCases({ binary, scratch, note, only }) {
                 await host.openFromShellPath(dbPath);
                 const opened = await host.invoke('initialize', []);
                 if (opened?.engine !== 'native') throw new Error('not opened natively');
-                const fetch = (table, columns) => host.invoke('fetchTableData', [table, { columns, limit: 100, offset: 0 }]);
+                /** What the page sends with a change of rows it showed: [page, row index] each. */
+                const guardOf = (picks, { anyway, unknown = [] } = {}) => ({
+                    ...shownRowsGuard(picks[0][0].headers.slice(1), picks.map(([page, row], pick) => ({
+                        rowId: page.rows[row][0],
+                        ...(unknown.includes(pick) ? {} : { values: page.rows[row] }),
+                        readAt: page.dataVersion,
+                        exactTexts: page.exactIntegerTexts?.[row],
+                        oversized: page.oversizedCells?.[row]
+                    }))),
+                    ...(anyway === undefined ? {} : { anyway })
+                });
+                const send = (method, args) => host.invoke(method, args).then(() => ({ made: true }), error => error);
                 await run({
                     host,
                     other,
-                    fetch,
-                    page: async (table, columns) => (await fetch(table, columns)).rows,
-                    edit: (table, rowId, column, value, shown) => host.invoke('updateCell', [table, rowId, column, value, shown, EDIT_LIMIT])
-                        .then(() => 'ok', error => String(error?.message ?? error)),
+                    guardOf,
+                    read: async (table, { limit = 100, offset = 0 } = {}) => {
+                        const columns = other.prepare(`SELECT name FROM pragma_table_xinfo('${table}')`).all().map(column => column.name);
+                        const page = await host.invoke('fetchTableData', [table, { columns: ['rowid', ...columns], limit, offset, maxPageResponseBytes: 64 * 1024 * 1024 }]);
+                        return { ...page, table };
+                    },
+                    del: (page, rows, options) => send('deleteRows', [page.table, rows.map(row => page.rows[row][0]), guardOf(rows.map(row => [page, row]), options)]),
+                    batch: (page, cells, options) => send('updateCellBatch', [
+                        page.table,
+                        cells.map(([row, column, value, operation]) => ({ rowId: page.rows[row][0], column, value, ...(operation ? { operation } : {}) })),
+                        'Batch', EDIT_LIMIT, guardOf([...new Set(cells.map(([row]) => row))].map(row => [page, row]), options)
+                    ]),
+                    edit: (page, row, column, value, options) => send('updateCell', [
+                        page.table, page.rows[row][0], column, value, undefined, EDIT_LIMIT, guardOf([[page, row]], options)
+                    ]),
                     save: () => host.saveToDisk()
                 });
                 note(true, label, '');

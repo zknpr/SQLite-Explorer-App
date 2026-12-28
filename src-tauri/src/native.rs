@@ -717,6 +717,53 @@ fn check_view_history_payload(method: &str, payload: Option<&serde_json::Value>)
     }
 }
 
+/// The longest version of the file a page answer carries, and the most columns a table has.
+const MAX_FILE_VERSION_UNITS: usize = 64;
+const MAX_SHOWN_COLUMNS: usize = 2000;
+
+/// What a change of rows carries of what its page showed (`page`:
+/// viewer/src/core/shown-rows.ts), where it has any: the version of the file
+/// the rows were read under or null, then maybe the shown values as one JSON
+/// text with their column names, and with those maybe the id of the question the
+/// user answered. The engine compares all of it with stored values and checks it
+/// again, since a payload in pieces is assembled past this gate.
+fn check_shown_rows_payload(method: &str, payload: Option<&serde_json::Value>) -> Result<(), String> {
+    let args = payload.and_then(|p| p.as_array());
+    let page = if method == "replaceOversizedCell" {
+        args.and_then(|a| a.get(6))
+    } else {
+        args.and_then(|a| a.get(1)).and_then(|request| request.get("page"))
+    };
+    let Some(page) = page else { return Ok(()) };
+    let ok = page.as_object().is_some_and(|fields| {
+        let read_at = fields.get("readAt").is_some_and(|v| match v.as_str() {
+            Some(s) => (1..=MAX_FILE_VERSION_UNITS).contains(&s.encode_utf16().count()),
+            None => v.is_null(),
+        });
+        let rows = match (fields.get("columns"), fields.get("rows")) {
+            (None, None) => Some(false),
+            (Some(columns), Some(rows)) => columns
+                .as_array()
+                .filter(|c| c.len() <= MAX_SHOWN_COLUMNS && c.iter().all(|name| name.is_string()))
+                .and_then(|_| rows.as_str())
+                .map(|_| true),
+            _ => None,
+        };
+        let anyway = fields.get("anyway").is_none_or(|id| {
+            rows == Some(true) && history_id_ok(id)
+        });
+        let known = fields.keys().all(|key| matches!(key.as_str(), "readAt" | "columns" | "rows" | "anyway"));
+        read_at && rows.is_some() && anyway && known
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "ERR_NATIVE_ENVELOPE_MALFORMED: {method} carries shown rows that are not {{readAt, columns?, rows?, anyway?}}"
+        ))
+    }
+}
+
 /// `content.payloadTransfer`, judged by presence (the sidecar treats `null` as
 /// present). Allowed only where the sidecar assembles a payload, never with
 /// `content.payload` beside it, and only in the shape the page sends.
@@ -815,6 +862,9 @@ pub(crate) fn gate_envelope(envelope_json: &str, bound_path: &str) -> Result<Mes
         }
         "undoModification" | "redoModification" => check_view_history_payload(method, content.get("payload"))?,
         "startKeyOrderRead" => check_key_order_intent_payload(content)?,
+        "updateCellBatch" | "deleteRows" | "replaceOversizedCell" => {
+            check_shown_rows_payload(method, content.get("payload"))?
+        }
         // A transport method admitted without a payload check of its own would
         // reach the sidecar unjudged.
         _ if TRANSPORT_METHODS.contains(&method) => {
@@ -8356,6 +8406,60 @@ mod tests {
             for payload in [json!([]), json!([1]), json!([[0]]), json!([[1, "2"]]), json!([[1.5]]), json!([[1], [2]]), json!([too_many])] {
                 let err = gate_envelope(&invoke(method, payload.clone()), BOUND).unwrap_err();
                 assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED"), "{method} {payload}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gate_admits_what_a_page_showed_of_the_rows_of_a_change_and_nothing_else() {
+        use serde_json::json;
+        let request = json!({ "identity": "rowid", "ids": "[[1]]", "n": 1 });
+        let payload = |method: &str, page: serde_json::Value| {
+            if method == "replaceOversizedCell" {
+                return json!(["t", 1, "c", "v", null, null, page]);
+            }
+            let mut held = request.clone();
+            held["page"] = page;
+            json!(["t", held])
+        };
+        let rows = r#"[[1,[1,2],0]]"#;
+        for method in ["updateCellBatch", "deleteRows", "replaceOversizedCell"] {
+            assert!(gate_envelope(&invoke(method, json!(["t", request])), BOUND).is_ok(), "{method} without any");
+            for page in [
+                json!({ "readAt": null }),
+                json!({ "readAt": "7:12" }),
+                json!({ "readAt": "v".repeat(MAX_FILE_VERSION_UNITS) }),
+                json!({ "readAt": "7:12", "columns": ["a", "b"], "rows": rows }),
+                json!({ "readAt": null, "columns": vec!["c"; MAX_SHOWN_COLUMNS], "rows": rows, "anyway": 1 }),
+                json!({ "readAt": null, "columns": [], "rows": "", "anyway": MAX_HISTORY_ENTRY_ID }),
+            ] {
+                let admitted = gate_envelope(&invoke(method, payload(method, page.clone())), BOUND);
+                assert!(admitted.is_ok(), "{method} {admitted:?}");
+            }
+            for page in [
+                json!(null),
+                json!(1),
+                json!("7:12"),
+                json!([]),
+                json!({}),
+                json!({ "readAt": 7 }),
+                json!({ "readAt": "" }),
+                json!({ "readAt": "v".repeat(MAX_FILE_VERSION_UNITS + 1) }),
+                json!({ "readAt": null, "sql": "x" }),
+                json!({ "readAt": null, "columns": ["a"] }),
+                json!({ "readAt": null, "rows": rows }),
+                json!({ "readAt": null, "columns": "a", "rows": rows }),
+                json!({ "readAt": null, "columns": [1], "rows": rows }),
+                json!({ "readAt": null, "columns": vec!["c"; MAX_SHOWN_COLUMNS + 1], "rows": rows }),
+                json!({ "readAt": null, "columns": ["a"], "rows": [[1]] }),
+                json!({ "readAt": null, "anyway": 1 }),
+                json!({ "readAt": null, "columns": ["a"], "rows": rows, "anyway": 0 }),
+                json!({ "readAt": null, "columns": ["a"], "rows": rows, "anyway": 1.5 }),
+                json!({ "readAt": null, "columns": ["a"], "rows": rows, "anyway": true }),
+                json!({ "readAt": null, "columns": ["a"], "rows": rows, "anyway": MAX_HISTORY_ENTRY_ID + 1 }),
+            ] {
+                let err = gate_envelope(&invoke(method, payload(method, page.clone())), BOUND).unwrap_err();
+                assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED") && err.contains("shown rows"), "{method} {page}: {err}");
             }
         }
     }

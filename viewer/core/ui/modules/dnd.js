@@ -10,10 +10,12 @@ import {
     getCellMutationBlockReason,
     getRowId,
     getRowDataOffset,
+    noteRowWritten,
     remapDisplayedRowIdentity,
     resolveDisplayedCell
 } from './data-utils.js';
 import { noteCellValuesChanged } from './count-cache.js';
+import { changeShownRows, reloadChangedTable, shownRowAt } from './shown-rows.js';
 import { formatCellValueAsText, getErrorMessage, normalizeBinaryData } from './utils.js';
 import { loadTableData, renderDataGrid } from './grid.js';
 import { DEFAULT_MAX_CELL_EDIT_BYTES } from '../../../src/core/cell-edit-policy.ts';
@@ -231,7 +233,8 @@ function captureUploadTarget(cell) {
         contentGeneration: state.contentGeneration,
         rowId: getRowId(row, rowIdx),
         columnName: column.name,
-        originalValue: row[colIdx + getRowDataOffset()]
+        originalValue: row[colIdx + getRowDataOffset()],
+        shown: shownRowAt(rowIdx)
     };
 }
 
@@ -327,7 +330,7 @@ async function uploadDataToCell(uploadTarget, fileName, uint8Array, context) {
     try {
         updateStatus(`Uploading ${fileName} (${formatBytes(uint8Array.byteLength)})...`);
 
-        const updatedRowId = await backendApi.updateCell(
+        const updatedRowId = await changeShownRows(uploadTarget.shown, (page) => backendApi.updateCell(
             uploadTarget.table,
             uploadTarget.rowId,
             uploadTarget.columnName,
@@ -335,9 +338,10 @@ async function uploadDataToCell(uploadTarget, fileName, uint8Array, context) {
             uploadTarget.originalValue,
             {
                 signal: context.controller.signal,
-                onDidPost: () => { context.committing = true; }
+                onDidPost: () => { context.committing = true; },
+                page
             }
-        );
+        ), 'stores the file all the same');
         // The uploaded value may enter/leave an active filter's match set,
         // so the table's cached filtered counts can't be trusted.
         noteCellValuesChanged(uploadTarget.table);
@@ -368,6 +372,7 @@ async function uploadDataToCell(uploadTarget, fileName, uint8Array, context) {
             // refresh can fail and leave the existing grid mounted.
             clearExactIntegerText(currentCell.rowIdx, currentCell.colIdx);
             clearOversizedCellMetadata(currentCell.rowIdx, currentCell.colIdx);
+            noteRowWritten(currentCell.rowIdx, currentCell.colIdx, false);
         }
         if (targetStillCurrent && !document.getElementById('vscode-env')) {
             // The standalone demo has no host refresh echo. A BLOB can change
@@ -399,6 +404,10 @@ async function uploadDataToCell(uploadTarget, fileName, uint8Array, context) {
             return;
         }
         console.error('Upload failed:', err);
+        if (err?.answer === 'reload') {
+            await reloadChangedTable(uploadTarget.table);
+            return;
+        }
         let errorMessage = getErrorMessage(err);
         if (errorMessage.includes('timeout')) {
             errorMessage = 'Upload timed out. Try a smaller file.';

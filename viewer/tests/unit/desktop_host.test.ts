@@ -3466,6 +3466,66 @@ test('every native change but setPragma asks its own frame for the session trans
   assert.equal(flags.filter(([method, flag]) => method === 'runQuery' && flag).length, 0);
 });
 
+// What the page showed of the rows (src/core/shown-rows.ts): the version alone,
+// then the values in the same turn once the engine asks for them.
+test('a native change carries what its page showed, and a WebAssembly one does not', async () => {
+  const refusal = (error: Record<string, unknown>) => Object.assign(new Error(String(error.message)), { more: { error } });
+  const needed = () => refusal({ name: 'ShownRowsNeededError', code: 'ERR_SHOWN_ROWS_NEEDED', message: 'needed' });
+  const changed = () => refusal({ name: 'RowsChangedError', code: 'ERR_ROWS_CHANGED', question: 4, rows: 1, changed: 1, unknown: 1, message: 'changed' });
+  const answers: Array<() => unknown> = [];
+  const pages: unknown[] = [];
+  const made = (page: unknown, answer: unknown) => { pages.push(page); (answers.shift() ?? (() => undefined))(); return answer; };
+  const history = { id: 9, bytes: 64, rows: 1 };
+  const { host, nativeLog } = makeNativeHost({
+    updateCellBatch: (args) => made((args[1] as { page?: unknown }).page, { history, moved: [] }),
+    deleteRows: (args) => made((args[1] as { page?: unknown }).page, { history })
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  const guard = { readAt: '7:1', shown: () => ({ columns: ['c'], rows: '[[1,0]]' }) };
+  const changes: Array<[string, unknown[]]> = [
+    ['updateCell', ['t', 1, 'c', 'v', 'o', 1048576, guard]],
+    ['updateCellBatch', ['t', [{ rowId: 1, column: 'c', value: 'v' }], undefined, 1048576, guard]],
+    ['deleteRows', ['t', [1], guard]]
+  ];
+  for (const [method, args] of changes) {
+    pages.length = 0;
+    await host.invoke(method, args);
+    assert.deepEqual(pages, [{ readAt: '7:1' }], `${method}: one request, and no value in it`);
+    // A Save asked for meanwhile waits for both requests: they are one turn.
+    pages.length = 0;
+    answers.push(() => { throw needed(); });
+    const from = nativeLog.envelopes.length;
+    await Promise.all([host.invoke(method, args), host.saveToDisk()]);
+    assert.deepEqual(pages, [{ readAt: '7:1' }, { readAt: '7:1', columns: ['c'], rows: '[[1,0]]' }], method);
+    const engineMethod = method === 'deleteRows' ? method : 'updateCellBatch';
+    assert.deepEqual(nativeLog.envelopes.slice(from).map(e => (e.content.payload[0] === 'COMMIT' ? 'COMMIT' : e.content.targetMethod))
+      .filter(name => name === engineMethod || name === 'COMMIT'), [engineMethod, engineMethod, 'COMMIT']);
+    // The question reaches the page with its fields, and its answer the engine.
+    answers.push(() => { throw changed(); });
+    await assert.rejects(host.invoke(method, args), (error: any) => error.code === 'ERR_ROWS_CHANGED' && error.question === 4 && error.unknown === 1);
+    pages.length = 0;
+    await host.invoke(method, [...args.slice(0, -1), { ...guard, anyway: 4 }]);
+    assert.deepEqual(pages, [{ readAt: '7:1', columns: ['c'], rows: '[[1,0]]', anyway: 4 }], method);
+    pages.length = 0;
+    await host.invoke(method, args.slice(0, -1));
+    assert.deepEqual(pages, [undefined], `${method}: held to nothing where the page says nothing`);
+  }
+
+  const sent: unknown[][] = [];
+  const own = makeHost(withHistoryRoutes({
+    initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }), ping: () => true,
+    deleteRows: (args: unknown[]) => { sent.push(args); return { history }; }
+  }) as never, { readDatabaseBytes: async () => new Uint8Array(16) });
+  await own.host.start();
+  own.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await own.host.openFromShellPath('/tmp/w.db');
+  await own.host.invoke('deleteRows', ['t', [1], guard]);
+  assert.equal(sent.length, 1);
+  assert.equal(JSON.stringify(sent[0]).includes('readAt'), false);
+});
+
 test('native transport errors reject the pending call with the structured reason', async () => {
   const { members } = makeNativeBridgeMembers({
     initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }),

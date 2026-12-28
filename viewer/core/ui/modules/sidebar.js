@@ -19,7 +19,8 @@ import {
     getRowDataOffset,
     getRowId,
     clearExactIntegerText,
-    clearOversizedCellMetadata
+    clearOversizedCellMetadata,
+    noteRowWritten
 } from './data-utils.js';
 import { updateSelectionStates } from './grid-selection.js';
 import { openCreateTableModal } from './crud.js';
@@ -33,6 +34,7 @@ import { getErrorMessage } from './utils.js';
 import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-change-guard.js';
 import { keepEnterSingleLine, pasteWithoutTrailingLineBreak } from './text-editor.js';
 import { operationDatabase } from './operation-database.js';
+import { changeShownRows, reloadChangedTable, shownRowsOf } from './shown-rows.js';
 import { leaveCellEdit, releaseCellEdit, releaseCellPreview } from './edit.js';
 
 let isApplyingBatchUpdate = false;
@@ -644,6 +646,7 @@ export async function applyBatchUpdate() {
     const targetTable = state.selectedTable;
     const database = operationDatabase();
     const targetSelectionSignature = cellSelectionSignature();
+    const shown = shownRowsOf(updates.map(u => u.rowId));
     isApplyingBatchUpdate = true;
     const applyButton = document.getElementById('btnApplyBatchUpdate');
     if (applyButton) applyButton.disabled = true;
@@ -664,7 +667,11 @@ export async function applyBatchUpdate() {
             operation: u.operation
         }));
 
-        const outcomes = await backendApi.updateCellBatch(targetTable, backendUpdates, label);
+        const outcomes = await changeShownRows(
+            shown,
+            (page) => backendApi.updateCellBatch(targetTable, backendUpdates, label, page),
+            updates.length === 1 ? 'writes the cell all the same' : `writes the ${cellCountLabel} all the same`
+        );
         applied = true;
         // The edit landed in the database it was issued against and lives in
         // that database's undo history; only this page's bookkeeping is left,
@@ -701,7 +708,7 @@ export async function applyBatchUpdate() {
         // and sort changes can move both indices while the RPC is pending.
         const hasPatch = updates.some(u => u.operation === 'json_patch');
 
-        if (stillOnTargetTable && !hasPatch) {
+        if (stillOnTargetTable) {
             // These lookups live only for this synchronous reconciliation;
             // never reuse positional indices across a page reload or await.
             const rowIndexes = new Map(state.gridData.map((row, index) => [getRowId(row, index), index]));
@@ -710,6 +717,11 @@ export async function applyBatchUpdate() {
                 const rowIdx = rowIndexes.get(identityChanges.get(u.rowId) ?? u.rowId) ?? rowIndexes.get(u.rowId);
                 const colIdx = columnIndexes.get(u.column);
                 if (rowIdx === undefined || colIdx === undefined) continue;
+                if (hasPatch) {
+                    // What a merge made of the value is known once the page is read again.
+                    noteRowWritten(rowIdx, colIdx, false);
+                    continue;
+                }
                 state.gridData[rowIdx][colIdx + getRowDataOffset()] = u.value;
                 clearExactIntegerText(rowIdx, colIdx);
                 clearOversizedCellMetadata(rowIdx, colIdx);
@@ -750,6 +762,10 @@ export async function applyBatchUpdate() {
 
     } catch (err) {
         console.error('Batch update failed:', err);
+        if (err?.answer === 'reload') {
+            await reloadChangedTable(targetTable);
+            return;
+        }
         updateStatus(database.isCurrent() && state.selectedTable === targetTable
             ? `Batch update failed: ${getErrorMessage(err)}`
             : `Batch update failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}: ${getErrorMessage(err)}`);

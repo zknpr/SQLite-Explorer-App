@@ -330,18 +330,40 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   the reason until that database has nothing unsaved (`changeNotSaved`, `unsaved-notice.js`). The next change or Save
   writes both. The change is refused only where it may be lost: a COMMIT that ended the transaction, a
   database that is gone.
-- **An edited cell is held against what its page showed (native).** Another program can commit while a
+- **A change of rows is held against what their page showed (native).** Another program can commit while a
   page is on screen, and a row's identity can then name another row: `VACUUM` gives the rows of a table
-  with no key and no index new rowids, and a deleted last rowid is given out again. So an edit of one
-  cell (an editor's, not a batch) carries the value its editor opened on (`history-codec.ts`
-  `encodeShownValue`; nothing where the page may not hold the stored value: a file put in the cell, an
-  integer past 2^53, text that did not decode, bytes). The edit compares it with
-  the stored value, in the write's own transaction, when `data_version` is no longer the one the
-  table's last page was read under (`pageDataVersions`, `cellChangeCheck`), and is refused where
-  they differ: every edit of such a page, since a session's first may meet a row that did not move. A moved `data_version` refuses nothing by itself: any commit in any
-  table moves it. The refused edit's transaction is ended like any refused change's
-  (`endEmptyTransaction`), so the table chosen again reads the file as it is. The reading of `data_version` adds about 0.1 M instructions to a page
-  (December 23, 2026).
+  with no key and no index new rowids, and a deleted last rowid is given out again. So every page answer
+  carries the version of the file its rows were read under (`worker.js` `fileVersion`: `data_version`, with
+  a tag of the connection), and a delete, a batch edit and an edit of one cell carry it back (`page`,
+  `src/core/shown-rows.ts`). The engine compares it first in the change's own savepoint, where its snapshot
+  is fixed (`refuseChangedRows`). While nobody else commits that is all: no value is sent or read.
+  - A moved version says only that something was committed, in any table. The change is refused with
+    `ERR_SHOWN_ROWS_NEEDED` and the host sends it again with the values the page showed
+    (`callHeldToPage`), which are compared with the stored ones. Both requests are one turn of the host: a Save
+    or an undo asked for meanwhile waits for them. Another change can be made between them; one of the grid
+    that was asked for behind others reads what the page shows once those were answered
+    (`shown-rows.js` `sendBehindOthers`), so it is not asked about what they wrote.
+  - A delete is asked about when any shown value of a row is another one; an edit when an edited cell is, or
+    when more than half of the row's other shown columns are, so one column that always changes does not ask
+    in a table of some width.
+  - Not compared, and not counted: the identity; a value the page cannot know exactly (bytes, the shown
+    start of an oversized value, text that did not decode); NULL both times. An integer past 2^53 goes by its
+    exact text. A cell shows what was typed, so a number and the text affinity makes of it are the same
+    (`isShownValue`). A shown column the table no longer has is a difference. A row the page has no values of
+    is always asked about, and rows read under different versions, or under none, always send their values.
+  - The refusal is `ERR_ROWS_CHANGED`: how many rows, and the first difference, shortened. The page asks
+    (`core/ui/modules/shown-rows.js`): Reload, the default, loads the table again; "Go on anyway" sends the
+    change once more with the question's number; Escape does nothing. The engine keeps the differences of its
+    last questions (`rowQuestions`), so a yes covers what was asked about and more found by then is asked
+    about again. The refused change's transaction is ended like any refused change's
+    (`endEmptyTransaction`), so the reload reads the file as it is. A row that is gone is refused as before.
+  - The page keeps with its grid what it was read as (`state.gridSource`), and with each selected row that
+    leaves the page what that page showed (`keepSelectedRowsShown`): a later page says nothing about it. An
+    open editor keeps the row it was opened on. Where the page wrote a cell itself it shows the new value;
+    until the page is read again the row's generated columns and a merged JSON value are not compared
+    (`noteRowWritten`). No trigger changed the others: an edit with a trigger that writes its own table is refused
+    (`assertUpdateHasNoTargetTableTriggerWrites`).
+  - WebAssembly edits its own copy of the file, so the host sends none of this there.
 - **The schema answer.** Natively SQLite writes `fetchSchema`'s answer as the JSON its frame carries
   (`row-identity.ts` `schemaAnswerJsonSql`, `worker.js` `readSchemaAnswerText`), and
   `native-host.js` puts that text into the frame as it is (`sendJsonAnswer`): with thousands of tables,

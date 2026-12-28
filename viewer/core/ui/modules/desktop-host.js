@@ -44,6 +44,7 @@ import { isPrimaryKeyRecordId } from '../../../src/core/row-identity.ts';
 // beside the message; rebuilding the typed error is what lets desktop-api.js
 // re-enter the oversized-replacement confirmation instead of failing the edit.
 import { fromCellEditRpcErrorData } from '../../../src/core/cell-edit-policy.ts';
+import { MAX_SHOWN_ROW_UNITS, sendHeldToPage } from '../../../src/core/shown-rows.ts';
 // The typed refusal the VS Code host raises when a native handle no longer
 // names the file the user opened; the desktop raises the same one so the shared
 // UI's Reload Database flow (state.reloadRequiredReason) reads identically.
@@ -2328,6 +2329,24 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
     }
 
+    /**
+     * callMutationGuarded for a change of rows the page showed: natively it is
+     * held against them (shown-rows.ts), and where the engine asks for the
+     * values shown, it is sent again with them in the same turn. WebAssembly
+     * edits its own copy of the file.
+     */
+    function callHeldToPage(entry, method, args, callOptions, guard) {
+        if (!guard || entry.engine !== 'native') return callMutationGuarded(entry, method, args, callOptions);
+        const oversized = method === 'replaceOversizedCell';
+        return sendHeldToPage(
+            guard,
+            (page) => callMutationGuarded(entry, method, oversized
+                ? [...args, page]
+                : [args[0], { ...args[1], page }, ...args.slice(2)], callOptions),
+            oversized ? MAX_SHOWN_ROW_UNITS : undefined
+        );
+    }
+
     // ---- modification recording --------------------------------------------
 
     function buildModification(method, args, result) {
@@ -2467,9 +2486,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return inTurn(entry, 'change', method, () => applyMutation(entry, method, args, callOptions, readAnswer));
     }
 
-    async function applyMutation(entry, method, args, callOptions, readAnswer) {
+    async function applyMutation(entry, method, args, { guard, ...callOptions } = {}, readAnswer) {
         await ensureSessionTxn(entry);
-        const answer = await callMutationGuarded(entry, method, args, callOptions);
+        const answer = await callHeldToPage(entry, method, args, callOptions, guard);
         const result = readAnswer ? readAnswer(answer) : answer;
         if (result && typeof result === 'object' && result.cancelled === true) return result;
 
@@ -2508,9 +2527,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * once on the page (history-codec.ts, which also makes the refusals the
      * worker made before its first statement), the worker's answer a history
      * handle and the rows the edit moved; the page's answer, one outcome a
-     * cell, is rebuilt here from the request.
+     * cell, is rebuilt here from the request. `guard`: what the page showed of
+     * the rows (callHeldToPage).
      */
-    async function invokeCellBatch(entry, table, updates, label, maxEditValueBytes) {
+    async function invokeCellBatch(entry, table, updates, label, maxEditValueBytes, guard) {
         if (updates.length === 0) return [];
         const request = encodeCellEdits(table, updates, maxEditValueBytes);
         const rowKey = (rowId) => (isPrimaryKeyRecordId(rowId) ? rowId : String(validateRowId(rowId)));
@@ -2518,7 +2538,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         await invokeMutation(entry, 'updateCellBatch', [
             table, request, label, maxEditValueBytes, undefined, undefined,
             cellBatchUndoBudget(table, updates, label)
-        ], UNDO_BUDGETED_CALL, (result) => {
+        ], { ...UNDO_BUDGETED_CALL, guard }, (result) => {
             // The worker names a moved row by the index of its first cell.
             const movedRowIds = [];
             for (const [index, newRowId] of result?.moved ?? []) {
@@ -4773,7 +4793,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // ensureSessionTxn-less setPragma ride-along is harmless —
                 // with no txn open the reconcile is a no-op, and a
                 // journal_mode-inside-txn refusal probes back "still open".
-                const result = await callMutationGuarded(entry, method, args);
+                const result = method === 'replaceOversizedCell'
+                    ? await callHeldToPage(entry, method, args.slice(0, 6), undefined, args[6])
+                    : await callMutationGuarded(entry, method, args);
                 // Read once the call has answered, not before it: an edit
                 // recorded while the pragma was in flight is unsaved work the
                 // checkpoint below must not call saved.
@@ -4806,23 +4828,23 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // carries the worker's exact prior/post states (see
                 // UNDOABLE_METHODS). Same argument order as the worker's own
                 // updateCell — (table, rowId, column, value, originalValue,
-                // maxEditValueBytes) — and the same answer: the row identity
+                // maxEditValueBytes), then the guard — and the same answer: the row identity
                 // after the edit. The batch's unread `label` slot, an absent
                 // byte cap and the two worker-internal token slots are interior
                 // holes ahead of the undo budget; the JSON lane carries them as
                 // null, which the worker reads as absent.
-                const [table, rowId, column, value, originalValue, maxEditValueBytes] = args;
-                const updates = [{ rowId, column, value, originalValue, shown: originalValue }];
-                const outcomes = await invokeCellBatch(entry, table, updates, undefined, maxEditValueBytes);
+                const [table, rowId, column, value, originalValue, maxEditValueBytes, guard] = args;
+                const updates = [{ rowId, column, value, originalValue }];
+                const outcomes = await invokeCellBatch(entry, table, updates, undefined, maxEditValueBytes, guard);
                 return outcomes?.[0]?.newRowId ?? rowId;
             }
             if (method === 'updateCellBatch') {
                 // Host policy over the page's arguments, like insertRow's: the
                 // undo budget for the batch's prior values (cellBatchUndoBudget).
-                // Only the page's own four slots are forwarded.
-                const [table, updates, label, maxEditValueBytes] = args;
+                // Only the page's own five slots are read.
+                const [table, updates, label, maxEditValueBytes, guard] = args;
                 if (!Array.isArray(updates)) throw new Error('updateCellBatch takes an array of cell updates');
-                return invokeCellBatch(entry, table, updates, label, maxEditValueBytes);
+                return invokeCellBatch(entry, table, updates, label, maxEditValueBytes, guard);
             }
             if (method === 'deleteRows') {
                 // Same: the deleted rows' images must fit what maxUndoMemory
@@ -4830,7 +4852,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // The rows' images stay in the engine (engine-history.js); the
                 // entry keeps the identities, which the refresh after a redo
                 // names as removed (desktop-history-change.js).
-                const [table, rowIds] = args;
+                const [table, rowIds, guard] = args;
                 if (!Array.isArray(rowIds)) throw new Error('deleteRows takes an array of row identities');
                 if (rowIds.length === 0) return { history: null };
                 return invokeMutation(entry, method, [table, encodeRowIds(rowIds), undoLimit({
@@ -4842,7 +4864,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // longer DeletedRow[], an upper bound of this shape);
                     // their container and its key are reserved here.
                     deletedRowSnapshots: { columns: [], storageClassPatterns: [], rows: [] }
-                })], UNDO_BUDGETED_CALL, (answer) => ({ ...answer, deletedRowIds: rowIds }));
+                })], { ...UNDO_BUDGETED_CALL, guard }, (answer) => ({ ...answer, deletedRowIds: rowIds }));
             }
             if (method === 'insertRow') {
                 // Same reason: insertRowWithHistory captures the inserted row's

@@ -33,6 +33,7 @@ import { noteEditIntent } from './edit-intent.js';
 import { closeModal, openModal, registerModalCloseHandler, showModalError } from './modals.js';
 import { saveHint } from './platform.js';
 import { operationDatabase } from './operation-database.js';
+import { changeShownRows, reloadChangedTable, shownRowAt } from './shown-rows.js';
 
 let blobInspector;
 // Both cell editors: `saves` holds what each database has on its way from one,
@@ -178,7 +179,8 @@ export function startCellEdit(rowIdx, colIdx, rowId) {
         column,
         identityKind: state.selectedTableIdentity?.kind ?? null,
         originalValue: value,
-        originalText: String(getCellValueForDisplay(row, rowIdx, colIdx) ?? '')
+        originalText: String(getCellValueForDisplay(row, rowIdx, colIdx) ?? ''),
+        shown: shownRowAt(rowIdx)
     };
 
     // Replace cell content with input
@@ -478,6 +480,39 @@ function reportRefusal(message) {
     updateStatus(isTextTold() ? `${toldText} ${message}` : message);
 }
 
+/** Sends an editor's value, held to the row its editor was opened on (shown-rows.js). */
+function sendCellEdit({ rowId, columnName, originalValue, shown }, targetTable, value) {
+    return changeShownRows(shown, (page) => backendApi.updateCell(
+        targetTable,
+        validateRowId(rowId),
+        columnName,
+        value,
+        originalValue,
+        { page }
+    ), 'writes the value all the same');
+}
+
+/**
+ * The user's answer Reload: the table is loaded again under the open editor,
+ * which keeps its text (holdCellEditor), over the cell as the page shows it
+ * now. An editor whose row is not on the page any more has ended, its text told.
+ */
+async function reloadUnderEditor(editor, session) {
+    if (!await reloadChangedTable(session.table) || editor.session() !== session) return;
+    const cell = resolveDisplayedCell(session.table, session.rowId, session.columnName);
+    const row = cell && state.gridData[cell.rowIdx];
+    // Over bytes a text editor stays as it is, and its text is asked about again.
+    if (!row || getCellValue(row, cell.colIdx) instanceof Uint8Array) return;
+    Object.assign(session, cell, {
+        refusal: undefined,
+        originalValue: getCellValue(row, cell.colIdx),
+        originalText: String(getCellValueForDisplay(row, cell.rowIdx, cell.colIdx) ?? ''),
+        shown: shownRowAt(cell.rowIdx)
+    });
+    noteCellDraft();
+    updateStatus('Table loaded again. Your text is not stored yet.');
+}
+
 async function saveCellEditOnce() {
     const database = operationDatabase();
     const editSession = state.editingCellInfo;
@@ -522,13 +557,7 @@ async function saveCellEditOnce() {
         Object.assign(editSession, { sent, refusal: undefined });
         updateStatus('Updating cell...');
 
-        const updatedRowId = await backendApi.updateCell(
-            targetTable,
-            validateRowId(rowId),
-            columnName,
-            valueToSave,
-            originalValue
-        );
+        const updatedRowId = await sendCellEdit(editSession, targetTable, valueToSave);
         // The edited value may enter/leave an active filter's match set, so
         // the table's cached filtered counts are no longer trustworthy.
         noteCellValuesChanged(targetTable, database.isCurrent() && editKeepsRowOrder(targetTable, columnName, rowId, updatedRowId));
@@ -558,7 +587,10 @@ async function saveCellEditOnce() {
 
         if (state.editingCellInfo === editSession && input.value !== sent) {
             // Typed on meanwhile: the editor stays, over the value now stored.
-            Object.assign(editSession, { rowId: updatedRowId ?? rowId, originalValue: storedValue, originalText: sent });
+            Object.assign(editSession, {
+                rowId: updatedRowId ?? rowId, originalValue: storedValue, originalText: sent,
+                ...(currentCell ? { shown: shownRowAt(currentCell.rowIdx) } : {})
+            });
         } else {
             if (state.editingCellInfo === editSession) cleanupCellEdit();
             focusEditorCell(input);
@@ -588,6 +620,11 @@ async function saveCellEditOnce() {
 
     } catch (err) {
         console.error('Save failed:', err);
+        if (err?.answer === 'reload') {
+            editSession.sent = undefined;
+            await reloadUnderEditor(inlineEditor, editSession);
+            return false;
+        }
         let errorMessage = getErrorMessage(err);
         // ... error message formatting ...
         // Retaining the failed session only helps while its editor textarea is
@@ -917,6 +954,7 @@ export function openCellPreview(rowIdx, colIdx, rowId) {
         documentReadOnly: state.isReadOnly,
         originalValue: value,
         originalText,
+        shown: shownRowAt(rowIdx),
         connectionGeneration: state.connectionGeneration,
         contentGeneration: state.contentGeneration,
         readOnlyReason: readOnlyRowReason,
@@ -1158,13 +1196,7 @@ async function saveCellPreviewOnce() {
     try {
         previewSession.sent = sent;
         updateStatus('Updating cell...');
-        const updatedRowId = await backendApi.updateCell(
-            targetTable,
-            validateRowId(rowId),
-            columnName,
-            valueToSave,
-            originalValue
-        );
+        const updatedRowId = await sendCellEdit(previewSession, targetTable, valueToSave);
         // The edited value may enter/leave an active filter's match set, so
         // the table's cached filtered counts are no longer trustworthy.
         noteCellValuesChanged(targetTable, database.isCurrent() && editKeepsRowOrder(targetTable, columnName, rowId, updatedRowId));
@@ -1194,7 +1226,10 @@ async function saveCellPreviewOnce() {
         if (state.cellPreviewInfo === previewSession) {
             if (largeEditor.text() === sent) closeCellPreview();
             // Typed on meanwhile: it stays, over the value now stored.
-            else Object.assign(previewSession, { rowId: updatedRowId ?? rowId, originalValue: storedValue, originalText: newValue });
+            else Object.assign(previewSession, {
+                rowId: updatedRowId ?? rowId, originalValue: storedValue, originalText: newValue,
+                ...(currentCell ? { shown: shownRowAt(currentCell.rowIdx) } : {})
+            });
         }
         if (currentCell) updateCellDom(currentCell.rowIdx, currentCell.colIdx, valueToSave);
         if (state.selectedTable !== targetTable) return true;
@@ -1208,6 +1243,11 @@ async function saveCellPreviewOnce() {
         return true;
     } catch (err) {
         console.error('Save failed:', err);
+        if (err?.answer === 'reload') {
+            previewSession.sent = undefined;
+            await reloadUnderEditor(largeEditor, previewSession);
+            return false;
+        }
         const errorMessage = getErrorMessage(err);
         if (state.cellPreviewInfo === previewSession) {
             reportRefusal(`Save failed: ${errorMessage}`);

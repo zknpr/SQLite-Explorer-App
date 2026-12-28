@@ -795,8 +795,8 @@ export function createEngineHistory(env) {
    * type, undefined when not found), editLimitBytes (only when the caller gave one), admit(valueBytes,
    * cellCount) (throws the undo-budget refusal, or null when no budget),
    * reservedBytes, oversized(column, class, bytes) (the refusal),
-   * missingRows(), mintRecordId(projectedRow), refuseChangedCell(readPrior)
-   * (an edit of one cell: throws where the page showed another value)}.
+   * missingRows(), mintRecordId(projectedRow), refuseChangedRows() (throws
+   * where the page showed other rows, before anything is read or written)}.
    * Answers {id, bytes, cells, rows, moved: [[seqOfTheRowsFirstCell, newRowId], ...]}.
    */
   function editCells(request, ctx) {
@@ -811,6 +811,7 @@ export function createEngineHistory(env) {
     // (SMALL_ENTRY_LIMIT, SMALL_ENTRY_BYTES), checked here with the catalog.
     const candidate = smallShape('cells', idn.width, moves, n);
     return withSavepoint('sp_history_edit', 'editCells', (st) => {
+      ctx.refuseChangedRows();
       ensureTemp(st, candidate);
       const setBasedAllowed = env.checkUpdateProgram(table, columns, idn.hasIntrinsicRowId);
       let projected = null;
@@ -881,11 +882,6 @@ export function createEngineHistory(env) {
           return first ? { column: columns[Number(first[0])] ?? null, rowId: first[1] } : null;
         });
       }
-      // The stored value as this transaction reads it. A write that then goes
-      // through means no other program committed since: SQLite refuses one
-      // from an older snapshot, and under a rollback journal the read keeps
-      // every other commit out.
-      if (ctx.refuseChangedCell) ctx.refuseChangedCell(() => st.rows('SELECT prior FROM ' + H, [])[0][0]);
       // The rows, and the bytes the new values and each cell's copy of its
       // row's identity take here: charged whatever the page's reservedBytes
       // claims (it carries the page's own estimate of them). The 24 bytes a
@@ -1460,6 +1456,16 @@ export function createEngineHistory(env) {
    */
   const rowMetaText = (texts, meta) => [JSON.stringify(meta).slice(0, -1), ',"columns":', texts.columnsJson, '}'].join('');
 
+  /** [index, ...] of the rows the identities name (JSON, [[identity], ...]) as they are now, each expression of `selects` over the row t and `param`, ?2. */
+  function readNamedRows(table, identity, idsJson, selects, param) {
+    const st = env.statements();
+    try {
+      return st.rows('SELECT ' + ['e.seq', ...selects].join(', ') + rowTexts(table, identity, []).named, selects.length > 0 ? [idsJson, param] : [idsJson], { useBigInt: true });
+    } finally {
+      st.free();
+    }
+  }
+
   /** Copy t's rows named by the request's identities into H, in the request's order. */
   function captureRows(st, H, texts, idsJson, ctx) {
     try {
@@ -1499,7 +1505,7 @@ export function createEngineHistory(env) {
    * entry's TEMP table, then deleted set based. request: {ids, n} from
    * history-codec.ts encodeRowIds. ctx: {table, identity, columns (insertable),
    * admit(valueBytes, rowCount) -> entry bytes, or null without a budget,
-   * entryBytes(valueBytes, rowCount), missingRows()}.
+   * entryBytes(valueBytes, rowCount), missingRows(), refuseChangedRows()}.
    */
   function deleteRows(request, ctx) {
     const { table, identity, columns } = ctx;
@@ -1508,6 +1514,7 @@ export function createEngineHistory(env) {
     const { T, idn } = texts;
     const candidate = smallShape('rows', idn.width, columns.length, n);
     return withSavepoint('sp_history_delete', 'deleteRows', (st) => {
+      ctx.refuseChangedRows();
       ensureTemp(st, candidate);
       env.assertMutationHasNoUntrackedPrograms('DELETE', table);
       let bytes = null;
@@ -1733,6 +1740,7 @@ export function createEngineHistory(env) {
 
   return {
     deleteRows,
+    readNamedRows,
     unheldKeys,
     keepRows,
     decodeTagged,

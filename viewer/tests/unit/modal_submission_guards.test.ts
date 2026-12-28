@@ -466,7 +466,8 @@ describe('modal submission re-entry guards', () => {
             state.selectedRowIds = new Set([99]);
             await submitDelete();
 
-            assert.deepStrictEqual(calls, [['items', [1]]]);
+            assert.deepStrictEqual(calls.map(call => call.slice(0, 2)), [['items', [1]]]);
+            assert.match((calls[0][2] as any).shown().rows, /"before"/, 'held to the row as it was shown');
         } finally {
             backendApi.deleteRows = originalDeleteRows;
             console.error = originalConsoleError;

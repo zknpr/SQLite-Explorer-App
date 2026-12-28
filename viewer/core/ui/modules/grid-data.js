@@ -8,6 +8,7 @@ import { updatePagination, renderDataGrid } from './grid-render.js';
 import { clearCellSelection } from './grid-selection.js';
 import { releaseCellEdit } from './edit.js';
 import { resetMatchNav } from './match-nav.js';
+import { keepSelectedRowsShown } from './shown-rows.js';
 import { getActiveFilterValue } from '../../../src/core/filter-utils.ts';
 import { getErrorMessage } from './utils.js';
 import {
@@ -457,7 +458,9 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
     // A page shown before its count and one that waited for it use the same atomic row commit.
     const commitRows = (dataResult, currentPageIndex, container, pageSize) => {
         awaitedCount = null;
+        keepSelectedRowsShown();
         state.gridData = dataResult.rows || [];
+        state.gridSource = { dataVersion: dataResult.dataVersion, columns: state.tableColumns };
         state.pageSize = pageSize;
         syncPageSizeNote();
         state.gridExactIntegerTexts = dataResult.exactIntegerTexts || {};
@@ -924,6 +927,7 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
                 currentPageIndex = Math.max(0, totalPageCount - 1);
                 dataResult = {
                     rows: state.gridData,
+                    dataVersion: state.gridSource?.dataVersion,
                     exactIntegerTexts: state.gridExactIntegerTexts,
                     oversizedCells: state.gridOversizedCells,
                     readOnlyRowReasons: state.gridReadOnlyRowReasons,
@@ -963,6 +967,7 @@ export async function loadTableData(showSpinner = true, saveScrollPosition = tru
                 // prior anchored rows instead of flashing an empty ghost page.
                 dataResult = {
                     rows: state.gridData,
+                    dataVersion: state.gridSource?.dataVersion,
                     exactIntegerTexts: state.gridExactIntegerTexts,
                     oversizedCells: state.gridOversizedCells,
                     readOnlyRowReasons: state.gridReadOnlyRowReasons,
