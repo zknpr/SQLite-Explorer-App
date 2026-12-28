@@ -1,5 +1,6 @@
 /**
- * What the native engine leaves locked once nothing is unsaved, through the
+ * What the native engine leaves locked once nothing is unsaved, and a Save that
+ * another program's lock refuses (desktop-host.js waitToSave), through the
  * real desktop-host.js over the built sidecar bundle in the real binary: an
  * undo or a redo that leaves nothing in the session transaction ends it
  * (worker.js endUndoneTransaction), so other programs can write, and after a
@@ -41,6 +42,7 @@ const values = (rows) => 'CREATE TABLE v(id INTEGER PRIMARY KEY, a, b);' + `WITH
 const EXACT = "SELECT group_concat(id || ':' || typeof(a) || ':' || CASE typeof(a) WHEN 'real' THEN format('%!.17e', a) || ':' || (atan2(a, -1.0) < 0) " +
     "WHEN 'null' THEN '' WHEN 'integer' THEN CAST(a AS TEXT) ELSE hex(CAST(a AS BLOB)) END, ' ') FROM (SELECT id, a FROM v ORDER BY id)";
 
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 const same = (actual, expected, what) => {
     if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error(`${what}: ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
 };
@@ -199,6 +201,51 @@ const CASES = [
         }
     },
     {
+        name: 'a refused Save finishes by itself once the other program is done',
+        only: 'DELETE',
+        async run({ edit, saveWaiting, free, codes, page, host, reader, elsewhere: at, commits }) {
+            await edit(1, 'mine');
+            const other = await reader();
+            same(await host.saveToDisk().catch(error => error.message), `Another program is using "${host.currentFilename()}", so its changes are not saved. They are kept: save again when that program is done.`, 'a Save that does not wait');
+            same((await saveWaiting()).reason, 'waiting', 'the Save');
+            for (const end = Date.now() + 1300; Date.now() < end; await sleep(50)) same(await page(), 'mine b c', 'the page meanwhile');
+            same([at(CODES), host.hasUnsavedChanges()], ['refused: database is locked', true], 'while it waits');
+            const tries = commits.slice(2);
+            if (tries.length < 2 || tries.some(({ ms }) => ms > 300)) throw new Error('the tries: ' + JSON.stringify(commits));
+            await other.end();
+            for (const end = Date.now() + 5000; host.hasUnsavedChanges(); await sleep(10)) if (Date.now() > end) throw new Error('never saved');
+            same(codes(), 'mine b c', 'the file');
+            free();
+        }
+    },
+    {
+        name: 'a refused Save, then another change: only the next Save writes them',
+        only: 'DELETE',
+        async run({ edit, save, saveWaiting, free, codes, host, reader }) {
+            await edit(1, 'mine');
+            const other = await reader();
+            await saveWaiting();
+            await edit(2, 'later');
+            await other.end();
+            await sleep(1300);
+            same(host.hasUnsavedChanges(), true, 'unsaved after the other program was done');
+            await save();
+            same(codes(), 'mine later c', 'the file');
+            free();
+        }
+    },
+    {
+        name: 'a program that only reads refuses no Save in WAL mode',
+        only: 'WAL',
+        async run({ edit, save, free, codes, reader }) {
+            await edit(1, 'mine');
+            await reader();
+            await save();
+            same(codes(), 'mine b c', 'the file');
+            free();
+        }
+    },
+    {
         name: 'a refused Save, then everything undone',
         only: 'DELETE',
         async run({ edit, undo, redo, save, free, codes, reader, elsewhere: at }) {
@@ -339,6 +386,16 @@ export async function runIdleLockCases({ binary, scratch, note, only }) {
             seed.exec(`PRAGMA encoding = '${encoding}'; PRAGMA journal_mode = ${journal}; ${TABLES}${setup}`);
             seed.close();
             const { bridge, sidecars } = makeLaneBridge(binary, { maxUndoMemory: 52428800 });
+            const commits = [];
+            const { nativeRpc } = bridge;
+            bridge.nativeRpc = async (dbId, json) => {
+                const [{ content }, began] = [JSON.parse(json), performance.now()];
+                try {
+                    return await nativeRpc(dbId, json);
+                } finally {
+                    if (content.targetMethod === 'runQuery' && content.payload[0] === 'COMMIT') commits.push({ ms: Math.round(performance.now() - began) });
+                }
+            };
             const host = createDesktopHost({ bridge, createWorker: scratchWorker });
             const readers = [];
             try {
@@ -357,6 +414,8 @@ export async function runIdleLockCases({ binary, scratch, note, only }) {
                     undo: () => step('triggerUndo'),
                     redo: () => step('triggerRedo'),
                     save: () => host.saveToDisk(),
+                    saveWaiting: () => host.saveToDisk(null, undefined, { waitForLock: true }),
+                    commits,
                     elsewhere: (sql) => elsewhere(dbPath, sql),
                     codes: () => elsewhere(dbPath, CODES),
                     reader: async () => { const reader = await readerElsewhere(dbPath); readers.push(reader); return reader; },

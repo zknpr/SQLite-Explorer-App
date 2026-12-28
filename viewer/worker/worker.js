@@ -9540,8 +9540,8 @@ function factAssertMutationHasNoUntrackedPrograms(operation, table, columns = []
  * commit of a transaction or savepoint. Any other message (a console ROLLBACK
  * can bring back rows the scan never saw, a writable_schema write can change
  * the key's collation), any failure (but
- * the two keyOrderAfterFailure keeps: the host's deferred BEGIN refused
- * inside a transaction, and a write refused at statement level whose reply
+ * the three keyOrderAfterFailure keeps: the host's deferred BEGIN refused
+ * inside a transaction, its COMMIT refused by another program's lock, and a write refused at statement level whose reply
  * savepoint the host rolls back, or on the WebAssembly engine in a transaction SQLite
  * kept through the refusal, which keeps what was read before it), a
  * message that ends with the transaction it started in gone other than by
@@ -9619,13 +9619,13 @@ function sqliteCodeOf(error) {
 /**
  * The key order kept when a message begins, as {facts, size}, or null when
  * none is: only for a message that keeps the key order or the host's deferred
- * BEGIN. A kept set only ever grows (keyOrderTables' callers add to it), so its first
+ * BEGIN or COMMIT. A kept set only ever grows (keyOrderTables' callers add to it), so its first
  * `size` tables are what was kept on entry; a table first read inside the
  * message is not among them.
  */
 function keyOrderOnEntry(handler, payload) {
   if (!db || keyOrderUnsafe > 0) return null;
-  if (!KEY_ORDER_STABLE_METHODS.has(handler) && !(handler === runQuery && payload[0] === 'BEGIN')) return null;
+  if (!KEY_ORDER_STABLE_METHODS.has(handler) && !(handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT'))) return null;
   const facts = keyOrderFacts;
   if (facts === null || facts.db !== db || facts.epoch !== keyOrderEpoch
     || facts.generation !== Number(db.schemaGeneration ?? 0) || facts.tables.size === 0) return null;
@@ -9661,7 +9661,9 @@ function keepKeyOrderFrom(entry, open = true) {
  *
  * - The host's deferred BEGIN (desktop-host.js probeTxnOpen, ensureSessionTxn)
  *   refused because a transaction is open ran nothing: what was kept on entry
- *   holds, at once.
+ *   holds, at once. So does it after Save's COMMIT that another program's lock
+ *   refused with the transaction kept: every row is as it was, and the page
+ *   tries it again and again (desktop-host.js waitToSave).
  * - A message that keeps the key order, failing at statement level
  *   (STATEMENT_LEVEL_CODES) in the transaction it began in: it may have
  *   written before its failure, through SQLite's own b-tree writes, and a
@@ -9702,6 +9704,7 @@ function keyOrderAfterFailure(entry, handler, payload, error, openAtStart) {
   const code = sqliteCodeOf(error);
   if (handler === runQuery) {
     if (payload.length === 1 && payload[0] === 'BEGIN' && code === SQLITE_ERROR_CODE) keepKeyOrderFrom(entry);
+    if (payload.length === 1 && payload[0] === 'COMMIT' && code === SQLITE_BUSY_CODE) keepKeyOrderFrom(entry);
     return;
   }
   if (STATEMENT_LEVEL_CODES.has(code)) keyOrderBeforeFailure = entry;
@@ -11791,7 +11794,11 @@ self.onmessage = async (event) => {
     let error = caught;
     if (import.meta.env.DESKTOP_NATIVE_ENGINE) error = __desktopNativeNameFailure(caught);
     const errorMessage = getErrorMessage(error);
-    console.error('[Worker] Method error:', targetMethod, errorMessage);
+    // A Save refused by another program's lock, with its transaction kept: the host waits for that program (desktop-host.js waitToSave).
+    const saveLocked = import.meta.env.DESKTOP_NATIVE_ENGINE && handler === runQuery && payload[0] === 'COMMIT'
+      && sqliteCodeOf(error) === SQLITE_BUSY_CODE && connectionInTransaction() === true;
+    // One line for the Save, none for each try after it.
+    if (!saveLocked || envelope.content.lockWait !== false) console.error('[Worker] Method error:', targetMethod, errorMessage);
 
     let errorData;
     try {
@@ -11803,6 +11810,7 @@ self.onmessage = async (event) => {
     if (import.meta.env.DESKTOP_NATIVE_ENGINE && handler === initializeDatabase && sqliteCodeOf(error) === SQLITE_BUSY_CODE) {
       errorData = { code: 'ERR_NATIVE_DATABASE_LOCKED' };
     }
+    if (saveLocked) errorData = { code: 'ERR_NATIVE_COMMIT_LOCKED' };
     self.postMessage({
       channel: 'rpc',
       content: {

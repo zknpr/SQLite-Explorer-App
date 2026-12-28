@@ -17,9 +17,13 @@ export function makeSessionFake() {
     locked: false,
     /** What a COMMIT fails with besides, with its transaction kept. */
     failure: null as string | null,
-    /** Values the edits wrote and the last COMMIT put in the file. */
+    /** Every edit is refused by a constraint. */
+    refuseEdits: false,
+    /** Every edit fails so that SQLite rolls the transaction back. */
+    endOnEdit: false,
+    /** The changes the engine made, and how many of them the file holds since each COMMIT. */
     pending: [] as string[],
-    saved: [] as string[][],
+    saved: [] as number[],
     sent: [] as Content[],
     /** What an undo or a redo adds to its answer. */
     replaySays: undefined as Content | undefined,
@@ -42,19 +46,30 @@ export function makeSessionFake() {
           }
           if (engine.failure) return { success: false, errorMessage: engine.failure, nativeSession: { open: true } };
           engine.open = false;
-          engine.saved.push([...engine.pending]);
+          engine.saved.push(engine.pending.length);
         }
         return ok([]);
       case 'updateCellBatch':
-        engine.pending.push(JSON.parse(payload[1].edits)[0][3]);
+        if (engine.endOnEdit) {
+          engine.open = false;
+          return { success: false, errorMessage: 'database or disk is full', nativeSession: { open: false } };
+        }
+        if (engine.refuseEdits) return { success: false, errorMessage: 'CHECK constraint failed', nativeSession: { open: true } };
+        engine.pending.push('edit');
         return ok({ history: { id: ++id, bytes: 100, cells: 1, rows: 1 }, moved: [] });
       case 'undoHistoryEntry': case 'redoHistoryEntry': {
         if (engine.replaySays?.nativeSession?.open === false) engine.open = false;
+        engine.pending.push('replay');
         return ok({ performed: true }, engine.replaySays);
       }
-      case 'runConsole':
-        return ok({ results: [], mutated: /^(INSERT|UPDATE|DELETE)/.test(payload[0]), statements: 1 }, { nativeSession: { open: engine.open } });
-      case 'setPragma': return ok({ previous: 0, value: 1 });
+      case 'runConsole': {
+        const mutated = /^(INSERT|UPDATE|DELETE)/.test(payload[0]);
+        if (mutated) engine.pending.push('console');
+        return ok({ results: [], mutated, statements: 1, rolledBack: false, committed: false }, { nativeSession: { open: engine.open } });
+      }
+      case 'setPragma':
+        engine.pending.push('pragma');
+        return ok({ previous: 0, value: 1 });
       case 'getPragmas': return ok({});
       default: return ok([]);
     }
@@ -110,5 +125,7 @@ export async function openSession(options: Record<string, unknown> = {}, setting
   await host.start();
   await host.openFromShellPath('/tmp/a.db');
   const edit = (value: string) => host.invoke('updateCell', ['t', 1, 'v', value]);
-  return { host, engine, bridge, titles, told, edit, notices: () => told.filter(([name]) => /^save|changeNotSaved/.test(name)) };
+  return { host, engine, bridge, titles, told, edit, 
+    /** What the footer was told of the database's Saves: 'waiting', 'saved' and so on. */
+    states: () => told.filter(([name]) => name === 'saveProgress').map(([, notice]) => notice.state) };
 }

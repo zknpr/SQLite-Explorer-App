@@ -1778,8 +1778,9 @@ async function dispatchFrame(event) {
       console.error('[native-worker] a frame before the shell bound this sidecar; exiting');
       tjs.exit(EXIT_USAGE);
     }
-    // Each request gets one lock wait, whichever route serves it.
-    activeDb?.restoreLockWait();
+    // Each request gets one lock wait, whichever route serves it, but the COMMIT
+    // of a Save the page tries again and again (desktop-host.js waitToSave).
+    activeDb?.restoreLockWait(envelope?.channel === 'rpc' && envelope.content?.lockWait === false ? 0 : undefined);
     let content = envelope?.channel === 'rpc' ? envelope.content : undefined;
     const transferOp = content?.kind === 'invoke' && content.targetMethod === NATIVE_TRANSFER_METHOD
       ? (Array.isArray(content.payload) ? content.payload[0] : undefined)

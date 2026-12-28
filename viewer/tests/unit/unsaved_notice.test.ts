@@ -55,10 +55,45 @@ test('with several databases the line is about the one in front, else it names t
   assert.equal(element.hidden, true);
 });
 
+test('a Save that waits for another program has a line that can cancel it, and says how it ended', () => {
+  const cancelled: string[] = [];
+  notice.onCancelSave((dbId: string) => { cancelled.push(dbId); });
+  notice.syncChangeNotSaved(list(['a', true, true], ['b', true, false]));
+  const progress = (dbId: string, state: string, reason?: string) => notice.showSaveProgress({ dbId, name: dbId + '.db', state, reason });
+  const status = () => dom.getElementById('statusText')!.textContent;
+  progress('a', 'waiting');
+  const [text, button] = element.children;
+  assert.equal(text.textContent, 'Waiting to save a.db: another program is using it. It is saved as soon as that program is done.');
+  assert.deepEqual([button.tagName, button.textContent, element.hidden, element.className], ['BUTTON', 'Cancel Save', false, 'unsaved-notice waiting']);
+  progress('a', 'waiting');
+  assert.equal(element.children[1], button, 'told again, it is left alone');
+  dom.dispatchClick(button);
+  assert.deepEqual(cancelled, ['a']);
+  progress('a', 'cancelled');
+  assert.deepEqual([element.hidden, element.children.length, element.className], [true, 0, 'unsaved-notice']);
+  assert.equal(status(), 'Save cancelled. The changes to a.db are kept as unsaved.');
+  progress('a', 'waiting');
+  progress('a', 'changed');
+  assert.deepEqual([element.textContent, element.children.length],
+    ['a.db is not saved: it was changed while the Save waited for another program. Save again to write everything.', 0]);
+  progress('b', 'waiting');
+  assert.match(element.textContent, /^a\.db is not saved/, 'the line is about the database in front');
+  progress('b', 'saved');
+  assert.equal(status(), 'Saved b.db');
+  progress('a', 'failed', 'disk I/O error');
+  assert.deepEqual([status(), element.hidden], ['Save failed: disk I/O error', true]);
+  progress('a', 'waiting');
+  progress('a', 'ended');
+  assert.deepEqual([status(), element.hidden], ['Save failed: disk I/O error', true]);
+});
+
 test('the page hands the host\'s notice and its databases to the line, which the template holds hidden', () => {
   const read = (name: string) => readFileSync(path.resolve(process.cwd(), 'core/ui', name), 'utf8');
   assert.match(read('viewer.template.html'), /<div id="unsavedNotice" class="unsaved-notice" role="alert" hidden><\/div>/);
   const viewer = read('desktop-viewer.js');
   assert.match(viewer, /changeNotSaved\(notice\) \{ showChangeNotSaved\(notice\); \}/);
+  assert.match(viewer, /saveProgress\(progress\) \{ showSaveProgress\(progress\); \}/);
+  assert.match(viewer, /onCancelSave\(host\.cancelSave\);/);
+  assert.match(viewer, /host\.saveToDisk\(database,[^;]*\{ waitForLock: true \}\)\);/);
   assert.match(viewer, /async databasesChanged\(list\) \{\s*renderDatabaseTabs\(list\);\s*syncChangeNotSaved\(list\);/);
 });

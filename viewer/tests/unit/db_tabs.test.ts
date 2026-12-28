@@ -538,6 +538,27 @@ test('closing a dirty database prompts first, and a cancelled prompt closes noth
     assert.deepEqual(host.calls, [['closeDatabase', 'b']]);
 });
 
+test('a waiting Save is held while the close question is open, and let go before the close', async () => {
+    const elements = installDocument();
+    const host = Object.assign(makeHost([db('a'), db('b', { isActive: true, isDirty: true })]), {
+        holdSave(dbId: string) {
+            host.calls.push(['hold', dbId]);
+            return () => { host.calls.push(['release', dbId]); };
+        }
+    });
+    let answer!: (approved: boolean) => void;
+    const { initDatabaseTabs } = await import(dbTabsModulePath);
+    initDatabaseTabs({ host, confirmClose: () => new Promise<boolean>(resolve => { answer = resolve; }) });
+    for (const approved of [false, true]) {
+        findAllByClass(elements.dbTabStrip, 'db-tab-close')[1].click();
+        await flush();
+        assert.deepEqual(host.calls.splice(0), [['hold', 'b']]);
+        answer(approved);
+        await flush();
+        assert.deepEqual(host.calls.splice(0), approved ? [['release', 'b'], ['closeDatabase', 'b']] : [['release', 'b']]);
+    }
+});
+
 test('an unavailable in-page confirmation reports an error without closing the dirty database', async () => {
     const elements = installDocument();
     const host = makeHost([db('a', { isActive: true }), db('b', { isDirty: true })]);

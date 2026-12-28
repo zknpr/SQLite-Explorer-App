@@ -811,6 +811,13 @@ const KEY_ORDER_ARMS = [
         kept: [true]
     })),
     {
+        name: 'another-programs-read-refusing-a-save-keeps-the-key-order-delete',
+        journal: 'DELETE',
+        fail: (host, dbPath) => whileAnotherProgramReads(dbPath, () => host.saveToDisk()),
+        refusal: /^refused: Another program is using "/,
+        kept: [true]
+    },
+    {
         name: 'another-programs-schema-change-after-its-lock-refused-a-write-reads-the-key-order-again',
         afterSave: true,
         fail: (host, dbPath) => underAnotherProgramsLock(dbPath, () => editCell(host, 31, 'v', 'x'), 'CREATE TABLE o9 (x); COMMIT'),
@@ -1745,6 +1752,18 @@ async function underAnotherProgramsLock(dbPath, change, end) {
         } finally {
             db.exec(end);
         }
+    } finally {
+        db.close();
+    }
+}
+
+/** change(), run while another program has a read of the file open. */
+async function whileAnotherProgramReads(dbPath, change) {
+    const db = new DatabaseSync(dbPath);
+    try {
+        db.exec('BEGIN');
+        db.prepare('SELECT count(*) FROM o').get();
+        return await change();
     } finally {
         db.close();
     }

@@ -200,9 +200,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   `sqlite_dbpage`). Any other console statement drops it (a ROLLBACK, a schema statement, a pragma that
   sets something), as do a console statement that fails or ends its transaction other than by a commit,
   another program's schema change (`schema_version`), and any
-  failure but two (`worker.js` `keyOrderAfterFailure`): the host's deferred `BEGIN` refused inside
+  failure but three (`worker.js` `keyOrderAfterFailure`): the host's deferred `BEGIN` refused inside
   a transaction (the probe's, or `ensureSessionTxn`'s for a change or a console run outside its
-  frame), and a
+  frame), a Save's `COMMIT` that another program's lock refused, and a
   write refused at statement level (a SQLite code in `STATEMENT_LEVEL_CODES`:
   NOT NULL, an unknown column, `query_only`, another program's lock) whose reply savepoint the sidecar then rolls back
   (`native-host.js` `runWithReplyTransfer`), which keeps what was read before that write and
@@ -335,13 +335,27 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   that refusal is SQLITE_BUSY like a lock another program holds now. Extended result codes
   (`sqlite3_extended_result_codes`) in the runtime's next reship would let it refuse at once.
 
+- **A Save that another program's lock refuses** (native). Under a rollback journal a program that only
+  reads refuses the `COMMIT` too (in WAL mode a reader refuses none); SQLite keeps the transaction, and with it a lock
+  under which no other program can begin to read, until the `COMMIT` goes through or the transaction ends. The
+  `COMMIT` waits for the lock in SQLite for `LOCK_WAIT_MS` (600 ms, `native-host.js`), during which every other
+  call on the database waits; the worker then names the refusal `ERR_NATIVE_COMMIT_LOCKED`, and the host words
+  it (`desktop-host.js` `endSessionTxn`). The user's Save and Auto-Commit's finish by themselves (`waitToSave`):
+  the `COMMIT` is sent again every `SAVE_RETRY_MS` (500 ms), without the lock wait (`lockWait: false` on its
+  envelope), in a Save's turn, and never while a turn is taken, a change is coming, a call is out, a cell read is
+  open or the user is asked whether to close or refresh. It writes only what was there when Save was pressed: a
+  change, an undo, a redo, a pragma change and a console run that may write end the wait as they are asked for
+  (`takeTurn`), and so do a refresh, a close, a new Save and Cancel; a try whose history moved since the refusal
+  sends nothing. The title, the tab and the shell say unsaved until it is through, and the footer has a line of
+  its own (`saveProgress`, `unsaved-notice.js`), with how it ended. Any other failure ends it and is told. An export
+  that saves first is refused at once (`waitForLock` is the caller's choice) and starts no wait.
 - **Auto-Commit** (`instantCommit`, `desktop-host.js` `saveOnChange`). Each change is saved in its own turn
   once the history holds it: a grid change, a schema or pragma change, a console run that wrote, an undo and a
   redo. The change's answer is its own. A Save refused with the change still pending (a COMMIT that left the
   transaction open, a file the shell would not write, `keptPending`) does not make it a failure, or the user
   would make it again: the title, the tab and the shell say unsaved, and a line of its own in the footer names
   the reason until that database has nothing unsaved (`changeNotSaved`, `unsaved-notice.js`). The next change or Save
-  writes both. The change is refused only where it may be lost: a COMMIT that ended the transaction, a
+  writes both. One that another program's lock refused waits for that program, as above. The change is refused only where it may be lost: a COMMIT that ended the transaction, a
   database that is gone.
 - **An edited cell is held against what its page showed (native).** Another program can commit while a
   page is on screen, and a row's identity can then name another row: `VACUUM` gives the rows of a table
