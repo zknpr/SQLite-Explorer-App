@@ -125,12 +125,18 @@ function comparable(value) {
     });
 }
 
-/** What a reply says, without its correlation id or the timing a console run reports. */
+/**
+ * What a reply says, without its correlation id, the timing a console run
+ * reports, or the version of the file a page was read under, which only the
+ * native engine has.
+ */
 function answerOf(reply) {
     const content = reply?.content ?? {};
-    const data = content.data && typeof content.data === 'object' && 'durationMs' in content.data
-        ? { ...content.data, durationMs: 0 }
-        : content.data;
+    let data = content.data;
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+        const { dataVersion, ...rest } = data;
+        data = 'durationMs' in rest ? { ...rest, durationMs: 0 } : rest;
+    }
     return content.success === true
         ? { success: true, data }
         : { success: false, errorMessage: content.errorMessage };

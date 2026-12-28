@@ -44,6 +44,7 @@ import { isPrimaryKeyRecordId } from '../../../src/core/row-identity.ts';
 // beside the message; rebuilding the typed error is what lets desktop-api.js
 // re-enter the oversized-replacement confirmation instead of failing the edit.
 import { fromCellEditRpcErrorData } from '../../../src/core/cell-edit-policy.ts';
+import { keptRowsRequest, MAX_SHOWN_ROW_UNITS, sendHeldToPage } from '../../../src/core/shown-rows.ts';
 // The typed refusal the VS Code host raises when a native handle no longer
 // names the file the user opened; the desktop raises the same one so the shared
 // UI's Reload Database flow (state.reloadRequiredReason) reads identically.
@@ -220,6 +221,8 @@ const BARRIER_METHODS = new Set([
 
 /** How long a change is out before the shell is told of it (watchChangesOnTheirWay). */
 const CHANGE_REPORT_MS = 200;
+/** The time between two tries of a Save that another program's lock refused (waitToSave). */
+const SAVE_RETRY_MS = 500;
 
 /** One statement that can only read. Any other console text, a WITH or a leading comment included, may write. */
 const ONLY_READS = /^\s*(?:select|values|explain)\b[^;]*(?:;\s*)?$/i;
@@ -598,6 +601,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             turns: new Set(),
             // The changes the page is about to ask for (host.changeComing).
             comingChanges: new Set(),
+            // A Save that another program's lock refused and that is finished
+            // here once it can be (waitToSave), or null; which line the page
+            // shows of it (tellSave), or null; and the questions to close this
+            // database that are open, behind which nothing is saved (host.holdSave).
+            saveWait: null,
+            saveLine: null,
+            saveHolds: 0,
             // While a change is on its way (watchChangesOnTheirWay): the timer
             // set as the first began, and whether the shell was told of it.
             changeTimer: null,
@@ -702,6 +712,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     const inBandRefusalCodes = new WeakMap();
     /** Whether `error` is a native open refused because another program holds the file's lock (worker.js names it). */
     const lockedByAnotherProgram = (error) => inBandRefusalCodes.get(error) === 'ERR_NATIVE_DATABASE_LOCKED';
+    /** Whether `error` is a COMMIT refused because another program has the file locked, with the changes still pending. */
+    const saveLocked = (error) => inBandRefusalCodes.get(error) === 'ERR_NATIVE_COMMIT_LOCKED';
     /** The errors of a Save that left its changes pending, so the next one writes them (saveOnChange). */
     const keptPending = new WeakSet();
 
@@ -836,6 +848,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         };
         entry.turns.add(turn);
         watchChangesOnTheirWay(entry);
+        // A waiting Save is not to write this change. Auto-Commit saves again at
+        // the end of it, so the page is told then, if that Save told it nothing.
+        if (mayChange && endSaveWait(entry) && settings.instantCommit !== 'always') tellSave(entry, 'changed');
         return {
             ready: waits.length === 0 ? null
                 : Promise.all(waits).then(() => assertSameConnection(entry, generation, kind, method)),
@@ -846,6 +861,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             end() {
                 entry.turns.delete(turn);
                 watchChangesOnTheirWay(entry);
+                if (entry.saveLine === 'waiting' && entry.saveWait === null && !changeOnItsWay(entry)) {
+                    tellSave(entry, entry.tracker.hasUncommittedChanges() ? 'changed' : 'ended');
+                }
                 begun();
                 end();
             }
@@ -1350,7 +1368,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
     }
 
-    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, beforeSend } = {}) {
+    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, beforeSend, lockWait } = {}) {
         // A retired connection answers every call with the reason it was
         // retired (the VS Code host rethrows its invalidated error the same
         // way) — never "closed", which would read as a host bug.
@@ -1372,7 +1390,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 kind: 'invoke', messageId, targetMethod: method, payload: args,
                 // Run inside the session transaction, which the sidecar opens
                 // in this frame when none is open (callMutationGuarded).
-                ...(inSession === true && entry.engine === 'native' ? { inSession: true } : {})
+                ...(inSession === true && entry.engine === 'native' ? { inSession: true } : {}),
+                // Refused at once by another program's lock (waitToSave).
+                ...(lockWait === false && entry.engine === 'native' ? { lockWait: false } : {})
             }
         };
         assertWebviewTransportPayload(message, {
@@ -1710,14 +1730,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * engine ended theirs some other way, which is no Save.
      *
      * @param {'COMMIT' | 'ROLLBACK'} statement
+     * @param {{ lockWait?: boolean }} [options]
      */
-    async function endSessionTxn(entry, statement) {
+    async function endSessionTxn(entry, statement, { lockWait } = {}) {
         if (entry.engine !== 'native') return;
         const unsaved = () => statement === 'COMMIT' && entry.tracker.hasUncommittedChanges();
         if (!entry.nativeTxnOpen && !unsaved()) return;
         let session;
         try {
-            await callWorker(entry, 'runQuery', [statement], { nativeContent: (content) => { session = content.nativeSession; } });
+            await callWorker(entry, 'runQuery', [statement], { lockWait, nativeContent: (content) => { session = content.nativeSession; } });
         } catch (error) {
             // Three failure families share this catch and MUST diverge: "no
             // transaction is active" (nothing left to end: tolerated when
@@ -1735,8 +1756,18 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             const open = isNativeSessionState(session) ? session.open : !none && await probeTxnOpen(entry);
             if (open) {
                 entry.nativeTxnOpen = true;
-                keptPending.add(error);
-                throw error;
+                // SQLite's own words name a writer; under a rollback journal
+                // a program that only reads refuses a COMMIT as well.
+                let kept = error;
+                if (saveLocked(error)) {
+                    kept = new Error(
+                        `Another program is using "${entry.currentName}", so its changes are not saved. `
+                        + 'They are kept: save again when that program is done.', { cause: error }
+                    );
+                    inBandRefusalCodes.set(kept, inBandRefusalCodes.get(error));
+                }
+                keptPending.add(kept);
+                throw kept;
             }
             if (statement === 'COMMIT' && (!none || unsaved())) {
                 // The engine ended the transaction while failing the
@@ -2219,10 +2250,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // A retired connection has no engine to probe and no pending edits
         // left to describe — the retirement already reset both.
         if (entry.invalidatedError) return error;
-        if (entry.engine !== 'native' || !entry.nativeTxnOpen) return error;
-        const issuedTo = entry.nativeDbId;
-        // An answer lost after the call was sent: it may have been applied.
+        // An answer lost after the call was sent: it may have been applied, also
+        // where a refusal ahead of it ended the transaction, which it then began.
         const unknown = runOutcomeUnknown(error);
+        const wasOpen = entry.nativeTxnOpen;
+        if (entry.engine !== 'native' || (!wasOpen && !unknown)) return error;
+        const issuedTo = entry.nativeDbId;
         let open;
         try {
             open = isNativeSessionState(session) ? session.open : await probeTxnOpen(entry);
@@ -2238,19 +2271,23 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             return error;
         }
         if (open) {
+            entry.nativeTxnOpen = true;
             if (!unknown) return error;
             // Pending either way: the barrier keeps undo and redo from
             // replaying across a change nobody knows the result of.
             await recordUnknownOutcome(entry, method);
             return new MutationOutcomeUnknownError(error, method);
         }
+        // Not applied, and nothing was unsaved that could have gone with it.
+        if (!wasOpen) return error;
         // Auto-rollback: the engine discarded the whole session transaction.
         // The connection lives on, holding the history of the entries made
         // before the last Save: dropped with the tracker.
         entry.nativeTxnOpen = false;
         // Not where the sidecar ended it, holding nothing (worker.js endEmptyTransaction).
         if (session?.heldNothing === true) return error;
-        const discarded = unsaved ?? entry.tracker.hasUncommittedChanges();
+        const leavesUnsaved = entry.tracker.hasUncommittedChanges();
+        const discarded = unsaved ?? leavesUnsaved;
         replaceTracker(entry, { dropOld: true });
         updateTitle();
         try {
@@ -2259,8 +2296,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             console.warn('Post-auto-rollback UI refresh failed:', uiError);
         }
         if (!discarded) return error;
+        // The lost answer of an undo or redo that was to leave nothing unsaved:
+        // it ended the transaction itself (worker.js endUndoneTransaction), or
+        // failed and took it along. The file is as the user asked for either way.
+        const stands = unknown && !leavesUnsaved ? `${entry.currentName} is as it was last saved.` : unsavedDiscarded(entry);
         return new Error(
-            `${String(error?.message ?? error).replace(/\.$/, '')}. ${unsavedDiscarded(entry)} The undo history was cleared.`,
+            `${String(error?.message ?? error).replace(/\.$/, '')}. ${stands} The undo history was cleared.`,
             { cause: error }
         );
     }
@@ -2310,7 +2351,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             const answer = await callWorker(entry, method, args, inSession
                 ? { ...callOptions, inSession: true, nativeContent: (content) => { session = content.nativeSession; } }
                 : callOptions);
-            if (inSession) entry.nativeTxnOpen = true;
+            if (inSession) {
+                // An undo or redo that left nothing in the transaction ended it
+                // (worker.js endUndoneTransaction); where it could not write the
+                // undone changes' history again, there is nothing to redo.
+                entry.nativeTxnOpen = isNativeSessionState(session) ? session.open : true;
+                if (session?.historyLost === true && !entry.tracker.hasUncommittedChanges()) entry.tracker.revertToCheckpoint();
+            }
             return answer;
         } catch (error) {
             // The failure may have taken the whole session transaction with
@@ -2326,6 +2373,24 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             }
             throw failure;
         }
+    }
+
+    /**
+     * callMutationGuarded for a change of rows the page showed: natively it is
+     * held against them (shown-rows.ts), and where the engine asks for the
+     * values shown, it is sent again with them in the same turn. WebAssembly
+     * edits its own copy of the file.
+     */
+    function callHeldToPage(entry, method, args, callOptions, guard) {
+        if (!guard || entry.engine !== 'native') return callMutationGuarded(entry, method, args, callOptions);
+        const oversized = method === 'replaceOversizedCell';
+        return sendHeldToPage(
+            guard,
+            (page) => callMutationGuarded(entry, method, oversized
+                ? [...args, page]
+                : [args[0], { ...args[1], page }, ...args.slice(2)], callOptions),
+            oversized ? MAX_SHOWN_ROW_UNITS : undefined
+        );
     }
 
     // ---- modification recording --------------------------------------------
@@ -2345,7 +2410,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     modificationType: 'cell_update',
                     targetTable: table,
                     history: result.history,
-                    movedRowIds: result.movedRowIds ?? []
+                    movedRowIds: result.movedRowIds ?? [],
+                    // What the page showed of the rows, natively (replayPayload).
+                    shownRows: result.shownRows
                 };
             }
             case 'insertRowWithHistory': {
@@ -2467,9 +2534,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return inTurn(entry, 'change', method, () => applyMutation(entry, method, args, callOptions, readAnswer));
     }
 
-    async function applyMutation(entry, method, args, callOptions, readAnswer) {
+    async function applyMutation(entry, method, args, { guard, ...callOptions } = {}, readAnswer) {
         await ensureSessionTxn(entry);
-        const answer = await callMutationGuarded(entry, method, args, callOptions);
+        const answer = await callHeldToPage(entry, method, args, callOptions, guard);
         const result = readAnswer ? readAnswer(answer) : answer;
         if (result && typeof result === 'object' && result.cancelled === true) return result;
 
@@ -2508,17 +2575,20 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * once on the page (history-codec.ts, which also makes the refusals the
      * worker made before its first statement), the worker's answer a history
      * handle and the rows the edit moved; the page's answer, one outcome a
-     * cell, is rebuilt here from the request.
+     * cell, is rebuilt here from the request. `guard`: what the page showed of
+     * the rows (callHeldToPage).
      */
-    async function invokeCellBatch(entry, table, updates, label, maxEditValueBytes) {
+    async function invokeCellBatch(entry, table, updates, label, maxEditValueBytes, guard) {
         if (updates.length === 0) return [];
         const request = encodeCellEdits(table, updates, maxEditValueBytes);
         const rowKey = (rowId) => (isPrimaryKeyRecordId(rowId) ? rowId : String(validateRowId(rowId)));
         const movedTo = new Map();
+        // Behind another change or a step the page can show a row as it was before that one.
+        const keepsShownRows = guard?.keep !== undefined && guard.anyway === undefined && entry.turns.size === 0;
         await invokeMutation(entry, 'updateCellBatch', [
             table, request, label, maxEditValueBytes, undefined, undefined,
             cellBatchUndoBudget(table, updates, label)
-        ], UNDO_BUDGETED_CALL, (result) => {
+        ], { ...UNDO_BUDGETED_CALL, guard }, (result) => {
             // The worker names a moved row by the index of its first cell.
             const movedRowIds = [];
             for (const [index, newRowId] of result?.moved ?? []) {
@@ -2527,13 +2597,22 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 movedTo.set(rowKey(before), newRowId);
                 if (newRowId !== before) movedRowIds.push([before, newRowId]);
             }
-            return { ...result, movedRowIds };
+            // Read before the page writes the edit into its rows. The engine names the version natively alone.
+            const kept = keepsShownRows && movedRowIds.length === 0 && result?.madeUnder !== undefined ? guard.keep() : null;
+            if (kept === null) return { ...result, movedRowIds };
+            return { ...result, movedRowIds, shownRows: { ...kept, madeUnder: result.madeUnder } };
         });
         return updates.map(update => ({
             rowId: update.rowId,
             newRowId: movedTo.get(rowKey(update.rowId)) ?? update.rowId,
             columnName: update.column
         }));
+    }
+
+    /** What the undo or redo of an entry the engine keeps is sent with: its id and, of a cell edit, what the page showed of the rows. */
+    function replayPayload({ history, shownRows }) {
+        const page = shownRows && keptRowsRequest(shownRows.madeUnder, shownRows);
+        return page ? [history.id, page] : [history.id];
     }
 
     // ---- host-answered methods ---------------------------------------------
@@ -2868,7 +2947,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * export's save-first) already guards on `entry.currentPath`; the public
      * `host.saveToDisk` routes the path-less case to Save As instead.
      */
-    async function saveToDisk(entry) {
+    async function saveToDisk(entry, { lockWait } = {}) {
         if (!entry.currentPath) {
             throw new Error(
                 `"${entry.currentName}" has no file on disk yet — use Save As (host.saveToDisk `
@@ -2886,9 +2965,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 const failure = await failedCommit(entry, entry.failedCommit);
                 if (!unsaved) throw failure;
             }
-            await endSessionTxn(entry, 'COMMIT');
+            await endSessionTxn(entry, 'COMMIT', { lockWait });
             await entry.tracker.createCheckpoint();
             updateTitle();
+            endSaveWait(entry);
+            // Of a try the page hears in any case: it may have ended the wait since.
+            if (entry.saveLine !== null || lockWait === false) tellSave(entry, 'saved');
             return true;
         }
         // One write at a time: two images of one database written side by side
@@ -2950,10 +3032,76 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             await saveToDisk(entry);
         } catch (error) {
             if (!keptPending.has(error)) throw error;
+            if (saveLocked(error)) {
+                waitToSave(entry);
+                return;
+            }
             if (!entry.tracker.hasUncommittedChanges()) return;
+            entry.saveLine = null;
             notifyWebview('changeNotSaved', [{ dbId: entry.dbId, name: entry.currentName, reason: errorText(error) }])
                 .catch(notifyError => console.warn('changeNotSaved notification failed:', notifyError));
         }
+    }
+
+    /**
+     * Finishes by itself a Save that another program's lock refused with its
+     * changes still pending, native only: the COMMIT is sent again every
+     * SAVE_RETRY_MS until it goes through or the wait is ended. It writes what
+     * was there when Save was pressed and nothing else, or only ends the
+     * transaction an undo left open with nothing unsaved: whatever may change the
+     * database ends the wait as it is asked for (takeTurn), a try takes a turn
+     * of its own when no other is held, and one that finds the history moved
+     * (a change asked for while the refused COMMIT was out) sends nothing. A try
+     * does not wait for the lock in SQLite, where every call of this database
+     * waited behind it, and leaves the way free while one is out.
+     */
+    function waitToSave(entry) {
+        endSaveWait(entry);
+        const { tracker } = entry;
+        const revision = tracker.getMutationRevision();
+        const wait = { timer: null };
+        entry.saveWait = wait;
+        tellSave(entry, 'waiting');
+        const later = () => { wait.timer = setTimeout(() => { void tryAgain(); }, SAVE_RETRY_MS); };
+        const tryAgain = async () => {
+            // A cell read session's own transaction refuses a COMMIT.
+            if (entry.turns.size > 0 || entry.comingChanges.size > 0 || entry.saveHolds > 0 || entry.cellReadSessionOpen
+                || [...pendingCalls.values()].some(call => call.dbId === entry.dbId)) {
+                later();
+                return;
+            }
+            if (entry.tracker !== tracker || tracker.getMutationRevision() !== revision) {
+                endSaveWait(entry);
+                tellSave(entry, entry.tracker.hasUncommittedChanges() ? 'changed' : 'ended');
+                return;
+            }
+            try {
+                await inTurn(entry, 'save', 'Save', () => saveToDisk(entry, { lockWait: false }));
+            } catch (error) {
+                if (saveLocked(error)) {
+                    if (entry.saveWait === wait) later();
+                    return;
+                }
+                endSaveWait(entry);
+                if (databases.get(entry.dbId) === entry) tellSave(entry, 'failed', errorText(error));
+            }
+        };
+        later();
+    }
+
+    /** Ends `entry`'s waiting Save without saving; answers whether there was one. A try that is out ends as it does. */
+    function endSaveWait(entry) {
+        if (entry.saveWait === null) return false;
+        clearTimeout(entry.saveWait.timer);
+        entry.saveWait = null;
+        return true;
+    }
+
+    /** Tells the page where a Save that had to wait stands (saveProgress in desktop-host.d.ts). */
+    function tellSave(entry, state, reason) {
+        entry.saveLine = state === 'waiting' || state === 'changed' ? state : null;
+        notifyWebview('saveProgress', [{ dbId: entry.dbId, name: entry.currentName, state, ...(reason === undefined ? {} : { reason }) }])
+            .catch(notifyError => console.warn('saveProgress notification failed:', notifyError));
     }
 
     /**
@@ -3082,6 +3230,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * close per sidecar, whatever calls this.
      */
     async function disposeEntryTransport(entry) {
+        endSaveWait(entry);
+        entry.saveLine = null;
         if (entry.engine === 'native') {
             const nativeDbId = entry.nativeDbId;
             entry.nativeDbId = null;
@@ -3250,6 +3400,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     async function closeDatabaseById(dbId) {
         const entry = databases.get(dbId);
         if (!entry) throw new Error(`closeDatabase: unknown database id ${String(dbId)}`);
+        endSaveWait(entry);
         await keepImageOnClose(entry);
         await removeEntry(entry);
         // Asked once the close is done, not before: both steps above wait (the
@@ -4091,6 +4242,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         async refreshFile(entry) {
             return inTurn(entry, 'refresh', 'Refresh From Disk', async () => {
                 if (!(await confirmRefreshDiscard(entry))) return { cancelled: true };
+                if (endSaveWait(entry)) tellSave(entry, 'ended');
                 const connectionResult = () => ({
                     connected: true,
                     filename: entry.currentName,
@@ -4209,7 +4361,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // entry is not put back on a side it may have left.
                 const trackerBeforeReplay = entry.tracker;
                 try {
-                    if (entryToUndo.history) await callMutationGuarded(entry, 'undoHistoryEntry', [entryToUndo.history.id], undefined, unsaved);
+                    if (entryToUndo.history) await callMutationGuarded(entry, 'undoHistoryEntry', replayPayload(entryToUndo), undefined, unsaved);
                     else await callMutationGuarded(entry, 'undoModification', [entryToUndo], undefined, unsaved);
                 } catch (error) {
                     if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
@@ -4243,7 +4395,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // redo of unknown outcome stays applied behind its barrier.
                 const trackerBeforeReplay = entry.tracker;
                 try {
-                    if (entryToRedo.history) await callMutationGuarded(entry, 'redoHistoryEntry', [entryToRedo.history.id], undefined, unsaved);
+                    if (entryToRedo.history) await callMutationGuarded(entry, 'redoHistoryEntry', replayPayload(entryToRedo), undefined, unsaved);
                     else await callMutationGuarded(entry, 'redoModification', [entryToRedo], undefined, unsaved);
                 } catch (error) {
                     if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
@@ -4773,7 +4925,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // ensureSessionTxn-less setPragma ride-along is harmless —
                 // with no txn open the reconcile is a no-op, and a
                 // journal_mode-inside-txn refusal probes back "still open".
-                const result = await callMutationGuarded(entry, method, args);
+                const result = method === 'replaceOversizedCell'
+                    ? await callHeldToPage(entry, method, args.slice(0, 6), undefined, args[6])
+                    : await callMutationGuarded(entry, method, args);
                 // Read once the call has answered, not before it: an edit
                 // recorded while the pragma was in flight is unsaved work the
                 // checkpoint below must not call saved.
@@ -4806,23 +4960,23 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // carries the worker's exact prior/post states (see
                 // UNDOABLE_METHODS). Same argument order as the worker's own
                 // updateCell — (table, rowId, column, value, originalValue,
-                // maxEditValueBytes) — and the same answer: the row identity
+                // maxEditValueBytes), then the guard — and the same answer: the row identity
                 // after the edit. The batch's unread `label` slot, an absent
                 // byte cap and the two worker-internal token slots are interior
                 // holes ahead of the undo budget; the JSON lane carries them as
                 // null, which the worker reads as absent.
-                const [table, rowId, column, value, originalValue, maxEditValueBytes] = args;
-                const updates = [{ rowId, column, value, originalValue, shown: originalValue }];
-                const outcomes = await invokeCellBatch(entry, table, updates, undefined, maxEditValueBytes);
+                const [table, rowId, column, value, originalValue, maxEditValueBytes, guard] = args;
+                const updates = [{ rowId, column, value, originalValue }];
+                const outcomes = await invokeCellBatch(entry, table, updates, undefined, maxEditValueBytes, guard);
                 return outcomes?.[0]?.newRowId ?? rowId;
             }
             if (method === 'updateCellBatch') {
                 // Host policy over the page's arguments, like insertRow's: the
                 // undo budget for the batch's prior values (cellBatchUndoBudget).
-                // Only the page's own four slots are forwarded.
-                const [table, updates, label, maxEditValueBytes] = args;
+                // Only the page's own five slots are read.
+                const [table, updates, label, maxEditValueBytes, guard] = args;
                 if (!Array.isArray(updates)) throw new Error('updateCellBatch takes an array of cell updates');
-                return invokeCellBatch(entry, table, updates, label, maxEditValueBytes);
+                return invokeCellBatch(entry, table, updates, label, maxEditValueBytes, guard);
             }
             if (method === 'deleteRows') {
                 // Same: the deleted rows' images must fit what maxUndoMemory
@@ -4830,7 +4984,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // The rows' images stay in the engine (engine-history.js); the
                 // entry keeps the identities, which the refresh after a redo
                 // names as removed (desktop-history-change.js).
-                const [table, rowIds] = args;
+                const [table, rowIds, guard] = args;
                 if (!Array.isArray(rowIds)) throw new Error('deleteRows takes an array of row identities');
                 if (rowIds.length === 0) return { history: null };
                 return invokeMutation(entry, method, [table, encodeRowIds(rowIds), undoLimit({
@@ -4842,7 +4996,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // longer DeletedRow[], an upper bound of this shape);
                     // their container and its key are reserved here.
                     deletedRowSnapshots: { columns: [], storageClassPatterns: [], rows: [] }
-                })], UNDO_BUDGETED_CALL, (answer) => ({ ...answer, deletedRowIds: rowIds }));
+                })], { ...UNDO_BUDGETED_CALL, guard }, (answer) => ({ ...answer, deletedRowIds: rowIds }));
             }
             if (method === 'insertRow') {
                 // Same reason: insertRowWithHistory captures the inserted row's
@@ -4973,8 +5127,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // The changes asked for before it are part of what the user saves, so
         // it waits for them, a console run included. `onWaiting` is called when
         // it has to. `dbId` names the database Save was asked for, which a switch
-        // since then does not change; without it, the active one.
-        async saveToDisk(dbId = null, onWaiting = undefined) {
+        // since then does not change; without it, the active one. `waitForLock`: a
+        // Save that another program's lock refuses is finished by itself
+        // (waitToSave) and answers `waiting` instead of rejecting.
+        async saveToDisk(dbId = null, onWaiting = undefined, { waitForLock = false } = {}) {
             const entry = dbId === null ? activeEntry() : databases.get(dbId) ?? null;
             if (!entry) return { success: false, reason: 'no-database' };
             return inTurn(entry, 'save', 'Save', async () => {
@@ -5011,9 +5167,30 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                             ?? `"${entry.currentName}" is open read-only, so there is nothing to save.`
                     };
                 }
-                await saveToDisk(entry);
+                try {
+                    await saveToDisk(entry);
+                } catch (error) {
+                    if (waitForLock && saveLocked(error)) {
+                        waitToSave(entry);
+                        return { success: false, reason: 'waiting', savedAs: entry.currentName };
+                    }
+                    if (endSaveWait(entry)) tellSave(entry, 'ended');
+                    throw error;
+                }
                 return { success: true, savedAs: entry.currentName };
             }, onWaiting);
+        },
+        /** Ends the waiting Save of `dbId`, if it has one: its changes stay unsaved. */
+        cancelSave(dbId) {
+            const entry = databases.get(dbId);
+            if (entry && endSaveWait(entry)) tellSave(entry, 'cancelled');
+        },
+        /** Keeps a waiting Save of `dbId` from finishing until the returned function is called: while the user is asked whether to close it. */
+        holdSave(dbId) {
+            const entry = databases.get(dbId);
+            if (!entry) return () => {};
+            entry.saveHolds++;
+            return () => { entry.saveHolds--; };
         },
         /**
          * The page is about to ask for a change of the active database, once a

@@ -22,6 +22,7 @@ import { validateRowId, escapeIdentifier, getErrorMessage } from './utils.js';
 import { confirmLargeChange, LARGE_CHANGE_WARNING_THRESHOLD } from './large-change-guard.js';
 import { saveHint } from './platform.js';
 import { operationDatabase } from './operation-database.js';
+import { changeShownRows, reloadChangedTable, shownRowsOf } from './shown-rows.js';
 import { noteEditIntent } from './edit-intent.js';
 import { unmountedRows } from './result-window.js';
 import { createCsvTextInspection, inspectCsvTextChunk } from '../../../src/core/export-encoding.ts';
@@ -1075,12 +1076,17 @@ export async function clearSelectedCellValues() {
     const database = operationDatabase();
     const isOnTargetTable = () => database.isCurrent() && state.selectedTable === targetTable;
     const targetSelectionSignature = cellSelectionSignature();
+    const shown = shownRowsOf(updates.map(update => update.rowId));
     isClearingSelectedCellValues = true;
     try {
         if (updates.length > LARGE_CHANGE_WARNING_THRESHOLD && !(await confirmLargeChange(updates.length, 'cells'))) return;
         updateStatus('Clearing cells...');
         const contentGenerationBeforeClear = state.contentGeneration;
-        const outcomes = await backendApi.updateCellBatch(targetTable, updates, label);
+        const outcomes = await changeShownRows(
+            shown,
+            (page) => backendApi.updateCellBatch(targetTable, updates, label, page),
+            updates.length === 1 ? 'clears the cell all the same' : `clears the ${updates.length} cells all the same`
+        );
         // Cleared values may leave an active filter's match set, so the
         // table's cached filtered counts are no longer trustworthy.
         noteCellValuesChanged(targetTable);
@@ -1108,6 +1114,10 @@ export async function clearSelectedCellValues() {
 
     } catch (err) {
         console.error('Clear cells failed:', err);
+        if (err?.answer === 'reload') {
+            await reloadChangedTable(targetTable);
+            return;
+        }
         if (isOnTargetTable()) updateStatus(`Clear failed: ${getErrorMessage(err)}`);
         else updateStatus(`Clear failed for ${database.isCurrent() ? '' : `${database.name}, `}${targetTable}: ${getErrorMessage(err)}`);
     } finally {

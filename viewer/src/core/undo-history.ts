@@ -390,10 +390,12 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
 
     // Calculate size of new entry. An entry whose history the engine keeps
     // (engine-history.js) is charged what the engine measured for it: the
-    // page holds only its handle.
-    const charged = (entry as { history?: { bytes?: unknown } }).history?.bytes;
+    // page holds only its handle, and maybe what it showed of the edit's rows
+    // (shown-rows.ts KeptShownRows).
+    const { history, shownRows } = entry as { history?: { bytes?: unknown }; shownRows?: { bytes: number } };
+    const charged = history?.bytes;
     const entrySize = typeof charged === 'number' && Number.isSafeInteger(charged) && charged >= 0
-      ? charged
+      ? charged + (shownRows?.bytes ?? 0)
       : estimateUndoMemoryBytes(entry);
 
     const savedUndoneCount = this.checkpointIndex - this.timeline.length;

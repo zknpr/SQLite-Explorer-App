@@ -1105,6 +1105,17 @@ button.section-title:focus-visible,
     overflow-wrap: anywhere;
 }
 
+/* A Save that waits for another program: nothing is wrong yet. */
+.unsaved-notice.waiting {
+    color: var(--text-primary);
+}
+
+.unsaved-notice .btn-secondary {
+    margin-left: 8px;
+    padding: 1px 8px;
+    font-size: 12px;
+}
+
 .footer-left {
     display: flex;
     align-items: center;

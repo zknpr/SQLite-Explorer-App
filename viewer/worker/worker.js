@@ -279,7 +279,9 @@ import {
   isEncodedImport
 } from '../src/core/import-request.ts';
 import { estimateUndoMemoryBytes } from '../src/core/undo-history.ts';
-import { encodeRowIds, HISTORY_VALUE_TAG, isShownValue, pushKeyMemberValue } from '../src/core/history-codec.ts';
+import { encodeRowIds, HISTORY_VALUE_TAG, pushKeyMemberValue } from '../src/core/history-codec.ts';
+import { RowsChangedError, ShownRowsNeededError } from '../src/core/rows-changed.ts';
+import { assertShownRowsRequest, differencesFromShown } from '../src/core/shown-rows.ts';
 import { assertHistoryId, createEngineHistory, hasNumericAffinity, HistoryEntryGoneError, negativeZeroSql } from './engine-history.js';
 
 // ============================================================================
@@ -2237,6 +2239,32 @@ let transactionHoldsWork = false;
  * so endEmptyTransaction leaves such a transaction open. Cleared as transactionHoldsWork is.
  */
 let transactionMayHoldMore = false;
+/**
+ * What the open transaction holds of the history, for endUndoneTransaction.
+ * applied: by entry id, how many more times it was applied in the transaction
+ * (made, or redone) than undone, for every entry where the two differ; made:
+ * the entries made in it, whose TEMP history a ROLLBACK takes back; unknown: a
+ * message ran in it whose part is not named here (countsInHistory). An entry
+ * dropped or evicted while it counts stays in applied: nothing can undo it any
+ * more. Cleared as transactionHoldsWork is.
+ */
+let transactionHistory = { applied: new Map(), made: new Set(), unknown: false };
+
+/** A transaction begins, or none is open. */
+function forgetTransactionState() {
+  transactionHoldsWork = transactionMayHoldMore = false;
+  transactionHistory = { applied: new Map(), made: new Set(), unknown: false };
+}
+
+// core/native/native-host.js runs the BEGIN of a frame itself, outside any message here.
+if (import.meta.env.DESKTOP_NATIVE_ENGINE) self.__sqliteExplorerTransactionBegan = forgetTransactionState;
+
+/** An entry made or redone (by 1) or undone (by -1) in the open transaction. */
+function countInHistory(id, by) {
+  const net = (transactionHistory.applied.get(id) ?? 0) + by;
+  if (net === 0) transactionHistory.applied.delete(id);
+  else transactionHistory.applied.set(id, net);
+}
 
 /** engine-history.js settleDrops, after a call that may have ended a transaction; logged, never thrown. */
 function settleHistoryDrops(context) {
@@ -5266,10 +5294,13 @@ function filteredSortOverIndex(table, key, plan, offset, limit, whereClauses, fi
 }
 
 /**
- * Table -> main's data_version as its last page was read, natively
- * (cellChangeCheck). A sidecar serves one database, so it is never emptied.
+ * The version of the file as this connection reads it, natively: a page's
+ * answer carries it and a change of its rows brings it back (refuseChangedRows).
+ * data_version counts for one connection alone, so another sidecar's never
+ * matches: the tag is this one's own.
  */
-const pageDataVersions = new Map();
+const FILE_VERSION_TAG = Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + '.';
+const fileVersion = () => FILE_VERSION_TAG + db.dataVersion();
 
 /**
  * Fetch table data with pagination and filtering.
@@ -5284,10 +5315,10 @@ async function fetchTableData(table, options = {}) {
   const read = async (uncollated) => {
     const snapshot = { open: false };
     // Before the read: a commit between the two leaves the page the older one.
-    const version = import.meta.env.DESKTOP_NATIVE_ENGINE ? db.dataVersion() : undefined;
+    const dataVersion = import.meta.env.DESKTOP_NATIVE_ENGINE ? fileVersion() : undefined;
     try {
       const page = await readTablePage(table, options, snapshot, uncollated);
-      if (version !== undefined) pageDataVersions.set(table, version);
+      if (dataVersion !== undefined) (page[NATIVE_PACKED_PAGE]?.head ?? page).dataVersion = dataVersion;
       return page;
     } finally {
       // It wrote nothing: this ends the read, as a statement's own end does.
@@ -5600,8 +5631,9 @@ async function readTablePage(table, options, snapshot, uncollated) {
         ? { keysetKey: { keyColumns: keysetKey.keyColumns, nullableSortKey: keysetKey.nullableSortKey }, keysetTag }
         : {})
     };
-    // The messageId the frame adds is at most 256 units, six bytes each as JSON.
-    const headBytes = utf8ByteLength(JSON.stringify(head)) + 1600;
+    // The messageId the frame adds is at most 256 units, six bytes each as JSON;
+    // the version fetchTableData adds is under 64 bytes.
+    const headBytes = utf8ByteLength(JSON.stringify(head)) + 1700;
     if (headBytes <= MAX_PACKED_PAGE_HEAD_BYTES
       && PACKED_PAGE_PREFIX_BYTES + headBytes + packedPageBodyBytes(read.rows.length, chunkCount, read.chunkBytes)
         <= frameCellWire.limitBytes) {
@@ -6805,7 +6837,8 @@ async function replaceOversizedCell(
   column,
   value,
   expected,
-  maxEditValueBytes
+  maxEditValueBytes,
+  page
 ) {
   const editLimitBytes = assertCellValuesWithinEditLimit(
     [value],
@@ -6863,6 +6896,7 @@ async function replaceOversizedCell(
   const savepointName = createViewSavepointName('sp_replace_oversized_cell');
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   try {
+    refuseChangedRows(table, identity, page, () => JSON.stringify([[JSON.parse(encodeRowIds([rowId]).ids)[0][0], 0]]), [column]);
     assertUpdateHasNoTargetTableTriggerWrites(
       table,
       [column],
@@ -7608,6 +7642,7 @@ async function deleteRows(table, request, maxUndoSnapshotBytes) {
     insertableColumns, rowIds: [], rowCount, valueBytes
   }) + (budget?.limit?.reservedBytes ?? 0);
   const answer = engineHistory.deleteRows(request, {
+    refuseChangedRows: () => refuseChangedRows(table, identity, request.page, () => ids),
     table,
     identity,
     columns: insertableColumns,
@@ -8318,7 +8353,7 @@ function guardedCellHistoryEntries(modification) {
 }
 
 /** Replay one cell edit as an exact-state compare-and-swap transaction. */
-async function replayCellHistory(table, modification, direction) {
+async function replayCellHistory(table, modification, direction, page) {
   if (modification.undoPolicy === 'barrier') {
     throw new Error('Forward-only cell history barriers cannot be replayed');
   }
@@ -8375,6 +8410,7 @@ async function replayCellHistory(table, modification, direction) {
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   const statements = createStatementCache();
   try {
+    refuseReplayOnOtherRows(table, identity, page, [...new Set(cells.map(cell => cell.columnName))]);
     assertUpdateHasNoTargetTableTriggerWrites(
       table,
       cells.map(cell => cell.columnName),
@@ -9358,6 +9394,22 @@ const RECORDED_WRITE_METHODS = new Set([
   deleteColumns, addColumn, createTable, createView, editView, dropView,
   undoHistoryEntry, redoHistoryEntry, undoModification, redoModification
 ]);
+/**
+ * Whether what a message leaves in the open transaction is nothing, or is an
+ * entry of the engine's history: transactionHistory counts the ones made, undone
+ * and redone. Everything else counts as unknown, whether it succeeds or fails.
+ * Named one by one: a ROLLBACK discards what a method named here by mistake wrote.
+ */
+const COUNTED_IN_HISTORY = new Set([
+  updateCellBatch, deleteRows, insertRowWithHistory, importRows, undoHistoryEntry, redoHistoryEntry,
+  // These write nothing to the file: the history's own TEMP rows at most.
+  dropHistoryEntries, historyEntriesHeld, getCellMetadata, fetchTableData, fetchTableCount, fetchSchema,
+  getTableInfo, ping, startKeyOrderRead, exportTable, exportDatabase, openCellReadSession, readCellChunk,
+  closeCellReadSession, getPragmas, getViewDefinition, getImportTarget, findDependentIndexes, executeReadQuery
+]);
+const countsInHistory = (handler, payload) => COUNTED_IN_HISTORY.has(handler)
+  || (handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT'
+    || (typeof payload[0] === 'string' && isReadStatement(payload[0]))));
 const MAX_SCHEMA_FACTS = 512;
 let schemaFactsEpoch = 0;
 /** Messages in flight that are not SCHEMA_STABLE_METHODS: while any is, nothing is kept. */
@@ -9504,8 +9556,8 @@ function factAssertMutationHasNoUntrackedPrograms(operation, table, columns = []
  * commit of a transaction or savepoint. Any other message (a console ROLLBACK
  * can bring back rows the scan never saw, a writable_schema write can change
  * the key's collation), any failure (but
- * the two keyOrderAfterFailure keeps: the host's deferred BEGIN refused
- * inside a transaction, and a write refused at statement level whose reply
+ * the three keyOrderAfterFailure keeps: the host's deferred BEGIN refused
+ * inside a transaction, its COMMIT refused by another program's lock, and a write refused at statement level whose reply
  * savepoint the host rolls back, or on the WebAssembly engine in a transaction SQLite
  * kept through the refusal, which keeps what was read before it), a
  * message that ends with the transaction it started in gone other than by
@@ -9583,13 +9635,13 @@ function sqliteCodeOf(error) {
 /**
  * The key order kept when a message begins, as {facts, size}, or null when
  * none is: only for a message that keeps the key order or the host's deferred
- * BEGIN. A kept set only ever grows (keyOrderTables' callers add to it), so its first
+ * BEGIN or COMMIT. A kept set only ever grows (keyOrderTables' callers add to it), so its first
  * `size` tables are what was kept on entry; a table first read inside the
  * message is not among them.
  */
 function keyOrderOnEntry(handler, payload) {
   if (!db || keyOrderUnsafe > 0) return null;
-  if (!KEY_ORDER_STABLE_METHODS.has(handler) && !(handler === runQuery && payload[0] === 'BEGIN')) return null;
+  if (!KEY_ORDER_STABLE_METHODS.has(handler) && !(handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT'))) return null;
   const facts = keyOrderFacts;
   if (facts === null || facts.db !== db || facts.epoch !== keyOrderEpoch
     || facts.generation !== Number(db.schemaGeneration ?? 0) || facts.tables.size === 0) return null;
@@ -9625,7 +9677,9 @@ function keepKeyOrderFrom(entry, open = true) {
  *
  * - The host's deferred BEGIN (desktop-host.js probeTxnOpen, ensureSessionTxn)
  *   refused because a transaction is open ran nothing: what was kept on entry
- *   holds, at once.
+ *   holds, at once. So does it after Save's COMMIT that another program's lock
+ *   refused with the transaction kept: every row is as it was, and the page
+ *   tries it again and again (desktop-host.js waitToSave).
  * - A message that keeps the key order, failing at statement level
  *   (STATEMENT_LEVEL_CODES) in the transaction it began in: it may have
  *   written before its failure, through SQLite's own b-tree writes, and a
@@ -9666,6 +9720,7 @@ function keyOrderAfterFailure(entry, handler, payload, error, openAtStart) {
   const code = sqliteCodeOf(error);
   if (handler === runQuery) {
     if (payload.length === 1 && payload[0] === 'BEGIN' && code === SQLITE_ERROR_CODE) keepKeyOrderFrom(entry);
+    if (payload.length === 1 && payload[0] === 'COMMIT' && code === SQLITE_BUSY_CODE) keepKeyOrderFrom(entry);
     return;
   }
   if (STATEMENT_LEVEL_CODES.has(code)) keyOrderBeforeFailure = entry;
@@ -10982,30 +11037,129 @@ function aliasedKeyProjection(identity, alias) {
 }
 
 /**
- * The check of a one-cell edit against the value the page showed, for
- * engine-history.js editCells; undefined where none is made. Another program
- * can delete, reload or renumber rows while a page is on screen (VACUUM gives
- * the rows of a table with no index new rowids, and a deleted last rowid is
- * given out again), and the identity the edit names is then another row, or
- * the cell has a newer value. That can be so for every edit of a page read
- * before such a commit, not for a session's first alone, though the write lock
- * keeps other programs out from there on. Only where data_version has moved
- * since the page was read; that alone refuses nothing, as any other program's
- * commit, in any table, moves it. Never on WebAssembly, which edits its own
- * copy of the file.
+ * The differences of the last questions about changed rows, by the id their
+ * refusal carries: the user's "Go on anyway" names one, and goes over those
+ * differences alone. A commit since, which made others, is asked about again.
  */
-function cellChangeCheck(table, request, textEncoding) {
-  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || request.n !== 1 || !Array.isArray(request.shown)) return undefined;
-  const readAt = pageDataVersions.get(table);
-  if (readAt === undefined) return undefined;
-  const shown = decodeHistoryValueForJs(request.shown, 0, textEncoding);
-  return (readPrior) => {
-    if (db.dataVersion() === readAt || isShownValue(readPrior(), shown)) return;
-    throw new Error(
-      'Another program changed this row after it was read: "' + request.columns[0] + '" no longer holds the value shown. ' +
-      'Nothing was changed. Select the table again to reload it, then edit the cell.'
-    );
-  };
+const rowQuestions = new Map();
+const MAX_ROW_QUESTIONS = 8;
+let lastRowQuestion = 0;
+/** Columns one read of refuseChangedRows takes: a statement answers SQLITE_MAX_RESULT_COLUMNS at most. */
+const COMPARED_COLUMNS = 400;
+
+/**
+ * Refuses a change whose rows no longer hold what its page showed, natively
+ * (src/core/shown-rows.ts; WebAssembly edits its own copy of the file). Another
+ * program can delete, reload or renumber rows while a page is on screen (VACUUM
+ * gives the rows of a table with no index new rowids, and a deleted last rowid
+ * is given out again), and an identity then names another row. `page` is the
+ * request's: absent, nothing is held to anything. Only where data_version is
+ * not the one the rows were read under are they read; that alone refuses
+ * nothing but a request without the shown rows, as any commit in any table
+ * moves it.
+ *
+ * Called inside the change's savepoint, before anything else of it. Reading
+ * data_version fixes the snapshot everything after it reads. A write that then
+ * goes through means no other program committed since: SQLite refuses one from
+ * an older snapshot, and under a rollback journal the read keeps every other
+ * commit out. Answers the version the change is made under.
+ */
+function refuseChangedRows(table, identity, page, targetsJson, editedColumns) {
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || page === undefined) return undefined;
+  const { readAt, rows, anyway } = assertShownRowsRequest(page);
+  const version = fileVersion();
+  if (readAt === version) return version;
+  if (rows === undefined) throw new ShownRowsNeededError();
+  const answered = rowQuestions.get(anyway);
+  const found = compareWithShown(table, identity, {
+    page,
+    targets: JSON.parse(targetsJson()),
+    editedColumns,
+    accepted: answered?.table === table ? answered.differences : undefined
+  });
+  if (found === null) return version;
+  const { differences, ...description } = found;
+  const question = ++lastRowQuestion;
+  rowQuestions.set(question, { table, differences });
+  if (rowQuestions.size > MAX_ROW_QUESTIONS) rowQuestions.delete(rowQuestions.keys().next().value);
+  throw new RowsChangedError({ question, ...description });
+}
+
+/**
+ * Refuses an undo or a redo of a cell edit whose rows are other ones now, as
+ * a changed cell is refused. The history compares the edited cells itself, but
+ * a row that got the identity since can hold the same there. `page` is what
+ * the edit's page showed of its rows and the version the edit was made under
+ * (desktop-host.js replayPayload); absent, the edited cells alone decide.
+ * Called inside the replay's savepoint, before it writes. More than half of
+ * the other columns must differ, as for an edit. The user's own later edits of
+ * the row are undone before this one, so it holds what was shown then, but for
+ * columns that follow other cells, which are left out: the generated ones, and
+ * a foreign key that is updated with its parent, which can come back spelled
+ * as the parent is.
+ */
+function refuseReplayOnOtherRows(table, identity, page, columns) {
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || page === undefined) return;
+  const { readAt, rows } = assertShownRowsRequest(page);
+  if (rows === undefined) throw new Error('An undo or a redo was sent without the rows it is held to');
+  if (readAt === fileVersion()) return;
+  const leftOut = new Set(columns.map(foldSqliteIdentifier));
+  const stored = new Set(factInsertableColumnNames(table).map(foldSqliteIdentifier));
+  const declaredTypeOf = factDeclaredColumnTypes(table);
+  for (const [column] of db.exec("SELECT \"from\" FROM pragma.pragma_foreign_key_list(?1, 'main') WHERE on_update = 'CASCADE'", [table])[0]?.values ?? []) {
+    leftOut.add(foldSqliteIdentifier(column));
+  }
+  const isLeftOut = (column) => leftOut.has(foldSqliteIdentifier(column))
+    || (!stored.has(foldSqliteIdentifier(column)) && declaredTypeOf(column) !== undefined);
+  if (compareWithShown(table, identity, { page, editedColumns: [], isLeftOut }) !== null) throw new RowHistoryConflictError(table);
+}
+
+/** differencesFromShown (src/core/shown-rows.ts) against the rows stored in `table`, the identity left out. */
+function compareWithShown(table, identity, { isLeftOut, ...comparison }) {
+  const aliasColumn = identity.kind === 'rowid' ? factRowIdAliasColumn(table) : undefined;
+  const declaredTypeOf = factDeclaredColumnTypes(table);
+  return differencesFromShown({
+    ...comparison,
+    isLeftOut: (column) => (identity.kind === 'rowid'
+      ? aliasColumn !== undefined && sqliteIdentifiersEqual(column, aliasColumn)
+      : identity.columns.some(key => sqliteIdentifiersEqual(key.identifier, column))) || isLeftOut?.(column) === true,
+    foldName: foldSqliteIdentifier,
+    decode: (element) => decodeHistoryValueForJs(element, 0),
+    read: (idsJson, columns, maxUnits, starts) => {
+      // Of bytes only the start the page shows is read, and a text longer than every shown one is another: neither is copied out.
+      const selects = columns.map((column, at) => {
+        if (declaredTypeOf(column) === undefined) return [];
+        const cell = 't.' + escapeIdentifier(column);
+        const value = "CASE typeof(" + cell + ") WHEN 'blob' THEN x'' WHEN 'text' THEN CASE WHEN octet_length(" + cell + ") > ?2 THEN x'00' ELSE " +
+          cell + ' END ELSE ' + cell + ' END';
+        const start = starts[at];
+        if (start === undefined) return [value];
+        // Numbers differencesFromShown measured.
+        const isBytes = "typeof(" + cell + ") IN ('blob', 'text')";
+        return [
+          value,
+          'CASE WHEN ' + isBytes + ' THEN octet_length(' + cell + ') END',
+          'CASE WHEN ' + isBytes + ' THEN lower(hex(substr(CAST(' + cell + ' AS BLOB), 1, ' + start.bytes + '))) END',
+          "CASE typeof(" + cell + ") WHEN 'text' THEN substr(" + cell + ', 1, ' + start.characters + ') END'
+        ];
+      });
+      const stored = new Map();
+      for (let from = 0; from === 0 || from < columns.length; from += COMPARED_COLUMNS) {
+        const part = selects.slice(from, from + COMPARED_COLUMNS);
+        for (const [seq, ...values] of engineHistory.readNamedRows(table, identity, idsJson, part.flat(), 3 * maxUnits)) {
+          const row = stored.get(Number(seq)) ?? [Number(seq)];
+          let next = 0;
+          for (const { length } of part) {
+            const [value, bytes, hex, text] = values.slice(next, next + length);
+            next += length;
+            row.push(length > 1 ? { value, bytes: Number(bytes ?? 0), hex, text } : value);
+          }
+          stored.set(Number(seq), row);
+        }
+      }
+      return [...stored.values()];
+    }
+  });
 }
 
 /**
@@ -11034,6 +11188,48 @@ function endEmptyTransaction() {
 
 if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
   self.__sqliteExplorerEndEmptyTransaction = endEmptyTransaction;
+}
+
+/**
+ * Ends the session transaction when an undo or a redo has left nothing in it:
+ * every entry made, undone and redone in it is back where the transaction found
+ * it, and nothing else ran in it (transactionHistory). Left open, it would keep
+ * other programs from writing, and after a refused Save under a rollback
+ * journal from reading, with nothing for the user to save. By ROLLBACK, never
+ * COMMIT: the file is as it was saved. TEMP goes back with it, so the history of
+ * the entries made in the transaction, which a redo needs, is read before and
+ * written again after, under no more than a read lock on the file while it runs
+ * (SQLite takes one for json_each, and to read a schema again).
+ *
+ * Answers null when the transaction stays open, also where that history is too
+ * large to carry or would not come back exactly. Else what the answer tells the
+ * host: no transaction is open, and historyLost when the history could not be
+ * written again, none of it (another program kept the file locked past the lock
+ * wait right after the ROLLBACK, or memory was full).
+ */
+function endUndoneTransaction() {
+  if (connectionInTransaction() !== true || activeCellReadSession || transactionHistory.unknown
+    || transactionHistory.applied.size > 0) return null;
+  let carried;
+  try {
+    carried = engineHistory.carryEntries([...transactionHistory.made]);
+    if (carried === null) return null;
+    db.run('ROLLBACK');
+  } catch (error) {
+    console.warn('[Worker] Could not end the undone session transaction:', getErrorMessage(error));
+    // SQLite ends a transaction itself with some failures (no memory).
+    if (connectionInTransaction() !== false) return null;
+    if (carried === undefined) return { open: false, historyLost: true };
+  }
+  // The dispatcher drops the key order, as wherever a transaction ends so: a scan read rows in it that are gone.
+  settleHistoryDrops('endUndoneTransaction');
+  try {
+    engineHistory.restoreCarried(carried);
+  } catch (error) {
+    console.warn('[Worker] Could not keep the history of the undone changes:', getErrorMessage(error));
+    return { open: false, historyLost: true };
+  }
+  return { open: false };
 }
 
 async function updateCellBatchWithEngineHistory(table, request, maxEditValueBytes, maxUndoSnapshotBytes) {
@@ -11068,8 +11264,9 @@ async function updateCellBatchWithEngineHistory(table, request, maxEditValueByte
   const changedIdentityBytes = movesKey && budget?.limit
     ? changedIdentityUndoBytes(decodeCellEditsForJs(request, identity, textEncoding), identity, aliasColumn)
     : 0;
+  let madeUnder;
   const answer = engineHistory.editCells(request, {
-    refuseChangedCell: cellChangeCheck(table, request, textEncoding),
+    refuseChangedRows: () => { madeUnder = refuseChangedRows(table, identity, request.page, () => request.edits, request.columns); },
     table,
     identity,
     aliasColumn,
@@ -11116,7 +11313,8 @@ async function updateCellBatchWithEngineHistory(table, request, maxEditValueByte
   });
   const result = {
     history: { id: answer.id, bytes: answer.bytes, cells: answer.cells, rows: answer.rows },
-    moved: answer.moved
+    moved: answer.moved,
+    ...(madeUnder === undefined ? {} : { madeUnder })
   };
   if (answer.moved.length > 0) assertWriteAnswerFits(subject, result);
   return result;
@@ -11176,6 +11374,7 @@ async function updateCellBatchKeepingJsHistory(table, request, identity, textEnc
   const savepointName = createViewSavepointName('sp_history_kept_edit');
   runSingleStatement('SAVEPOINT ' + savepointName);
   try {
+    const madeUnder = refuseChangedRows(table, identity, request.page, () => request.edits, request.columns);
     const results = await updateCellBatch(
       table, updates, undefined, maxEditValueBytes, undefined, HISTORY_STATES_STAY_IN_WORKER, maxUndoSnapshotBytes
     );
@@ -11203,7 +11402,7 @@ async function updateCellBatchKeepingJsHistory(table, request, identity, textEnc
       seen.add(key);
       moved.push([firstIndex.get(key) ?? 0, result.newRowId]);
     }
-    const answer = { history: { id: kept.id, bytes: kept.bytes, cells: results.length, rows: firstIndex.size }, moved };
+    const answer = { history: { id: kept.id, bytes: kept.bytes, cells: results.length, rows: firstIndex.size }, moved, ...(madeUnder === undefined ? {} : { madeUnder }) };
     if (moved.length > 0) assertWriteAnswerFits('Editing ' + results.length + ' cells in ' + table, answer);
     runSingleStatement('RELEASE ' + savepointName);
     return answer;
@@ -11319,7 +11518,7 @@ async function historyReplayContext(table, kind) {
   return { identity, aliasColumn: kind === 'cells' && identity.kind === 'rowid' ? factRowIdAliasColumn(table) : undefined };
 }
 
-async function replayHistoryEntry(id, phase) {
+async function replayHistoryEntry(id, phase, page) {
   if (!db) throw new Error('No database initialized');
   assertWritableMutation('Undo and redo');
   assertHistoryId(id);
@@ -11348,11 +11547,14 @@ async function replayHistoryEntry(id, phase) {
         postState: restoredState(cell.postState)
       };
     });
-    await replayCellHistory(kept.table, { modificationType: 'cell_update', targetTable: kept.table, affectedCells }, phase);
+    await replayCellHistory(kept.table, { modificationType: 'cell_update', targetTable: kept.table, affectedCells }, phase, page);
     return { performed: true };
   }
   const context = await historyReplayContext(found.table, found.kind);
-  if (found.kind === 'cells') return engineHistory.replayCells(id, phase, () => context);
+  if (found.kind === 'cells') {
+    const refuseOtherRows = (columns) => refuseReplayOnOtherRows(found.table, context.identity, page, columns);
+    return engineHistory.replayCells(id, phase, () => ({ ...context, refuseOtherRows }));
+  }
   if (found.kind === 'rows') {
     const rowsContext = { ...context, columns: factInsertableColumnNames(found.table) };
     return engineHistory.replayRows(id, phase, () => rowsContext);
@@ -11360,13 +11562,16 @@ async function replayHistoryEntry(id, phase) {
   throw new Error('History entry ' + id + ' cannot be replayed');
 }
 
-/** Undo the engine-history entry id (an updateCellBatch, deleteRows, insert or import answer's history.id). */
-async function undoHistoryEntry(id) {
-  return replayHistoryEntry(id, 'undo');
+/**
+ * Undo the engine-history entry id (an updateCellBatch, deleteRows, insert or import answer's history.id).
+ * `page`: what the page of a cell edit showed of its rows (refuseReplayOnOtherRows).
+ */
+async function undoHistoryEntry(id, page) {
+  return replayHistoryEntry(id, 'undo', page);
 }
 
-async function redoHistoryEntry(id) {
-  return replayHistoryEntry(id, 'redo');
+async function redoHistoryEntry(id, page) {
+  return replayHistoryEntry(id, 'redo', page);
 }
 
 /**
@@ -11642,8 +11847,9 @@ self.onmessage = async (event) => {
   const openAtStart = connectionInTransaction() === true;
   // What a failure of this message may keep (keyOrderAfterFailure).
   const keyOrderAtEntry = keyOrderOnEntry(handler, payload);
-  if (!openAtStart) transactionHoldsWork = transactionMayHoldMore = false;
+  if (!openAtStart) forgetTransactionState();
   if (handler === runConsole || handler === setPragma) transactionMayHoldMore = true;
+  if (!countsInHistory(handler, payload)) transactionHistory.unknown = true;
   try {
     // A read of the key order between requests stops for this one
     // (holdKeyOrderBackground; released in the finally below); natively
@@ -11653,6 +11859,14 @@ self.onmessage = async (event) => {
     const result = await handler(...payload);
     if (handler === updateCellBatch || handler === deleteRows || handler === insertRowWithHistory || handler === importRows) {
       noteHistoryEntryTable(payload[0], result);
+      if (Number.isSafeInteger(result?.history?.id)) {
+        transactionHistory.made.add(result.history.id);
+        countInHistory(result.history.id, 1);
+      } else {
+        transactionHistory.unknown = true;
+      }
+    } else if (handler === undoHistoryEntry || handler === redoHistoryEntry) {
+      countInHistory(payload[0], handler === redoHistoryEntry ? 1 : -1);
     }
     // What this message left in the open transaction (transactionHoldsWork).
     // A console run keeps what was there unless it ended that transaction.
@@ -11672,6 +11886,11 @@ self.onmessage = async (event) => {
         data: result
       }
     };
+    if (import.meta.env.DESKTOP_NATIVE_ENGINE && envelope.content.inSession === true
+      && (handler === undoHistoryEntry || handler === redoHistoryEntry)) {
+      const nativeSession = endUndoneTransaction();
+      if (nativeSession !== null) response.content.nativeSession = nativeSession;
+    }
     // A merged database image is already a dedicated Uint8Array from sql.js.
     // Transfer its buffer so the page does not retain a second structured-
     // clone copy before constructing the download Blob.
@@ -11699,7 +11918,11 @@ self.onmessage = async (event) => {
     let error = caught;
     if (import.meta.env.DESKTOP_NATIVE_ENGINE) error = __desktopNativeNameFailure(caught);
     const errorMessage = getErrorMessage(error);
-    console.error('[Worker] Method error:', targetMethod, errorMessage);
+    // A Save refused by another program's lock, with its transaction kept: the host waits for that program (desktop-host.js waitToSave).
+    const saveLocked = import.meta.env.DESKTOP_NATIVE_ENGINE && handler === runQuery && payload[0] === 'COMMIT'
+      && sqliteCodeOf(error) === SQLITE_BUSY_CODE && connectionInTransaction() === true;
+    // One line for the Save, none for each try after it.
+    if (!saveLocked || envelope.content.lockWait !== false) console.error('[Worker] Method error:', targetMethod, errorMessage);
 
     let errorData;
     try {
@@ -11711,6 +11934,7 @@ self.onmessage = async (event) => {
     if (import.meta.env.DESKTOP_NATIVE_ENGINE && handler === initializeDatabase && sqliteCodeOf(error) === SQLITE_BUSY_CODE) {
       errorData = { code: 'ERR_NATIVE_DATABASE_LOCKED' };
     }
+    if (saveLocked) errorData = { code: 'ERR_NATIVE_COMMIT_LOCKED' };
     self.postMessage({
       channel: 'rpc',
       content: {
@@ -11742,7 +11966,7 @@ self.onmessage = async (event) => {
       && !(handler === closeCellReadSession && cellReadSessionEndedItsTransaction)) {
       keyOrderEpoch += 1;
     }
-    if (openAtEnd !== true) transactionHoldsWork = transactionMayHoldMore = false;
+    if (openAtEnd !== true) forgetTransactionState();
     keyOrderOwed.clear();
     if (!import.meta.env.DESKTOP_NATIVE_ENGINE) releaseKeyOrderBackground();
   }

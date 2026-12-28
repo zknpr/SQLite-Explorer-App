@@ -4,8 +4,10 @@
  * (viewer-dist/native/native-worker-desktop.js inside the pinned binary) through a shell
  * stand-in that applies the Rust shell's rules to every envelope: the
  * 16 MiB frame cap in both directions, layer 3's method list, and serde_json's
- * refusal of a string holding a lone surrogate (route_payload drops such a
- * frame; here it fails the call instead of hanging it).
+ * refusal of a string holding a lone surrogate in what the shell reads: a whole
+ * request, and of an answer its head (route_payload drops such a frame; here it
+ * fails the call instead of hanging it). The rest of an answer it passes on
+ * (an_answer_with_half_a_surrogate_pair_reaches_its_page).
  *
  * Every check reads the database back byte-exact (storage class, length, and
  * the first and last eight bytes of every cell, as the extension's
@@ -64,15 +66,17 @@ function checkKeyOrderIntent(content) {
 
 /**
  * The shell's gate on the engine-history methods (src-tauri/src/native.rs
- * check_history_payload): ids only, each an integer from 1 to 2^53 - 1;
- * undoHistoryEntry and redoHistoryEntry exactly one, dropHistoryEntries and
- * historyEntriesHeld one array of at most 4096.
+ * check_history_payload): ids, each an integer from 1 to 2^53 - 1;
+ * undoHistoryEntry and redoHistoryEntry exactly one and maybe the shown rows of
+ * a cell edit, dropHistoryEntries and historyEntriesHeld one array of at most 4096.
  */
 const historyIdOk = (value) => Number.isSafeInteger(value) && value >= 1;
+const keptRowsOk = ({ readAt, columns, rows, ...rest }) => typeof readAt === 'string' && Array.isArray(columns) && columns.length <= 2000
+    && typeof rows === 'string' && columns.join('').length + rows.length <= 65536 && Object.keys(rest).length === 0;
 function checkHistoryPayload(method, payload) {
-    const ok = Array.isArray(payload) && payload.length === 1 && (method === 'dropHistoryEntries' || method === 'historyEntriesHeld'
-        ? Array.isArray(payload[0]) && payload[0].length <= 4096 && payload[0].every(historyIdOk)
-        : historyIdOk(payload[0]));
+    const ok = Array.isArray(payload) && (method === 'dropHistoryEntries' || method === 'historyEntriesHeld'
+        ? payload.length === 1 && Array.isArray(payload[0]) && payload[0].length <= 4096 && payload[0].every(historyIdOk)
+        : historyIdOk(payload[0]) && (payload.length === 1 || (payload.length === 2 && keptRowsOk(payload[1]))));
     if (!ok) throw new Error(`ERR_NATIVE_ENVELOPE_MALFORMED: ${method} payload refused by the shell's gate`);
 }
 
@@ -146,7 +150,7 @@ function startShellSidecar(binary, dbPath, mode) {
         let envelope;
         try {
             envelope = JSON.parse(text);
-            assertWellFormedStrings(envelope, 'a sidecar frame');
+            assertWellFormedStrings([envelope?.content?.messageId, envelope?.content?.error?.code], "a sidecar frame's head");
         } catch (error) {
             failAll(new Error(`ERR_LANE_SHELL: unparseable sidecar frame (${error.message})`));
             return;
@@ -651,14 +655,18 @@ const SCENARIOS = [
     // (RPC_TIMEOUT, rejected as Tauri rejects a command: with the string).
     // The edit, or the undo, is in the session with no history to say so.
     // A cell edit's undo is its engine-history handle's (undoHistoryEntry).
-    ...[['edit', 'updateCellBatch'], ['undo', 'undoHistoryEntry']].map(([step, method]) => ({
-        name: `${step}-answer-lost-after-it-ran`,
+    // One that leaves nothing unsaved also ends the session.
+    ...[['edit', 'updateCellBatch'], ['undo', 'undoHistoryEntry'], ['undo', 'undoHistoryEntry', true]].map(([step, method, undoesAll = false]) => ({
+        name: `${undoesAll ? 'last-' : ''}${step}-answer-lost-after-it-ran`,
         what: `the shell abandons ${method} after the sidecar ran it`,
         setup: ['CREATE TABLE t (v)', rows(10, "'small'")],
         undoBudget: DEFAULT_UNDO_BUDGET,
         unknown: step,
+        undoesAll,
         edit: async (host, state) => {
             if (step === 'undo') {
+                // Stays unsaved, and changes no value.
+                if (!undoesAll) await host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'v', value: 'small' }], 'Edit', EDIT_LIMIT]);
                 await host.invoke('updateCellBatch', ['t', tenEdits(), 'Edit 10 cells', EDIT_LIMIT]);
                 state.edited = await contents(host, 't');
             }
@@ -786,6 +794,14 @@ export async function runLargeValueCase(binary, scratch, note, options = {}) {
                 // change of unknown outcome, walled off from undo and redo,
                 // and Save must keep what the session holds.
                 const after = await contents(host, 't');
+                if (scenario.undoesAll) {
+                    check(state.injected === 1 && !outcome.ok && /is as it was last saved\. The undo history was cleared\.$/.test(messageOf(outcome.error)),
+                        label('says-the-file-is-as-saved'), outcome.ok ? 'reported as done' : messageOf(outcome.error));
+                    const steps = [await host.invoke('triggerUndo', []), await host.invoke('triggerRedo', [])];
+                    check(after === before && host.hasUnsavedChanges() === false && steps.every(({ performed, reason }) => !performed && reason === 'empty'),
+                        label('nothing-unsaved-and-no-history'), JSON.stringify(steps));
+                    continue;
+                }
                 check(state.injected === 1 && !outcome.ok && outcome.error?.code === 'ERR_MUTATION_OUTCOME_UNKNOWN',
                     label('fails-as-unknown'), outcome.ok ? 'reported as done' : `${outcome.error?.code}: ${messageOf(outcome.error)}`);
                 check(scenario.unknown === 'undo' ? after === before : after !== before, label('the-step-is-in-the-session'));

@@ -214,7 +214,9 @@ export function closeAllModals() {
  * `closeModal`, and the close handler registered below turns every one of them
  * into a plain `false` rather than a promise nobody ever settles.
  *
- * `cancelLabel` names the safe answer, which keeps the focus.
+ * `cancelLabel` names the safe answer, which keeps the focus. Where it is an
+ * answer of its own and not a dismissal, `cancelAnswer` is what the promise
+ * resolves with when that button is activated; a dismissal stays `false`.
  *
  * NAMES ARE NOT THE APP'S WORDS. A string `message` is the app's own text
  * alone, one paragraph per line. A message that names a table, column, view,
@@ -228,10 +230,10 @@ export function closeAllModals() {
  * ordinary name always did; only what an ordinary name does not hold is shown
  * differently (`showMessageParagraph`, `shownName`).
  *
- * @param {{title?: string, message: string | Array<string | Array<string | {name: string} | {names: string[]}>>, confirmLabel?: string, cancelLabel?: string}} options
- * @returns {Promise<boolean>} true only if the user activated the confirm button
+ * @param {{title?: string, message: string | Array<string | Array<string | {name: string} | {names: string[]}>>, confirmLabel?: string, cancelLabel?: string, cancelAnswer?: string}} options
+ * @returns {Promise<boolean | string>} true only if the user activated the confirm button
  */
-export function confirmDestructiveAction({ title = 'Confirm', message, confirmLabel = 'Continue', cancelLabel = 'Cancel' }) {
+export function confirmDestructiveAction({ title = 'Confirm', message, confirmLabel = 'Continue', cancelLabel = 'Cancel', cancelAnswer }) {
     if (typeof message === 'string' ? message.length === 0 : !Array.isArray(message) || message.length === 0) {
         throw new Error('confirmDestructiveAction requires a message to show the user');
     }
@@ -260,7 +262,7 @@ export function confirmDestructiveAction({ title = 'Confirm', message, confirmLa
     }
 
     const answer = new Promise((resolve) => {
-        pendingConfirmation = { resolve, answer: null };
+        pendingConfirmation = { resolve, answer: null, cancelAnswer };
         try {
             previouslyFocused = document.activeElement ?? null;
             openModal(CONFIRM_MODAL_ID);
@@ -278,6 +280,11 @@ export function confirmDestructiveAction({ title = 'Confirm', message, confirmLa
     });
     if (pendingConfirmation) pendingConfirmation.answer = answer;
     return answer;
+}
+
+/** The answer the open confirmation waits for, if one is open: one is shown at a time. */
+export function openConfirmation() {
+    return pendingConfirmation?.answer;
 }
 
 /**
@@ -941,6 +948,11 @@ function ensureConfirmDialog() {
     cancelButton.className = 'btn-secondary modal-cancel';
     cancelButton.dataset.modal = CONFIRM_MODAL_ID;
     cancelButton.textContent = 'Cancel';
+    cancelButton.addEventListener('click', (event) => {
+        if (pendingConfirmation?.cancelAnswer === undefined) return; // closed as every .modal-cancel is
+        event?.stopPropagation?.();
+        settleConfirmation(pendingConfirmation.cancelAnswer);
+    });
     const confirmButton = document.createElement('button');
     confirmButton.type = 'button';
     confirmButton.className = 'btn-danger';

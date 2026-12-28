@@ -470,22 +470,23 @@ const KNOWN_METHODS: [&str; 43] = [
     // Engine-side history (viewer/worker/engine-history.js): the history of a
     // batch edit, a delete, an insert or an import stays in the sidecar's own
     // TEMP tables, and the page holds a handle. `undoHistoryEntry(id)` and
-    // `redoHistoryEntry(id)` take ONE positive safe integer the worker minted;
-    // `dropHistoryEntries(ids)` and `historyEntriesHeld(ids)` (which of them
-    // the connection still holds, after a ROLLBACK the page did not make) an
-    // array of them. No path, no SQL, no values: `gate_envelope` holds each
-    // payload to exactly that shape.
+    // `redoHistoryEntry(id)` take ONE positive safe integer the worker minted,
+    // and after it maybe what the page showed of a cell edit's rows, which is
+    // only compared; `dropHistoryEntries(ids)` and `historyEntriesHeld(ids)`
+    // (which of them the connection still holds, after a ROLLBACK the page did
+    // not make) an array of them. No path, no SQL, no value that is written:
+    // `gate_envelope` holds each payload to exactly that shape.
     "undoHistoryEntry",
     "redoHistoryEntry",
     "dropHistoryEntries",
     "historyEntriesHeld",
     // `updateCellBatch(table, request, label, maxEditValueBytes,
     // historyReplayToken, answerToken, undoLimit)`: `request` is
-    // `{identity, keyColumns?, columns, edits, n, patch?, shown?}` (src/core/history-codec.ts
+    // `{identity, keyColumns?, columns, edits, n, patch?, page?}` (src/core/history-codec.ts
     // encodeCellEdits): `columns` identifiers the worker validates and quotes,
     // `edits` one JSON text of tagged values bound as a value and expanded by
-    // SQLite (jsonb_each), never SQL text, and `shown` the tagged value a one-cell
-    // edit replaces, only compared. The seventh argument is the undo limit
+    // SQLite (jsonb_each), never SQL text, and `page` what the page showed of the
+    // rows, only compared (`check_shown_rows_payload`). The seventh argument is the undo limit
     // (see insertRowWithHistory), covering the batch's prior values, which stay in
     // the sidecar's TEMP tables; the answer is the history handle and the rows a
     // key write moved.
@@ -630,17 +631,35 @@ fn history_id_ok(value: &serde_json::Value) -> bool {
     value.as_u64().is_some_and(|id| (1..=MAX_HISTORY_ENTRY_ID).contains(&id))
 }
 
-/// The engine-history methods carry ids only: `undoHistoryEntry` and
+/// The most text of shown rows an undo or a redo carries, in UTF-16 units:
+/// MAX_KEPT_ROWS_UNITS of viewer/src/core/shown-rows.ts, which sends none
+/// where there is more.
+const MAX_KEPT_ROWS_UNITS: usize = 64 * 1024;
+
+/// What an undo or a redo of a cell edit may carry beside its id: what the page
+/// showed of the edit's rows (`check_shown_rows_payload`), always with the
+/// rows, never with an answered question, and small.
+fn kept_rows_ok(page: &serde_json::Value) -> bool {
+    let units = |v: &serde_json::Value| v.as_str().map_or(0, |s| s.encode_utf16().count());
+    let names = page.get("columns").and_then(|c| c.as_array()).map_or(0, |c| c.iter().map(units).sum::<usize>());
+    page.get("anyway").is_none()
+        && page.get("rows").is_some_and(|rows| rows.is_string() && names + units(rows) <= MAX_KEPT_ROWS_UNITS)
+}
+
+/// The engine-history methods carry ids: `undoHistoryEntry` and
 /// `redoHistoryEntry` exactly one, `dropHistoryEntries` one array of at most
 /// MAX_DROPPED_HISTORY_ENTRIES. The history itself (prior values, row images)
-/// stays in the sidecar's TEMP tables and never crosses the shell, so the gate
-/// admits nothing else on these methods.
+/// stays in the sidecar's TEMP tables and never crosses the shell. Beside its
+/// id an undo or a redo may carry what the page showed of the rows, which the
+/// engine only compares (`kept_rows_ok`); the gate admits nothing else.
 fn check_history_payload(method: &str, payload: Option<&serde_json::Value>) -> Result<(), String> {
-    let args = payload.and_then(|p| p.as_array());
+    let args = payload.and_then(|p| p.as_array()).map(|args| args.as_slice());
     let ok = match (method, args) {
-        ("dropHistoryEntries" | "historyEntriesHeld", Some(args)) => args.len() == 1
-            && args[0].as_array().is_some_and(|ids| ids.len() <= MAX_DROPPED_HISTORY_ENTRIES && ids.iter().all(history_id_ok)),
-        (_, Some(args)) => args.len() == 1 && history_id_ok(&args[0]),
+        ("dropHistoryEntries" | "historyEntriesHeld", Some([ids])) => ids
+            .as_array()
+            .is_some_and(|ids| ids.len() <= MAX_DROPPED_HISTORY_ENTRIES && ids.iter().all(history_id_ok)),
+        ("undoHistoryEntry" | "redoHistoryEntry", Some([id])) => history_id_ok(id),
+        ("undoHistoryEntry" | "redoHistoryEntry", Some([id, page])) => history_id_ok(id) && kept_rows_ok(page),
         _ => false,
     };
     if ok {
@@ -652,7 +671,8 @@ fn check_history_payload(method: &str, payload: Option<&serde_json::Value>) -> R
         ))
     } else {
         Err(format!(
-            "ERR_NATIVE_ENVELOPE_MALFORMED: {method} payload must be [id], an integer from 1 to {MAX_HISTORY_ENTRY_ID}"
+            "ERR_NATIVE_ENVELOPE_MALFORMED: {method} payload must be [id], an integer from 1 to {MAX_HISTORY_ENTRY_ID}, \
+             or [id, page] with the shown rows of a cell edit, at most {MAX_KEPT_ROWS_UNITS} UTF-16 units"
         ))
     }
 }
@@ -713,6 +733,53 @@ fn check_view_history_payload(method: &str, payload: Option<&serde_json::Value>)
         Err(format!(
             "ERR_NATIVE_ENVELOPE_MALFORMED: {method} replays only a view's history entry \
              (modificationType view_create, view_edit or view_drop); cell and row history is replayed by id"
+        ))
+    }
+}
+
+/// The longest version of the file a page answer carries, and the most columns a table has.
+const MAX_FILE_VERSION_UNITS: usize = 64;
+const MAX_SHOWN_COLUMNS: usize = 2000;
+
+/// What a change of rows, or its undo, carries of what its page showed (`page`:
+/// viewer/src/core/shown-rows.ts), where it has any: the version of the file
+/// the rows were read under or null, then maybe the shown values as one JSON
+/// text with their column names, and with those maybe the id of the question the
+/// user answered. The engine compares all of it with stored values and checks it
+/// again, since a payload in pieces is assembled past this gate.
+fn check_shown_rows_payload(method: &str, payload: Option<&serde_json::Value>) -> Result<(), String> {
+    let args = payload.and_then(|p| p.as_array());
+    let page = match method {
+        "replaceOversizedCell" => args.and_then(|a| a.get(6)),
+        "undoHistoryEntry" | "redoHistoryEntry" => args.and_then(|a| a.get(1)),
+        _ => args.and_then(|a| a.get(1)).and_then(|request| request.get("page")),
+    };
+    let Some(page) = page else { return Ok(()) };
+    let ok = page.as_object().is_some_and(|fields| {
+        let read_at = fields.get("readAt").is_some_and(|v| match v.as_str() {
+            Some(s) => (1..=MAX_FILE_VERSION_UNITS).contains(&s.encode_utf16().count()),
+            None => v.is_null(),
+        });
+        let rows = match (fields.get("columns"), fields.get("rows")) {
+            (None, None) => Some(false),
+            (Some(columns), Some(rows)) => columns
+                .as_array()
+                .filter(|c| c.len() <= MAX_SHOWN_COLUMNS && c.iter().all(|name| name.is_string()))
+                .and_then(|_| rows.as_str())
+                .map(|_| true),
+            _ => None,
+        };
+        let anyway = fields.get("anyway").is_none_or(|id| {
+            rows == Some(true) && history_id_ok(id)
+        });
+        let known = fields.keys().all(|key| matches!(key.as_str(), "readAt" | "columns" | "rows" | "anyway"));
+        read_at && rows.is_some() && anyway && known
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "ERR_NATIVE_ENVELOPE_MALFORMED: {method} carries shown rows that are not {{readAt, columns?, rows?, anyway?}}"
         ))
     }
 }
@@ -810,11 +877,16 @@ pub(crate) fn gate_envelope(envelope_json: &str, bound_path: &str) -> Result<Mes
     check_payload_transfer(method, content)?;
     match method {
         "nativeTransfer" => check_native_transfer(content.get("payload"))?,
-        "undoHistoryEntry" | "redoHistoryEntry" | "dropHistoryEntries" | "historyEntriesHeld" => {
-            check_history_payload(method, content.get("payload"))?
+        "undoHistoryEntry" | "redoHistoryEntry" => {
+            check_history_payload(method, content.get("payload"))?;
+            check_shown_rows_payload(method, content.get("payload"))?
         }
+        "dropHistoryEntries" | "historyEntriesHeld" => check_history_payload(method, content.get("payload"))?,
         "undoModification" | "redoModification" => check_view_history_payload(method, content.get("payload"))?,
         "startKeyOrderRead" => check_key_order_intent_payload(content)?,
+        "updateCellBatch" | "deleteRows" | "replaceOversizedCell" => {
+            check_shown_rows_payload(method, content.get("payload"))?
+        }
         // A transport method admitted without a payload check of its own would
         // reach the sidecar unjudged.
         _ if TRANSPORT_METHODS.contains(&method) => {
@@ -8343,7 +8415,32 @@ mod tests {
                 let err = gate_envelope(&invoke(method, payload.clone()), BOUND).unwrap_err();
                 assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED") && err.contains("[id]"), "{method} {payload}: {err}");
             }
-            // Never in pieces: an id fits any frame.
+            // With an id, what the page showed of a cell edit's rows: whole and small.
+            let page = |rows: usize| json!({ "readAt": "7:12", "columns": ["a", "b"], "rows": "\u{e9}".repeat(rows) });
+            for payload in [json!([1, page(0)]), json!([MAX_HISTORY_ENTRY_ID, page(MAX_KEPT_ROWS_UNITS - 2)])] {
+                let admitted = gate_envelope(&invoke(method, payload), BOUND);
+                assert!(admitted.is_ok(), "{method}: {admitted:?}");
+            }
+            for payload in [
+                json!([1, page(MAX_KEPT_ROWS_UNITS - 1)]),
+                json!([1, { "readAt": "7:12", "columns": ["a".repeat(MAX_KEPT_ROWS_UNITS)], "rows": "[]" }]),
+                json!([1, { "readAt": "7:12" }]),
+                json!([1, { "readAt": "7:12", "rows": "[]" }]),
+                json!([1, { "columns": ["a"], "rows": "[]" }]),
+                json!([1, { "readAt": 7, "columns": ["a"], "rows": "[]" }]),
+                json!([1, { "readAt": "7:12", "columns": ["a"], "rows": ["[]"] }]),
+                json!([1, { "readAt": "7:12", "columns": ["a"], "rows": "[]", "anyway": 1 }]),
+                json!([1, { "readAt": "7:12", "columns": ["a"], "rows": "[]", "values": [] }]),
+                json!([1, null]),
+                json!([1, "[]"]),
+                json!([0, page(0)]),
+                json!([page(0)]),
+                json!([1, page(0), 1]),
+            ] {
+                let err = gate_envelope(&invoke(method, payload), BOUND).unwrap_err();
+                assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED"), "{method}: {err}");
+            }
+            // Never in pieces: either fits any frame.
             let transfer = json!({ "payloadTransfer": { "id": "t", "length": 5, "parts": 1 } });
             assert!(gate_envelope(&invoke_with(method, transfer), BOUND).is_err());
         }
@@ -8353,9 +8450,63 @@ mod tests {
             for payload in [json!([[]]), json!([[1, 2, 3]]), json!([many])] {
                 assert!(gate_envelope(&invoke(method, payload), BOUND).is_ok(), "{method}");
             }
-            for payload in [json!([]), json!([1]), json!([[0]]), json!([[1, "2"]]), json!([[1.5]]), json!([[1], [2]]), json!([too_many])] {
+            for payload in [json!([]), json!([1]), json!([[0]]), json!([[1, "2"]]), json!([[1.5]]), json!([[1], [2]]), json!([[1], { "readAt": null }]), json!([too_many])] {
                 let err = gate_envelope(&invoke(method, payload.clone()), BOUND).unwrap_err();
                 assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED"), "{method} {payload}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gate_admits_what_a_page_showed_of_the_rows_of_a_change_and_nothing_else() {
+        use serde_json::json;
+        let request = json!({ "identity": "rowid", "ids": "[[1]]", "n": 1 });
+        let payload = |method: &str, page: serde_json::Value| {
+            if method == "replaceOversizedCell" {
+                return json!(["t", 1, "c", "v", null, null, page]);
+            }
+            let mut held = request.clone();
+            held["page"] = page;
+            json!(["t", held])
+        };
+        let rows = r#"[[1,[1,2],0]]"#;
+        for method in ["updateCellBatch", "deleteRows", "replaceOversizedCell"] {
+            assert!(gate_envelope(&invoke(method, json!(["t", request])), BOUND).is_ok(), "{method} without any");
+            for page in [
+                json!({ "readAt": null }),
+                json!({ "readAt": "7:12" }),
+                json!({ "readAt": "v".repeat(MAX_FILE_VERSION_UNITS) }),
+                json!({ "readAt": "7:12", "columns": ["a", "b"], "rows": rows }),
+                json!({ "readAt": null, "columns": vec!["c"; MAX_SHOWN_COLUMNS], "rows": rows, "anyway": 1 }),
+                json!({ "readAt": null, "columns": [], "rows": "", "anyway": MAX_HISTORY_ENTRY_ID }),
+            ] {
+                let admitted = gate_envelope(&invoke(method, payload(method, page.clone())), BOUND);
+                assert!(admitted.is_ok(), "{method} {admitted:?}");
+            }
+            for page in [
+                json!(null),
+                json!(1),
+                json!("7:12"),
+                json!([]),
+                json!({}),
+                json!({ "readAt": 7 }),
+                json!({ "readAt": "" }),
+                json!({ "readAt": "v".repeat(MAX_FILE_VERSION_UNITS + 1) }),
+                json!({ "readAt": null, "sql": "x" }),
+                json!({ "readAt": null, "columns": ["a"] }),
+                json!({ "readAt": null, "rows": rows }),
+                json!({ "readAt": null, "columns": "a", "rows": rows }),
+                json!({ "readAt": null, "columns": [1], "rows": rows }),
+                json!({ "readAt": null, "columns": vec!["c"; MAX_SHOWN_COLUMNS + 1], "rows": rows }),
+                json!({ "readAt": null, "columns": ["a"], "rows": [[1]] }),
+                json!({ "readAt": null, "anyway": 1 }),
+                json!({ "readAt": null, "columns": ["a"], "rows": rows, "anyway": 0 }),
+                json!({ "readAt": null, "columns": ["a"], "rows": rows, "anyway": 1.5 }),
+                json!({ "readAt": null, "columns": ["a"], "rows": rows, "anyway": true }),
+                json!({ "readAt": null, "columns": ["a"], "rows": rows, "anyway": MAX_HISTORY_ENTRY_ID + 1 }),
+            ] {
+                let err = gate_envelope(&invoke(method, payload(method, page.clone())), BOUND).unwrap_err();
+                assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED") && err.contains("shown rows"), "{method} {page}: {err}");
             }
         }
     }
@@ -10191,6 +10342,33 @@ mod tests {
             route_payload(&core, answer(id));
             rx
         })
+    }
+
+    /// Text a database holds can decode to half a surrogate pair, which JSON.stringify
+    /// escapes and serde_json refuses to build a string of. The shell builds none of
+    /// an answer's text, so such an answer reaches its page as the sidecar wrote it.
+    #[test]
+    fn an_answer_with_half_a_surrogate_pair_reaches_its_page() {
+        for rest in [
+            r#""success":true,"data":{"rows":[["a\ud800",1]]}"#,
+            r#""success":false,"error":{"code":"ERR_ROWS_CHANGED","message":"a\udc00b"}"#,
+        ] {
+            assert!(serde_json::from_str::<serde_json::Value>(&format!("{{{rest}}}")).is_err(), "control: {rest}");
+            let manager = Arc::new(NativeSidecar::default());
+            let (id, core, rx) = fake_entry(&manager, BOUND_A);
+            let sidecar = answer_with(core, rx, move |message_id| {
+                format!(r#"{{"channel":"rpc","content":{{"kind":"response",{rest},"messageId":{message_id}}}}}"#).into_bytes()
+            });
+            let answer = tauri::async_runtime::block_on(rpc_awaited_within(
+                &manager,
+                &id,
+                &invoke("fetchSchema", serde_json::json!([])),
+                Duration::from_secs(5),
+            ))
+            .expect("the answer reaches its waiter");
+            assert!(answer.contains(rest), "verbatim: {answer}");
+            sidecar.join().unwrap();
+        }
     }
 
     /// The shell checks a packed page's whole structure before any byte of it

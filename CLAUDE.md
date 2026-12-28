@@ -23,7 +23,7 @@ This file holds what every change needs. The details are in `docs/internals/`. *
 - **CSP and pins:** do not weaken the CSP, the isolation headers or the navigation pin, also not to debug.
 - **Commands:** do not block in a command's body, sync or async. Make it an `async fn` that hands the work to `crate::blocking`.
 - **Identity:** a replaced or second file is noticed by the shell, by DbId and file identity, never by a path the page sends.
-- **Undo:** the page sends ids, never values. SQL is built only from ids the engine minted and quoted identifiers.
+- **Undo:** the page sends ids and, only to be compared, the rows it showed; never a value that is written. SQL is built only from ids the engine minted and quoted identifiers.
 - **Dialogs:** do not use `window.confirm`; confirmations are the app's own modals.
 - **Public text:** no unfixed weakness, and no account of how a security bug worked, in comments, test names, commits, pull requests or the changelog.
 - **Local files:** `docs/superpowers/`, `.superpowers/` and `.playwright-mcp/` are never committed.

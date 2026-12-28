@@ -119,6 +119,12 @@ export const state = {
     filterQuery: '',
     selectedRowIds: new Set(),
     gridData: [],
+    // What gridData was read as: { dataVersion (of the file, natively), columns }.
+    // Committed with it (grid-data.js commitRows).
+    gridSource: null,
+    // Selected row identity -> what a page now off screen showed of the row
+    // (shown-rows.js keepSelectedRowsShown).
+    selectedRowsShown: null,
     // Sparse row/data-column exact text for SQLite INTEGERs outside JS's safe
     // range. General grid values stay numbers for backward compatibility.
     gridExactIntegerTexts: {},

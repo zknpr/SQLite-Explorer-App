@@ -155,7 +155,7 @@ async function requestCloseDatabase(dbId) {
         const activeId = host.activeDatabaseId();
         // Browser confirm is unavailable in the desktop webview. Reuse the
         // in-page dialog; cancellation and database switches settle it false.
-        const discard = await confirmClose({
+        const discard = await withSaveHeld(dbId, () => confirmClose({
             title: 'Unsaved changes',
             // The file's own name is a `{name}` part, never text spliced into
             // the app's: on most systems a file name may hold a newline.
@@ -164,7 +164,7 @@ async function requestCloseDatabase(dbId) {
                 'Closing it discards them. Close without saving?'
             ],
             confirmLabel: 'Close without saving'
-        });
+        }));
         if (discard !== true) return false;
         // The prompt is asynchronous: a menu action can switch or close a
         // database before the answer. Never apply a stale close to a new view.
@@ -176,6 +176,16 @@ async function requestCloseDatabase(dbId) {
 }
 
 // ---- internals ------------------------------------------------------------
+
+/** `ask()`'s answer. A Save of `dbId` that waits for another program does not finish behind the question. */
+async function withSaveHeld(dbId, ask) {
+    const release = host.holdSave?.(dbId);
+    try {
+        return await ask();
+    } finally {
+        release?.();
+    }
+}
 
 /**
  * 0-based position for ⌘1-9, or null.

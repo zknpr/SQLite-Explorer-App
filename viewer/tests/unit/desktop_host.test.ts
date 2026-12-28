@@ -3466,6 +3466,127 @@ test('every native change but setPragma asks its own frame for the session trans
   assert.equal(flags.filter(([method, flag]) => method === 'runQuery' && flag).length, 0);
 });
 
+// What the page showed of the rows (src/core/shown-rows.ts): the version alone,
+// then the values in the same turn once the engine asks for them.
+test('a native change carries what its page showed, and a WebAssembly one does not', async () => {
+  const refusal = (error: Record<string, unknown>) => Object.assign(new Error(String(error.message)), { more: { error } });
+  const needed = () => refusal({ name: 'ShownRowsNeededError', code: 'ERR_SHOWN_ROWS_NEEDED', message: 'needed' });
+  const changed = () => refusal({ name: 'RowsChangedError', code: 'ERR_ROWS_CHANGED', question: 4, rows: 1, changed: 1, unknown: 1, message: 'changed' });
+  const answers: Array<() => unknown> = [];
+  const pages: unknown[] = [];
+  const made = (page: unknown, answer: unknown) => { pages.push(page); (answers.shift() ?? (() => undefined))(); return answer; };
+  const history = { id: 9, bytes: 64, rows: 1 };
+  const { host, nativeLog } = makeNativeHost({
+    updateCellBatch: (args) => made((args[1] as { page?: unknown }).page, { history, moved: [] }),
+    deleteRows: (args) => made((args[1] as { page?: unknown }).page, { history })
+  });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  const guard = { readAt: '7:1', shown: () => ({ columns: ['c'], rows: '[[1,0]]' }) };
+  const changes: Array<[string, unknown[]]> = [
+    ['updateCell', ['t', 1, 'c', 'v', 'o', 1048576, guard]],
+    ['updateCellBatch', ['t', [{ rowId: 1, column: 'c', value: 'v' }], undefined, 1048576, guard]],
+    ['deleteRows', ['t', [1], guard]]
+  ];
+  for (const [method, args] of changes) {
+    pages.length = 0;
+    await host.invoke(method, args);
+    assert.deepEqual(pages, [{ readAt: '7:1' }], `${method}: one request, and no value in it`);
+    // A Save asked for meanwhile waits for both requests: they are one turn.
+    pages.length = 0;
+    answers.push(() => { throw needed(); });
+    const from = nativeLog.envelopes.length;
+    await Promise.all([host.invoke(method, args), host.saveToDisk()]);
+    assert.deepEqual(pages, [{ readAt: '7:1' }, { readAt: '7:1', columns: ['c'], rows: '[[1,0]]' }], method);
+    const engineMethod = method === 'deleteRows' ? method : 'updateCellBatch';
+    assert.deepEqual(nativeLog.envelopes.slice(from).map(e => (e.content.payload[0] === 'COMMIT' ? 'COMMIT' : e.content.targetMethod))
+      .filter(name => name === engineMethod || name === 'COMMIT'), [engineMethod, engineMethod, 'COMMIT']);
+    // The question reaches the page with its fields, and its answer the engine.
+    answers.push(() => { throw changed(); });
+    await assert.rejects(host.invoke(method, args), (error: any) => error.code === 'ERR_ROWS_CHANGED' && error.question === 4 && error.unknown === 1);
+    pages.length = 0;
+    await host.invoke(method, [...args.slice(0, -1), { ...guard, anyway: 4 }]);
+    assert.deepEqual(pages, [{ readAt: '7:1', columns: ['c'], rows: '[[1,0]]', anyway: 4 }], method);
+    pages.length = 0;
+    await host.invoke(method, args.slice(0, -1));
+    assert.deepEqual(pages, [undefined], `${method}: held to nothing where the page says nothing`);
+  }
+
+  const sent: unknown[][] = [];
+  const own = makeHost(withHistoryRoutes({
+    initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }), ping: () => true,
+    deleteRows: (args: unknown[]) => { sent.push(args); return { history }; }
+  }) as never, { readDatabaseBytes: async () => new Uint8Array(16) });
+  await own.host.start();
+  own.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await own.host.openFromShellPath('/tmp/w.db');
+  await own.host.invoke('deleteRows', ['t', [1], guard]);
+  assert.equal(sent.length, 1);
+  assert.equal(JSON.stringify(sent[0]).includes('readAt'), false);
+});
+
+test('the undo and redo of a native cell edit carry what its page showed of the rows, where the edit kept it', async () => {
+  const more: Record<string, unknown> = {};
+  let id = 0;
+  let replays: unknown[][] = [];
+  const engine = {
+    updateCellBatch: () => ({ history: { id: ++id, bytes: 64 }, moved: [], madeUnder: '7:3', ...more }),
+    undoHistoryEntry: (args: unknown[]) => { replays.push(args); return {}; },
+    redoHistoryEntry: (args: unknown[]) => { replays.push(args); return {}; }
+  };
+  const { host } = makeNativeHost(engine, {}, { loadSettings: async () => ({ maxUndoMemory: 1048576 }) });
+  await host.start();
+  host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await host.openFromShellPath('/tmp/y.db');
+  const shown = { columns: ['c', 'd'], rows: '[[1,[6,"a"],[6,"b"]]]' };
+  const guard = { readAt: '7:1', shown: () => shown, keep: () => ({ bytes: 100, shown: () => shown }) };
+  const edit = (held: unknown) => host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576, held]);
+  const undone = async () => {
+    replays = [];
+    assert.equal((await host.invoke('triggerUndo', []) as { performed: boolean }).performed, true);
+    return replays[0];
+  };
+  await edit(guard);
+  const page = { readAt: '7:3', ...shown };
+  assert.deepEqual(await undone(), [id, page], 'under the version the edit was made in');
+  await host.invoke('triggerRedo', []);
+  assert.deepEqual(replays[1], [id, page]);
+
+  // As before: an answered question, more than is kept, a moved row, an engine that names no version.
+  for (const [held, answer] of [
+    [{ ...guard, anyway: 4 }, {}], [{ ...guard, keep: () => null }, {}], [{ readAt: '7:1', shown: guard.shown }, {}], [undefined, {}],
+    [guard, { moved: [[0, 5]] }], [guard, { madeUnder: undefined }]
+  ] as Array<[unknown, Record<string, unknown>]>) {
+    Object.assign(more, { moved: [], madeUnder: '7:3' }, answer);
+    await edit(held);
+    assert.deepEqual(await undone(), [id], JSON.stringify([held, answer]));
+  }
+  Object.assign(more, { moved: [], madeUnder: '7:3' });
+  // Sent behind another change, whose value the page need not show yet.
+  await Promise.all([edit(guard), edit(guard)]);
+  assert.deepEqual([await undone(), await undone()], [[id], [id - 1, page]]);
+  // What is kept counts against the undo memory.
+  const large = { ...guard, keep: () => ({ bytes: 600000, shown: () => shown }) };
+  await edit(large);
+  await edit(large);
+  await undone();
+  assert.equal((await host.invoke('triggerUndo', []) as { performed: boolean }).performed, false);
+
+  const own = makeHost(withHistoryRoutes({
+    initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }), ping: () => true,
+    updateCellBatch: () => ({ history: { id: 9, bytes: 64 }, moved: [] }),
+    undoHistoryEntry: engine.undoHistoryEntry
+  }) as never, { readDatabaseBytes: async () => new Uint8Array(16) });
+  await own.host.start();
+  own.host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+  await own.host.openFromShellPath('/tmp/w.db');
+  await own.host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576, { ...guard, keep: () => assert.fail('kept on WebAssembly') }]);
+  replays = [];
+  await own.host.invoke('triggerUndo', []);
+  assert.deepEqual(replays, [[9]]);
+});
+
 test('native transport errors reject the pending call with the structured reason', async () => {
   const { members } = makeNativeBridgeMembers({
     initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }),

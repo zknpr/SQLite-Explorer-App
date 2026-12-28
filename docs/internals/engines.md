@@ -17,7 +17,19 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   `endEmptyTransaction`) and says that nothing went with it (`heldNothing`, on which the host keeps its
   history), so nothing is held against other programs with nothing for the user to save, and the next
   change starts from the file as it is. It stays open where a change made in it holds work (one undone since
-  included, which redo needs), or a console run or a pragma change ran in it. A change whose failure ended the
+  included, where its undo did not end the transaction), or a console run or a pragma change ran in it.
+  An undo or a redo that leaves nothing in the transaction ends it too (`worker.js` `endUndoneTransaction`):
+  every entry made, undone or redone in it is back where the transaction found it (`transactionHistory` counts
+  them by id), and nothing else ran in it. A console run, a pragma, a schema or view change, any other message
+  that is not known to leave nothing (`countsInHistory`), an applied entry that was dropped, and an open cell
+  read keep it open. It is ended by `ROLLBACK`, never `COMMIT`. TEMP goes back with it, so the history of the
+  entries made in it, which a redo needs, is read before, checked value by value against what stands there
+  (`engine-history.js` `carryEntries`), and written again after (`restoreCarried`), under no more than a read
+  lock while it runs (SQLite takes one for `json_each`). A history past `MAX_CARRIED_BYTES` (1 MiB) or
+  `MAX_CARRIED_STEPS` (about 1,600 cells, or 70 rows of 50 columns), or one that would not come back exactly,
+  leaves the transaction open and other programs locked out, as an unsaved change does. A history that cannot
+  be written again is lost whole, and the answer says so (`historyLost`), on which the host forgets what could
+  be redone. The answer's `nativeSession` tells the host that no transaction is open. A change whose failure ended the
   transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). A
   statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
   refuses its writes and rolls it back at the `COMMIT`: with unsaved changes, that statement's error
@@ -188,9 +200,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   `sqlite_dbpage`). Any other console statement drops it (a ROLLBACK, a schema statement, a pragma that
   sets something), as do a console statement that fails or ends its transaction other than by a commit,
   another program's schema change (`schema_version`), and any
-  failure but two (`worker.js` `keyOrderAfterFailure`): the host's deferred `BEGIN` refused inside
+  failure but three (`worker.js` `keyOrderAfterFailure`): the host's deferred `BEGIN` refused inside
   a transaction (the probe's, or `ensureSessionTxn`'s for a change or a console run outside its
-  frame), and a
+  frame), a Save's `COMMIT` that another program's lock refused, and a
   write refused at statement level (a SQLite code in `STATEMENT_LEVEL_CODES`:
   NOT NULL, an unknown column, `query_only`, another program's lock) whose reply savepoint the sidecar then rolls back
   (`native-host.js` `runWithReplyTransfer`), which keeps what was read before that write and
@@ -199,7 +211,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   are read where sql.js reports the failure, `recordSqlJsFailures`, since its errors carry neither). Every
   rollback drops it, but a cell read session's, which takes back only its own reads (its close
   ends the transaction its `SAVEPOINT` began: `cellReadSessionEndedItsTransaction`), and the one that
-  ends a refused change's transaction, in which nothing was written (`endEmptyTransaction`). A sidecar ends on stdin EOF, else on its orphan watchdog
+  ends a refused change's transaction, in which nothing was written (`endEmptyTransaction`); the one that ends an
+  undone change's drops it (`endUndoneTransaction`). A sidecar ends on stdin EOF, else on its orphan watchdog
   (`parent-watch.js`). Before it exits it interrupts what runs on the thread pool and takes an unsaved
   change back (`native-host.js` `closeDatabaseForExit`): under a rollback journal the close rolls the
   open transaction back, so the main file, which holds part of a change larger than the page cache
@@ -322,26 +335,88 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   that refusal is SQLITE_BUSY like a lock another program holds now. Extended result codes
   (`sqlite3_extended_result_codes`) in the runtime's next reship would let it refuse at once.
 
+- **A Save that another program's lock refuses** (native). Under a rollback journal a program that only
+  reads refuses the `COMMIT` too (in WAL mode a reader refuses none); SQLite keeps the transaction, and with it a lock
+  under which no other program can begin to read, until the `COMMIT` goes through or the transaction ends. So does one with
+  nothing unsaved, which an undo of a very large change or of a view's leaves open. The
+  `COMMIT` waits for the lock in SQLite for `LOCK_WAIT_MS` (600 ms, `native-host.js`), during which every other
+  call on the database waits; the worker then names the refusal `ERR_NATIVE_COMMIT_LOCKED`, and the host words
+  it (`desktop-host.js` `endSessionTxn`). The user's Save and Auto-Commit's finish by themselves (`waitToSave`):
+  the `COMMIT` is sent again every `SAVE_RETRY_MS` (500 ms), without the lock wait (`lockWait: false` on its
+  envelope), in a Save's turn, and never while a turn is taken, a change is coming, a call is out, a cell read is
+  open or the user is asked whether to close or refresh. It writes only what was there when Save was pressed: a
+  change, an undo, a redo, a pragma change and a console run that may write end the wait as they are asked for
+  (`takeTurn`), and so do a refresh, a close, a new Save and Cancel; a try whose history moved since the refusal
+  sends nothing. A refused try keeps the key order, and drops the facts as any failure does. The title, the tab and the shell say unsaved until it is through, and the footer has a line of
+  its own (`saveProgress`, `unsaved-notice.js`), with how it ended. Any other failure ends it and is told. An export
+  that saves first is refused at once (`waitForLock` is the caller's choice) and starts no wait.
 - **Auto-Commit** (`instantCommit`, `desktop-host.js` `saveOnChange`). Each change is saved in its own turn
   once the history holds it: a grid change, a schema or pragma change, a console run that wrote, an undo and a
   redo. The change's answer is its own. A Save refused with the change still pending (a COMMIT that left the
   transaction open, a file the shell would not write, `keptPending`) does not make it a failure, or the user
   would make it again: the title, the tab and the shell say unsaved, and a line of its own in the footer names
   the reason until that database has nothing unsaved (`changeNotSaved`, `unsaved-notice.js`). The next change or Save
-  writes both. The change is refused only where it may be lost: a COMMIT that ended the transaction, a
+  writes both. One that another program's lock refused waits for that program, as above. The change is refused only where it may be lost: a COMMIT that ended the transaction, a
   database that is gone.
-- **An edited cell is held against what its page showed (native).** Another program can commit while a
+- **A change of rows is held against what their page showed (native).** Another program can commit while a
   page is on screen, and a row's identity can then name another row: `VACUUM` gives the rows of a table
-  with no key and no index new rowids, and a deleted last rowid is given out again. So an edit of one
-  cell (an editor's, not a batch) carries the value its editor opened on (`history-codec.ts`
-  `encodeShownValue`; nothing where the page may not hold the stored value: a file put in the cell, an
-  integer past 2^53, text that did not decode, bytes). The edit compares it with
-  the stored value, in the write's own transaction, when `data_version` is no longer the one the
-  table's last page was read under (`pageDataVersions`, `cellChangeCheck`), and is refused where
-  they differ: every edit of such a page, since a session's first may meet a row that did not move. A moved `data_version` refuses nothing by itself: any commit in any
-  table moves it. The refused edit's transaction is ended like any refused change's
-  (`endEmptyTransaction`), so the table chosen again reads the file as it is. The reading of `data_version` adds about 0.1 M instructions to a page
-  (December 23, 2026).
+  with no key and no index new rowids, and a deleted last rowid is given out again. So every page answer
+  carries the version of the file its rows were read under (`worker.js` `fileVersion`: `data_version`, with
+  a tag of the connection), and a delete, a batch edit and an edit of one cell carry it back (`page`,
+  `src/core/shown-rows.ts`). The engine compares it first in the change's own savepoint, where its snapshot
+  is fixed (`refuseChangedRows`). While nobody else commits that is all: no value is sent or read.
+  - A moved version says only that something was committed, in any table. The change is refused with
+    `ERR_SHOWN_ROWS_NEEDED` and the host sends it again with the values the page showed
+    (`callHeldToPage`), which are compared with the stored ones. Both requests are one turn of the host: a Save
+    or an undo asked for meanwhile waits for them. Another change can be made between them; one of the grid
+    that was asked for behind others reads what the page shows once those were answered
+    (`shown-rows.js` `sendBehindOthers`), so it is not asked about what they wrote. It does not wait behind an
+    open question: an undo asked for before the answer waits for this change, and the answered one for the undo.
+  - A delete is asked about when any shown value of a row is another one; an edit when an edited cell is, or
+    when more than half of the row's other shown columns are, so one column that always changes does not ask
+    in a table of some width.
+  - Not compared, and not counted: the identity; an integer past 2^53 without its exact text; NULL both times.
+    A BLOB, and a value the page has the start of or only the bytes of (`oversizedCells`: cut for the page's room, or text
+    that did not decode), goes as `[tag, start, size]` (`encodePart`) and is compared by its class, its exact size and
+    that start (`isShownPart`). So a change behind the start that leaves the size is not noticed: seeing it would take a
+    read of every large value whole with each page. The engine reads no more of a stored value than the longest start shown in
+    its column, for so many rows at a time that it stays within `COMPARED_START_UNITS`. Runs of replacement marks count as
+    one, since the engines decode broken bytes to different numbers of them. A cell shows what was typed, so a number and the text affinity makes of it are the same
+    (`isShownValue`). A shown column the table no longer has is a difference. A row the page has no values of
+    is always asked about, and rows read under different versions, or under none, always send their values.
+  - The refusal is `ERR_ROWS_CHANGED`: how many rows, and the first difference, shortened to the part that
+    differs; its message, which the worker logs, names no value. The page asks
+    (`core/ui/modules/shown-rows.js`): Reload, the default, loads the table again; "Go on anyway" sends the
+    change once more with the question's number; Escape does nothing. The engine keeps the differences of its
+    last questions (`rowQuestions`), so a yes covers what was asked about and more found by then is asked
+    about again, and the rows are read again after the change (`showRowsGoneOver`). The refused change's transaction is ended like any refused change's
+    (`endEmptyTransaction`), so the reload reads the file as it is. A row that is gone is refused as before.
+  - The page keeps with its grid what it was read as (`state.gridSource`), and with each selected row that
+    leaves the page what that page showed (`keepSelectedRowsShown`): a later page says nothing about it. An
+    open editor keeps the row it was opened on. Where the page wrote a cell itself it shows the new value;
+    until the page is read again the row's generated columns and a merged JSON value are not compared
+    (`noteRowWritten`). No trigger changed the others: an edit with a trigger that writes its own table is refused
+    (`assertUpdateHasNoTargetTableTriggerWrites`). A foreign key of a table to itself, updated with its parent, can
+    have: the grid shows those rows as they were until it is read again, and a change of one asks if another
+    program committed meanwhile. A selected row whose page was read before the table got other columns is held to
+    the ones both have (`guardOf`).
+  - An undo or a redo of a cell edit is held to the same rows. The history compares the edited cells itself, but a
+    row that was given the identity since can hold the same there. The edit's answer names the version it was
+    made under (`madeUnder`), the host keeps with the tracker's entry a copy of what the page showed of the rows
+    (`ShownRowsGuard.keep`), and the replay's request carries both (`replayPayload`). The engine compares the
+    version in the replay's savepoint and, only where it moved, the rows (`refuseReplayOnOtherRows`): with more than
+    half of a row's other columns different, the step is refused as for a changed cell
+    (`RowHistoryConflictError`) and stays where it is. Nothing is asked. Left out are the batch's edited columns
+    and those that follow other cells: generated ones, and a foreign key that is updated with its parent. The
+    user's own later edits are undone before this one, and any other trigger or foreign key action that could write
+    the row from another table is refused with the edit that would run it.
+  - An entry keeps at most 64 rows and 64 Ki units of text (`MAX_KEPT_ROWS`, `MAX_KEPT_ROWS_UNITS`), counted against
+    `maxUndoMemory`. They are copied at the edit and encoded at the undo: to encode 64 rows of 51 columns takes
+    nearly as long as their edit. Nothing is kept of an edit of more, of one that moved an identity, that was made
+    with "Go on anyway", that names a row the page has no values of, or that was asked for while another change or
+    step was on its way (the page may not show that one yet); and nothing is sent where the quoted text is over
+    the limit. There, and in a table with no other column to compare, the edited cells alone decide.
+  - WebAssembly edits its own copy of the file, so the host sends and keeps none of this there.
 - **The schema answer.** Natively SQLite writes `fetchSchema`'s answer as the JSON its frame carries
   (`row-identity.ts` `schemaAnswerJsonSql`, `worker.js` `readSchemaAnswerText`), and
   `native-host.js` puts that text into the frame as it is (`sendJsonAnswer`): with thousands of tables,
@@ -563,7 +638,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   changes the TEMP schema), and a row of
   `temp."__sqlx_history"`, in the savepoint of the change itself, and answers a handle
   (`history: {id, bytes, …}`). The page's `ModificationTracker` keeps the handle, never the
-  cell or row values (a view's entry still carries its definitions); undo and redo send `undoHistoryEntry`/`redoHistoryEntry` with the id. A replay is
+  cell or row values (a view's entry still carries its definitions); undo and redo send `undoHistoryEntry`/`redoHistoryEntry` with the id
+  and, natively, what the page showed of a cell edit's rows, to be compared ("A change of rows is held against what their page showed"). A replay is
   set based (`UPDATE … FROM`, OR ABORT) where nothing can see the write order, else ordered
   (a TEMP view whose INSTEAD OF triggers run one UPDATE a unit), and writes a cell only where
   it still holds exactly what the history recorded. A unit is a cell of a rowid edit, else a run
@@ -589,7 +665,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   rollback took back is made again (`settleDrops`); a reopen, Refresh From Disk or
   `temp_store` change drops it all; a page reload loses it. The native engine sets `temp_store = MEMORY` at open, so no
   history reaches a temp file beside a guarded database. The tracker charges each entry's
-  `history.bytes` against `maxUndoMemory` and keeps 100 entries. An unsaved change whose entry it let
+  `history.bytes`, and what it keeps of the shown rows, against `maxUndoMemory` and keeps 100 entries. An unsaved change whose entry it let
   go is still in the database, so that stays Edited until a Save or a whole rollback, whatever is
   undone (`uncommittedEntriesEvicted`). A change undo cannot cross (a schema change, a console write)
   leaves the history like any other: nothing replays the desktop's history onto a file, so the

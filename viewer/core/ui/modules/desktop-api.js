@@ -189,8 +189,10 @@ export const backendApi = {
     exportTable: (dbParams, columns, dbOptions, tableStore, exportOptions, extras) =>
         sendRpcRequest('exportTable', [dbParams, columns, dbOptions, tableStore, exportOptions, extras]),
 
-    // Database operations
-    updateCell: async (table, rowId, column, value, originalValue) => {
+    // Database operations. `page`, of a change that names rows: what the page
+    // showed of them (shown-rows.js), which goes with the request.
+    updateCell: async (table, rowId, column, value, originalValue, { page } = {}) => {
+        const guard = page ? [page] : [];
         const send = requestsForThisDatabase();
         const ask = questionsForThisDatabase('Replacing the large value');
         // Bounded like web-api.js: a prior that keeps changing under the
@@ -233,7 +235,8 @@ export const backendApi = {
                             storageClass: metadata.storageClass,
                             byteLength: metadata.byteLength
                         },
-                        DEFAULT_MAX_CELL_EDIT_BYTES
+                        DEFAULT_MAX_CELL_EDIT_BYTES,
+                        ...guard
                     ]);
                 } catch (error) {
                     if (isOversizedCellReplacementConflictError(error)) {
@@ -252,7 +255,8 @@ export const backendApi = {
                     column,
                     value,
                     originalValue,
-                    DEFAULT_MAX_CELL_EDIT_BYTES
+                    DEFAULT_MAX_CELL_EDIT_BYTES,
+                    ...guard
                 ]);
                 asked();
                 return await change;
@@ -290,7 +294,7 @@ export const backendApi = {
         'insertRow',
         [table, data, DEFAULT_MAX_CELL_EDIT_BYTES]
     ),
-    deleteRows: (table, rowIds) => sendRpcRequest('deleteRows', [table, rowIds]),
+    deleteRows: (table, rowIds, page) => sendRpcRequest('deleteRows', [table, rowIds, ...(page ? [page] : [])]),
     /**
      * Drop columns, after telling the user what it costs.
      *
@@ -425,9 +429,9 @@ export const backendApi = {
         if (declined) return declined;
         return send('dropView', [view, current.sql, triggerSnapshot]);
     },
-    updateCellBatch: (table, updates, label) => sendRpcRequest(
+    updateCellBatch: (table, updates, label, page) => sendRpcRequest(
         'updateCellBatch',
-        [table, updates, label, DEFAULT_MAX_CELL_EDIT_BYTES]
+        [table, updates, label, DEFAULT_MAX_CELL_EDIT_BYTES, ...(page ? [page] : [])]
     ),
     addColumn: (table, column, type, defaultValue) => sendRpcRequest('addColumn', [table, column, type, defaultValue]),
     fetchTableData: (table, options) => sendRpcRequest('fetchTableData', [table, options]),

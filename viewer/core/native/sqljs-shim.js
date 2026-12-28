@@ -2035,8 +2035,8 @@ export function createShimDatabase(config = {}, deps = {}) {
         },
 
         /**
-         * Give the next statement the full `lockWaitMs` again. Not part of
-         * the sql.js surface: the sidecar calls it as each request arrives,
+         * Give the next statement the full `lockWaitMs` again, or `ms`. Not part
+         * of the sql.js surface: the sidecar calls it as each request arrives,
          * so a request waits for another connection's lock once and every
          * later statement of the same request fails at once (see
          * `appliedLockWaitMs`). Set where that differs, where a statement
@@ -2049,9 +2049,9 @@ export function createShimDatabase(config = {}, deps = {}) {
          * argument as a table-valued function.
          * Nothing to restore on a closed connection.
          */
-        restoreLockWait() {
+        restoreLockWait(ms = lockWaitMs) {
             if (closed || poisoned !== null) return;
-            applyLockWait(lockWaitMs, lockWaitUnsure || lockWaitStatements.size > 0);
+            applyLockWait(ms, lockWaitUnsure || lockWaitStatements.size > 0);
             lockWaitUnsure = false;
         },
 

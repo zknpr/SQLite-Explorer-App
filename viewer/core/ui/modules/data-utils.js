@@ -164,7 +164,38 @@ export function getCellValueForDisplay(row, rowIdx, colIdx) {
     return getExactIntegerText(rowIdx, colIdx) ?? getCellValue(row, colIdx);
 }
 
+/**
+ * A row of the grid (its array) the page wrote itself -> its columns written
+ * with a value the page knows (true) or does not know (false).
+ */
+const writtenRows = new WeakMap();
+
+/** The page wrote `colIdx` of the row at `rowIdx`. `isKnown`: the grid shows what is stored there now. */
+export function noteRowWritten(rowIdx, colIdx, isKnown) {
+    const row = state.gridData[rowIdx];
+    if (!row) return;
+    if (!writtenRows.has(row)) writtenRows.set(row, new Map());
+    writtenRows.get(row).set(colIdx, isKnown);
+}
+
+/**
+ * The columns of a row whose stored value the page cannot know until it reads
+ * the row again: none of a row it did not write itself, else the generated
+ * ones too. No trigger changed another one: the engine refuses an edit with a
+ * trigger that writes the edited table (worker.js
+ * assertUpdateHasNoTargetTableTriggerWrites). A foreign key of the table to
+ * itself, updated with its parent, can have changed other rows: the grid shows
+ * those as they were until it is read again.
+ */
+export function getUnknownColumns(row, columns) {
+    const written = writtenRows.get(row);
+    if (!written) return undefined;
+    return new Set(columns.flatMap((column, index) => (written.get(index) ?? !column.isGenerated) ? [] : [index]));
+}
+
+/** Called for every cell of the grid the page writes itself. */
 export function clearExactIntegerText(rowIdx, colIdx) {
+    noteRowWritten(rowIdx, colIdx, true);
     const exactRow = state.gridExactIntegerTexts?.[rowIdx];
     if (!exactRow) return;
     delete exactRow[colIdx + getRowDataOffset()];

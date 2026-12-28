@@ -26,6 +26,19 @@
 - When another program has a database locked and the app opens a copy of it, the
   status line now says so, and what to do: close that program, then use
   File > Refresh From Disk, which opens the file itself again.
+- When another program has changed a row since the table was read, deleting or editing it now asks
+  first, on the native engine. The question shows the first difference and offers to load the table
+  again or to go on anyway. A delete asks when any value shown has changed; an edit when its own cell
+  has, or most of the row's other values. Of a value too large for the grid to show in full, it notices
+  a change of the size or of the part shown.
+- Undo and redo of a saved cell edit no longer write into another row when another program has
+  deleted the edited row and its id was used again, or has run `VACUUM`. They are refused, as for a
+  cell that has changed.
+- When another program is using the database, Save waits and finishes by itself as soon as that
+  program is done. The footer says so and can cancel it. A change made meanwhile ends the wait: save
+  again to write everything.
+- After an undo that leaves nothing unsaved, other programs can write to the database again without a
+  Save. After an undo of a very large change (about 1,600 cells or 1 MB) they still cannot.
 - The message for a database that cannot be opened or read again no longer starts with an
   internal error code.
 - Refresh From Disk no longer closes the tab when another program has the
