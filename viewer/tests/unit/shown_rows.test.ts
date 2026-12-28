@@ -21,8 +21,9 @@ test('a shown value is sent where it is the stored one, and 0 where it need not 
   assert.deepEqual(encodedValue('a\ud83d\ude00'), [TAG.TEXT, 'a\ud83d\ude00']);
   assert.deepEqual(encodedValue(Number.MAX_SAFE_INTEGER), [TAG.INTEGER, Number.MAX_SAFE_INTEGER]);
   assert.equal(encodedValue(0.1)[0], TAG.REAL);
-  // Rounded, not decoded, or not known.
-  for (const value of [2 ** 53, -(2 ** 60), 'a\ufffd', 'a\ud83d', undefined]) assert.equal(encodedValue(value), 0, String(value));
+  assert.deepEqual(encodedValue('a\ufffd'), [TAG.TEXT, 'a\ufffd']);
+  // Rounded, or not known.
+  for (const value of [2 ** 53, -(2 ** 60), undefined]) assert.equal(encodedValue(value), 0, String(value));
   // Bytes, and what the page has of a value it does not show whole, with the size of the stored one.
   const bytes = new Uint8Array([1, 255]);
   const oversized = (storageClass: 'text' | 'blob') => ({ oversized: { 1: { storageClass, byteLength: 9 } } });
@@ -176,10 +177,14 @@ test('the finding counts the rows, and quotes the first difference shortened', (
   assert.deepEqual(quotes('s'.repeat(200) + 'old end', 's'.repeat(200) + 'new'), ['"…' + 's'.repeat(20) + 'old end"', '"…' + 's'.repeat(20) + 'new"']);
   assert.deepEqual(quotes('s'.repeat(100), 's'.repeat(100) + 't'), ['"…' + 's'.repeat(20) + '"', '"…' + 's'.repeat(20) + 't"']);
   for (const quote of quotes(long + 'x'.repeat(100), long + '\ud83d\ude01' + 'x'.repeat(99))) assert.ok(quote!.length <= 85 && !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(quote!), quote!);
-  assert.deepEqual(quotes(null, new Uint8Array(0)), ['NULL', 'a BLOB']);
-  // Half a pair, as the native engine decodes some bytes: the shell takes no answer with one.
-  assert.deepEqual(quotes('plain', 'a\udc00b'), ['"plain"', '"a\ufffdb"']);
-  assert.deepEqual(quotes(5, undefined), ['5', 'no value (the column is gone)']);
+  assert.deepEqual(quotes(null, new Uint8Array(0)), ['NULL', 'a BLOB']);  assert.deepEqual(quotes(5, undefined), ['5', 'no value (the column is gone)']);
+});
+
+test('text with replacement marks is compared, and how many a run of them has does not count', () => {
+  const asks = (was: string, now: string) => compare({ 1: [was, 1, 1, 1] }, { 1: [now, 1, 1, 1] }).found !== null;
+  for (const now of ['a\ufffdb', 'a\ufffd\ufffdb', 'a\ud83db', 'a\udc00\ufffdb']) assert.equal(asks('a\ufffdb', now), false, JSON.stringify(now));
+  for (const now of ['ab', 'a\ufffdc', 'b\ufffdb', 'a\ufffdb\ufffd', 'a\ud83d\ude00b']) assert.equal(asks('a\ufffdb', now), true, JSON.stringify(now));
+  assert.equal(asks('plain', 'plain\ufffd'), true);
 });
 
 test('an answered question covers its own differences and no others', () => {

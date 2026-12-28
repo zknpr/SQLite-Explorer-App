@@ -4,8 +4,10 @@
  * (viewer-dist/native/native-worker-desktop.js inside the pinned binary) through a shell
  * stand-in that applies the Rust shell's rules to every envelope: the
  * 16 MiB frame cap in both directions, layer 3's method list, and serde_json's
- * refusal of a string holding a lone surrogate (route_payload drops such a
- * frame; here it fails the call instead of hanging it).
+ * refusal of a string holding a lone surrogate in what the shell reads: a whole
+ * request, and of an answer its head (route_payload drops such a frame; here it
+ * fails the call instead of hanging it). The rest of an answer it passes on
+ * (an_answer_with_half_a_surrogate_pair_reaches_its_page).
  *
  * Every check reads the database back byte-exact (storage class, length, and
  * the first and last eight bytes of every cell, as the extension's
@@ -148,7 +150,7 @@ function startShellSidecar(binary, dbPath, mode) {
         let envelope;
         try {
             envelope = JSON.parse(text);
-            assertWellFormedStrings(envelope, 'a sidecar frame');
+            assertWellFormedStrings([envelope?.content?.messageId, envelope?.content?.error?.code], "a sidecar frame's head");
         } catch (error) {
             failAll(new Error(`ERR_LANE_SHELL: unparseable sidecar frame (${error.message})`));
             return;

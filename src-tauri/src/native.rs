@@ -10344,6 +10344,33 @@ mod tests {
         })
     }
 
+    /// Text a database holds can decode to half a surrogate pair, which JSON.stringify
+    /// escapes and serde_json refuses to build a string of. The shell builds none of
+    /// an answer's text, so such an answer reaches its page as the sidecar wrote it.
+    #[test]
+    fn an_answer_with_half_a_surrogate_pair_reaches_its_page() {
+        for rest in [
+            r#""success":true,"data":{"rows":[["a\ud800",1]]}"#,
+            r#""success":false,"error":{"code":"ERR_ROWS_CHANGED","message":"a\udc00b"}"#,
+        ] {
+            assert!(serde_json::from_str::<serde_json::Value>(&format!("{{{rest}}}")).is_err(), "control: {rest}");
+            let manager = Arc::new(NativeSidecar::default());
+            let (id, core, rx) = fake_entry(&manager, BOUND_A);
+            let sidecar = answer_with(core, rx, move |message_id| {
+                format!(r#"{{"channel":"rpc","content":{{"kind":"response",{rest},"messageId":{message_id}}}}}"#).into_bytes()
+            });
+            let answer = tauri::async_runtime::block_on(rpc_awaited_within(
+                &manager,
+                &id,
+                &invoke("fetchSchema", serde_json::json!([])),
+                Duration::from_secs(5),
+            ))
+            .expect("the answer reaches its waiter");
+            assert!(answer.contains(rest), "verbatim: {answer}");
+            sidecar.join().unwrap();
+        }
+    }
+
     /// The shell checks a packed page's whole structure before any byte of it
     /// reaches the page, and parses no more than its head. A page whose head
     /// names a request but whose rest is malformed still answers that request.

@@ -138,7 +138,7 @@ function encodeShown({ values, exactTexts, oversized, unknownColumns }: ShownRow
     if (exact !== undefined && /^-?\d+$/.test(exact)) pushHistoryValue(element, BigInt(exact) as unknown as CellValue);
     else if (exact === undefined && Number.isInteger(value) && !Number.isSafeInteger(value)) return '0';
     else pushHistoryValue(element, value);
-  } else if (value === null || (typeof value === 'string' && !/[\ufffd\ud800-\udfff]/u.test(value))) {
+  } else if (value === null || typeof value === 'string') {
     pushHistoryValue(element, value);
   } else {
     return '0';
@@ -333,7 +333,7 @@ export function differencesFromShown(comparison: ShownRowsComparison): ShownRows
         if (was === undefined) return;
         const part = starts[i] && (values[i] as StoredPart | undefined);
         const now = part ? part.value : values[i];
-        const same = now !== undefined && (isPart(was) ? isShownPart(part!, was) : isShownValue(plainInteger(now), was));
+        const same = now !== undefined && (isPart(was) ? isShownPart(part!, was) : isShownValue(plainInteger(now), was) || isSameBadText(now, was));
         if (!same) different.push(i);
         if (edited.has(at)) {
           if (!same) editedDifferent ??= i;
@@ -381,6 +381,9 @@ function startOf(values: unknown[]): PartStart | undefined {
 /** Text as either engine decodes bytes that are none: how many marks a run of them gives differs. */
 const withoutBadRuns = (text: string) => text.replace(/[\ufffd\ud800-\udfff]+/gu, '\ufffd');
 
+const isSameBadText = (stored: unknown, shown: unknown) =>
+  typeof stored === 'string' && typeof shown === 'string' && withoutBadRuns(stored) === withoutBadRuns(shown);
+
 function isShownPart(stored: StoredPart, shown: ShownPart): boolean {
   if (stored.bytes !== shown.bytes || isStoredBlob(stored.value) !== shown.isBlob || !(isStoredBlob(stored.value) || isStoredText(stored.value))) return false;
   return shown.isHex
@@ -399,9 +402,7 @@ function quoted(text: string, mark: string, from = 0): string {
   // Not half a surrogate pair, at either end.
   const start = from > 0 && /[\udc00-\udfff]/.test(text.charAt(from)) ? from + 1 : from;
   const rest = (start > 0 ? '…' : '') + text.slice(start, start + QUOTED_VALUE_UNITS);
-  const whole = text.length - start <= QUOTED_VALUE_UNITS ? rest : rest.replace(/[\ud800-\udbff]$/, '') + '…';
-  // Nor one that is stored so: the shell takes no answer with one.
-  return mark + whole.replace(/[\ud800-\udfff]/gu, '\ufffd') + mark;
+  return mark + (text.length - start <= QUOTED_VALUE_UNITS ? rest : rest.replace(/[\ud800-\udbff]$/, '') + '…') + mark;
 }
 
 /** Where the quotes of two texts start: at their start, unless they are alike as far as a quote goes. */

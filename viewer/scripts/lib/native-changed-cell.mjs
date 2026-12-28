@@ -32,7 +32,7 @@ const VALUES = [
     'NULL', "''", "' '", "'text'", "'007'", "'n\u00e9 \u20ac \ud83d\ude00'", "'a' || char(0) || 'b'", "char(65279) || 'mark'", "'line' || char(13, 10) || 'end'",
     '0', '-1', '9007199254740991', '9007199254740993', '9223372036854775807', '-9223372036854775807 - 1',
     '0.0', '-0.0', '1.0', '0.1', '-2.5', '1e20', '1e300', '4.9e-324', '9e999', '-9e999',
-    "CAST(x'ff41' AS TEXT)", "x'00ff'", "x''", "printf('%.*c', 20000, 'x')", '\'{"a":[1,2]}\''
+    "CAST(x'ff41' AS TEXT)", "'a' || char(65533)", "x'00ff'", "x''", "printf('%.*c', 20000, 'x')", '\'{"a":[1,2]}\''
 ];
 const EVERY_KIND = 'CREATE TABLE z(id INTEGER PRIMARY KEY, v, t TEXT, i INTEGER, r REAL, n NUMERIC, g AS (v), s AS (i) STORED);' + OTHER_TABLE
     + VALUES.map(value => `INSERT INTO z(v, t, i, r, n) VALUES (${value}, ${value}, ${value}, ${value}, ${value});`).join('');
@@ -332,7 +332,8 @@ const CASES = [
         ['a BLOB, now longer', "x'00'", "x'0000'", /showed a BLOB of 1 byte and is now a BLOB of 2 bytes/],
         ['a BLOB, now text', "x'61'", "'a'", /showed a BLOB of 1 byte and is now "a"/],
         ['text that does not decode', "CAST(x'61ff62ff' AS TEXT)", "CAST(x'61ff63ff' AS TEXT)", /showed a text of 4 bytes and is now/],
-        ['a text, now one with half a surrogate pair', "'plain'", "CAST(x'61edb08062' AS TEXT)", /showed "plain" and is now "a\ufffd+b"/],
+        ['a text, now one with half a surrogate pair', "'plain'", "CAST(x'61edb08062' AS TEXT)", /showed "plain" and is now "a[\ufffd\ud800-\udfff]+b"/],
+        ['a text with a stored replacement mark', "char(65533) || 'a'", "char(65533) || 'b'", /showed "\ufffda" and is now "\ufffdb"/],
         ['a very large BLOB, at its start', "zeroblob(3000000)", "CAST(x'01' || zeroblob(2999999) AS BLOB)", /showed a BLOB of 3,000,000 bytes and is now a different BLOB of 3,000,000 bytes/],
         ['a very large BLOB, longer', "zeroblob(3000000)", "zeroblob(3000001)", /3,000,000 bytes and is now a BLOB of 3,000,001 bytes/],
         ['a very large text, at its start', "printf('%.*c', 3000000, 'x')", "'y' || printf('%.*c', 2999999, 'x')", /showed "x+…" and is now "yx+…"/],
