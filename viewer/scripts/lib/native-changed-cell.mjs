@@ -40,11 +40,13 @@ const EVERY_KIND = 'CREATE TABLE z(id INTEGER PRIMARY KEY, v, t TEXT, i INTEGER,
 const people = (other) => other.prepare("SELECT group_concat(name || ':' || phone, ' ') AS people FROM p").get().people;
 const expect = (condition, what) => { if (!condition) throw new Error(typeof what === 'string' ? what : JSON.stringify(what)); };
 const expectMade = (outcome) => expect(outcome.made, 'not made: ' + outcome.message);
+/** What the question says of a refused change, or the refusal's message where nothing is asked. */
+const told = (outcome) => (outcome.code === 'ERR_ROWS_CHANGED'
+    ? describeRowsChanged(outcome).map(part => (typeof part === 'string' ? part : part.name)).join('')
+    : outcome.message);
 const expectAsked = (outcome, pattern = /./) => {
     expect(!outcome.made, 'made without a question');
-    const told = outcome.code === 'ERR_ROWS_CHANGED'
-        && describeRowsChanged(outcome).map(part => (typeof part === 'string' ? part : part.name)).join('');
-    expect(told && pattern.test(told), 'not asked: ' + (told || outcome.message));
+    expect(outcome.code === 'ERR_ROWS_CHANGED' && pattern.test(told(outcome)), 'not asked: ' + told(outcome));
 };
 const at = (page, name) => page.rows.findIndex(row => row.includes(name));
 
@@ -315,7 +317,7 @@ const CASES = [
                 for (const index of compared) {
                     other.exec(`UPDATE z SET v = ${VALUES[index] === 'NULL' ? "'x'" : 'NULL'} WHERE id = ${page.rows[index][0]}`);
                     const outcome = await del(page, [index]);
-                    expect(!outcome.made && /Column "v"/.test(outcome.message), VALUES[index] + ': ' + (outcome.message ?? 'made'));
+                    expect(!outcome.made && /Column "v"/.test(told(outcome)), VALUES[index] + ': ' + (told(outcome) ?? 'made'));
                 }
                 // One past 2^53 to its neighbour, which the page holds as the same number.
                 const big = VALUES.indexOf('9007199254740993');

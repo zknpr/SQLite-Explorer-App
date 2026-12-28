@@ -651,14 +651,18 @@ const SCENARIOS = [
     // (RPC_TIMEOUT, rejected as Tauri rejects a command: with the string).
     // The edit, or the undo, is in the session with no history to say so.
     // A cell edit's undo is its engine-history handle's (undoHistoryEntry).
-    ...[['edit', 'updateCellBatch'], ['undo', 'undoHistoryEntry']].map(([step, method]) => ({
-        name: `${step}-answer-lost-after-it-ran`,
+    // One that leaves nothing unsaved also ends the session.
+    ...[['edit', 'updateCellBatch'], ['undo', 'undoHistoryEntry'], ['undo', 'undoHistoryEntry', true]].map(([step, method, undoesAll = false]) => ({
+        name: `${undoesAll ? 'last-' : ''}${step}-answer-lost-after-it-ran`,
         what: `the shell abandons ${method} after the sidecar ran it`,
         setup: ['CREATE TABLE t (v)', rows(10, "'small'")],
         undoBudget: DEFAULT_UNDO_BUDGET,
         unknown: step,
+        undoesAll,
         edit: async (host, state) => {
             if (step === 'undo') {
+                // Stays unsaved, and changes no value.
+                if (!undoesAll) await host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'v', value: 'small' }], 'Edit', EDIT_LIMIT]);
                 await host.invoke('updateCellBatch', ['t', tenEdits(), 'Edit 10 cells', EDIT_LIMIT]);
                 state.edited = await contents(host, 't');
             }
@@ -786,6 +790,14 @@ export async function runLargeValueCase(binary, scratch, note, options = {}) {
                 // change of unknown outcome, walled off from undo and redo,
                 // and Save must keep what the session holds.
                 const after = await contents(host, 't');
+                if (scenario.undoesAll) {
+                    check(state.injected === 1 && !outcome.ok && /is as it was last saved\. The undo history was cleared\.$/.test(messageOf(outcome.error)),
+                        label('says-the-file-is-as-saved'), outcome.ok ? 'reported as done' : messageOf(outcome.error));
+                    const steps = [await host.invoke('triggerUndo', []), await host.invoke('triggerRedo', [])];
+                    check(after === before && host.hasUnsavedChanges() === false && steps.every(({ performed, reason }) => !performed && reason === 'empty'),
+                        label('nothing-unsaved-and-no-history'), JSON.stringify(steps));
+                    continue;
+                }
                 check(state.injected === 1 && !outcome.ok && outcome.error?.code === 'ERR_MUTATION_OUTCOME_UNKNOWN',
                     label('fails-as-unknown'), outcome.ok ? 'reported as done' : `${outcome.error?.code}: ${messageOf(outcome.error)}`);
                 check(scenario.unknown === 'undo' ? after === before : after !== before, label('the-step-is-in-the-session'));

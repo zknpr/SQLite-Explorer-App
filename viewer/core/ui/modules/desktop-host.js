@@ -2281,7 +2281,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         entry.nativeTxnOpen = false;
         // Not where the sidecar ended it, holding nothing (worker.js endEmptyTransaction).
         if (session?.heldNothing === true) return error;
-        const discarded = unsaved ?? entry.tracker.hasUncommittedChanges();
+        const leavesUnsaved = entry.tracker.hasUncommittedChanges();
+        const discarded = unsaved ?? leavesUnsaved;
         replaceTracker(entry, { dropOld: true });
         updateTitle();
         try {
@@ -2290,8 +2291,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             console.warn('Post-auto-rollback UI refresh failed:', uiError);
         }
         if (!discarded) return error;
+        // The lost answer of an undo or redo that was to leave nothing unsaved:
+        // it ended the transaction itself (worker.js endUndoneTransaction), or
+        // failed and took it along. The file is as the user asked for either way.
+        const stands = unknown && !leavesUnsaved ? `${entry.currentName} is as it was last saved.` : unsavedDiscarded(entry);
         return new Error(
-            `${String(error?.message ?? error).replace(/\.$/, '')}. ${unsavedDiscarded(entry)} The undo history was cleared.`,
+            `${String(error?.message ?? error).replace(/\.$/, '')}. ${stands} The undo history was cleared.`,
             { cause: error }
         );
     }
