@@ -1090,6 +1090,39 @@ test('FIXED F-B: OS-delivered opens run one at a time, in delivery order, and ev
         'Could not open y-bad.db: file is not a database Could not open z-bad.db: file is not a database');
 });
 
+test('a notice held back for the files still opening is not said about a database switched to meanwhile', async () => {
+    const source = readFileSync(path.resolve(process.cwd(), 'core/ui/desktop-viewer.js'), 'utf8');
+    const start = source.indexOf('async databaseSwitched() {');
+    assert.notEqual(start, -1);
+    const switched = source.slice(start, source.indexOf('\n    },', start) + '\n    }'.length);
+    const notice = 'a copy';
+    for (const switchMeanwhile of [false, true]) {
+        const said: string[] = [];
+        let fail: (error: Error) => void = () => {};
+        const page = new Function('bridge', 'host', 'updateStatus', 'console', 'tellOpenNotice', 'state', 'document',
+            'renderDatabaseTabs', 'closeAllModals', 'showEmptyState', 'updatePagination', 'syncPageSizeNote',
+            `let heldOpen = { openNotice: '${notice}' };\n${shellOpenLaneSource()}\nreturn { openShellPath, ${switched} };`)(
+            {}, { openFromShellPath: () => new Promise((_resolve, reject) => { fail = reject; }) },
+            (message: string) => { said.push(message); }, { error() {} },
+            // As ui.js says it.
+            (held: { openNotice?: string } | null, before: string) => {
+                if (!held?.openNotice) return false;
+                said.push(`${before} ${held.openNotice}`);
+                return true;
+            },
+            { selectedTable: 'items', filterQuery: '', sidebarFilter: '' }, { getElementById: () => null },
+            ...Array.from({ length: 5 }, () => () => {})
+        ) as { openShellPath: (path: string) => void; databaseSwitched: () => Promise<unknown> };
+        page.openShellPath('/slow.db');
+        await new Promise(resolve => setTimeout(resolve, 0));
+        if (switchMeanwhile) await page.databaseSwitched();
+        fail(new Error('not a database'));
+        await new Promise(resolve => setTimeout(resolve, 0));
+        const failure = 'Could not open slow.db: not a database';
+        assert.deepEqual(said, [failure, switchMeanwhile ? failure : `${failure} ${notice}`]);
+    }
+});
+
 // ===========================================================================
 // L. A read-only database says SO, and cannot report a save it never made
 //

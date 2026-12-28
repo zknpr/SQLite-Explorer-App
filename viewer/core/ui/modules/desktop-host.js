@@ -67,7 +67,7 @@ import {
 } from '../../../src/core/console-stop.ts';
 import { FILE_IMAGE_CHANNEL } from '../../../src/core/file-image.ts';
 import { MAX_CELL_READ_CHUNK_BYTES } from '../../../src/core/cell-read.ts';
-import { findTablesWithMissingModules, WASM_ONLY_VIRTUAL_TABLE_MODULES } from '../../../src/core/virtual-table-modules.ts';
+import { DATABASE_LOCKED, findTablesWithMissingModules, WASM_ONLY_VIRTUAL_TABLE_MODULES } from '../../../src/core/virtual-table-modules.ts';
 import { MAX_WEBVIEW_AGGREGATE_PAYLOAD_BYTES } from '../../../src/core/webview-transport.ts';
 // A plain grid page reaches the page as columns, which become its rows here.
 import { withGridPageRows } from '../../../src/core/grid-page-columns.ts';
@@ -3339,14 +3339,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * The tables of a native session whose module only the WebAssembly engine
      * has (the native build leaves FTS3 and FTS4 out on purpose; see
      * src/core/virtual-table-modules.ts), as one line for the console, when the
-     * file should move to that engine; null to stay native. A file in WAL mode
-     * stays: the WebAssembly engine reads the main file only.
+     * file should move to that engine: `tables`, null to stay native. A file in
+     * WAL mode stays: the WebAssembly engine reads the main file only.
+     * `unknown` says that this null is no answer ('locked' by another program,
+     * or 'failed'): an open stays native then, and a copy on the WebAssembly
+     * engine stays there (moveCopyToNative).
      */
     async function wasmOnlyTables(nativeEntry, name) {
         // The engine read the check's first query with the open (worker.js
         // countModuleCandidates): no table that might use one of these
         // modules, nothing to check. Any other answer, or none, runs the check.
-        if (nativeEntry.moduleCandidates === 0) return null;
+        const native = { tables: null, unknown: null };
+        if (nativeEntry.moduleCandidates === 0) return native;
+        const failed = (error) => ({ tables: null, unknown: messageOf(error) === DATABASE_LOCKED ? 'locked' : 'failed' });
         // Reads through the read workspace, as the extension's check reads
         // through its read call: the worker's runQuery refuses every statement
         // on a read-only session, which kept a read-only FTS3/FTS4 file on the
@@ -3376,13 +3381,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             }, WASM_ONLY_VIRTUAL_TABLE_MODULES);
         } catch (error) {
             console.warn(`"${name}": the virtual-table module check failed; staying on the native engine:`, error);
-            return null;
+            return failed(error);
         }
         if (!check.checked) {
             console.warn(`"${name}": virtual-table modules not checked (${check.reason}); staying on the native engine.`);
-            return null;
+            return { tables: null, unknown: check.locked ? 'locked' : 'failed' };
         }
-        if (check.tables.length === 0) return null;
+        if (check.tables.length === 0) return native;
         const tables = check.tables.map(({ table, module }) => `${table} (${module})`).join(', ');
         let journalMode;
         try {
@@ -3391,13 +3396,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             journalMode = (await readRows('SELECT journal_mode FROM pragma.pragma_journal_mode'))?.[0]?.[0];
         } catch (error) {
             console.warn(`"${name}" stays on the native engine (its journal mode could not be read: ${messageOf(error)}); these tables cannot be read there: ${tables}`);
-            return null;
+            return failed(error);
         }
         if (String(journalMode).toLowerCase() === 'wal') {
             console.warn(`"${name}" stays on the native engine (it is in WAL mode, which the WebAssembly engine cannot read); these tables cannot be read there: ${tables}`);
-            return null;
+            return native;
         }
-        return tables;
+        return { tables, unknown: null };
     }
 
     function wasmSwitchBound() {
@@ -3421,7 +3426,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * worker (the native commit then removes the placeholder).
      */
     async function wasmEntryForMissingModules(nativeEntry, path, name, kept = null) {
-        const tables = await wasmOnlyTables(nativeEntry, name);
+        const { tables } = await wasmOnlyTables(nativeEntry, name);
         if (tables === null) return null;
         const stay = (why) => {
             console.warn(`"${name}" stays on the native engine (${why}); these tables cannot be read there: ${tables}`);
@@ -3628,7 +3633,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * again when the WebAssembly engine cannot take the file.
      */
     async function reopenOnWasmForMissingModules(entry, path, name) {
-        const tables = await wasmOnlyTables(entry, name);
+        const { tables } = await wasmOnlyTables(entry, name);
         if (tables === null) return;
         const { isReadOnly: readOnly, readOnlyReason } = entry.connectionInfo ?? {};
         await disposeEntryTransport(entry);
@@ -3710,18 +3715,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * did, and moves the tab to it when it takes the file. The session opens on
      * an entry of its own, so until it is there the copy, its edits and its
      * worker are as they were. Resolves whether the tab `moved`; if not,
-     * whether the file is still `locked`, and the `tables` only the
+     * whether the file is still `locked`, or again, and the `tables` only the
      * WebAssembly engine can read (wasmOnlyTables), for the read that follows.
+     * Where that is not known the copy stays, and the next refresh asks again.
      */
     async function moveCopyToNative(entry) {
         const { currentPath: path, currentName: name } = entry;
         const { entry: native, locked } = await tryOpenNative(path, name);
-        const tables = native ? await wasmOnlyTables(native, name) : null;
+        const { tables, unknown } = native ? await wasmOnlyTables(native, name) : { tables: null, unknown: null };
         const closed = databases.get(entry.dbId) !== entry;
-        if (!native || tables !== null || closed || native.invalidatedError) {
+        if (!native || tables !== null || unknown !== null || closed || native.invalidatedError) {
             if (native) await disposeEntryTransport(native);
             if (closed) throw closedEntryError(entry, 'Refresh From Disk');
-            return { moved: false, locked, tables };
+            return { moved: false, locked: locked || unknown === 'locked', tables };
         }
         // Nothing waits between the old engine's end and the new one's fields:
         // a call or a close in between would find neither. What the page asked
