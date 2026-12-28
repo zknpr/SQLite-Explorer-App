@@ -87,9 +87,10 @@ FunctionEnd
 !macroend
 
 ; In an update, the app that started it asked about its own unsaved work and is
-; exiting. A file opened from Explorer runs in a process of its own, which nobody has
-; asked: after about three seconds this page says that the app is still open, and the
-; update goes on once it is closed, or ends with Cancel, before any file has changed.
+; exiting. A file opened from Explorer from then on runs in a process of its own, as does
+; a copy started as administrator, and nobody has asked those: after about three seconds
+; this page says that the app is still open, and the update goes on once it is closed, or
+; ends with Cancel, before any file has changed.
 !macro WaitForTheUpdatedApp
   !insertmacro AppStartedThis
   ${If} $R5 = 1

@@ -206,7 +206,9 @@ the application. `SQLITE_QA_DEBUG_PORT` selects a different loopback port if
 another test browser already occupies the default 9222.
 The runner refuses an occupied port or an existing instance of the test app,
 and normalizes Windows executable paths before matching the process for cleanup.
-This prevents attachment to a leftover instance. Concurrent WebView2 instances
+This prevents attachment to a leftover instance. (After 0.5.1 a second start hands its files to the
+running app and ends, so two installed copies side by side need two sessions, or one of them started
+as administrator.) Concurrent WebView2 instances
 sharing user data must use matching environment options; changing only a QA
 debugging port can make the second instance fail to create its WebView.
 See [Microsoft's environment options contract](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/webview2-idl).

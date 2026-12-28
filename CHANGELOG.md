@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- On Windows and Linux, a file opened from the file manager or a terminal while the app runs now
+  opens as a tab in the running app, in the window used last, instead of starting a second copy. If a
+  window already has the file open, that window comes to the front. Starting the app again without a
+  file opens a new window. On Windows, a copy started as administrator stays separate.
+- After an update whose restart you put off, the message now says that the new version starts once
+  you quit the app and open it again.
 - On the WebAssembly engine, a Save that cannot look at the file says why, or names the hold of
   another program (Windows), instead of saying that the file changed on disk.
 - A database opened by a symbolic link opens as the real file on every system and can be

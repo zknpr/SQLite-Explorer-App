@@ -321,7 +321,7 @@ fn run(app: &AppHandle, trigger: Trigger) {
     }
     if let Some(version) = AWAITING_RESTART.lock().unwrap().clone() {
         if manual {
-            say(app, &format!("SQLite Explorer {version} is installed and starts the next time you open the app."), MessageDialogKind::Info);
+            say(app, &format!("SQLite Explorer {version} is installed. It starts once you quit the app and open it again."), MessageDialogKind::Info);
         }
         return;
     }
@@ -502,7 +502,7 @@ fn run(app: &AppHandle, trigger: Trigger) {
             *AWAITING_RESTART.lock().unwrap() = Some(update.version.clone());
             say(
                 app,
-                &format!("SQLite Explorer {} is installed and starts the next time you open the app.", update.version),
+                &format!("SQLite Explorer {} is installed. It starts once you quit the app and open it again.", update.version),
                 MessageDialogKind::Info,
             )
         },
@@ -735,13 +735,18 @@ const INSTALL_ANYWAY: &str = "Install Anyway";
 const UNSAVED_REPORT_SETTLE: Duration = Duration::from_millis(300);
 
 /// The windows hidden for the Windows installer handoff, shown again when this
-/// is dropped, which happens only if the installer did not start.
-struct HiddenWindows(Vec<tauri::WebviewWindow>);
+/// is dropped, which happens only if the installer did not start. Meanwhile a file opened from
+/// outside starts a copy of its own, which the installer waits for: here nobody would see it.
+struct HiddenWindows {
+    app: AppHandle,
+    windows: Vec<tauri::WebviewWindow>,
+}
 
 impl HiddenWindows {
     /// Hides every visible window, or shows them all again and says why when
     /// one is not out of reach (`out_of_reach`).
     fn hide(app: &AppHandle) -> Result<Self, String> {
+        crate::take_later_starts(app, false);
         let windows: Vec<_> = app.webview_windows().into_values().filter(|window| window.is_visible().unwrap_or(true)).collect();
         let hides: Vec<_> = windows.iter().map(|window| window.hide().map_err(|e| e.to_string())).collect();
         // From this thread hide() only queues the change; a query queued behind
@@ -751,7 +756,7 @@ impl HiddenWindows {
             .zip(hides)
             .map(|(window, hide)| (window.label().to_string(), hide, window.is_visible().map_err(|e| e.to_string())))
             .collect();
-        let hidden = Self(windows);
+        let hidden = Self { app: app.clone(), windows };
         // On a failure `hidden` is dropped here, which shows every window again.
         out_of_reach(&outcomes).map(|()| hidden)
     }
@@ -784,10 +789,14 @@ fn out_of_reach(outcomes: &[HideOutcome]) -> Result<(), String> {
 
 impl Drop for HiddenWindows {
     fn drop(&mut self) {
-        for window in &self.0 {
+        for window in &self.windows {
             if let Err(e) = window.show() {
                 eprintln!("updater: could not show {} again: {e}", window.label());
             }
+        }
+        // Not with the engines closed: nothing opens here until the app restarts.
+        if !ENGINES_CLOSED.load(Ordering::Acquire) {
+            crate::take_later_starts(&self.app, true);
         }
     }
 }

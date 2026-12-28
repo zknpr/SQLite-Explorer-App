@@ -3164,7 +3164,7 @@ impl OpenFilesInner {
     }
 
     /// The window holding `canonical`, if any is still live.
-    #[cfg(test)]
+    #[cfg(any(test, windows, target_os = "linux"))]
     fn owner(&self, canonical: &Path, now: Instant) -> Option<&str> {
         self.holders
             .get(canonical)
@@ -3898,6 +3898,12 @@ pub(crate) fn forget_window_holds(files: &OpenFiles, window: &str) {
     let mut inner = files.0.lock().unwrap();
     inner.reported.remove(window);
     inner.holders.retain(|_, holder| holder.window != window);
+}
+
+/// Which window, if any, has the file at `canonical` open. Asks nothing of the disk.
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn window_with(files: &OpenFiles, canonical: &Path) -> Option<String> {
+    files.0.lock().unwrap().owner(canonical, Instant::now()).map(str::to_string)
 }
 
 /// Which window, if any, currently has the file `requested` names open.

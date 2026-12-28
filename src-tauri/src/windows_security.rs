@@ -22,12 +22,12 @@ use windows_sys::Win32::Foundation::{
     STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
     AddAccessAllowedAceEx, EqualSid, GetAce, GetFileSecurityW, GetKernelObjectSecurity, GetLengthSid,
     GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation, InitializeAcl,
     InitializeSecurityDescriptor, SetKernelObjectSecurity, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
-    TokenOwner, TokenUser,
+    TokenElevationType, TokenElevationTypeFull, TokenOwner, TokenSessionId, TokenUser,
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE,
     OBJECT_INHERIT_ACE,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
@@ -45,7 +45,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, GetVolumeInformationByHandleW, READ_CONTROL,
     SYNCHRONIZE, VOLUME_NAME_DOS, VOLUME_NAME_NONE, WRITE_DAC,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 
 /// The revision `InitializeSecurityDescriptor` takes (`SECURITY_DESCRIPTOR_REVISION`).
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
@@ -79,9 +79,15 @@ fn check_status(status: u32) -> io::Result<()> {
 
 /// One class of this process's token information, in an 8-aligned buffer.
 fn token_information(class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
+    // SAFETY: the pseudo-handle of this process needs no closing.
+    token_information_of(unsafe { GetCurrentProcess() }, class)
+}
+
+/// The same of the process open as `process` (with PROCESS_QUERY_LIMITED_INFORMATION).
+fn token_information_of(process: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: the pseudo-handle of this process needs no closing; `token` receives a handle.
-    check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
+    // SAFETY: `process` is live; `token` receives a handle.
+    check(unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) })?;
     let mut length = 0u32;
     // SAFETY: a size query: a null buffer of length 0, the size written to `length`.
     unsafe { GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut length) };
@@ -122,17 +128,53 @@ impl TokenSid {
     }
 }
 
+/// Whether process `id` is this process's user's and runs without an administrator's rights beside
+/// their own: not started with "Run as administrator" or a prompt for them. Where Windows gives an
+/// account no second, lesser token (its built-in administrator, or no such prompts at all), every
+/// process of it has the same rights and is a plain one.
+pub(crate) fn is_plain_copy_of_this_user(id: u32) -> io::Result<bool> {
+    // SAFETY: takes a process id; the handle is checked, and owned from here.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new handle that nothing else owns.
+    let process = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(process) };
+    let theirs = TokenSid { buffer: token_information_of(process.as_raw_handle(), TokenUser)?, owner: false };
+    let elevation = token_information_of(process.as_raw_handle(), TokenElevationType)?;
+    // SAFETY: both SIDs are live in their buffers. The second buffer holds a TOKEN_ELEVATION_TYPE.
+    Ok(unsafe { EqualSid(theirs.sid(), TokenSid::user()?.sid()) != 0 && *(elevation.as_ptr() as *const i32) != TokenElevationTypeFull })
+}
+
+/// This process's user and logon session, as a name can hold them.
+pub(crate) fn this_user_and_session() -> io::Result<String> {
+    let user = TokenSid::user()?;
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: the SID is live in `user`; `text` receives a string ending in NUL.
+    check(unsafe { ConvertSidToStringSidW(user.sid(), &mut text) })?;
+    // SAFETY: as above; read up to its NUL, then freed once.
+    let sid = unsafe {
+        let length = (0..).take_while(|&at| *text.add(at) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+        LocalFree(text.cast());
+        sid
+    };
+    // The buffer holds the session's number, a u32.
+    let session = token_information(TokenSessionId)?[0] as u32;
+    Ok(format!("{session}-{sid}"))
+}
+
 /// A security descriptor whose list allows this process's user everything and names no
 /// one else, protected from inheritance: `inherit` hands that entry to what is made
 /// inside (a folder's). Boxed and holding its buffers, so the pointers inside stay valid.
-struct OwnerOnly {
+pub(crate) struct OwnerOnly {
     descriptor: SECURITY_DESCRIPTOR,
     acl: Vec<u32>,
     _user: TokenSid,
 }
 
 impl OwnerOnly {
-    fn new(inherit: bool) -> io::Result<Box<OwnerOnly>> {
+    pub(crate) fn new(inherit: bool) -> io::Result<Box<OwnerOnly>> {
         let user = TokenSid::user()?;
         let sid = user.sid();
         // SAFETY: `sid` points into `user`, which is live.
@@ -158,7 +200,7 @@ impl OwnerOnly {
         Ok(made)
     }
 
-    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+    pub(crate) fn attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: &self.descriptor as *const SECURITY_DESCRIPTOR as *mut std::ffi::c_void,
