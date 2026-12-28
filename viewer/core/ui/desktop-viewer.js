@@ -616,6 +616,9 @@ const webviewMethods = {
      * OUTGOING database over the incoming one's content.
      */
     async databaseSwitched() {
+        // What the last refresh held back is about the database just left,
+        // and is told when that one is next shown.
+        heldOpen = null;
         // The active tab and the highlighted overview row. `databasesChanged`
         // has already fired for this switch, so this is belt-and-braces on
         // purpose: the chrome must not depend on the host's notification ORDER

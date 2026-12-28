@@ -243,7 +243,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   already, and nothing on disk tells that from a plain lock), and the page
   says it once for that open in the status line, after the load whose count uses that line
   (`tellOpenNotice`); where more files wait to be opened, when the database is next shown or, beside one that
-  did not open, at the end of those opens (`heldOpen`). The reload of a retired database takes the same
+  did not open, at the end of those opens (`heldOpen`) if it is still the one on the page. The reload of a retired database takes the same
   route, and so does Refresh From Disk of a native database whose `initializeDatabase` meets that lock
   (`refreshFile`): it is retired and reloaded at once, so the tab stays as the copy with its notice, or, where
   the file cannot be read for a copy either, retired with `LOCKED_RELOAD_REASON` beside Reload Database.
@@ -253,9 +253,11 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   stop words and the calls in flight on it, the history starts empty, the connection generation advances, and
   `updateTitle` tells the page the engine and reconciles the spare worker. While the lock is still held, the
   file is read again and the notice said again; where only WebAssembly can read its tables, it is read again
-  and nothing is said. Where that engine did not start this time for another reason (too many databases open), the file is
+  and nothing is said. Where the native engine could not say which tables it can read (`wasmOnlyTables`, `unknown`), the
+  copy is read again too, with the notice if a lock was why: an open stays native then, but a copy whose tables can be read
+  is not given up for that. Where that engine did not start this time for another reason (too many databases open), the file is
   read again without the notice, and the next refresh asks once more: the tab stays such a copy (`copyOfLocked`)
-  until the native engine takes the file or cannot read its tables. A copy made for any other reason is read again on WebAssembly and asks for no native
+  until the native engine takes the file or says that it cannot read its tables. A copy made for any other reason is read again on WebAssembly and asks for no native
   session. A file in
   WAL mode stays native, where those tables cannot be read, so Configuration asks before it puts
   such a database in WAL mode (`desktop-api.js` `setPragma`, `walHidesTables`); the console's

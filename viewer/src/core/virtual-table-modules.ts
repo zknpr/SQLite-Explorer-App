@@ -46,9 +46,12 @@ export interface ModuleTable {
 
 export type ModuleCheckResult =
   | { checked: true; tables: ModuleTable[] }
-  | { checked: false; reason: string };
+  /** `locked`: another program's lock is the reason. */
+  | { checked: false; reason: string; locked?: true };
 
 const NO_SUCH_MODULE = 'no such module: ';
+/** SQLite's whole message where another program's lock refused a statement. */
+export const DATABASE_LOCKED = 'database is locked';
 
 function foldAscii(text: string): string {
   return text.replace(/[A-Z]/g, character => character.toLowerCase());
@@ -104,8 +107,8 @@ export async function findTablesWithMissingModules(
     throw new Error('The virtual-table module check returned an incomplete result set');
   }
   // A locked file answered for none of them: nothing was learned about any table.
-  if (errors.some(error => error === 'database is locked')) {
-    return { checked: false, reason: 'another program has the database locked' };
+  if (errors.some(error => error === DATABASE_LOCKED)) {
+    return { checked: false, reason: 'another program has the database locked', locked: true };
   }
   const found: ModuleTable[] = [];
   tables.forEach((table, index) => {

@@ -67,6 +67,7 @@ describe('findTablesWithMissingModules', () => {
     const { adapter } = countingAdapter(['a', 'b', 'c'], () => ['no such module: fts4', 'database is locked', 'database is locked']);
     const result = await findTablesWithMissingModules(adapter, WASM_ONLY_VIRTUAL_TABLE_MODULES);
     assert.strictEqual(result.checked, false);
+    assert.strictEqual('locked' in result && result.locked, true);
     // A name in the schema can put those words into another message, which is not a lock.
     const named = countingAdapter(['a'], () => ['no such table: main.database is locked']);
     assert.deepStrictEqual(await findTablesWithMissingModules(named.adapter, WASM_ONLY_VIRTUAL_TABLE_MODULES), { checked: true, tables: [] });

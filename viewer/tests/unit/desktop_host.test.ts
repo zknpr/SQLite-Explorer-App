@@ -2133,6 +2133,8 @@ async function lockedCopyHost(native: Record<string, (args: unknown[]) => unknow
   const refreshes: unknown[][] = [];
   const made = makeNativeHost({
     updateCell: () => 1,
+    // The module check: no table that only the WebAssembly engine reads.
+    executeReadQuery: () => ({ headers: ['name'], rows: [] }),
     ...native,
     initializeDatabase: () => { if (file.locked) throw lockedOpen(); return { isReadOnly: false, storage: 'memory' }; }
   }, {
@@ -2257,6 +2259,36 @@ test('Refresh From Disk of the copy of a locked database stays on WebAssembly wh
   assert.deepEqual([shown().engine, nativeLog.openedIds], ['wasm', ['db_0', 'db_1']]);
 });
 
+test('Refresh From Disk of the copy of a locked database keeps the copy until the native engine has said which tables it can read', async () => {
+  const errors: Record<string, string> = { docs: 'database is locked' };
+  const check = moduleCheckNative({ tables: ['docs'], errors });
+  let failing = '';
+  const { host, nativeLog, file, shown } = await lockedCopyHost({
+    ...check.handlers,
+    executeReadQuery: (args) => {
+      if (failing) throw new Error(failing);
+      return check.handlers.executeReadQuery(args);
+    }
+  });
+  file.locked = false;
+  // The lock is back when the check runs, at a table or at its first query.
+  for (const failed of ['', 'database is locked']) {
+    failing = failed;
+    await host.refreshFromDisk();
+    assert.deepEqual([shown().engine, shown().openNotice], ['wasm', LOCKED_COPY], failed);
+  }
+  // It failed for another reason: a copy still, and nothing said about a lock.
+  failing = 'interrupted';
+  await host.refreshFromDisk();
+  assert.deepEqual([shown().engine, 'openNotice' in shown(), host.walHidesTables()], ['wasm', false, false]);
+  assert.deepEqual(nativeLog.closedIds, nativeLog.openedIds);
+  // Asked again each time, until it has an answer.
+  failing = '';
+  delete errors.docs;
+  await host.refreshFromDisk();
+  assert.deepEqual([shown().engine, 'openNotice' in shown()], ['native', false]);
+});
+
 test('a tab closed while Refresh From Disk asks the native engine again takes no sidecar', async () => {
   let closing: Promise<unknown> | null = null;
   let closeOn = '';
@@ -2278,7 +2310,7 @@ test('Refresh From Disk of a live database another program has locked keeps the 
   for (const failRead of [false, true]) {
     const file = { locked: false, failRead: false };
     const { host, nativeLog } = makeNativeHost({
-      initializeDatabase: () => { if (file.locked) throw lockedOpen(); return { isReadOnly: false, storage: 'memory' }; },
+      initializeDatabase: () => { if (file.locked) throw lockedOpen(); return { isReadOnly: false, storage: 'memory', moduleCandidates: 0 }; },
       updateCell: () => 1
     }, {}, {
       readDatabaseBytes: async () => {

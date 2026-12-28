@@ -3,7 +3,7 @@
 import { createHash } from 'tjs:hashing';
 
 const IMAGE_BYTES = 499182;
-const IMAGE_SHA512 = 'c19c8c5ab7bd1f66758b380e68d5e7af1b299016f97d3af3860a252c412a801074380788b9d1855970fcee068d04e1a72aa4bece73dc813a06eb73e3ca16461a';
+const IMAGE_SHA512 = '843d952da2c2c8a165a798ee6d176a6ce643f320b56830fe3f65a8f62282fc698f23f2dde715d63e583de757e250363d1f1074e13026abb44d3cea6790bbc866';
 
 async function readImage() {
     const here = import.meta.dirname;
