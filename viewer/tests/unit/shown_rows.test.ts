@@ -7,7 +7,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { HISTORY_VALUE_TAG as TAG } from '../../src/core/history-codec';
 import { describeRowsChanged, fromRowsChangedErrorData, RowsChangedError, ShownRowsNeededError, toRowsChangedErrorData } from '../../src/core/rows-changed';
-import { assertShownRowsRequest, differencesFromShown, sendHeldToPage, shownRowsGuard, type ShownRow } from '../../src/core/shown-rows';
+import {
+  assertShownRowsRequest, differencesFromShown, keptRowsRequest, MAX_KEPT_ROWS, MAX_KEPT_ROWS_UNITS, sendHeldToPage, shownRowsGuard, type ShownRow
+} from '../../src/core/shown-rows';
 
 const COLUMNS = ['id', 'a', 'b', 'c', 'd'];
 const rowsOf = (rows: ShownRow[], columns = COLUMNS, maxUnits?: number) => JSON.parse(shownRowsGuard(columns, rows).shown(maxUnits).rows);
@@ -53,6 +55,34 @@ test('the shown rows are sent once the engine asks, and again with the answered 
   await assert.rejects(sendHeldToPage(guard, async () => { throw new Error('no such table: t'); }), /no such table/);
 });
 
+test('an undo is held to a copy of the shown rows, kept only where it is small', () => {
+  const bytes = new Uint8Array(1000);
+  const values = [1, 'x', 5, bytes, 'the start', 'merged', null, 2 ** 60];
+  const names = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+  const rows: ShownRow[] = [{
+    rowId: 1, readAt: 'p', values, exactTexts: { 7: '1152921504606846977' }, oversized: { 4: {} }, unknownColumns: new Set([4])
+  }];
+  const guard = shownRowsGuard(names, rows);
+  const shown = guard.shown();
+  const kept = guard.keep()!;
+  values.splice(1, 2, 'y', 6);
+  assert.deepEqual(keptRowsRequest('v', kept), { readAt: 'v', ...shown }, 'as the page showed them then');
+  assert.ok(!guard.shown().rows.includes('"x"'), 'the page wrote into its row');
+  assert.equal(kept.bytes, 2 * (names.length + 'x'.length + 7 * 8));
+
+  const row = (rowId: number, text = 'x'): ShownRow => ({ rowId, readAt: 'p', values: [rowId, text] });
+  const keep = (list: ShownRow[]) => shownRowsGuard(['v'], list).keep();
+  const many = Array.from({ length: MAX_KEPT_ROWS + 1 }, (_, index) => row(index + 1));
+  assert.ok(keep(many.slice(1)));
+  assert.equal(keep(many), null, 'too many rows');
+  assert.equal(keep([row(1), { rowId: 2 }]), null, 'a row without values');
+  assert.equal(keep([row(1, 'x'.repeat(MAX_KEPT_ROWS_UNITS))]), null, 'too much text');
+  // Text that quoting makes longer than an undo sends is not sent.
+  const request = (text: string) => keptRowsRequest('v', keep([row(1, text)])!);
+  assert.ok(request('x'.repeat(60000)));
+  assert.equal(request('\u0001'.repeat(60000)), undefined);
+});
+
 test('a malformed request is refused', () => {
   const good = { readAt: 'v', columns: ['a'], rows: '[]' };
   for (const page of [{ readAt: null }, { readAt: 'v' }, good, { ...good, anyway: 1 }]) assert.equal(assertShownRowsRequest(page), page);
@@ -76,7 +106,7 @@ function compare(shown: Stored, stored: Stored, { cells, accepted, rows, columns
     page: { readAt: 'p', columns, rows: rows ?? guard.shown().rows },
     targets: cells ? cells.map(([row, column]) => [row, editedColumns!.indexOf(column), 1]) : ids.map(id => [id]),
     editedColumns,
-    isIdentity: name => name === 'id',
+    isLeftOut: name => name === 'id',
     foldName: name => name.toLowerCase(),
     decode: ([tag, value]) => (tag === TAG.NULL ? null : value as never),
     read: (idsJson, names) => {
@@ -105,6 +135,21 @@ test('a delete asks about any difference, an edit about its own cell or most of 
   assert.equal(compare({ 1: ['a', null, null, 'd'] }, { 1: ['a', null, null, 'X'] }, { cells: edit }).found !== null, true);
   // Nothing else to compare: the edited cell alone decides.
   assert.equal(compare({ 1: ['a', null, null, null] }, { 1: ['a', null, null, null] }, { cells: edit }).found, null);
+});
+
+test('a replay is held to its shown rows by the columns beside its own', () => {
+  const columns = ['id', 'a', 'undefined', 'c', 'd'];
+  const differs = (now: unknown[]) => differencesFromShown({
+    page: { readAt: 'p', columns, rows: shownRowsGuard(columns, [{ rowId: 1, readAt: 'p', values: [1, 1, 'a', 'b', 'c', 'd'] }]).shown().rows },
+    editedColumns: [],
+    isLeftOut: name => name === 'id' || name === 'a',
+    foldName: name => name,
+    decode: ([, value]) => value as never,
+    read: () => [[0, ...now]]
+  }) !== null;
+  assert.equal(differs(['b', 'c', 'd']), false);
+  assert.equal(differs(['X', 'c', 'd']), false, 'one of three, whatever its name');
+  assert.equal(differs(['X', 'c', 'X']), true);
 });
 
 test('the finding counts the rows, and quotes the first difference shortened', () => {

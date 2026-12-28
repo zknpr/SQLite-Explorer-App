@@ -8353,7 +8353,7 @@ function guardedCellHistoryEntries(modification) {
 }
 
 /** Replay one cell edit as an exact-state compare-and-swap transaction. */
-async function replayCellHistory(table, modification, direction) {
+async function replayCellHistory(table, modification, direction, page) {
   if (modification.undoPolicy === 'barrier') {
     throw new Error('Forward-only cell history barriers cannot be replayed');
   }
@@ -8410,6 +8410,7 @@ async function replayCellHistory(table, modification, direction) {
   runSingleStatement(`SAVEPOINT ${savepointName}`);
   const statements = createStatementCache();
   try {
+    refuseReplayOnOtherRows(table, identity, page, [...new Set(cells.map(cell => cell.columnName))]);
     assertUpdateHasNoTargetTableTriggerWrites(
       table,
       cells.map(cell => cell.columnName),
@@ -11061,23 +11062,67 @@ const COMPARED_COLUMNS = 500;
  * data_version fixes the snapshot everything after it reads. A write that then
  * goes through means no other program committed since: SQLite refuses one from
  * an older snapshot, and under a rollback journal the read keeps every other
- * commit out.
+ * commit out. Answers the version the change is made under.
  */
 function refuseChangedRows(table, identity, page, targetsJson, editedColumns) {
-  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || page === undefined) return;
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || page === undefined) return undefined;
   const { readAt, rows, anyway } = assertShownRowsRequest(page);
-  if (readAt === fileVersion()) return;
+  const version = fileVersion();
+  if (readAt === version) return version;
   if (rows === undefined) throw new ShownRowsNeededError();
-  const aliasColumn = identity.kind === 'rowid' ? factRowIdAliasColumn(table) : undefined;
-  const declaredTypeOf = factDeclaredColumnTypes(table);
   const answered = rowQuestions.get(anyway);
-  const found = differencesFromShown({
+  const found = compareWithShown(table, identity, {
     page,
     targets: JSON.parse(targetsJson()),
     editedColumns,
-    isIdentity: (column) => (identity.kind === 'rowid'
+    accepted: answered?.table === table ? answered.differences : undefined
+  });
+  if (found === null) return version;
+  const { differences, ...description } = found;
+  const question = ++lastRowQuestion;
+  rowQuestions.set(question, { table, differences });
+  if (rowQuestions.size > MAX_ROW_QUESTIONS) rowQuestions.delete(rowQuestions.keys().next().value);
+  throw new RowsChangedError({ question, ...description });
+}
+
+/**
+ * Refuses an undo or a redo of a cell edit whose rows are other ones now, as
+ * a changed cell is refused. The history compares the edited cells itself, but
+ * a row that got the identity since can hold the same there. `page` is what
+ * the edit's page showed of its rows and the version the edit was made under
+ * (desktop-host.js replayPayload); absent, the edited cells alone decide.
+ * Called inside the replay's savepoint, before it writes. More than half of
+ * the other columns must differ, as for an edit. The user's own later edits of
+ * the row are undone before this one, so it holds what was shown then, but for
+ * columns that follow other cells, which are left out: the generated ones, and
+ * a foreign key that is updated with its parent, which can come back spelled
+ * as the parent is.
+ */
+function refuseReplayOnOtherRows(table, identity, page, columns) {
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE || page === undefined) return;
+  const { readAt, rows } = assertShownRowsRequest(page);
+  if (rows === undefined) throw new Error('An undo or a redo was sent without the rows it is held to');
+  if (readAt === fileVersion()) return;
+  const leftOut = new Set(columns.map(foldSqliteIdentifier));
+  const stored = new Set(factInsertableColumnNames(table).map(foldSqliteIdentifier));
+  const declaredTypeOf = factDeclaredColumnTypes(table);
+  for (const [column] of db.exec("SELECT \"from\" FROM pragma.pragma_foreign_key_list(?1, 'main') WHERE on_update = 'CASCADE'", [table])[0]?.values ?? []) {
+    leftOut.add(foldSqliteIdentifier(column));
+  }
+  const isLeftOut = (column) => leftOut.has(foldSqliteIdentifier(column))
+    || (!stored.has(foldSqliteIdentifier(column)) && declaredTypeOf(column) !== undefined);
+  if (compareWithShown(table, identity, { page, editedColumns: [], isLeftOut }) !== null) throw new CellHistoryConflictError(table, columns);
+}
+
+/** differencesFromShown (src/core/shown-rows.ts) against the rows stored in `table`, the identity left out. */
+function compareWithShown(table, identity, { isLeftOut, ...comparison }) {
+  const aliasColumn = identity.kind === 'rowid' ? factRowIdAliasColumn(table) : undefined;
+  const declaredTypeOf = factDeclaredColumnTypes(table);
+  return differencesFromShown({
+    ...comparison,
+    isLeftOut: (column) => (identity.kind === 'rowid'
       ? aliasColumn !== undefined && sqliteIdentifiersEqual(column, aliasColumn)
-      : identity.columns.some(key => sqliteIdentifiersEqual(key.identifier, column))),
+      : identity.columns.some(key => sqliteIdentifiersEqual(key.identifier, column))) || isLeftOut?.(column) === true,
     foldName: foldSqliteIdentifier,
     decode: (element) => decodeHistoryValueForJs(element, 0),
     read: (idsJson, columns, maxUnits) => {
@@ -11100,15 +11145,8 @@ function refuseChangedRows(table, identity, page, targetsJson, editedColumns) {
         }
       }
       return [...stored.values()];
-    },
-    accepted: answered?.table === table ? answered.differences : undefined
+    }
   });
-  if (found === null) return;
-  const { differences, ...description } = found;
-  const question = ++lastRowQuestion;
-  rowQuestions.set(question, { table, differences });
-  if (rowQuestions.size > MAX_ROW_QUESTIONS) rowQuestions.delete(rowQuestions.keys().next().value);
-  throw new RowsChangedError({ question, ...description });
 }
 
 /**
@@ -11213,8 +11251,9 @@ async function updateCellBatchWithEngineHistory(table, request, maxEditValueByte
   const changedIdentityBytes = movesKey && budget?.limit
     ? changedIdentityUndoBytes(decodeCellEditsForJs(request, identity, textEncoding), identity, aliasColumn)
     : 0;
+  let madeUnder;
   const answer = engineHistory.editCells(request, {
-    refuseChangedRows: () => refuseChangedRows(table, identity, request.page, () => request.edits, request.columns),
+    refuseChangedRows: () => { madeUnder = refuseChangedRows(table, identity, request.page, () => request.edits, request.columns); },
     table,
     identity,
     aliasColumn,
@@ -11261,7 +11300,8 @@ async function updateCellBatchWithEngineHistory(table, request, maxEditValueByte
   });
   const result = {
     history: { id: answer.id, bytes: answer.bytes, cells: answer.cells, rows: answer.rows },
-    moved: answer.moved
+    moved: answer.moved,
+    ...(madeUnder === undefined ? {} : { madeUnder })
   };
   if (answer.moved.length > 0) assertWriteAnswerFits(subject, result);
   return result;
@@ -11321,7 +11361,7 @@ async function updateCellBatchKeepingJsHistory(table, request, identity, textEnc
   const savepointName = createViewSavepointName('sp_history_kept_edit');
   runSingleStatement('SAVEPOINT ' + savepointName);
   try {
-    refuseChangedRows(table, identity, request.page, () => request.edits, request.columns);
+    const madeUnder = refuseChangedRows(table, identity, request.page, () => request.edits, request.columns);
     const results = await updateCellBatch(
       table, updates, undefined, maxEditValueBytes, undefined, HISTORY_STATES_STAY_IN_WORKER, maxUndoSnapshotBytes
     );
@@ -11349,7 +11389,7 @@ async function updateCellBatchKeepingJsHistory(table, request, identity, textEnc
       seen.add(key);
       moved.push([firstIndex.get(key) ?? 0, result.newRowId]);
     }
-    const answer = { history: { id: kept.id, bytes: kept.bytes, cells: results.length, rows: firstIndex.size }, moved };
+    const answer = { history: { id: kept.id, bytes: kept.bytes, cells: results.length, rows: firstIndex.size }, moved, ...(madeUnder === undefined ? {} : { madeUnder }) };
     if (moved.length > 0) assertWriteAnswerFits('Editing ' + results.length + ' cells in ' + table, answer);
     runSingleStatement('RELEASE ' + savepointName);
     return answer;
@@ -11465,7 +11505,7 @@ async function historyReplayContext(table, kind) {
   return { identity, aliasColumn: kind === 'cells' && identity.kind === 'rowid' ? factRowIdAliasColumn(table) : undefined };
 }
 
-async function replayHistoryEntry(id, phase) {
+async function replayHistoryEntry(id, phase, page) {
   if (!db) throw new Error('No database initialized');
   assertWritableMutation('Undo and redo');
   assertHistoryId(id);
@@ -11494,11 +11534,14 @@ async function replayHistoryEntry(id, phase) {
         postState: restoredState(cell.postState)
       };
     });
-    await replayCellHistory(kept.table, { modificationType: 'cell_update', targetTable: kept.table, affectedCells }, phase);
+    await replayCellHistory(kept.table, { modificationType: 'cell_update', targetTable: kept.table, affectedCells }, phase, page);
     return { performed: true };
   }
   const context = await historyReplayContext(found.table, found.kind);
-  if (found.kind === 'cells') return engineHistory.replayCells(id, phase, () => context);
+  if (found.kind === 'cells') {
+    const refuseOtherRows = (columns) => refuseReplayOnOtherRows(found.table, context.identity, page, columns);
+    return engineHistory.replayCells(id, phase, () => ({ ...context, refuseOtherRows }));
+  }
   if (found.kind === 'rows') {
     const rowsContext = { ...context, columns: factInsertableColumnNames(found.table) };
     return engineHistory.replayRows(id, phase, () => rowsContext);
@@ -11506,13 +11549,16 @@ async function replayHistoryEntry(id, phase) {
   throw new Error('History entry ' + id + ' cannot be replayed');
 }
 
-/** Undo the engine-history entry id (an updateCellBatch, deleteRows, insert or import answer's history.id). */
-async function undoHistoryEntry(id) {
-  return replayHistoryEntry(id, 'undo');
+/**
+ * Undo the engine-history entry id (an updateCellBatch, deleteRows, insert or import answer's history.id).
+ * `page`: what the page of a cell edit showed of its rows (refuseReplayOnOtherRows).
+ */
+async function undoHistoryEntry(id, page) {
+  return replayHistoryEntry(id, 'undo', page);
 }
 
-async function redoHistoryEntry(id) {
-  return replayHistoryEntry(id, 'redo');
+async function redoHistoryEntry(id, page) {
+  return replayHistoryEntry(id, 'redo', page);
 }
 
 /**

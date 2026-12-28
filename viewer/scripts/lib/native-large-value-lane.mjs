@@ -64,15 +64,17 @@ function checkKeyOrderIntent(content) {
 
 /**
  * The shell's gate on the engine-history methods (src-tauri/src/native.rs
- * check_history_payload): ids only, each an integer from 1 to 2^53 - 1;
- * undoHistoryEntry and redoHistoryEntry exactly one, dropHistoryEntries and
- * historyEntriesHeld one array of at most 4096.
+ * check_history_payload): ids, each an integer from 1 to 2^53 - 1;
+ * undoHistoryEntry and redoHistoryEntry exactly one and maybe the shown rows of
+ * a cell edit, dropHistoryEntries and historyEntriesHeld one array of at most 4096.
  */
 const historyIdOk = (value) => Number.isSafeInteger(value) && value >= 1;
+const keptRowsOk = ({ readAt, columns, rows, ...rest }) => typeof readAt === 'string' && Array.isArray(columns) && columns.length <= 2000
+    && typeof rows === 'string' && columns.join('').length + rows.length <= 65536 && Object.keys(rest).length === 0;
 function checkHistoryPayload(method, payload) {
-    const ok = Array.isArray(payload) && payload.length === 1 && (method === 'dropHistoryEntries' || method === 'historyEntriesHeld'
-        ? Array.isArray(payload[0]) && payload[0].length <= 4096 && payload[0].every(historyIdOk)
-        : historyIdOk(payload[0]));
+    const ok = Array.isArray(payload) && (method === 'dropHistoryEntries' || method === 'historyEntriesHeld'
+        ? payload.length === 1 && Array.isArray(payload[0]) && payload[0].length <= 4096 && payload[0].every(historyIdOk)
+        : historyIdOk(payload[0]) && (payload.length === 1 || (payload.length === 2 && keptRowsOk(payload[1]))));
     if (!ok) throw new Error(`ERR_NATIVE_ENVELOPE_MALFORMED: ${method} payload refused by the shell's gate`);
 }
 

@@ -201,8 +201,9 @@ export const REPLY_TRANSFER_METHODS = Object.freeze(new Set([
 /**
  * Methods whose REQUEST may be a transfer: the same writes (a paste, an insert
  * or an import carries new values). Not the replays: undoHistoryEntry and
- * redoHistoryEntry carry an id, and undoModification and redoModification only
- * a view's definitions. Never initializeDatabase: the shell checks its path and
+ * redoHistoryEntry carry an id and few shown rows (shown-rows.ts
+ * MAX_KEPT_ROWS_UNITS), undoModification and redoModification only a view's
+ * definitions. Never initializeDatabase: the shell checks its path and
  * query timeout on the payload, which must therefore cross in one frame.
  */
 export const REQUEST_TRANSFER_METHODS = Object.freeze(new Set([

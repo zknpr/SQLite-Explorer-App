@@ -44,7 +44,7 @@ import { isPrimaryKeyRecordId } from '../../../src/core/row-identity.ts';
 // beside the message; rebuilding the typed error is what lets desktop-api.js
 // re-enter the oversized-replacement confirmation instead of failing the edit.
 import { fromCellEditRpcErrorData } from '../../../src/core/cell-edit-policy.ts';
-import { MAX_SHOWN_ROW_UNITS, sendHeldToPage } from '../../../src/core/shown-rows.ts';
+import { keptRowsRequest, MAX_SHOWN_ROW_UNITS, sendHeldToPage } from '../../../src/core/shown-rows.ts';
 // The typed refusal the VS Code host raises when a native handle no longer
 // names the file the user opened; the desktop raises the same one so the shared
 // UI's Reload Database flow (state.reloadRequiredReason) reads identically.
@@ -2405,7 +2405,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     modificationType: 'cell_update',
                     targetTable: table,
                     history: result.history,
-                    movedRowIds: result.movedRowIds ?? []
+                    movedRowIds: result.movedRowIds ?? [],
+                    // What the page showed of the rows, natively (replayPayload).
+                    shownRows: result.shownRows
                 };
             }
             case 'insertRowWithHistory': {
@@ -2576,6 +2578,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const request = encodeCellEdits(table, updates, maxEditValueBytes);
         const rowKey = (rowId) => (isPrimaryKeyRecordId(rowId) ? rowId : String(validateRowId(rowId)));
         const movedTo = new Map();
+        // Behind another change or a step the page can show a row as it was before that one.
+        const keepsShownRows = guard?.keep !== undefined && guard.anyway === undefined && entry.turns.size === 0;
         await invokeMutation(entry, 'updateCellBatch', [
             table, request, label, maxEditValueBytes, undefined, undefined,
             cellBatchUndoBudget(table, updates, label)
@@ -2588,13 +2592,22 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 movedTo.set(rowKey(before), newRowId);
                 if (newRowId !== before) movedRowIds.push([before, newRowId]);
             }
-            return { ...result, movedRowIds };
+            // Read before the page writes the edit into its rows. The engine names the version natively alone.
+            const kept = keepsShownRows && movedRowIds.length === 0 && result?.madeUnder !== undefined ? guard.keep() : null;
+            if (kept === null) return { ...result, movedRowIds };
+            return { ...result, movedRowIds, shownRows: { ...kept, madeUnder: result.madeUnder } };
         });
         return updates.map(update => ({
             rowId: update.rowId,
             newRowId: movedTo.get(rowKey(update.rowId)) ?? update.rowId,
             columnName: update.column
         }));
+    }
+
+    /** What the undo or redo of an entry the engine keeps is sent with: its id and, of a cell edit, what the page showed of the rows. */
+    function replayPayload({ history, shownRows }) {
+        const page = shownRows && keptRowsRequest(shownRows.madeUnder, shownRows);
+        return page ? [history.id, page] : [history.id];
     }
 
     // ---- host-answered methods ---------------------------------------------
@@ -4342,7 +4355,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // entry is not put back on a side it may have left.
                 const trackerBeforeReplay = entry.tracker;
                 try {
-                    if (entryToUndo.history) await callMutationGuarded(entry, 'undoHistoryEntry', [entryToUndo.history.id], undefined, unsaved);
+                    if (entryToUndo.history) await callMutationGuarded(entry, 'undoHistoryEntry', replayPayload(entryToUndo), undefined, unsaved);
                     else await callMutationGuarded(entry, 'undoModification', [entryToUndo], undefined, unsaved);
                 } catch (error) {
                     if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
@@ -4376,7 +4389,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // redo of unknown outcome stays applied behind its barrier.
                 const trackerBeforeReplay = entry.tracker;
                 try {
-                    if (entryToRedo.history) await callMutationGuarded(entry, 'redoHistoryEntry', [entryToRedo.history.id], undefined, unsaved);
+                    if (entryToRedo.history) await callMutationGuarded(entry, 'redoHistoryEntry', replayPayload(entryToRedo), undefined, unsaved);
                     else await callMutationGuarded(entry, 'redoModification', [entryToRedo], undefined, unsaved);
                 } catch (error) {
                     if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
