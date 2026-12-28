@@ -369,7 +369,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     (`callHeldToPage`), which are compared with the stored ones. Both requests are one turn of the host: a Save
     or an undo asked for meanwhile waits for them. Another change can be made between them; one of the grid
     that was asked for behind others reads what the page shows once those were answered
-    (`shown-rows.js` `sendBehindOthers`), so it is not asked about what they wrote.
+    (`shown-rows.js` `sendBehindOthers`), so it is not asked about what they wrote. It does not wait behind an
+    open question: an undo asked for before the answer waits for this change, and the answered one for the undo.
   - A delete is asked about when any shown value of a row is another one; an edit when an edited cell is, or
     when more than half of the row's other shown columns are, so one column that always changes does not ask
     in a table of some width.
@@ -383,14 +384,17 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     (`core/ui/modules/shown-rows.js`): Reload, the default, loads the table again; "Go on anyway" sends the
     change once more with the question's number; Escape does nothing. The engine keeps the differences of its
     last questions (`rowQuestions`), so a yes covers what was asked about and more found by then is asked
-    about again. The refused change's transaction is ended like any refused change's
+    about again, and the rows are read again after the change (`showRowsGoneOver`). The refused change's transaction is ended like any refused change's
     (`endEmptyTransaction`), so the reload reads the file as it is. A row that is gone is refused as before.
   - The page keeps with its grid what it was read as (`state.gridSource`), and with each selected row that
     leaves the page what that page showed (`keepSelectedRowsShown`): a later page says nothing about it. An
     open editor keeps the row it was opened on. Where the page wrote a cell itself it shows the new value;
     until the page is read again the row's generated columns and a merged JSON value are not compared
     (`noteRowWritten`). No trigger changed the others: an edit with a trigger that writes its own table is refused
-    (`assertUpdateHasNoTargetTableTriggerWrites`).
+    (`assertUpdateHasNoTargetTableTriggerWrites`). A foreign key of a table to itself, updated with its parent, can
+    have: the grid shows those rows as they were until it is read again, and a change of one asks if another
+    program committed meanwhile. A selected row whose page was read before the table got other columns is held to
+    the ones both have (`guardOf`).
   - An undo or a redo of a cell edit is held to the same rows. The history compares the edited cells itself, but a
     row that was given the identity since can hold the same there. The edit's answer names the version it was
     made under (`madeUnder`), the host keeps with the tracker's entry a copy of what the page showed of the rows

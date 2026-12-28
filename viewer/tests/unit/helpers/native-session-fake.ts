@@ -38,7 +38,10 @@ export function makeSessionFake() {
     switch (targetMethod) {
       case 'initializeDatabase': return ok({ isReadOnly: false, storage: 'native' });
       case 'runQuery':
-        if (payload[0] === 'BEGIN') engine.open = true;
+        if (payload[0] === 'BEGIN') {
+          if (engine.open) return { success: false, errorMessage: 'cannot start a transaction within a transaction' };
+          engine.open = true;
+        }
         if (payload[0] === 'ROLLBACK') engine.open = false;
         if (payload[0] === 'COMMIT') {
           if (engine.locked) {

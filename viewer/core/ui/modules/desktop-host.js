@@ -2250,10 +2250,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // A retired connection has no engine to probe and no pending edits
         // left to describe — the retirement already reset both.
         if (entry.invalidatedError) return error;
-        if (entry.engine !== 'native' || !entry.nativeTxnOpen) return error;
-        const issuedTo = entry.nativeDbId;
-        // An answer lost after the call was sent: it may have been applied.
+        // An answer lost after the call was sent: it may have been applied, also
+        // where a refusal ahead of it ended the transaction, which it then began.
         const unknown = runOutcomeUnknown(error);
+        const wasOpen = entry.nativeTxnOpen;
+        if (entry.engine !== 'native' || (!wasOpen && !unknown)) return error;
+        const issuedTo = entry.nativeDbId;
         let open;
         try {
             open = isNativeSessionState(session) ? session.open : await probeTxnOpen(entry);
@@ -2269,12 +2271,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             return error;
         }
         if (open) {
+            entry.nativeTxnOpen = true;
             if (!unknown) return error;
             // Pending either way: the barrier keeps undo and redo from
             // replaying across a change nobody knows the result of.
             await recordUnknownOutcome(entry, method);
             return new MutationOutcomeUnknownError(error, method);
         }
+        // Not applied, and nothing was unsaved that could have gone with it.
+        if (!wasOpen) return error;
         // Auto-rollback: the engine discarded the whole session transaction.
         // The connection lives on, holding the history of the entries made
         // before the last Save: dropped with the tracker.

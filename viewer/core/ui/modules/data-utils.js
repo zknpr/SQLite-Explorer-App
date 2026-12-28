@@ -183,7 +183,9 @@ export function noteRowWritten(rowIdx, colIdx, isKnown) {
  * the row again: none of a row it did not write itself, else the generated
  * ones too. No trigger changed another one: the engine refuses an edit with a
  * trigger that writes the edited table (worker.js
- * assertUpdateHasNoTargetTableTriggerWrites).
+ * assertUpdateHasNoTargetTableTriggerWrites). A foreign key of the table to
+ * itself, updated with its parent, can have changed other rows: the grid shows
+ * those as they were until it is read again.
  */
 export function getUnknownColumns(row, columns) {
     const written = writtenRows.get(row);

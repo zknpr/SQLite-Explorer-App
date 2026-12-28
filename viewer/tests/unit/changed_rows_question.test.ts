@@ -230,6 +230,8 @@ for (const [way, change] of Object.entries(WAYS)) {
         assert.deepEqual(sent[2].args, sent[0].args, 'exactly the change asked for');
         assert.deepEqual(seen[2], seen[0], 'held to the same row each time');
         assert.equal(isAsking(), false);
+        await settle(5);
+        assert.equal(pageReads, 1, 'the rows gone over are read again, once');
     });
 
     test(`${way} changes nothing after Reload, and loads the table again`, async () => {
@@ -332,6 +334,58 @@ test('a change asked for twice asks one question and is made once', async () => 
     assert.deepEqual(sent.map(({ page }) => page.anyway), [undefined, 5]);
 });
 
+test('after "Go on anyway" the grid shows what the question was about, and the next edit is held to that', async () => {
+    const { shownRowAt } = await import(modules + 'shown-rows.js');
+    answers = [changed(5)];
+    const saving = WAYS['the cell editor']();
+    await asked();
+    stored = { rows: [[1, 1, 'typed', 11], [2, 2, 'two', 20]], dataVersion: 'v2' };
+    goOn();
+    assert.equal(await saving, true);
+    const told = status();
+    assert.match(told, /^Cell updated/);
+    await settle(5);
+    assert.deepEqual([state.gridData[0], shownRowAt(0).readAt, status()], [[1, 1, 'typed', 11], 'v2', told]);
+
+    // The next edit sent at once: what it says while it is on its way does not outlast it.
+    answers = [changed(6)];
+    const again = (await inline('again')).saveCellEdit();
+    await asked();
+    const { fetchTableData } = backendApi;
+    backendApi.fetchTableData = async (...args: unknown[]) => { await settle(20); return fetchTableData(...args); };
+    answers = [() => undefined, () => settle(5)];
+    goOn();
+    await again;
+    const next = (await inline('next')).saveCellEdit();
+    await settle(1);
+    assert.match(status(), /^Updating/);
+    await next;
+    await settle(40);
+    backendApi.fetchTableData = fetchTableData;
+    assert.doesNotMatch(status(), /^Updating/);
+});
+
+test('a change behind one that has a question open does not wait for its answer', async () => {
+    const { changeShownRows, shownRowsOf } = await import(modules + 'shown-rows.js');
+    let askNow!: () => void;
+    const ready = new Promise<void>(resolve => { askNow = resolve; });
+    const replacing = changeShownRows(shownRowsOf([1]), async () => {
+        await ready;
+        return modals.confirmDestructiveAction({ title: 'Replace', message: 'It is large.', confirmLabel: 'Replace' });
+    }, 'does it');
+    let rows: unknown;
+    const deleting = changeShownRows(shownRowsOf([2]), async (page: any) => { rows = await shownInRequest(page); }, 'does it');
+    await settle(20);
+    assert.equal(rows, undefined, 'it waits for what the first one writes');
+    askNow();
+    await asked();
+    for (let wait = 0; wait < 50 && rows === undefined; wait++) await settle(5);
+    assert.ok(rows, 'still waiting behind an open question');
+    await deleting;
+    doc.dispatchKeydown('Escape');
+    assert.equal(await replacing, false);
+});
+
 test('two changes on their way ask one after the other', async () => {
     const { changeShownRows, shownRowsOf } = await import(modules + 'shown-rows.js');
     const made: number[] = [];
@@ -396,6 +450,24 @@ test('a row selected on another page is held to what that page showed', async ()
     await grid.loadTableData(false);
     assert.equal(shownRowsOf([1]).readAt, 'v3');
     assert.deepEqual([...state.selectedRowsShown.keys()], ['2']);
+});
+
+test('a row selected before the table got other columns is held to the ones it was shown with', async () => {
+    const { shownRowsOf } = await import(modules + 'shown-rows.js');
+    state.selectedRowIds = new Set([1]);
+    state.gridData[0][1] = 2 ** 60;
+    state.gridExactIntegerTexts = { 0: { 1: '1152921504606846977' } };
+    state.gridOversizedCells = { 0: { 3: {} } };
+    const [id, note, twice] = state.tableColumns;
+    state.tableColumns = [note, { name: 'added', type: 'TEXT' }, id, twice];
+    stored = { rows: [[3, 'three', 'new', 3, 30]], dataVersion: 'v2' };
+    assert.equal(await grid.loadTableData(false), true);
+    const page = shownRowsOf([1, 3]);
+    assert.deepEqual(page.shown().columns, ['note', 'added', 'id', 'twice']);
+    const [before, now] = shownNow(page);
+    assert.deepEqual([before.length, before[1], before[2], before[4]], [5, [TAG.TEXT, 'one'], 0, 0]);
+    assert.ok(JSON.stringify(before[3]).includes('1152921504606846977'));
+    assert.deepEqual(now.slice(1, 3), [[TAG.TEXT, 'three'], [TAG.TEXT, 'new']]);
 });
 
 test('an edit keeps for its undo only rows the grid still shows as they were read', async () => {

@@ -66,16 +66,36 @@ export function shownRowsOf(rowIds) {
     }));
 }
 
-function guardOf(rows) {
-    const columns = rows.find(row => row.columns)?.columns ?? [];
-    const names = columns.map(column => column.name);
-    // The table can have got other columns between two pages: such a row cannot be told beside the others.
-    const alike = new Map([[columns, true]]);
-    const isAlike = (others) => {
-        if (!alike.has(others)) alike.set(others, others.length === names.length && others.every((column, at) => column.name === names[at]));
-        return alike.get(others);
+/** The row under other columns: for each, where the row has its value, or 0. One it was not shown with is not known. */
+function underColumns(row, places) {
+    const { rowId, readAt, values, exactTexts, oversized, unknownColumns } = row;
+    const moved = (record) => record && Object.fromEntries(places.flatMap((place, at) =>
+        (place > 0 && record[place] !== undefined ? [[at + 1, record[place]]] : [])));
+    return {
+        rowId, readAt,
+        values: [values[0], ...places.map(place => (place > 0 ? values[place] : undefined))],
+        exactTexts: moved(exactTexts),
+        oversized: moved(oversized),
+        unknownColumns: new Set(places.flatMap((place, at) => (unknownColumns?.has(place - 1) ? [at] : [])))
     };
-    const guard = shownRowsGuard(names, rows.map(row => (row.columns && isAlike(row.columns) ? row : { rowId: row.rowId })));
+}
+
+function guardOf(rows) {
+    const columns = state.gridSource?.columns ?? state.tableColumns;
+    const names = columns.map(column => column.name);
+    // The table can have got other columns since a row's page was read.
+    const placesIn = new Map([[columns, null]]);
+    const inTheseColumns = (row) => {
+        if (!row.columns) return row;
+        if (!placesIn.has(row.columns)) {
+            const places = names.map(name => row.columns.findIndex(column => column.name === name) + 1);
+            const isAlike = row.columns.length === names.length && places.every((place, at) => place === at + 1);
+            placesIn.set(row.columns, isAlike ? null : places);
+        }
+        const places = placesIn.get(row.columns);
+        return places ? underColumns(row, places) : row;
+    };
+    const guard = shownRowsGuard(names, rows.map(inTheseColumns));
     // For an edit's undo only rows the grid still shows: since it read them again, or will, the user can have changed others.
     const keep = () => (!state.isRefreshingContent && rows.every(row => row.isOnGrid?.()) ? guard.keep() : null);
     return { ...guard, keep };
@@ -88,6 +108,8 @@ const sending = new Map();
  * One request. A change asked for while others are on their way can be sent
  * before they are made, and the engine then asks for its shown rows before the
  * page shows what they wrote: these are read once each of them was answered.
+ * Not behind an open question: what asks has written nothing yet, and what the
+ * user does before the answer can itself wait for this request.
  */
 async function sendBehindOthers(guard, send) {
     const { dbId } = state;
@@ -95,7 +117,9 @@ async function sendBehindOthers(guard, send) {
     const sent = send(guard && others.length > 0 ? {
         ...guard,
         shown: async (maxUnits) => {
-            await Promise.allSettled(others);
+            let answered = false;
+            void Promise.allSettled(others).then(() => { answered = true; });
+            while (!answered && !openConfirmation()) await new Promise(resolve => setTimeout(resolve, 5));
             // Its caller writes the answer into the grid in the same turn of the event loop.
             await new Promise(resolve => setTimeout(resolve, 0));
             return guard.shown(maxUnits);
@@ -112,18 +136,20 @@ async function sendBehindOthers(guard, send) {
 /**
  * Makes a change of rows the page showed: `send` sends it with what goes along
  * (`page`), `does` says in the question what "Go on anyway" does, `reloads`
- * what Reload does. Where the
- * engine finds the rows changed, the user is asked, and their yes covers what
- * the question was about: more found by then is asked about again. With any
- * other answer nothing was changed, and the engine's refusal is thrown, with
- * `answer` 'reload' when the user wants the table loaded again
- * (reloadChangedTable), which is the caller's to do.
+ * what Reload does. Where the engine finds the rows changed, the user is asked,
+ * and their yes covers what the question was about: more found by then is asked
+ * about again. With any other answer nothing was changed, and the engine's
+ * refusal is thrown, with `answer` 'reload' when the user wants the table
+ * loaded again (reloadChangedTable), which is the caller's to do.
  */
 export async function changeShownRows(guard, send, does, reloads = 'loads the table again') {
     const database = operationDatabase();
+    const { selectedTable } = state;
     for (let page = guard; ;) {
         try {
-            return await sendBehindOthers(page, send);
+            const answer = await sendBehindOthers(page, send);
+            if (page !== guard) void showRowsGoneOver(database, selectedTable);
+            return answer;
         } catch (error) {
             if (error?.code !== ROWS_CHANGED_CODE || !database.isCurrent()) throw error;
             const answer = await askAboutChangedRows(error, database, does, reloads);
@@ -132,6 +158,21 @@ export async function changeShownRows(guard, send, does, reloads = 'loads the ta
             page = { ...guard, anyway: error.question };
         }
     }
+}
+
+/**
+ * After "Go on anyway" the grid still shows what the user went over, and every
+ * further change of the row would be asked about in the same words: its rows
+ * are read again, once the caller has written its answer into them, unless it
+ * loads the table itself.
+ */
+async function showRowsGoneOver(database, table) {
+    const { gridData } = state;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (state.isGridReloading || state.gridData !== gridData || state.selectedTable !== table || !database.isCurrent()) return;
+    // The change's own words stay, but not those of one that is on its way by now.
+    const told = sending.size === 0 && document.getElementById('statusText')?.textContent;
+    if (await loadTableData(false) === true && told) updateStatus(told);
 }
 
 /** 'reload', true for "Go on anyway", or false: Escape, the close button, another database put in front. */
