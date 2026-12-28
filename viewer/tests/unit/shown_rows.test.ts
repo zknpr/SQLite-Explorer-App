@@ -212,6 +212,22 @@ test('large starts are read a few rows at a time', () => {
   });
   assert.deepEqual(reads, [{ rows: 4, bytes: start.length / 2 }, { rows: 1, bytes: start.length / 2 }]);
   assert.deepEqual([found?.changed, found?.shown, found?.now], [1, 'a BLOB of 9,000,000 bytes', 'a different BLOB of 9,000,000 bytes']);
+
+  // Rows without one are read as far as the row with one, so they count too.
+  const counts: number[] = [];
+  differencesFromShown({
+    page: { readAt: 'p', columns: ['a'], rows: `[[1,[${TAG.BLOB},"${start}",9000000]],[2,[${TAG.NULL}]],[3,[${TAG.NULL}]],[4,[${TAG.NULL}]],[5,[${TAG.NULL}]],[6,[${TAG.NULL}]]]` },
+    targets: [[1], [2], [3], [4], [5], [6]],
+    isLeftOut: () => false,
+    foldName: name => name,
+    decode: () => null,
+    read: (idsJson, _columns, _maxUnits, [part]) => {
+      const ids = JSON.parse(idsJson) as number[][];
+      counts.push(ids.length);
+      return ids.map(([id], index) => [index, part ? { value: id === 1 ? new Uint8Array(0) : null, bytes: 9000000, hex: start, text: null } : null]);
+    }
+  });
+  assert.deepEqual(counts, [4, 2]);
 });
 
 test('a row that is gone is left to the change, and a malformed comparison is refused', () => {

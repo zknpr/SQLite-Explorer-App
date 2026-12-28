@@ -8,10 +8,10 @@
     "web/sql-wasm.wasm": "7547a5a6add4bad61bbcaa542bb0b0fc37bbe3b32adcdce953f8afd2c90dcd3c",
     "web/codicons/codicon.css": "04fca10892d8f2be5104c920b640d9a58ddcf87f4902ea300fcf08de6634f3f6",
     "web/codicons/codicon.ttf": "2bb558cb693451e73c28c33fe64aa89bc19b1a4b70f95948322c243f93476920",
-    "native/native-worker-desktop.js": "9a5789766d344c7fca8ab60d3bafc1055f4274a04afaf9bf42c19dad5a9ed7f5",
+    "native/native-worker-desktop.js": "9ae757899c31c056b4e2592a5503aa31a19e6467edd1561ffd6215816d077cb8",
     "native/query-plan.dylib": "6ddbb8fdf992610d4359e78d74e6268cdcd0fcc495e33fa1f5c64419a0364a2f",
     "native/tjs": "573af264b322157b39b703b56133660f92a2b397e8281b53dc62ca050401d742",
-    "native/native-worker-desktop.bytecode": "1329db206ad29b7272606a56bf052605a3d9b12685a7029c9dbc6a4d0424cc5d",
-    "native/native-worker-loader.js": "2e91ef10cf6a688718d93070e4f7a4844555a6bd4e234797ddf5114d5ed81d45"
+    "native/native-worker-desktop.bytecode": "841143cd1a465fbe2c007fcc5664dcc7ea48cba7b74cc8927a7eb7aaf3ded318",
+    "native/native-worker-loader.js": "540936c4de6c22d0ddd45333ee105abbaf690099c9e9165f7ab09ecf6e9c9d65"
   }
 }

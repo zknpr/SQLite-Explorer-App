@@ -300,14 +300,12 @@ export function differencesFromShown(comparison: ShownRowsComparison): ShownRows
     const shown: Array<ReturnType<typeof shownValuesOf>> = [];
     let maxUnits = NUMBER_TEXT_UNITS;
     // Each row is read as far as the longest start in every column.
-    const longest: number[] = compared.map(() => 0);
+    let longest = compared.map(() => 0);
     while (from < entries.length && batch.length < COMPARED_ROWS) {
       const row = shownValuesOf(entries[from][0]);
-      if (row?.some(isPart)) {
-        const wider = longest.map((units, i) => { const value = row[i]; return isPart(value) ? Math.max(units, value.start.length) : units; });
-        if (batch.length > 0 && wider.reduce((sum, units) => sum + units, 0) * (batch.length + 1) > COMPARED_START_UNITS) break;
-        longest.splice(0, longest.length, ...wider);
-      }
+      const wider = longest.map((units, i) => { const value = row?.[i]; return isPart(value) ? Math.max(units, value.start.length) : units; });
+      if (batch.length > 0 && wider.reduce((sum, units) => sum + units, 0) * (batch.length + 1) > COMPARED_START_UNITS) break;
+      longest = wider;
       for (const value of row ?? []) if (typeof value === 'string') maxUnits = Math.max(maxUnits, value.length);
       batch.push(entries[from++]);
       shown.push(row);
