@@ -101,6 +101,8 @@ function guardOf(rows) {
     return { ...guard, keep };
 }
 
+const MAX_WAIT_FOR_OTHERS_MS = 5000;
+
 /** Changes on their way to the engine -> their database. */
 const sending = new Map();
 
@@ -109,7 +111,8 @@ const sending = new Map();
  * before they are made, and the engine then asks for its shown rows before the
  * page shows what they wrote: these are read once each of them was answered.
  * Not behind an open question: what asks has written nothing yet, and what the
- * user does before the answer can itself wait for this request.
+ * user does before the answer can itself wait for this request. And not without
+ * end: read too early, the rows can at most be asked about.
  */
 async function sendBehindOthers(guard, send) {
     const { dbId } = state;
@@ -119,7 +122,7 @@ async function sendBehindOthers(guard, send) {
         shown: async (maxUnits) => {
             let answered = false;
             void Promise.allSettled(others).then(() => { answered = true; });
-            while (!answered && !openConfirmation()) await new Promise(resolve => setTimeout(resolve, 5));
+            for (const end = Date.now() + MAX_WAIT_FOR_OTHERS_MS; !answered && !openConfirmation() && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 5));
             // Its caller writes the answer into the grid in the same turn of the event loop.
             await new Promise(resolve => setTimeout(resolve, 0));
             return guard.shown(maxUnits);

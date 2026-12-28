@@ -386,6 +386,24 @@ test('a change behind one that has a question open does not wait for its answer'
     assert.equal(await replacing, false);
 });
 
+test('nor for ever behind one that is not answered', async (t) => {
+    const { changeShownRows, shownRowsOf } = await import(modules + 'shown-rows.js');
+    const { now } = Date;
+    let answer!: () => void;
+    const first = changeShownRows(shownRowsOf([1]), () => new Promise<void>(resolve => { answer = resolve; }), 'does it');
+    let rows: unknown;
+    const second = changeShownRows(shownRowsOf([2]), async (page: any) => { rows = await shownInRequest(page); }, 'does it');
+    await settle(20);
+    assert.equal(rows, undefined);
+    t.after(() => { Date.now = now; });
+    Date.now = () => now() + 60_000;
+    for (let wait = 0; wait < 50 && rows === undefined; wait++) await settle(5);
+    Date.now = now;
+    answer();
+    await Promise.all([first, second]);
+    assert.ok(rows, 'still waiting');
+});
+
 test('two changes on their way ask one after the other', async () => {
     const { changeShownRows, shownRowsOf } = await import(modules + 'shown-rows.js');
     const made: number[] = [];
