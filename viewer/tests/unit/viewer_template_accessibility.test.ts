@@ -288,7 +288,8 @@ describe('viewer template accessibility', () => {
             ['newColumnName', 'Column Name'],
             ['newColumnType', 'Type'],
             ['newColumnDefault', 'Default Value (optional)'],
-            ['exportFormat', 'Format']
+            ['exportFormat', 'Format'],
+            ['exportRows', 'Rows']
         ]) {
             const label = findLabelForExactText(template, id, text);
             assert.ok(label, `${id} must be associated with its visible label`);

@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+- On the WebAssembly engine, a Save that cannot look at the file says why, or names the hold of
+  another program (Windows), instead of saying that the file changed on disk.
+- A database opened by a symbolic link opens as the real file on every system and can be
+  edited. The tab, Open Recent and Save use that file, and the link stays as it is.
+- Open Recent does not open an entry that is a link now, also one that 0.5.1 made for a link: a
+  message names the file it leads to. Open that file once with File > Open Database.
+- Through a link, only a SQLite database opens, or an empty file with a database extension.
+  Anything else is refused with a message.
+- A file without a database extension that you pick in the Open dialog or open from Finder has
+  to be a SQLite database. If not, a message says so. An empty one no longer opens as a new
+  database.
+- On the WebAssembly engine, Save checks right before writing that the file is still the one the
+  database was read from. When a linked folder on its path leads to another file by then, Save
+  says that the file changed, and the unsaved changes stay.
+- When Save finds that the file changed on disk, the message names File > Refresh From Disk
+  instead of a Reload Database button that is not there.
+- With rows selected, the export dialog also offers the whole table: every row,
+  the ones a filter hides included. The selected rows stay the default.
+- On the WebAssembly engine, `PRAGMA journal_mode` run in the SQL console counts
+  as an unsaved change when it puts the database in WAL mode or takes it out:
+  the title and the tab show it, and closing asks before it is lost.
+- When another program has a database locked and the app opens a copy of it, the
+  status line now says so, and what to do: close that program, then use
+  File > Refresh From Disk, which opens the file itself again.
+- The message for a database that cannot be opened or read again no longer starts with an
+  internal error code.
+- Refresh From Disk no longer closes the tab when another program has the
+  database locked. The tab shows a copy and says so, or, if the file cannot be
+  read, the reason and a Reload Database button.
+
 ## 0.5.1
 
 ### Speed

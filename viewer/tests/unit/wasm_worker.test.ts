@@ -11446,6 +11446,52 @@ describe('desktop host over the WebAssembly worker: history the undo budget boun
         assert.deepEqual([saved.at(-1)![18], saved.at(-1)![19]], [1, 1]);
     });
 
+    // The console's PRAGMA journal_mode is the same change: into WAL and out of
+    // it, Save writes another header; any other mode is the connection's.
+    it('a console PRAGMA journal_mode is unsaved where Save would write it, and nowhere else', async () => {
+        const seed = await createSeedDatabase();
+        await seed.executeQuery("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'); " +
+            "CREATE VIRTUAL TABLE docs USING fts4(body); INSERT INTO docs VALUES ('x')");
+        const { host, scalar, saved } = await hostOver(await seed.serializeDatabase());
+        const open = host.activeDatabaseId()!;
+        /** Whether the title, the tab, the question at closing and quitting have something to save. */
+        const unsaved = () => [host.hasUnsavedChanges(), host.hasUnsavedWork(open), host.listDatabases().find((database: any) => database.dbId === open)!.isDirty];
+        const run = async (sql: string, mode: string) => {
+            const { mutated, error } = await host.invoke('runConsole', [sql, {}]) as any;
+            assert.equal(error, undefined);
+            assert.equal(await scalar('PRAGMA journal_mode'), mode);
+            return mutated;
+        };
+        const changesNothing = async (sql: string, mode: string) => {
+            assert.equal(await run(sql, mode), false, sql);
+            assert.deepEqual(unsaved(), [false, false, false], sql);
+        };
+        for (const [sql, mode] of [
+            ['PRAGMA journal_mode', 'delete'], ['PRAGMA journal_mode = DELETE', 'delete'], ['PRAGMA journal_mode = TRUNCATE', 'truncate'],
+            ['PRAGMA main.journal_mode(MEMORY)', 'memory'], ['PRAGMA foreign_keys = OFF; PRAGMA table_info(t)', 'memory']
+        ]) await changesNothing(sql, mode);
+
+        assert.equal(await run('/* in */ PRAGMA main.journal_mode = WAL; SELECT 1', 'wal'), true);
+        assert.deepEqual(unsaved(), [true, true, true]);
+        assert.equal(saved.length, 0);
+        await host.saveToDisk();
+        assert.deepEqual(unsaved(), [false, false, false]);
+        assert.deepEqual([saved.at(-1)![18], saved.at(-1)![19]], [2, 2]);
+
+        await changesNothing('PRAGMA journal_mode; PRAGMA journal_mode = wal', 'wal');
+        assert.equal(await run('PRAGMA journal_mode = DELETE', 'delete'), true);
+        assert.deepEqual(unsaved(), [true, true, true]);
+        await host.saveToDisk();
+        assert.deepEqual([saved.at(-1)![18], saved.at(-1)![19]], [1, 1]);
+        // Undo stops there, as at any console run that wrote.
+        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'runConsole' });
+
+        // Refused inside a transaction: nothing changed.
+        const refused = await host.invoke('runConsole', ['BEGIN; PRAGMA journal_mode = WAL; COMMIT', {}]) as any;
+        assert.match(refused.error, /cannot change into wal mode/);
+        assert.equal(refused.mutated, false);
+    });
+
     it('a pragma change on a database with unsaved edits leaves them unsaved', async () => {
         const seed = await createSeedDatabase();
         await seed.executeQuery("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t (id, v) VALUES (1, 'a'), (2, 'b')");

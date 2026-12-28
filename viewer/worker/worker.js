@@ -3021,6 +3021,9 @@ function trackConsoleTransaction(countersAtStart) {
   // until the caller reads them (rebase): every statement so far was a read
   // under query_only, which moves none.
   let counters = countersAtStart;
+  // Before a pragma on the WebAssembly engine: whether Save would write the
+  // database in WAL mode. No counter sees a journal mode that changes it.
+  let savedWal = null;
   const state = { known: atStart !== null, ended: null, partial: false };
   const lastIndexOf = (name) => {
     for (let index = made.length - 1; index >= 0; index--) if (made[index].name === name) return index;
@@ -3034,9 +3037,12 @@ function trackConsoleTransaction(countersAtStart) {
     /** The counters after the run's own write between two statements (its mark), which is no statement's change. */
     rebase(now) { counters = now; },
     get pendingAtEnd() { return pending && connectionInTransaction() === true; },
-    /** Before a statement runs (its counters, unless the last statement's are still current). */
-    before() {
+    /** Before a statement (its text) runs: its counters, unless the last statement's are still current. */
+    before(rawText) {
       if (counters === null) counters = readConsoleCounters();
+      // Natively a journal mode is on the file when it answers: nothing for Save.
+      savedWal = !import.meta.env.DESKTOP_NATIVE_ENGINE && nextStatementKeyword(rawText)?.toUpperCase() === 'PRAGMA'
+        ? savesInWalMode() : null;
     },
     /**
      * After a statement (its text from its first token) ran: to completion
@@ -3060,9 +3066,10 @@ function trackConsoleTransaction(countersAtStart) {
       // indexes) count as changes when they succeed.
       const writesUncounted = succeeded && (keyword === 'ANALYZE' || keyword === 'REINDEX'
         || (keyword === 'PRAGMA' && /^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?(?:optimize|incremental_vacuum)\b/i.test(text)));
+      const crossedWal = succeeded && savedWal !== null && savesInWalMode() !== savedWal;
       const changed = counters === COUNTERS_NOT_READ ? false : counters === null || after === null
         ? !undoing
-        : !undoing && (writesUncounted || after.changes > counters.changes || after.schema !== counters.schema || after.header !== counters.header);
+        : !undoing && (writesUncounted || crossedWal || after.changes > counters.changes || after.schema !== counters.schema || after.header !== counters.header);
       counters = after;
       if (changed) {
         if (now === true) pending = true;
@@ -3810,7 +3817,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
               && (options.unsavedEdits === true || transactionWorkAtStart)
               && connectionInTransaction() === true ? STATEMENT_WRITE_DISCARDS : STATEMENT_WRITE);
           const openBefore = connectionInTransaction() === true;
-          consoleTransaction.before();
+          consoleTransaction.before(currentStatementText);
           if (read) {
             await readRefusingWritesAsync(runStatement);
           } else if (connectionInTransaction() === true) {
@@ -4010,6 +4017,11 @@ function fitConsoleAnswer(answer) {
   }
 }
 
+/** Whether exportDatabase writes the database as one in WAL mode. A writable page-on-demand database is never in it. */
+function savesInWalMode() {
+  return !(storageMode === 'paged' && !readOnlyMode) && db.exec('PRAGMA journal_mode')[0]?.values[0]?.[0] === 'wal';
+}
+
 /**
  * Export the database to binary.
  *
@@ -4035,8 +4047,7 @@ async function exportDatabase(_name) {
     throw limitError();
   }
 
-  // A writable page-on-demand database is never in WAL mode.
-  const walMode = !writablePaged && db.exec('PRAGMA journal_mode')[0]?.values[0]?.[0] === 'wal';
+  const walMode = savesInWalMode();
   let exported;
   try {
     exported = db.export();
@@ -11695,6 +11706,10 @@ self.onmessage = async (event) => {
       errorData = toCellEditRpcErrorData(error);
     } catch {
       // Hostile rejection objects are reported as bounded scalar errors only.
+    }
+    // The host opens a copy instead and says why (desktop-host.js lockedByAnotherProgram).
+    if (import.meta.env.DESKTOP_NATIVE_ENGINE && handler === initializeDatabase && sqliteCodeOf(error) === SQLITE_BUSY_CODE) {
+      errorData = { code: 'ERR_NATIVE_DATABASE_LOCKED' };
     }
     self.postMessage({
       channel: 'rpc',

@@ -98,6 +98,15 @@ function installDocument() {
     return { elements, batchInput };
 }
 
+/** The export dialog's parts that export.js fills. */
+function installExportDialog(elements: Record<string, any>) {
+    for (const [id, tag] of [['exportOptions', 'div'], ['exportColumns', 'div'],
+        ['exportRowsField', 'div'], ['exportRows', 'select'], ['exportRowsNotice', 'div']]) elements[id] = makeNode(tag);
+}
+
+/** What the dialog says about the rows an export takes. */
+const exportNotices = (elements: Record<string, any>) => elements.exportRowsNotice.children.map((node: any) => node.textContent);
+
 async function prepareState() {
     const { state } = await import(stateModulePath);
     state.isReadOnly = false;
@@ -272,8 +281,7 @@ describe('read-only primary-key action eligibility', () => {
         const originalExportTable = backendApi.exportTable;
         const page = Array.from({ length: 5000 }, (_, i) => i + 1); // select all takes the loaded page
         const { elements } = installDocument();
-        elements.exportOptions = makeNode('div');
-        elements.exportColumns = makeNode('div');
+        installExportDialog(elements);
         const state = await prepareState();
         state.gridReadOnlyRowReasons = {};
         state.gridData = page.map(id => [id, 'item ' + id]);
@@ -292,8 +300,7 @@ describe('read-only primary-key action eligibility', () => {
                     for (const format of ['csv', 'sql', 'json']) {
                         elements.exportFormat.value = format;
                         onExportFormatChange();
-                        const notices = elements.exportOptions.children.filter((node: any) => node.className === 'selection-notice');
-                        assert.deepStrictEqual(notices.map((node: any) => node.textContent), notice ? [notice] : []);
+                        assert.deepStrictEqual(exportNotices(elements), notice ? [notice] : []);
                     }
                     await submitExport();
                     assert.deepStrictEqual(sent.rowIds, ids.length ? ids : undefined);
@@ -307,8 +314,7 @@ describe('read-only primary-key action eligibility', () => {
 
     it('names the rows that are exported beside the read-only ones that are skipped', async () => {
         const { elements } = installDocument();
-        elements.exportOptions = makeNode('div');
-        elements.exportColumns = makeNode('div');
+        installExportDialog(elements);
         const state = await prepareState();
         const { backendApi } = await import(apiModulePath);
         const { openExportModal, submitExport } = await import(exportModulePath);
@@ -317,13 +323,108 @@ describe('read-only primary-key action eligibility', () => {
         try {
             state.selectedRowIds.add(7);
             openExportModal();
-            assert.deepStrictEqual(
-                elements.exportOptions.children.filter((node: any) => node.className === 'selection-notice').map((node: any) => node.textContent),
-                ['Only the 1 selected row will be exported.', '1 read-only selected row will be skipped: ' + readOnlyReason]
-            );
+            assert.deepStrictEqual(exportNotices(elements),
+                ['Only the 1 selected row will be exported.', '1 read-only selected row will be skipped: ' + readOnlyReason]);
             await submitExport();
             assert.strictEqual(elements.statusText.textContent,
                 'Exported 1 selected row to items.csv; skipped 1 read-only selected row');
+        } finally {
+            backendApi.exportTable = originalExportTable;
+        }
+    });
+
+    it('offers the whole table beside the selected rows, in every format and after a page or filter change', async () => {
+        const { backendApi } = await import(apiModulePath);
+        const { initExport, openExportModal, onExportFormatChange, submitExport } = await import(exportModulePath);
+        const originalExportTable = backendApi.exportTable;
+        const { elements } = installDocument();
+        installExportDialog(elements);
+        const listeners: Record<string, () => void> = {};
+        elements.exportRows.addEventListener = (_type: string, listener: () => void) => { listeners.exportRows = listener; };
+        for (const id of ['btnExport', 'btnSubmitExport', 'exportFormat']) elements[id].addEventListener = () => {};
+        initExport();
+        const choose = (value: string) => { elements.exportRows.value = value; listeners.exportRows(); };
+        const choices = () => elements.exportRows.children.map((option: any) => [option.value, option.textContent]);
+        const state = await prepareState();
+        state.gridReadOnlyRowReasons = {};
+        state.gridData = [[1, 'a'], [2, 'b'], [3, 'c']];
+        const sent: any[] = [];
+        backendApi.exportTable = async (...args: any[]) => { sent.push(args); return { success: true, savedAs: 'items.out' }; };
+        try {
+            // Nothing selected: no choice, and the whole table as before.
+            state.selectedRowIds = new Set();
+            openExportModal();
+            assert.strictEqual(elements.exportRowsField.hidden, true);
+            await submitExport();
+            assert.strictEqual('rowIds' in sent.at(-1)[4], false);
+
+            state.selectedRowIds = new Set([1, 3]);
+            for (const [format, moved] of [['csv', false], ['json', false], ['sql', true], ['excel', true]] as const) {
+                if (moved) {
+                    // Another page under a filter: the selected rows are out of sight.
+                    state.gridData = [[41, 'x']];
+                    state.columnFilters.value = 'x';
+                }
+                openExportModal();
+                assert.strictEqual(elements.exportRowsField.hidden, false);
+                assert.strictEqual(elements.exportRows.value, 'selected', 'the selected rows are the default each time');
+                assert.deepStrictEqual(choices(), [
+                    ['selected', '2 selected rows'],
+                    ['all', moved ? 'Whole table, with the rows the filter hides' : 'Whole table']
+                ]);
+                choose('all');
+                // Another format draws the options again; the choice stays.
+                elements.exportFormat.value = format;
+                onExportFormatChange();
+                assert.deepStrictEqual(exportNotices(elements), []);
+                await submitExport();
+                assert.deepStrictEqual(sent.at(-1).slice(0, 4), [{ table: 'items' }, ['value'], null, null]);
+                assert.strictEqual(sent.at(-1)[4].format, format);
+                assert.strictEqual('rowIds' in sent.at(-1)[4], false, format + ' takes every row');
+                assert.strictEqual(elements.statusText.textContent, 'Exported to items.out');
+
+                openExportModal();
+                choose('all');
+                choose('selected');
+                elements.exportFormat.value = format;
+                onExportFormatChange();
+                await submitExport();
+                assert.deepStrictEqual(sent.at(-1)[4].rowIds, [1, 3]);
+            }
+            // A view has no selected rows to export, so no choice.
+            state.selectedTableType = 'view';
+            openExportModal();
+            assert.strictEqual(elements.exportRowsField.hidden, true);
+        } finally {
+            backendApi.exportTable = originalExportTable;
+            delete state.columnFilters.value;
+        }
+    });
+
+    it('exports the whole table where the only selected row is read-only', async () => {
+        const { backendApi } = await import(apiModulePath);
+        const { openExportModal, onExportRowsChange, submitExport } = await import(exportModulePath);
+        const originalExportTable = backendApi.exportTable;
+        const { elements } = installDocument();
+        installExportDialog(elements);
+        await prepareState();
+        const sent: any[] = [];
+        backendApi.exportTable = async (...args: any[]) => { sent.push(args[4]); return { success: true, savedAs: 'items.csv' }; };
+        try {
+            openExportModal();
+            assert.strictEqual(elements.btnSubmitExport.disabled, true);
+            assert.strictEqual(elements.exportRows.children[0].textContent, '1 selected row');
+            assert.deepStrictEqual(exportNotices(elements), [
+                'Selected-row export unavailable: ' + readOnlyReason + ' Choose the whole table to export every row.'
+            ]);
+            elements.exportRows.value = 'all';
+            onExportRowsChange();
+            assert.strictEqual(elements.btnSubmitExport.disabled, false);
+            assert.strictEqual(elements.btnSubmitExport.title, '');
+            assert.deepStrictEqual(exportNotices(elements), []);
+            await submitExport();
+            assert.deepStrictEqual(sent, [{ format: 'csv', header: true }]);
+            assert.strictEqual(elements.statusText.textContent, 'Exported to items.csv');
         } finally {
             backendApi.exportTable = originalExportTable;
         }

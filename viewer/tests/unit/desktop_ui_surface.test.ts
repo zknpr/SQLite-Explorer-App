@@ -1052,7 +1052,8 @@ test('FIXED F-B: OS-delivered opens run one at a time, in delivery order, and ev
     // Each open that succeeds ends in "Ready" on the status line.
     const updateStatus = (message: string) => { reported.push(message); };
 
-    new Function('bridge', 'host', 'updateStatus', 'console', shellOpenLaneSource())(bridge, host, updateStatus, { error() {} });
+    new Function('bridge', 'host', 'updateStatus', 'console', 'tellOpenNotice', 'heldOpen', shellOpenLaneSource())(
+        bridge, host, updateStatus, { error() {} }, () => false, null);
     assert.notEqual(deliver, null, 'the registration did not install a handler');
 
     // Five SEPARATE events in one synchronous burst — exactly how a Finder

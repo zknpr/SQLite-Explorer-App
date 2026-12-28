@@ -396,6 +396,12 @@
                         <option value="excel">Excel</option>
                     </select>
                 </div>
+                <!-- Shown while rows are selected (export.js renderRowsChoice) -->
+                <div class="form-field" id="exportRowsField" hidden>
+                    <label for="exportRows">Rows</label>
+                    <select id="exportRows" aria-describedby="exportRowsNotice"></select>
+                    <div id="exportRowsNotice"></div>
+                </div>
                 <div class="form-field">
                     <span class="form-group-label" id="exportColumnsLabel">Columns</span>
                     <div id="exportColumns" class="export-columns-list" role="group"

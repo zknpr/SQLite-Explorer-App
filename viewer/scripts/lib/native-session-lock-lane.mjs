@@ -34,7 +34,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { createDesktopHost } from '../../core/ui/modules/desktop-host.js';
 import { makeLaneBridge, scratchWorker } from './native-large-value-lane.mjs';
-import { cellEditArgs, startSidecar } from './native-sidecar-lane.mjs';
+import { cellEditArgs, singleWaitCeiling, startSidecar } from './native-sidecar-lane.mjs';
 import { encodePrimaryKeyRecordId } from '../../src/core/row-identity.ts';
 
 /**
@@ -1248,10 +1248,10 @@ const BACKGROUND_ARMS = [
     // What one wait takes is the platform's: on Windows SQLite tries the
     // pending byte three times, 1 ms apart, at every lock attempt the busy
     // handler makes, and the system timer rounds each sleep up. So the bound is
-    // half again one wait timed beside the pings, under the same lock, on a
-    // connection of the lane's own with the sidecar's busy timeout
-    // (timeOneLockWait); two waits exceed it. In WAL mode the lock holds no
-    // reader and a ping answers at once.
+    // the sidecar lane's ceiling (singleWaitCeiling) on one wait timed beside
+    // the pings, under the same lock, on a connection of the lane's own with
+    // the sidecar's busy timeout (timeOneLockWait); two waits exceed it. In WAL
+    // mode the lock holds no reader and a ping answers at once.
     ...['WAL', 'DELETE'].map((journal) => ({
         name: 'a-request-while-another-program-holds-an-exclusive-lock-waits-no-longer-than-the-lock-wait-' + journal.toLowerCase(),
         journal,
@@ -1275,7 +1275,7 @@ const BACKGROUND_ARMS = [
                 other.close();
             }
             const slowestMs = Math.max(...pings.map((p) => p.ms));
-            const bound = journal === 'WAL' ? 100 : Math.max(SIDECAR_LOCK_WAIT_MS, oneWait.ms) * 1.5;
+            const bound = journal === 'WAL' ? 100 : singleWaitCeiling(Math.max(SIDECAR_LOCK_WAIT_MS, oneWait.ms));
             return {
                 page, answers: [...new Set(pings.map((p) => p.answer))], withinBound: slowestMs < bound,
                 ...(oneWait === null ? {} : { controlRefused: oneWait.refused, oneWaitMs: Math.round(oneWait.ms) }),
@@ -1295,7 +1295,7 @@ const BACKGROUND_ARMS = [
     // it was sent, since the restarted read's shared lock held it off). Each
     // request waits at most one lock wait: a read started again meets the lock
     // with no wait (runQuietly), and nothing waits behind it. The bound is the
-    // settled arm's: half again one wait timed under the same lock
+    // settled arm's: the ceiling on one wait timed under the same lock
     // (timeOneLockWait).
     ...['WAL', 'DELETE'].flatMap((journal) => ['in-flight', 'restarting'].map((when) => ({
         name: journal === 'WAL'
@@ -1334,7 +1334,7 @@ const BACKGROUND_ARMS = [
                 const oneWait = journal === 'DELETE' && held.held === true ? timeOneLockWait(dbPath) : null;
                 const released = await holder.ask('release');
                 const slowestMs = Math.max(...timed.map((t) => t.ms));
-                const bound = journal === 'WAL' ? 100 : Math.max(SIDECAR_LOCK_WAIT_MS, oneWait?.ms ?? 0) * 1.5;
+                const bound = journal === 'WAL' ? 100 : singleWaitCeiling(Math.max(SIDECAR_LOCK_WAIT_MS, oneWait?.ms ?? 0));
                 return {
                     ready: ready.ready, page, held: held.held, released: released.released,
                     count: timed[0].answer, pings: [...new Set(timed.slice(1).map((t) => t.answer))], withinBound: slowestMs < bound,
@@ -2073,6 +2073,73 @@ const FRAME_ARMS = [
 ];
 
 /**
+ * Refresh From Disk while another program holds an exclusive lock, under a
+ * rollback journal (in WAL mode the lock holds no reader). The database read
+ * again by its own sidecar is refused for the lock as an open is, and becomes
+ * the copy an open under that lock gives, with its notice; a Refresh of that
+ * copy asks the native engine again, so it stays the copy while the lock is
+ * held and is the live file after it. The WebAssembly engine is the lane's
+ * stand-in (scratchWorker): what is checked is the lock, the engine and that
+ * the refused sidecars are gone.
+ *
+ * @returns {Promise<number>} checks run
+ */
+export async function runRefreshUnderALockCase(binary, directory, note) {
+    const dbPath = path.join(directory, 'refresh-lock.sqlite');
+    removeArm(dbPath);
+    const seed = new DatabaseSync(dbPath);
+    seed.exec("PRAGMA journal_mode = DELETE; CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('one'); CREATE TABLE o (x)");
+    seed.close();
+    const { bridge, sidecars } = makeLaneBridge(binary, { maxUndoMemory: 64 * 1024 * 1024 });
+    bridge.readDatabaseBytes = async (file) => new Uint8Array(fs.readFileSync(file));
+    let shown = null;
+    const host = createDesktopHost({ bridge, createWorker: scratchWorker });
+    const step = async (run) => {
+        const t0 = performance.now();
+        const outcome = await outcomeOf(run());
+        return {
+            outcome, open: host.listDatabases().map((database) => database.name + ' ' + database.engine),
+            notice: /^Another program has this database locked/.test(shown?.openNotice ?? ''), sidecars: sidecars.size,
+            ms: Math.round(performance.now() - t0)
+        };
+    };
+    const name = path.basename(dbPath);
+    const live = { outcome: 'ok', open: [name + ' native'], notice: false, sidecars: 1 };
+    const copy = { outcome: 'ok', open: [name + ' wasm'], notice: true, sidecars: 0 };
+    // In a process of its own: a file read here and closed lets go of every lock this process has on it.
+    const holder = startHolder(dbPath);
+    let checks = 0;
+    const check = (label, seen, expected) => {
+        const { ms, ...compared } = seen;
+        note(JSON.stringify(compared) === JSON.stringify(expected), 'sidecar/session-lock/' + label, JSON.stringify(seen));
+        checks++;
+    };
+    try {
+        await host.start();
+        host.setWebviewMethods({ refreshContent: async (_name, connection) => { shown = connection; return { success: true }; } });
+        await host.openFromShellPath(dbPath);
+        const { held } = await holder.ask('hold 0');
+        if (held !== true) throw new Error('the lock was not taken: ' + held);
+        check('refresh-of-a-live-database-under-another-programs-lock-shows-the-copy', await step(() => host.refreshFromDisk()), copy);
+        check('refresh-of-that-copy-under-the-same-lock-shows-a-new-one', await step(() => host.refreshFromDisk()), copy);
+        await holder.ask('release');
+        const back = await step(() => host.refreshFromDisk());
+        const edit = await outcomeOf(host.invoke('updateCellBatch', ['t', [{ rowId: 1, column: 'v', value: 'two' }], 'Edit 1 cell', EDIT_LIMIT]));
+        const save = await outcomeOf(host.saveToDisk());
+        check('refresh-of-that-copy-once-the-lock-is-gone-is-the-live-file', { ...back, edit, save, file: fileValues(dbPath, 'SELECT v FROM t') },
+            { ...live, edit: 'ok', save: 'ok', file: ['two'] });
+    } finally {
+        await holder.close();
+        for (const [dbId, sidecar] of [...sidecars]) {
+            sidecars.delete(dbId);
+            await sidecar.close();
+        }
+        removeArm(dbPath);
+    }
+    return checks;
+}
+
+/**
  * @param {string} binary
  * @param {string} scratch
  * @param {(ok: boolean, label: string, detail?: string) => void} note
@@ -2082,6 +2149,7 @@ export async function runSessionLockCase(binary, scratch, note) {
     let checks = 0;
     const directory = path.join(scratch, 'session-lock');
     fs.mkdirSync(directory, { recursive: true });
+    checks += await runRefreshUnderALockCase(binary, directory, note);
     const templates = { WAL: path.join(directory, 'template-wal.sqlite'), DELETE: path.join(directory, 'template-delete.sqlite') };
     seedTemplate(templates.WAL, 'WAL');
     seedTemplate(templates.DELETE, 'DELETE');

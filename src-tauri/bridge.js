@@ -82,11 +82,9 @@
       })) === true;
     },
     // Whether this process may write the file at `path`: the page opens one it may
-    // not write read-only on the WebAssembly engine, as the native engine does. For
-    // a link the answer is the file it leads to, which the page names to the user.
+    // not write read-only on the WebAssembly engine, as the native engine does.
     async databaseWritable(path) {
-      const answer = await invoke('database_writable', { path });
-      return typeof answer === 'string' ? answer : answer !== false;
+      return (await invoke('database_writable', { path })) !== false;
     },
     // In-place save of a WASM image. The shell REFUSES (ERR_FILE_CHANGED) when the
     // file's generation is not the one this window last read or wrote there —

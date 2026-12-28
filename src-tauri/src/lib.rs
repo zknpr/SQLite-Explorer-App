@@ -42,6 +42,10 @@ mod update_root;
 // How build.rs reads the update key it hands the helper; compiled here for its tests.
 #[cfg(test)]
 mod update_key;
+/// The order in which files handed over to a window are opened, and the looks into them off the
+/// main thread.
+mod handed_over;
+use handed_over::{look_apart, HandedOver, LOOK_WAIT};
 /// The writer of the shell's own small files, off the main thread.
 mod state_writer;
 use state_writer::StateWriter;
@@ -102,11 +106,12 @@ impl SessionAllowlist {
         self.0.lock().unwrap().insert(path, route);
     }
 
-    /// A path the OS delivered (a Finder or launch open, Open Recent, a drop). These
-    /// arrive on the main thread, which must not wait on a lookup of the user's volume,
-    /// so the route is recorded at the path's first read or native open, on the blocking
-    /// pool, moments later (`picked_location`). A path delivered again keeps the route it
-    /// has: a delivery carries no route of its own, and starting over would take a link
+    /// A path the OS delivered (a Finder or launch open, a drop), as `opened_file` gave it,
+    /// or an Open Recent entry as it stands (`recent_link_refusal`). These arrive on the
+    /// main thread, which should wait on the user's volume no longer than that look at the
+    /// name takes, so the route is recorded at the path's first read or native open, on the
+    /// blocking pool, moments later (`picked_location`). A path delivered again keeps the
+    /// route it has: a delivery carries no route of its own, and starting over would take a link
     /// swapped in since as the route. So a path refused as `ERR_FILE_LINKED` is cleared by
     /// the Open dialog only (`add_picked`), as its sentence says.
     pub(crate) fn add_delivered(&self, path: PathBuf) {
@@ -125,8 +130,9 @@ impl SessionAllowlist {
 /// and `below` the real folders and the file under it, spelled as the volume spells
 /// them (the whole canonical path when no component was a link).
 ///
-/// A link the path went through when it was picked is followed wherever it points now,
-/// as it always was: a "current" link a script moves on, a folder alias. A component
+/// A folder link the path went through when it was picked is followed wherever it points now,
+/// as it always was: a "current" link a script moves on, a folder alias. (A link at the
+/// file's own name was resolved before the path was kept: `real_file`.) A component
 /// that was a real folder, or the file itself, and is a link now was swapped in since,
 /// and is not followed (`picked_location`, `open_unlinked`, `native::admit_file`): the
 /// picked name does not come to mean another file through it (docs/internals/files.md).
@@ -191,6 +197,12 @@ pub(crate) fn picked_location(allowlist: &SessionAllowlist, path: &Path) -> Resu
             let Some(found) = PickedRoute::of(path) else {
                 return Ok(None);
             };
+            // Every path named the file itself when it was handed over (`opened_file`) or
+            // clicked in Open Recent (`recent_link_refusal`), so a link at that name was put
+            // there since.
+            if found.through.as_deref() == Some(path) {
+                return Err(linked_since_picked(path));
+            }
             // Recorded once: a use that raced this one and recorded first wins.
             match allowlist.0.lock().unwrap().get_mut(path) {
                 Some(slot) => slot.get_or_insert(found).clone(),
@@ -199,6 +211,111 @@ pub(crate) fn picked_location(allowlist: &SessionAllowlist, path: &Path) -> Resu
         }
     };
     route.location().map(Some).map_err(|e| e.to_string())
+}
+
+/// What every SQLite database that is not empty starts with.
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// What a file handed over to be opened holds (`contents_of`).
+enum Contents {
+    Database,
+    Empty,
+    Other,
+    /// A folder, a pipe, a device.
+    NoFile,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many files this thread has looked into (`contents_of`).
+    static FILES_LOOKED_INTO: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn files_looked_into() -> usize {
+    FILES_LOOKED_INTO.with(|files| files.get())
+}
+
+/// Looks into `path` as the database read opens it, without waiting for a pipe
+/// (`regular_read_options`), and reads its first 16 bytes and no more.
+fn contents_of(path: &Path) -> std::io::Result<Contents> {
+    use std::io::Read;
+    #[cfg(test)]
+    FILES_LOOKED_INTO.with(|files| files.set(files.get() + 1));
+    let file = regular_read_options().open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(Contents::NoFile);
+    }
+    let mut start = Vec::with_capacity(SQLITE_HEADER.len());
+    file.take(SQLITE_HEADER.len() as u64).read_to_end(&mut start)?;
+    Ok(match start.as_slice() {
+        [] => Contents::Empty,
+        start if start == SQLITE_HEADER => Contents::Database,
+        _ => Contents::Other,
+    })
+}
+
+/// The file a path handed over to be opened names, worked out here once, for every route: where
+/// the name is a link, the real file's canonical path, which is the only one anything keeps from
+/// then on (the allowlist, the recents, the title, the engines, a save). The link itself is not
+/// granted, followed again or written. Any other path is taken as it is, a link in a folder
+/// further up being part of its route (`PickedRoute`).
+///
+/// The real file is what is judged: a SQLite database is taken whatever its name, and an empty
+/// file (a new database) if its own name has a database's extension. Of the others only one
+/// picked by its own name, with that extension, is taken, unread: the engine says what is
+/// wrong with it. The rest, and a link to nothing or to what is no file, are refused in a
+/// sentence that names the path and the file it leads to. A folder, a pipe or nothing at the path
+/// itself is left to whatever takes the path.
+///
+/// Off the main thread wherever it looks into a file, since a volume can take seconds to answer:
+/// the Open dialog is on the blocking pool, and every other route comes through `hand_over`.
+///
+/// Only for a path the user or the OS hands over now: a dialog, a drop, an open. Never for one
+/// kept from before, as an Open Recent entry is (`recent_link_refusal`), whose link the user has
+/// not chosen; nor for one the page sends, which is looked up in the allowlist as it stands.
+fn real_file(path: &Path) -> Result<PathBuf, String> {
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let link = is_link(path).unwrap_or(false);
+    let file = if link {
+        match resolved_saying(path, fs::canonicalize(path), || is_dangling_link(path), "cannot open it.") {
+            Resolved::Canonical(file) => file,
+            Resolved::Missing => return Err(format!("\"{name}\" no longer exists.")),
+            Resolved::Unresolvable(sentence) => return Err(for_people(&[sentence])),
+        }
+    } else if has_database_extension(path) {
+        return Ok(path.to_path_buf());
+    } else {
+        path.to_path_buf()
+    };
+    let refused = |why: &str| {
+        Err(if link {
+            format!("\"{name}\" is a link to {}, which {why}.", path_for_people(&file))
+        } else {
+            format!("\"{name}\" {why}.")
+        })
+    };
+    match contents_of(&file) {
+        Ok(Contents::Database) => Ok(file),
+        Ok(Contents::Empty) if has_database_extension(&file) => Ok(file),
+        Ok(Contents::Empty | Contents::Other) => refused("is not a SQLite database"),
+        Ok(Contents::NoFile) if link => refused("is not a file"),
+        Ok(Contents::NoFile) => Ok(file),
+        Err(e) if !link && e.kind() == std::io::ErrorKind::NotFound => Ok(file),
+        Err(e) => refused(&format!("could not be looked at ({e})")),
+    }
+}
+
+/// `real_file` for a path that can come again: from the OS or a drop. One the
+/// session holds named the file itself when it first came, so a link there now was put there
+/// since: it is delivered as it is and refused where its route is checked
+/// (`picked_location`), never resolved into a grant of the link's target. Only a pick in the
+/// Open dialog starts over.
+fn opened_file(allowlist: &SessionAllowlist, path: &Path) -> Result<PathBuf, String> {
+    if assert_allowlisted(allowlist, path).is_ok() {
+        return Ok(path.to_path_buf());
+    }
+    real_file(path)
 }
 
 /// The refusal of a picked path whose file was replaced since it was picked by a file
@@ -705,7 +822,23 @@ type Published = Option<WasmGeneration>;
 
 /// `write_atomically`, answering what it put in place (`record_written`).
 fn write_published(target: &Path, bytes: &[u8]) -> Result<Published, String> {
-    write_atomically_to(target, &temp_path_for(target), bytes, &|| Ok(()))
+    write_atomically_to(target, &temp_path_for(target), bytes, None)
+}
+
+/// What an in-place save asks right before its rename, with the bytes flushed
+/// (`write_over_database`): a refusal is the write's and leaves the target as it was; else the
+/// recorded file, the only one the save may replace (`assert_replaces`).
+type InPlace<'a> = &'a dyn Fn() -> Result<WasmGeneration, String>;
+
+/// The last look of an in-place save, right before its rename: `entry` is the identity of what is at
+/// the target's name in the folder the save writes in, looked up there, not by the path, and without
+/// following a link. It has to be the `recorded` file's.
+fn assert_replaces(target: &Path, entry: std::io::Result<(u64, u128)>, recorded: &WasmGeneration) -> Result<(), String> {
+    match entry {
+        Ok(entry) if entry == (recorded.dev, recorded.ino) => Ok(()),
+        Ok(_) => Err(file_changed_error()),
+        Err(e) => Err(unlooked_error(target, &e)),
+    }
 }
 
 /// Where a test may act inside an atomic write, playing someone who can rename entries
@@ -751,14 +884,13 @@ pub(crate) fn with_write_hook<R>(hook: impl FnMut(WriteStep, &Path) + 'static, b
 /// The folder is opened once, and the temp file is made, given its mode and renamed
 /// relative to that descriptor (`folder.rs`): someone who can rename the folder, or an
 /// entry in it, cannot send a later step through a link swapped in after the open.
-/// `ready` is asked right before the rename, with the bytes flushed: its refusal is the
-/// write's, and leaves the target as it was.
+/// `in_place` is an in-place save's (`InPlace`): any other write replaces whatever is at the name.
 #[cfg(unix)]
 fn write_atomically_to(
     target: &Path,
     tmp: &Path,
     bytes: &[u8],
-    ready: &dyn Fn() -> Result<(), String>,
+    in_place: Option<InPlace>,
 ) -> Result<Published, String> {
     let dir = target.parent().ok_or("target has no parent directory")?;
     let name = target.file_name().ok_or("target has no file name")?;
@@ -820,22 +952,55 @@ fn write_atomically_to(
     let made = folder::identity(&file)
         .map_err(|e| cleanup(&file, format!("could not examine temp file {}: {e}", tmp.display())))?;
     let written = file.metadata().ok().and_then(|meta| WasmGeneration::of_file(&file, &meta).ok());
-    ready().map_err(|e| cleanup(&file, e))?;
+    if let Some(ready) = in_place {
+        ready()
+            .and_then(|recorded| {
+                // As `MetadataExt::dev` reads it: the device widened by sign extension on macOS.
+                #[allow(clippy::unnecessary_cast)]
+                let entry = folder.stat(name, false).map(|st| (st.st_dev as u64, u128::from(st.st_ino)));
+                assert_replaces(target, entry, &recorded)
+            })
+            .map_err(|e| cleanup(&file, e))?;
+    }
     folder.rename(tmp_name, made, &folder, name).map_err(|e| cleanup(&file, e.to_string()))?;
     // Best effort: flush the folder so the rename itself survives a crash.
     let _ = folder.sync();
     Ok(written)
 }
 
+/// Windows: holds the folder an in-place save writes in, sharing no deletion, as the pinned export
+/// holds its own (`windows_security::hold_dest_folder`), and gives `target` and `tmp` as the system
+/// resolves that folder from the handle. Until the handle is closed the folder keeps that path, and
+/// no link is left on it. `None` for a network share, and for a folder that cannot be held or
+/// has no such path (logged): the save goes by its path as given.
+#[cfg(windows)]
+fn hold_save_folder(target: &Path, tmp: &Path) -> Option<(File, PathBuf, PathBuf)> {
+    let (dir, name, tmp_name) = (target.parent()?, target.file_name()?, tmp.file_name()?);
+    let held = windows_security::hold_dest_folder(dir).and_then(|folder| {
+        if windows_security::is_remote(&folder) {
+            return Ok(None);
+        }
+        let at = windows_security::final_path(&folder)?;
+        Ok(Some((folder, at.join(name), at.join(tmp_name))))
+    });
+    held.unwrap_or_else(|e| {
+        eprintln!("[write] could not hold the folder of {}: {e}", target.display());
+        None
+    })
+}
+
 /// The atomic write itself, with the temp path injected so tests can plant a file
-/// at the exact path we are about to use. `ready` is asked right before the rename.
+/// at the exact path we are about to use. `in_place` is an in-place save's (`InPlace`), which
+/// writes in the folder it holds where it can (`hold_save_folder`).
 #[cfg(not(unix))]
 fn write_atomically_to(
     target: &Path,
     tmp: &Path,
     bytes: &[u8],
-    ready: &dyn Fn() -> Result<(), String>,
+    in_place: Option<InPlace>,
 ) -> Result<Published, String> {
+    let held = in_place.and_then(|_| hold_save_folder(target, tmp));
+    let (target, tmp) = held.as_ref().map_or((target, tmp), |(_folder, target, tmp)| (target.as_path(), tmp.as_path()));
     let dir = target.parent().ok_or("target has no parent directory")?;
     #[cfg(test)]
     write_hook(WriteStep::Resolved, tmp);
@@ -870,7 +1035,9 @@ fn write_atomically_to(
     // Opened again for it: Windows settles a file's write time when the handle that wrote it
     // is closed.
     let written = WasmGeneration::of_path(tmp).ok();
-    ready().map_err(cleanup)?;
+    if let Some(ready) = in_place {
+        ready().and_then(|recorded| assert_replaces(target, native::entry_identity(target), &recorded)).map_err(cleanup)?;
+    }
     fs::rename(tmp, target).map_err(|e| cleanup(e.to_string()))?;
     // Best effort: fsync the directory so the rename itself survives a crash. Not
     // every platform or filesystem allows opening a directory for this, and a failure
@@ -1188,10 +1355,10 @@ where
 ///   between the check and the open cannot turn a checked regular file into a
 ///   FIFO afterwards.
 ///
-/// `O_NONBLOCK` is deliberately NOT `O_NOFOLLOW`: a user who picked a symlink
-/// to a database in the dialog must still be able to read it. A link swapped in
-/// after the pick is refused one level up, by reading the picked file where its
-/// route says it is with no link followed on the way (`open_unlinked`).
+/// `O_NONBLOCK` is deliberately NOT `O_NOFOLLOW`: links are judged one level up. A
+/// picked link is the real file's path by now (`real_file`), and one swapped in
+/// after the pick is refused by reading the picked file where its route says it is
+/// with no link followed on the way (`open_unlinked`).
 fn regular_read_options() -> fs::OpenOptions {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -1362,9 +1529,15 @@ fn read_regular_file(path: &Path) -> Result<Vec<u8>, String> {
 /// Each record also carries the digest of the bytes the page holds for it
 /// (`ContentDigest`), which the file's are compared with when its generation alone does
 /// not answer; none where a write left a file of another size.
+///
+/// Kept under the path as the page asked for it, in a read as in a write, and not under the
+/// file that path leads to: a save asks with that same path, and finds what was read or written
+/// under it wherever the path leads now (`assert_generation_current`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GenerationRecord {
     generation: WasmGeneration,
+    /// The canonical path of the file it describes.
+    file: PathBuf,
     read_as: Option<String>,
     digest: Option<ContentDigest>,
     /// Whether another write could still be given this generation's write time when it was
@@ -1406,17 +1579,19 @@ impl WasmGeneration {
 
     /// `stat` on the path (following symlinks, like the read that recorded it).
     pub(crate) fn of_path(path: &Path) -> Result<Self, String> {
-        Self::opened(path).map(|(_, generation)| generation)
+        Self::opened(path).map(|(_, generation)| generation).map_err(|e| e.to_string())
     }
 
-    /// The path opened as the read opens it, with its descriptor's generation.
-    fn opened(path: &Path) -> Result<(File, Self), String> {
-        let file = regular_read_options().open(path).map_err(|e| e.to_string())?;
-        let meta = file.metadata().map_err(|e| e.to_string())?;
+    /// The path opened as the read opens it, with its descriptor's generation. What is there
+    /// and is no regular file is `InvalidData`, which no failed open is.
+    fn opened(path: &Path) -> std::io::Result<(File, Self)> {
+        use std::io::{Error, ErrorKind};
+        let file = regular_read_options().open(path)?;
+        let meta = file.metadata()?;
         if !meta.is_file() {
-            return Err(format!("{} is not a regular file", path.display()));
+            return Err(Error::new(ErrorKind::InvalidData, format!("{} is not a regular file", path.display())));
         }
-        let generation = Self::of_file(&file, &meta)?;
+        let generation = Self::of_file(&file, &meta).map_err(Error::other)?;
         Ok((file, generation))
     }
 
@@ -1562,13 +1737,57 @@ fn still_generation(file: &File, generation: &WasmGeneration) -> bool {
 
 /// The sentence the page shows (desktop-host.js strips the code): both remedies are
 /// named because both are real on the desktop — Export writes the intact in-memory image
-/// somewhere else, Reload re-reads the file that moved on.
+/// somewhere else, a refresh re-reads the file that moved on and gives up the edits, so it
+/// comes second. The database stays open, without the Reload Database button of a retired one.
 pub(crate) const FILE_CHANGED_SENTENCE: &str = "The database file changed on disk since it was opened or last saved. \
 Your unsaved changes remain available. Use File > Export Database to save them to a different file, \
-or Reload Database to open the current file.";
+then File > Refresh From Disk to open the current file without them.";
 
 fn file_changed_error() -> String {
     format!("ERR_FILE_CHANGED: {FILE_CHANGED_SENTENCE}")
+}
+
+/// What an in-place save that could not look at its file says of it, after why.
+const UNCHECKED_BEFORE_SAVE: &str = "cannot check that the file is unchanged before writing over it. Your unsaved \
+changes remain available: use File > Export Database to save them to a different file.";
+
+/// Why an in-place save is refused when the look at the file it would replace failed with
+/// `error`. Only a file gone from its name, or something else in its place, has changed. One
+/// that another program opened sharing it with no one (Windows) is there, and that program's
+/// hold is the reason. Of any other failure nobody knows, and it is said as that: a reload,
+/// the way out of a changed file, would drop the edits for nothing.
+fn unlooked_error(path: &Path, error: &std::io::Error) -> String {
+    if says_gone(error) || error.kind() == std::io::ErrorKind::InvalidData {
+        return file_changed_error();
+    }
+    // ERROR_SHARING_VIOLATION; the number is another error on Unix.
+    if cfg!(windows) && error.raw_os_error() == Some(32) {
+        return held_open_error(path);
+    }
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    format!("ERR_FILE_UNCHECKED: SQLite Explorer could not look at \"{name}\" ({error}), so it {UNCHECKED_BEFORE_SAVE}")
+}
+
+/// Whether a failed look at a name says that nothing is there (`gone`).
+fn says_gone(error: &std::io::Error) -> bool {
+    gone(error.kind(), error.raw_os_error(), cfg!(windows))
+}
+
+/// Rust calls a network share that cannot be reached on Windows `NotFound` too
+/// (ERROR_BAD_NETPATH, ERROR_BAD_NET_NAME; a drive that is not there as well), where nobody
+/// knows about the file: only ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND say it is gone.
+fn gone(kind: std::io::ErrorKind, code: Option<i32>, windows: bool) -> bool {
+    kind == std::io::ErrorKind::NotFound && !(windows && code.is_some_and(|code| !matches!(code, 2 | 3)))
+}
+
+/// The refusal of an in-place save over a file another program has open on Windows.
+fn held_open_error(path: &Path) -> String {
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    format!(
+        "ERR_DATABASE_LOCKED: Another program has \"{name}\" open, and Windows does not let an open file be \
+         replaced, so it was not saved. Your unsaved changes remain available: save again once that program \
+         has closed it, or use File > Export Database to save them to a different file."
+    )
 }
 
 /// Reads an allowlisted DATABASE file for the WASM engine: `read_regular_file`'s open
@@ -1734,9 +1953,10 @@ fn is_link(path: &Path) -> std::io::Result<bool> {
 }
 
 /// Whether `path` is a link whose target is gone: a link, looked up without
-/// following it, that a lookup following it reports as not there.
+/// following it, that a lookup following it reports as not there. Not one to a
+/// share that cannot be reached, where nobody knows (`says_gone`).
 fn is_dangling_link(path: &Path) -> std::io::Result<bool> {
-    Ok(is_link(path)? && fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+    Ok(is_link(path)? && fs::metadata(path).is_err_and(|e| says_gone(&e)))
 }
 
 /// `resolved_for_guard` for `path` as it is on disk now.
@@ -1852,14 +2072,23 @@ impl<'a> FileDialog<'a> {
     }
 }
 
+/// How many refusals one message spells out: a drop or a selection of many files would
+/// otherwise make it taller than the screen.
+const TOLD_AT_ONCE: usize = 8;
+
 /// The text a person reads for one or more refusals: each without the code prefix,
 /// which is for pages, not people.
 fn for_people(sentences: &[String]) -> String {
-    sentences
+    let mut told = sentences
         .iter()
+        .take(TOLD_AT_ONCE)
         .map(|sentence| sentence.strip_prefix("ERR_").and_then(|s| s.split_once(": ")).map_or(sentence.as_str(), |(_, rest)| rest))
         .collect::<Vec<_>>()
-        .join("\n\n")
+        .join("\n\n");
+    if sentences.len() > TOLD_AT_ONCE {
+        told.push_str(&format!("\n\nAnd {} more.", sentences.len() - TOLD_AT_ONCE));
+    }
+    told
 }
 
 /// Tells the user, without blocking, about files that were not opened or are not
@@ -1998,56 +2227,72 @@ fn agrees_to_discard(app: &AppHandle, window: Option<&tauri::Window>, text: &str
 /// refuses.
 #[cfg(test)]
 fn record_generation(state: &WindowState, path: &Path, generation: Option<WasmGeneration>) {
-    record(
-        state,
-        path,
-        generation.map(|generation| GenerationRecord { generation, read_as: None, digest: None, tick_open: false }),
-    );
+    record(state, path, path, |file| {
+        generation.map(|generation| GenerationRecord { generation, file, read_as: None, digest: None, tick_open: false })
+    });
 }
 
 /// Records what this window's own write left at `path` (a Save, a Save As that adopts
-/// it): the generation there now, with no spelling, and the digest of the bytes it wrote.
-/// Keyed by the canonical path, like every other per-file registry here; a file the stat
-/// cannot describe, or a path that cannot be resolved any more (raced by a delete),
-/// drops the record, and the next in-place save then fails closed. A file that is not as the
-/// write `published` it (another program wrote it since the rename; the folder moved while
-/// it was written, and another file took its path; a volume that gives a file a new number
-/// or moves its times) counts only while it holds those bytes.
+/// it): the generation there now, as no read's, and the digest of the bytes it wrote. A file
+/// the stat cannot describe (another program has it already) is recorded as the write
+/// `published` it, to be checked by its bytes; without that, or for a path that cannot be
+/// resolved any more (raced by a delete), the record goes, and the next in-place save fails
+/// closed. A file that is not as the write `published` it (another program wrote it since the
+/// rename; the folder moved while it was written, and another file took its path; a volume
+/// that gives a file a new number or moves its times) counts only while it holds those bytes.
 fn record_written(state: &WindowState, path: &Path, written: &[u8], published: Published) {
     let taken = SystemTime::now();
-    let entry = WasmGeneration::of_path(path).ok().map(|generation| GenerationRecord {
-        generation,
-        read_as: None,
-        digest: (generation.len == written.len() as u64).then(|| content_digest(written)),
-        tick_open: generation.tick_open_at(taken) || !published.is_some_and(|file| file.same_but_change_time(&generation)),
+    let there = WasmGeneration::of_path(path).ok();
+    record(state, path, path, |file| {
+        there.or(published).map(|generation| GenerationRecord {
+            generation,
+            file,
+            read_as: None,
+            digest: (generation.len == written.len() as u64).then(|| content_digest(written)),
+            tick_open: there.is_none()
+                || generation.tick_open_at(taken)
+                || !published.is_some_and(|file| file.same_but_change_time(&generation)),
+        })
     });
-    record(state, path, entry);
 }
 
-/// Records what this window's WebAssembly read of `path` took: its generation, the path
-/// exactly as the page asked for it (`requested`), which `database_unchanged` answers
-/// for and nothing else does, and the digest of the bytes it handed the page. `taken` is
-/// from before the generation was read.
-fn record_read(state: &WindowState, path: &Path, requested: &str, generation: WasmGeneration, taken: SystemTime, bytes: &[u8]) {
-    record(
-        state,
-        path,
+/// Records what this window's WebAssembly read of `path` took from the file it opened, at
+/// `opened`: its generation, the path exactly as the page asked for it (`requested`), which
+/// `database_unchanged` answers for and nothing else does, and the digest of the bytes it
+/// handed the page. `taken` is from before the generation was read.
+fn record_read(
+    state: &WindowState,
+    path: &Path,
+    opened: &Path,
+    requested: &str,
+    generation: WasmGeneration,
+    taken: SystemTime,
+    bytes: &[u8],
+) {
+    record(state, path, opened, |file| {
         Some(GenerationRecord {
             generation,
+            file,
             read_as: Some(requested.to_string()),
             digest: Some(content_digest(bytes)),
             tick_open: generation.tick_open_at(taken),
-        }),
-    );
+        })
+    });
 }
 
-/// Whether the file at `canonical`, whose generation is `current`, is still what
-/// `recorded` describes: at the recorded generation, unless another write could have been
+/// Whether the file at `path`, whose generation is `current`, is still what `recorded`, its
+/// record, describes: at the recorded generation, unless another write could have been
 /// given it too (`GenerationRecord::tick_open`), or else by its bytes
 /// (`holds_recorded_bytes`). A volume with times finer than a second reads no bytes for a
-/// file nothing touched.
-fn still_recorded(state: &WindowState, canonical: &Path, recorded: &GenerationRecord, current: &WasmGeneration) -> bool {
-    (*current == recorded.generation && !recorded.tick_open) || holds_recorded_bytes(state, canonical, recorded)
+/// file nothing touched. An error is a file that could not be read for it, which says nothing
+/// about its bytes.
+fn still_recorded(
+    state: &WindowState,
+    path: &Path,
+    recorded: &GenerationRecord,
+    current: &WasmGeneration,
+) -> std::io::Result<bool> {
+    Ok((*current == recorded.generation && !recorded.tick_open) || holds_recorded_bytes(state, path, recorded)?)
 }
 
 /// How often `holds_recorded_bytes` reads a file whose times move while it is read.
@@ -2055,7 +2300,7 @@ const RECORDED_BYTES_READS: usize = 4;
 
 /// The VS Code host's rule for a change time that moved alone
 /// (atomicDatabaseWrite.ts `assertDatabaseFileGenerationCurrent`), here for either time:
-/// the file at `canonical` is still `recorded`'s when it is the same file, at the same
+/// the file at `path` is still `recorded`'s when it is the same file, at the same
 /// size, and its bytes hash to the record's digest, through one descriptor whose generation
 /// held around the hash and which the path still names after it. Writing over it then loses
 /// nothing: it holds what the page read or saved. Times that moved while it was read (a
@@ -2064,106 +2309,94 @@ const RECORDED_BYTES_READS: usize = 4;
 /// now, so the next check is the exact comparison; only the record that was checked, and
 /// `false` if it was replaced meanwhile. Called with the record lock released: the hash
 /// reads the whole file.
-fn holds_recorded_bytes(state: &WindowState, canonical: &Path, recorded: &GenerationRecord) -> bool {
+fn holds_recorded_bytes(state: &WindowState, path: &Path, recorded: &GenerationRecord) -> std::io::Result<bool> {
     let Some(expected) = recorded.digest else {
-        return false;
+        return Ok(false);
     };
     for _ in 0..RECORDED_BYTES_READS {
         let taken = SystemTime::now();
-        let Ok((file, now)) = WasmGeneration::opened(canonical) else {
-            return false;
-        };
-        if !now.same_but_times(&recorded.generation) {
-            return false;
+        let (file, now) = WasmGeneration::opened(path)?;
+        if !now.same_but_times(&recorded.generation) || file_digest(&file)? != expected {
+            return Ok(false);
         }
-        let actual = match file_digest(&file) {
-            Ok(actual) => actual,
-            Err(e) => {
-                eprintln!("cannot check the contents of {}: {e}", canonical.display());
-                return false;
-            }
-        };
-        if actual != expected {
-            return false;
-        }
-        if !still_generation(&file, &now) || WasmGeneration::of_path(canonical).ok() != Some(now) {
+        if !still_generation(&file, &now) || WasmGeneration::opened(path)?.1 != now {
             continue;
         }
         let mut generations = state.generations.lock().unwrap();
-        return match generations.get_mut(canonical) {
+        return Ok(match generations.get_mut(path) {
             Some(entry) if entry == recorded => {
                 entry.generation = now;
                 entry.tick_open = now.tick_open_at(taken);
                 true
             }
             _ => false,
-        };
+        });
     }
-    false
+    Ok(false)
 }
 
-fn record(state: &WindowState, path: &Path, entry: Option<GenerationRecord>) {
-    // The next in-place save then says why it is refused (`assert_generation_current`).
-    let canonical = match fs::canonicalize(path) {
-        Ok(canonical) => canonical,
+/// Puts what `entry` makes for the file `at` leads to in place of `path`'s record. That file
+/// is now the one read or written last under this spelling: its records under others are no
+/// longer a read's answer (`GenerationRecord::read_as`), and hold for a save as before.
+fn record(state: &WindowState, path: &Path, at: &Path, entry: impl FnOnce(PathBuf) -> Option<GenerationRecord>) {
+    let file = match fs::canonicalize(at) {
+        Ok(file) => file,
+        // The next in-place save then says why it is refused (`assert_generation_current`).
         Err(e) => {
             eprintln!("no generation recorded for {}: {e}", path.display());
+            state.generations.lock().unwrap().remove(path);
             return;
         }
     };
+    let entry = entry(file.clone());
     let mut generations = state.generations.lock().unwrap();
+    generations.values_mut().filter(|other| other.file == file).for_each(|other| other.read_as = None);
     match entry {
-        Some(entry) => {
-            generations.insert(canonical, entry);
-        }
-        None => {
-            generations.remove(&canonical);
-        }
-    }
+        Some(entry) => generations.insert(path.to_path_buf(), entry),
+        None => generations.remove(path),
+    };
 }
 
-/// The stale-image guard of an in-place WASM save: refuses unless the file at `path` is
-/// exactly the generation this window last read or wrote there, or the same file with only
-/// its times moved and still the same bytes (`still_recorded`). Runs in the same blocking
-/// body as the write that follows it, so check and rename share one turn.
+/// The stale-image guard of an in-place WASM save: refuses unless `path` leads to the file it
+/// led to when this window last read or wrote it under that spelling, and that file is exactly
+/// the generation it was then, or has only its times moved and still the same bytes
+/// (`still_recorded`). So a save never replaces another file, one that another database of this
+/// window was read from included. Runs in the same blocking body as the write that follows it,
+/// so check and rename share one turn.
 fn assert_generation_current(state: &WindowState, path: &Path) -> Result<(), String> {
+    recorded_generation(state, path).map(|_| ())
+}
+
+/// `assert_generation_current`, answering the recorded file, which the rename that follows has to
+/// find in the folder it writes in (`assert_replaces`).
+fn recorded_generation(state: &WindowState, path: &Path) -> Result<WasmGeneration, String> {
     // A file gone from its name has changed; one whose location the volume will not
     // give is not known to have, and is said as that.
     let canonical = match fs::canonicalize(path) {
         Ok(canonical) => canonical,
         // Gone from its name, or the link there now points to nothing.
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && is_link(path).unwrap_or_else(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Err(file_changed_error())
-        }
+        Err(e) if says_gone(&e) && is_link(path).unwrap_or_else(|e| says_gone(&e)) => return Err(file_changed_error()),
         // Reached mid-session (the read refuses such a file), with edits in hand.
         Err(e) => {
-            return Err(unresolvable_sentence(
-                path,
-                &e,
-                "cannot check that the file is unchanged before writing over it. Your unsaved changes remain \
-                 available: use File > Export Database to save them to a different file.",
-            ))
+            return Err(unresolvable_sentence(path, &e, UNCHECKED_BEFORE_SAVE))
         }
     };
-    let recorded = state.generations.lock().unwrap().get(&canonical).cloned();
+    let recorded = state.generations.lock().unwrap().get(path).cloned();
     let Some(recorded) = recorded else {
         // No record means this window never read the file (or the record was dropped
         // after an unverifiable write): an in-place save cannot prove it is unchanged.
         return Err(
             "ERR_FILE_CHANGED: This window has no recorded on-disk generation for the database file, \
-             so an in-place save cannot prove the file is unchanged. Use Reload Database first, \
-             or File > Export Database to save a copy."
+             so an in-place save cannot prove the file is unchanged. Use File > Export Database to save \
+             your changes to a different file, then File > Refresh From Disk to open the file without them."
                 .to_string(),
         );
     };
-    let current = WasmGeneration::of_path(&canonical).map_err(|_| file_changed_error())?;
-    if !still_recorded(state, &canonical, &recorded, &current) {
-        return Err(file_changed_error());
-    }
-    Ok(())
+    let unchanged = recorded.file == canonical
+        && WasmGeneration::opened(path)
+            .and_then(|(_, current)| still_recorded(state, path, &recorded, &current))
+            .map_err(|e| unlooked_error(path, &e))?;
+    if unchanged { Ok(recorded.generation) } else { Err(file_changed_error()) }
 }
 
 /// Reads an import source as UTF-8 text, refusing before it allocates anything
@@ -2247,13 +2480,7 @@ async fn pick_database(app: AppHandle, window: tauri::Window) -> Result<Option<P
         else {
             return Ok(None);
         };
-        let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("database.db")
-            .to_string();
-        app.state::<SessionAllowlist>().add_picked(path.clone());
+        let (path, picked) = keep_picked(&app.state::<SessionAllowlist>(), &path)?;
         if add_recents(&app, std::slice::from_ref(&path)) {
             // set_menu is main-thread-only on macOS, and this body runs on the blocking
             // pool — hop over rather than call it here. `add_recents` itself is just a
@@ -2264,13 +2491,21 @@ async fn pick_database(app: AppHandle, window: tauri::Window) -> Result<Option<P
                 eprintln!("could not schedule an Open Recent menu rebuild: {e}");
             }
         }
-        Ok(Some(PickedFile {
-            path: path.to_string_lossy().into_owned(),
-            name,
-            size: meta.len(),
-        }))
+        Ok(Some(picked))
     })
     .await
+}
+
+/// What the Open dialog handed over, kept: the file (`real_file`) granted to the session, and
+/// what the page is told of it. A refusal keeps nothing.
+fn keep_picked(allowlist: &SessionAllowlist, picked: &Path) -> Result<(PathBuf, PickedFile), String> {
+    // GTK's and Windows' dialogs hand over a link as it is, macOS's the file it leads to.
+    let path = real_file(picked)?;
+    let size = fs::metadata(&path).map_err(|e| e.to_string())?.len();
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("database.db").to_string();
+    allowlist.add_picked(path.clone());
+    let picked = PickedFile { path: path.to_string_lossy().into_owned(), name, size };
+    Ok((path, picked))
 }
 
 /// The IMPORT pick: a native open dialog filtered to CSV/JSON. Mirrors `pick_database`
@@ -2843,20 +3078,15 @@ pub(crate) fn snapshot_refusal(path: &Path) -> Option<String> {
 /// connection (`wal_connection_holds`).
 fn write_lock_refusal(path: &Path) -> Option<String> {
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let kept = "Your unsaved changes remain available";
     match regular_read_options().open(path) {
         Ok(main) => write_lock_held(&main).then(|| {
             format!(
                 "ERR_DATABASE_LOCKED: Another program is writing \"{name}\" or keeps it locked, so it was not saved: \
-                 what that program writes would be lost. {kept}: save again once it has finished, or use \
-                 File > Export Database to save them to a different file."
+                 what that program writes would be lost. Your unsaved changes remain available: save again once it \
+                 has finished, or use File > Export Database to save them to a different file."
             )
         }),
-        Err(e) => Some(format!(
-            "ERR_DATABASE_LOCKED: SQLite Explorer could not check whether another program is writing \"{name}\" \
-             ({e}), so it was not saved. {kept}: save again, or use File > Export Database to save them to a \
-             different file."
-        )),
+        Err(e) => Some(unlooked_error(path, &e)),
     }
 }
 
@@ -2865,14 +3095,14 @@ fn write_lock_refusal(path: &Path) -> Option<String> {
 /// which can take seconds. First the log beside the file: a program that opened a WAL-mode
 /// database meanwhile keeps its rows there, holds no lock on the file itself and leaves the
 /// file as it was. Then the lock of a program that is writing, then the generation again,
-/// for one that wrote to the file and committed.
+/// for one that wrote to the file and committed. These go by the path; that the recorded file is
+/// the one at the name in the folder written in is `assert_replaces`'s, after them.
 fn write_over_database(state: &WindowState, path: &Path, bytes: &[u8]) -> Result<Published, String> {
-    write_atomically_to(path, &temp_path_for(path), bytes, &|| {
-        match snapshot_refusal(path).or_else(|| write_lock_refusal(path)) {
-            Some(refusal) => Err(refusal),
-            None => assert_generation_current(state, path),
-        }
-    })
+    let ready = || match snapshot_refusal(path).or_else(|| write_lock_refusal(path)) {
+        Some(refusal) => Err(refusal),
+        None => recorded_generation(state, path),
+    };
+    write_atomically_to(path, &temp_path_for(path), bytes, Some(&ready))
     .map_err(|error| in_place_write_error(path, error))
 }
 
@@ -2882,12 +3112,7 @@ fn write_over_database(state: &WindowState, path: &Path, bytes: &[u8]) -> Result
 fn in_place_write_error(path: &Path, error: String) -> String {
     #[cfg(windows)]
     if !error.starts_with("ERR_") && windows_security::held_open(path) {
-        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        return format!(
-            "ERR_DATABASE_LOCKED: Another program has \"{name}\" open, and Windows does not let an open file be \
-             replaced, so it was not saved. Your unsaved changes remain available: save again once that program \
-             has closed it, or use File > Export Database to save them to a different file."
-        );
+        return held_open_error(path);
     }
     #[cfg(not(windows))]
     let _ = path;
@@ -3107,20 +3332,22 @@ fn urlencoding_decode(s: &str) -> Result<String, String> {
 /// the refusal was for. Same window is fine: that is a refresh, or a re-open the host
 /// dedupes. The gate also refuses a file with a log beside it, which this engine cannot
 /// read with the file.
+/// Answers with where the file was opened: a link on `path` can lead elsewhere once it is read.
 fn admit_database_read(
     allowlist: &SessionAllowlist,
     files: &OpenFiles,
     window: &str,
     path: &Path,
     max_bytes: Option<u64>,
-) -> Result<(File, WasmGeneration), String> {
+) -> Result<(File, WasmGeneration, PathBuf), String> {
     assert_allowlisted(allowlist, path)?;
     native::admit_wasm_read(files, path, window)?;
     // Where the picked file must be (`PickedRoute`); the open reaches it with no link
     // followed on the way, or refuses.
     match picked_location(allowlist, path)? {
-        Some(location) => open_database_at(path, &location, max_bytes, allowlist.picked_file(path)),
-        None => open_database_bounded(path, max_bytes),
+        Some(location) => open_database_at(path, &location, max_bytes, allowlist.picked_file(path))
+            .map(|(file, generation)| (file, generation, location)),
+        None => open_database_bounded(path, max_bytes).map(|(file, generation)| (file, generation, path.to_path_buf())),
     }
 }
 
@@ -3154,7 +3381,7 @@ fn read_database(
     loop {
         let taken = SystemTime::now();
         let refusal = match admit_database_read(allowlist, files, window, &path, max_bytes) {
-            Ok((file, generation)) => {
+            Ok((file, generation, opened)) => {
                 let bytes = read_opened_bounded(&file, &generation, max_bytes)?;
                 #[cfg(test)]
                 read_hook(ReadStep::Read);
@@ -3163,7 +3390,8 @@ fn read_database(
                     None => {
                         // A change time that moved during the read is not the file's any more,
                         // so the next check compares the file with these bytes.
-                        record_read(state, &path, requested, generation, taken, &bytes);
+                        record_read(state, &path, &opened, requested, generation, taken, &bytes);
+                        native::follow_read(files, &path, &opened, window);
                         return Ok(bytes);
                     }
                 }
@@ -3220,14 +3448,19 @@ fn database_still_read(
     max_bytes: Option<u64>,
 ) -> Result<bool, String> {
     let path = PathBuf::from(requested);
-    let (_file, current) = admit_database_read(allowlist, files, window, &path, max_bytes)?;
+    let (_file, current, _) = admit_database_read(allowlist, files, window, &path, max_bytes)?;
     let Ok(canonical) = fs::canonicalize(&path) else {
         return Ok(false);
     };
-    let recorded = state.generations.lock().unwrap().get(&canonical).cloned();
-    Ok(recorded.is_some_and(|entry| {
-        entry.read_as.as_deref() == Some(requested)
-            && still_recorded(state, &canonical, &entry, &current)
+    let recorded = state.generations.lock().unwrap().get(&path).cloned().filter(|entry| entry.file == canonical);
+    let Some(entry) = recorded.filter(|entry| entry.read_as.as_deref() == Some(requested)) else {
+        return Ok(false);
+    };
+    // Not looked at is `false` here, not a refusal: the page then reads the file, and that
+    // read says why it cannot.
+    Ok(still_recorded(state, &path, &entry, &current).unwrap_or_else(|e| {
+        eprintln!("cannot check the contents of {}: {e}", path.display());
+        false
     }))
 }
 
@@ -3265,24 +3498,22 @@ fn cannot_be_written(location: &Path) -> bool {
     open_unlinked(location, true).is_err_and(|e| matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem))
 }
 
-/// The file `path` names when its last part is a link to it, as a person reads it. A save
-/// puts a new file at the name (`write_atomically` never writes through a link), so one
-/// made there would replace the link and leave the database as it was.
-fn linked_file(path: &Path) -> Option<String> {
-    is_link(path).is_ok_and(|link| link).then(|| fs::canonicalize(path).ok())?.map(|file| path_for_people(&file))
-}
-
 /// Why an in-place WebAssembly save must not replace the file at `path`: this process may
-/// not write it, or it is a link. The page opens such a file read-only
-/// (`database_writable`), so this answers for one that became so while it was open.
+/// not write it (the page opens such a file read-only, `database_writable`, so it became so
+/// while it was open), or it is a link. No database is opened by a link (`real_file`), and
+/// `assert_generation_current`, which comes first, refuses a path that leads to another file
+/// since: a link gets here only at a path whose route could not be worked out
+/// (`picked_location`). A save puts a new file at the name (`write_atomically` never writes
+/// through a link), so it would replace the link and leave the file it leads to as it was.
 fn read_only_refusal(path: &Path) -> Option<String> {
     let location = fs::canonicalize(path).ok()?;
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-    if let Some(file) = linked_file(path) {
+    if is_link(path).unwrap_or(false) {
         return Some(format!(
-            "ERR_FILE_READ_ONLY: \"{name}\" is a link to {file}, so it was not saved: a save would replace the link \
+            "ERR_FILE_READ_ONLY: \"{name}\" is a link to {} now, so it was not saved: a save would replace the link \
              and leave that file as it is. Your unsaved changes remain available: use File > Export Database to \
-             save them to a different file."
+             save them to a different file.",
+            path_for_people(&location)
         ));
     }
     cannot_be_written(&location).then(|| {
@@ -3294,35 +3525,21 @@ fn read_only_refusal(path: &Path) -> Option<String> {
     })
 }
 
-/// What `database_writable` answers: whether a save may write the file at the path, or,
-/// where the path is a link, the file to open instead.
-#[derive(Debug, PartialEq, serde::Serialize)]
-#[serde(untagged)]
-enum Writable {
-    File(bool),
-    LinkTo(String),
-}
-
 /// `database_writable`'s body: the allowlist, then the file where the read opens it
 /// (`picked_location`).
-fn database_is_writable(allowlist: &SessionAllowlist, requested: &str) -> Result<Writable, String> {
+fn database_is_writable(allowlist: &SessionAllowlist, requested: &str) -> Result<bool, String> {
     let path = PathBuf::from(requested);
     assert_allowlisted(allowlist, &path)?;
-    if let Some(file) = linked_file(&path) {
-        return Ok(Writable::LinkTo(file));
-    }
     let location = picked_location(allowlist, &path)?.unwrap_or(path);
-    Ok(Writable::File(!cannot_be_written(&location)))
+    Ok(!cannot_be_written(&location))
 }
 
 /// Whether this process may write the database file at `path`. The page asks beside every
 /// read of a file for the WebAssembly engine, and opens one it may not write read-only, as
-/// the native engine does by itself; likewise one reached by a link, which the native engine
-/// does not open. One bit about a file the session already opened, which a save there would
-/// tell the page as well, and for a link the name of the file it leads to: words for the
-/// user, which open nothing (the allowlist holds the path that was picked).
+/// the native engine does by itself. One bit about a file the session already opened, which a
+/// save there would tell the page as well.
 #[tauri::command]
-async fn database_writable(app: AppHandle, path: String) -> Result<Writable, String> {
+async fn database_writable(app: AppHandle, path: String) -> Result<bool, String> {
     crate::blocking(move || database_is_writable(&app.state::<SessionAllowlist>(), &path)).await
 }
 
@@ -3846,6 +4063,9 @@ pub(crate) struct WindowState {
     zoom: Mutex<f64>,
     /// One parked OS open + the ready latch, per webview — see `PendingOpenState`.
     pending_open: Mutex<PendingOpenState>,
+    /// What was handed over to this window and waits for a file to be looked into, before
+    /// `pending_open` — see `hand_over`.
+    handed_over: Mutex<handed_over::Queue<HandedOver>>,
     /// What this window's page last reported about its unsaved work — see
     /// `UnsavedState`.
     unsaved: Mutex<UnsavedState>,
@@ -3855,7 +4075,7 @@ pub(crate) struct WindowState {
     /// (`unsaved_reports_for`).
     unsaved_reports: AtomicU64,
     /// The on-disk generation of every database file this window has read into the
-    /// WASM engine (or adopted through Save As), by canonical path — what
+    /// WASM engine (or adopted through Save As), by the path the page asked with — what
     /// `save_database` compares against before writing an image back. Shell-owned:
     /// the page never sees or names a generation, it only reads and saves paths.
     generations: Mutex<HashMap<PathBuf, GenerationRecord>>,
@@ -3992,6 +4212,7 @@ impl Default for WindowState {
             sidecars: native::NativeSidecar::default(),
             zoom: Mutex::new(ZOOM_DEFAULT),
             pending_open: Mutex::new(PendingOpenState::default()),
+            handed_over: Mutex::default(),
             unsaved: Mutex::new(UnsavedState::default()),
             unsaved_reports: AtomicU64::new(0),
             generations: Mutex::new(HashMap::new()),
@@ -4036,6 +4257,12 @@ pub(crate) fn window_state(windows: &Windows, label: &str) -> Arc<WindowState> {
 /// they get a structured error rather than a hang.
 fn forget_window(windows: &Windows, label: &str) -> Option<Arc<WindowState>> {
     windows.states.lock().unwrap().remove(label)
+}
+
+/// Whether `state` is still window `label`'s: not once that window is gone, whatever has a state
+/// under its label since.
+fn is_current(windows: &Windows, label: &str, state: &Arc<WindowState>) -> bool {
+    windows.states.lock().unwrap().get(label).is_some_and(|current| Arc::ptr_eq(current, state))
 }
 
 /// What window `label`'s page last reported, without creating its state: the
@@ -4334,6 +4561,24 @@ fn recents_add(recents: &mut Vec<PathBuf>, path: PathBuf) {
     recents.retain(|p| p != &path);
     recents.insert(0, path);
     recents.truncate(RECENTS_CAP);
+}
+
+/// Why a click on the Open Recent entry for `path` opens nothing where the name is a link. An
+/// entry is an earlier pick and names the file itself (`real_file`), so the link was put there
+/// since, and the user has not chosen what it leads to: only a new pick opens that. The same for
+/// an entry 0.5.1 made for a link, which cannot be told from it.
+fn recent_link_refusal(path: &Path) -> Option<String> {
+    if !is_link(path).unwrap_or(false) {
+        return None;
+    }
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let leads_to = fs::canonicalize(path)
+        .or_else(|_| fs::read_link(path))
+        .map_or_else(|_| "another file".to_string(), |file| path_for_people(&file));
+    Some(format!(
+        "\"{name}\" is a link to {leads_to} now, so it was not opened from Open Recent. To open that file, use \
+         File > Open Database."
+    ))
 }
 
 /// Display label per recent entry: the basename, unless two or more entries share a
@@ -4819,6 +5064,10 @@ fn deliver_opens(app: &AppHandle, target: &str, paths: &[PathBuf]) {
 /// Everything that opens a file into a window goes through here — the OS/Finder path
 /// AND an Open Recent click — because a freshly created window is exactly the case
 /// where the listener is not up yet, and an unparked delivery would land on nobody.
+///
+/// `path` is opened as it is: a link is resolved where a path comes in and nowhere later
+/// (`delivered_files`, `startup_database_paths`), and never for an Open Recent entry
+/// (`recent_link_refusal`).
 fn open_into_window(app: &AppHandle, target: &str, path: PathBuf) {
     let state = window_state(&app.state::<Windows>(), target);
     let admitted = admit_open(&mut state.pending_open.lock().unwrap(), path);
@@ -4837,6 +5086,89 @@ fn open_into_window(app: &AppHandle, target: &str, path: PathBuf) {
              {target}'s page to finish loading",
             path.display()
         ),
+    }
+}
+
+/// What macOS delivers at once, each path resolved and judged before it is parked or kept
+/// (`opened_file`): `open` hands over the real file, an Apple Event the link (measured).
+#[cfg(any(test, target_os = "macos"))]
+fn delivered_files(allowlist: &SessionAllowlist, paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
+    let mut refused = Vec::new();
+    let files = paths.iter().filter_map(|path| opened_file(allowlist, path).map_err(|refusal| refused.push(refusal)).ok());
+    (files.collect(), refused)
+}
+
+/// Whether `opened_file` would ask the volume about `path`: about any path the session does not
+/// hold, if only whether it is a link. That alone can wait for a server that is gone.
+#[cfg(any(test, target_os = "macos"))]
+fn is_looked_into(allowlist: &SessionAllowlist, path: &Path) -> bool {
+    assert_allowlisted(allowlist, path).is_err()
+}
+
+/// Whether a link is among the paths of a drop, the only ones it looks into (`droppable_paths`).
+fn names_a_link(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|path| is_link(path).unwrap_or(false))
+}
+
+/// Opens in `target`'s window what was handed over to it at once: a drop (`dropped`), what macOS
+/// delivers or the start arguments. `files_of` answers the files and what the user is told about
+/// the others. Where it looks into a file (`apart`) it runs off the main thread, which this is, and
+/// its answer comes back here for the grant, the recents and the open. Everything keeps the order
+/// it came in (`handed_over::Queue`), here and then before the page is ready (`open_into_window`,
+/// `drop_into_window`). A window closed meanwhile gets nothing: no grant, no recent and no message.
+fn hand_over(
+    app: &AppHandle,
+    target: &str,
+    dropped: bool,
+    apart: bool,
+    files_of: impl FnOnce(&SessionAllowlist) -> (Vec<PathBuf>, Vec<String>) + Send + 'static,
+) {
+    let state = window_state(&app.state::<Windows>(), target);
+    let shell = app.clone();
+    let look = move || {
+        let (files, refused) = files_of(&shell.state::<SessionAllowlist>());
+        HandedOver { files, refused, dropped }
+    };
+    if !apart {
+        let handed = look();
+        let due = state.handed_over.lock().unwrap().known(handed);
+        return open_due(app, target, due);
+    }
+    let Some(id) = state.handed_over.lock().unwrap().ask(MAX_PARKED_OPENS) else {
+        let waiting = format!(
+            "SQLite Explorer is still waiting for {MAX_PARKED_OPENS} files opened before, as on a network drive that does \
+             not answer. Open this one again later."
+        );
+        return tell_user(app, Some(target), "Could Not Open", &[waiting]);
+    };
+    let (app, target) = (app.clone(), target.to_string());
+    look_apart(LOOK_WAIT, look, move |look| {
+        let (shell, label, state) = (app.clone(), target.clone(), Arc::clone(&state));
+        let queued = app.run_on_main_thread(move || {
+            if !is_current(&shell.state::<Windows>(), &label, &state) {
+                eprintln!("window {label} closed before what was handed over to it had been looked into");
+                return;
+            }
+            let due = state.handed_over.lock().unwrap().looked(id, look);
+            open_due(&shell, &label, due);
+        });
+        if let Err(e) = queued {
+            eprintln!("could not open what was handed over to window {target}: {e}");
+        }
+    });
+}
+
+/// Opens what is due in `target`'s window, oldest first, and tells the user what is not opened.
+fn open_due(app: &AppHandle, target: &str, due: Vec<HandedOver>) {
+    for HandedOver { files, refused, dropped } in due {
+        if !refused.is_empty() {
+            tell_user(app, Some(target), "Could Not Open", &refused);
+        }
+        if dropped {
+            drop_into_window(app, target, files);
+        } else {
+            files.into_iter().for_each(|path| open_into_window(app, target, path));
+        }
     }
 }
 
@@ -4867,6 +5199,25 @@ fn is_launch_switch(argument: &std::ffi::OsStr, exists: impl FnOnce() -> bool) -
     argument.as_encoded_bytes().first() == Some(&b'-') && !exists()
 }
 
+/// The path a launch argument names: what its `file://` URL holds, or the argument itself.
+#[cfg(any(test, windows, target_os = "linux"))]
+fn launch_path(argument: &std::ffi::OsStr) -> Result<PathBuf, String> {
+    match argument.to_str().filter(|value| value.starts_with("file://")) {
+        Some(url) => tauri::Url::parse(url)
+            .map_err(|error| error.to_string())
+            .and_then(|url| url.to_file_path().map_err(|_| "not a local file URL".to_string())),
+        None => Ok(PathBuf::from(argument)),
+    }
+}
+
+/// Whether a link is among the launch arguments, the only ones a start looks into
+/// (`startup_database_paths`). Any other start resolves its arguments where it stands, before the
+/// page asks whether an open is on its way (`opens_waiting`).
+#[cfg(any(test, windows, target_os = "linux"))]
+fn starts_by_a_link(arguments: &[std::ffi::OsString]) -> bool {
+    arguments.iter().any(|argument| launch_path(argument).is_ok_and(|path| is_link(&path).unwrap_or(false)))
+}
+
 /// Linux desktop files pass URLs; Windows associations pass paths. These are
 /// OS launch arguments, never page-provided grants. Resolve them before the
 /// ready latch so an early launch cannot lose its file-open request.
@@ -4883,22 +5234,28 @@ fn startup_database_paths(arguments: impl IntoIterator<Item = std::ffi::OsString
             eprintln!("ignoring launch switch {}", argument.to_string_lossy());
             return None;
         }
-        let path = if argument.to_str().is_some_and(|value| value.starts_with("file://")) {
-            match tauri::Url::parse(argument.to_str().unwrap())
-                .map_err(|error| error.to_string())
-                .and_then(|url| url.to_file_path().map_err(|_| "not a local file URL".to_string()))
-            {
-                Ok(path) => path,
-                Err(error) => {
-                    refused.push(format!("SQLite Explorer could not open {}: {error}.", argument.to_string_lossy()));
-                    return None;
-                }
+        let path = match launch_path(&argument) {
+            Ok(path) => path,
+            Err(error) => {
+                refused.push(format!("SQLite Explorer could not open {}: {error}.", argument.to_string_lossy()));
+                return None;
             }
-        } else {
-            PathBuf::from(argument)
+        };
+        // As a drop (`droppable_paths`): only a link is looked into, any other goes by its name.
+        let link = is_link(&path).unwrap_or(false);
+        let path = match if link { real_file(&path) } else { Ok(path) } {
+            Ok(file) => file,
+            Err(refusal) => {
+                refused.push(refusal);
+                return None;
+            }
         };
         match resolve_for_guard(&path) {
-            Resolved::Canonical(path) => Some(path),
+            Resolved::Canonical(path) if link || has_database_extension(&path) => Some(path),
+            Resolved::Canonical(path) => {
+                eprintln!("ignoring start argument (not a database extension): {}", path.display());
+                None
+            }
             Resolved::Missing => {
                 let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
                 refused.push(format!("SQLite Explorer could not open \"{name}\": it does not exist."));
@@ -4910,36 +5267,42 @@ fn startup_database_paths(arguments: impl IntoIterator<Item = std::ffi::OsString
             }
         }
     }).collect();
-    (droppable_paths(&paths), refused)
+    (regular_files(paths), refused)
 }
 
-/// The subset of a drop worth opening: plausible databases by extension, regular
-/// files only, capped at `MAX_DROPPED_PATHS`.
+/// The subset of a drop worth opening: the paths with a database's extension, and of the links
+/// what `file_of` takes (`opened_file`). Any other file is left alone, as the `-wal` and `-shm`
+/// dropped with a database are: not opened to look inside, and named on stderr only.
+fn droppable_paths(
+    paths: &[PathBuf],
+    file_of: impl Fn(&Path) -> Result<PathBuf, String>,
+) -> (Vec<PathBuf>, Vec<String>) {
+    let mut refused: Vec<String> = Vec::new();
+    let files = regular_files(paths.iter().filter_map(|path| {
+        if !has_database_extension(path) && !is_link(path).unwrap_or(false) {
+            eprintln!("ignoring dropped file (not a database extension): {}", path.display());
+            return None;
+        }
+        file_of(path).map_err(|refusal| refused.push(refusal)).ok()
+    }));
+    (files, refused)
+}
+
+/// The regular files among `paths`, at most `MAX_DROPPED_PATHS` of them.
 ///
-/// This is a USABILITY filter, not the security boundary — a dropped `.sqlite` that
-/// is really a FIFO, a device node, or a dangling symlink still has to get past
+/// The regular-file check is a USABILITY filter, not the security boundary — a dropped
+/// `.sqlite` that is really a FIFO or a device node still has to get past
 /// `read_regular_file`'s own `is_file` check (and its `O_NONBLOCK`) before a single
-/// byte is read. What it buys is that dropping a folder, a `.txt`, or a screenshot
-/// on the window does nothing at all instead of allowlisting a path and handing the
-/// page a file it will only fail to parse.
+/// byte is read. What it buys is that dropping a folder on the window does nothing at
+/// all instead of allowlisting a path and handing the page one it cannot open.
 ///
 /// Every rejection says so on stderr: a drop that silently does nothing is
-/// indistinguishable from a broken feature, which is exactly how this feature spent
-/// a release being dead code.
-fn droppable_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+/// indistinguishable from a broken feature, which is exactly how this feature spent a
+/// release being dead code.
+fn regular_files(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut keep: Vec<PathBuf> = Vec::new();
     for path in paths {
-        if !has_database_extension(path) {
-            eprintln!(
-                "ignoring dropped file (not a database extension): {}",
-                path.display()
-            );
-            continue;
-        }
-        // Follows symlinks on purpose — a symlink to a database is a database, and
-        // Finder's own open does the same. Bounded work on the main thread: at most
-        // `paths.len()` stats.
-        match fs::metadata(path) {
+        match fs::metadata(&path) {
             Ok(meta) if meta.is_file() => {}
             Ok(_) => {
                 eprintln!(
@@ -4961,7 +5324,7 @@ fn droppable_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
             );
             break;
         }
-        keep.push(path.clone());
+        keep.push(path);
     }
     keep
 }
@@ -5010,14 +5373,13 @@ fn deliver_drop(app: &AppHandle, target: &str, paths: Vec<PathBuf>) {
     }
 }
 
-/// `open_into_window`'s sibling for a drop: filter first, then route through the
-/// TARGET WINDOW'S ready latch.
+/// `open_into_window`'s sibling for a drop, already filtered (`droppable_paths`): routes it
+/// through the TARGET WINDOW'S ready latch.
 ///
 /// `target` is the window the OS reported the drop on, never the focused one — a
 /// drop is aimed with the pointer, so the window under it is the answer even if
 /// focus is elsewhere.
-fn drop_into_window(app: &AppHandle, target: &str, dropped: &[PathBuf]) {
-    let paths = droppable_paths(dropped);
+fn drop_into_window(app: &AppHandle, target: &str, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
@@ -5178,7 +5540,8 @@ fn mark_not_ready(state: &mut PendingOpenState) {
 /// window, and no path: the page learns nothing that the same open's event would not tell
 /// it a moment later. A yes holds until that window's `viewer_ready`, the one thing that
 /// takes an open out of the park; a no may be out of date by then, and the page opens
-/// what arrives as it opens any file. A parked drop is not counted.
+/// what arrives as it opens any file. Neither a parked drop is counted nor a file still being
+/// looked into (`hand_over`): the page then starts its empty database, which the open replaces.
 #[tauri::command]
 fn opens_waiting(window: tauri::Window, windows: State<Windows>) -> bool {
     has_waiting_open(&window_state(&windows, window.label()).pending_open.lock().unwrap())
@@ -5377,7 +5740,11 @@ pub fn run() {
             // event to `on_webview_event` instead —
             // `drag_drop_rides_the_window_event` is the lockstep.
             tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
-                drop_into_window(window.app_handle(), window.label(), paths)
+                let apart = names_a_link(paths);
+                let paths = paths.clone();
+                hand_over(window.app_handle(), window.label(), true, apart, move |allowlist| {
+                    droppable_paths(&paths, |path| opened_file(allowlist, path))
+                });
             }
             // Unsaved work is not discarded without asking. Answered from the
             // value the page already pushed (see `UnsavedState`) — this handler
@@ -5615,6 +5982,10 @@ pub fn run() {
                             return;
                         };
                         if path.is_file() {
+                            if let Some(refusal) = recent_link_refusal(&path) {
+                                tell_user(app, target_window(app).as_deref(), "Could Not Open", &[refusal]);
+                                return;
+                            }
                             match target_window(app) {
                                 // Through the ready latch, not straight to the
                                 // emit: a window created moments ago has no
@@ -5675,13 +6046,9 @@ pub fn run() {
             }
             #[cfg(any(windows, target_os = "linux"))]
             {
-                let (paths, refused) = startup_database_paths(std::env::args_os().skip(1));
-                for path in paths {
-                    open_into_window(app.handle(), MAIN_WINDOW_LABEL, path);
-                }
-                if !refused.is_empty() {
-                    tell_user(app.handle(), Some(MAIN_WINDOW_LABEL), "Could Not Open", &refused);
-                }
+                let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+                let apart = starts_by_a_link(&arguments);
+                hand_over(app.handle(), MAIN_WINDOW_LABEL, false, apart, move |_| startup_database_paths(arguments));
             }
             Ok(())
         })
@@ -5707,24 +6074,21 @@ pub fn run() {
         .run(|app, event| match event {
             #[cfg(target_os = "macos")]
             tauri::RunEvent::Opened { urls } => {
-                for url in urls {
-                    if let Ok(path) = url.to_file_path() {
-                        // ONE window gets the file — the focused one. Every window
-                        // has its own ready latch, so the park-until-`viewer_ready`
-                        // race this handler exists to close is closed per window.
-                        //
-                        // Falling back to the main label rather than dropping the
-                        // path keeps the old unconditional park: losing an OS open
-                        // silently is the exact failure this whole flow exists to
-                        // prevent, and a park costs nothing if that window never
-                        // arrives. (In practice it always has: config-declared
-                        // windows are built before `run`, so every `Opened` — cold
-                        // start included — already has one.)
-                        let label = target_window(app)
-                            .unwrap_or_else(|| MAIN_WINDOW_LABEL.to_string());
-                        open_into_window(app, &label, path);
-                    }
-                }
+                let paths: Vec<PathBuf> = urls.iter().filter_map(|url| url.to_file_path().ok()).collect();
+                // ONE window gets the files — the focused one. Every window
+                // has its own ready latch, so the park-until-`viewer_ready`
+                // race this handler exists to close is closed per window.
+                //
+                // Falling back to the main label rather than dropping the
+                // paths keeps the old unconditional park: losing an OS open
+                // silently is the exact failure this whole flow exists to
+                // prevent, and a park costs nothing if that window never
+                // arrives. (In practice it always has: config-declared
+                // windows are built before `run`, so every `Opened` — cold
+                // start included — already has one.)
+                let label = target_window(app).unwrap_or_else(|| MAIN_WINDOW_LABEL.to_string());
+                let apart = paths.iter().any(|path| is_looked_into(&app.state::<SessionAllowlist>(), path));
+                hand_over(app, &label, false, apart, move |allowlist| delivered_files(allowlist, &paths));
             }
             tauri::RunEvent::Exit => finish_app_exit(app),
             _ => {}
@@ -5815,6 +6179,19 @@ mod tests {
             assert!(!is_dangling_link(&dir.join("live.db")).unwrap(), "a link to a file that is there");
             assert!(is_dangling_link(&dir.join("dead.db")).unwrap(), "a link whose target is gone");
             assert!(!is_dangling_link(&dir.join("real.db")).unwrap(), "not a link");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+        // Of a file on a share that is not there, nobody knows whether it exists.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::symlink_file;
+            let dir = scratch_dir("dangling-or-away");
+            symlink_file(dir.join("gone.db"), dir.join("dead.db")).expect("a link (Developer Mode, or run elevated)");
+            symlink_file(r"\\localhost\sqlx-no-such-share\x.db", dir.join("away.db")).unwrap();
+            assert!(is_dangling_link(&dir.join("dead.db")).unwrap(), "a link whose target is gone");
+            assert!(!is_dangling_link(&dir.join("away.db")).unwrap(), "a link to a share that cannot be reached");
+            let refusal = real_file(&dir.join("away.db")).unwrap_err();
+            assert!(refusal.contains("cannot resolve the location of \"away.db\""), "{refusal}");
             fs::remove_dir_all(&dir).unwrap();
         }
         // On disk: a link whose target is gone is there, and cannot be resolved.
@@ -6645,15 +7022,11 @@ mod tests {
         fs::write(&text, b"x").unwrap();
         fs::create_dir(&subdir).unwrap();
 
-        let kept = droppable_paths(&[
-            db.clone(),
-            sqlite.clone(),
-            text.clone(),
-            subdir.clone(),
-            missing.clone(),
-        ]);
+        let dropped = [db.clone(), sqlite.clone(), text.clone(), subdir.clone(), missing.clone()];
+        let (kept, refused) = droppable_paths(&dropped, real_file);
 
         assert_eq!(kept, vec![db, sqlite], "only regular files with a database extension survive");
+        assert_eq!(refused, Vec::<String>::new(), "the rest is said on stderr");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -6810,7 +7183,7 @@ mod tests {
         let tmp = temp_path_for(&target);
         symlink(&victim, &tmp).unwrap();
 
-        let err = write_atomically_to(&target, &tmp, b"attacker payload", &|| Ok(())).unwrap_err();
+        let err = write_atomically_to(&target, &tmp, b"attacker payload", None).unwrap_err();
         assert!(
             err.contains("could not create temp file"),
             "expected the exclusive create to fail, got: {err}"
@@ -7253,7 +7626,7 @@ mod tests {
                     symlink(&link_to, tmp).unwrap();
                 }
             },
-            || write_atomically_to(&target, &tmp, b"new", &|| Ok(())),
+            || write_atomically_to(&target, &tmp, b"new", None),
         );
         let mode = mode_of(&victim);
         let content = fs::read(&victim).unwrap();
@@ -8827,6 +9200,7 @@ mod tests {
             ("qa_ipc_bench.rs", live(include_str!("qa_ipc_bench.rs"))),
             ("folder.rs", live(include_str!("folder.rs"))),
             ("state_writer.rs", live(include_str!("state_writer.rs"))),
+            ("handed_over.rs", live(include_str!("handed_over.rs"))),
         ] {
             scanned.push(name);
             for (at, _) in code.match_indices("Command::new(") {
@@ -10652,6 +11026,120 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A save that cannot look at the file does not say that the file changed, whose way out
+    /// is a reload that drops the edits: it says that it could not look, and the save goes
+    /// through once it can. Gone from its name still counts as changed.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_that_cannot_look_at_the_file_does_not_call_it_changed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("unlooked");
+        let db = dir.join("x.db");
+        fs::write(&db, b"SQLite format 3\0mine").unwrap();
+        let set_mode = |mode: u32| fs::set_permissions(&db, fs::Permissions::from_mode(mode)).unwrap();
+        let state = WindowState::default();
+        record_written(&state, &db, b"SQLite format 3\0mine", None);
+        assert_eq!(assert_generation_current(&state, &db), Ok(()), "control: the file as it was recorded");
+        set_mode(0o000);
+        if File::open(&db).is_ok() {
+            eprintln!("skipped: this user reads a file no mode lets it read");
+            fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let refused = assert_generation_current(&state, &db).unwrap_err();
+        assert!(refused.starts_with("ERR_FILE_UNCHECKED: ") && refused.contains("\"x.db\""), "{refused}");
+        assert!(refused.contains("Your unsaved changes remain available") && refused.contains("Export Database"), "{refused}");
+        assert!(!refused.contains("changed on disk") && !refused.contains("Reload"), "{refused}");
+        // Nor do the looks right before the rename: the one at the log beside the file, which
+        // comes first and has words of its own, and the one at the locks.
+        let refused = write_over_database(&state, &db, b"SQLite format 3\0next").unwrap_err();
+        assert!(!refused.contains("changed on disk") && !refused.contains("Reload"), "{refused}");
+        assert_eq!(write_lock_refusal(&db), assert_generation_current(&state, &db).err());
+        // Nor the read of the bytes behind a generation whose times moved.
+        let recorded = state.generations.lock().unwrap()[&db].clone();
+        assert!(holds_recorded_bytes(&state, &db, &recorded).is_err());
+        set_mode(0o600);
+        assert_eq!(assert_generation_current(&state, &db), Ok(()), "looked at again");
+
+        // The look right after a save, where another program can have the new file already: the
+        // save's own file is recorded, and the next save goes by its bytes.
+        let published = write_published(&db, b"SQLite format 3\0saved").unwrap();
+        set_mode(0o000);
+        record_written(&state, &db, b"SQLite format 3\0saved", published);
+        set_mode(0o600);
+        assert_eq!(assert_generation_current(&state, &db), Ok(()), "the save after it");
+        fs::write(&db, b"SQLite format 3\0other").unwrap();
+        assert!(assert_generation_current(&state, &db).unwrap_err().contains("changed on disk"));
+
+        fs::remove_file(&db).unwrap();
+        assert!(assert_generation_current(&state, &db).unwrap_err().starts_with("ERR_FILE_CHANGED: The database file changed on disk"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a save says of a look at its file that failed, by the failure alone: the case only
+    /// Windows can make for real (the test below) is decided here on every system, where the
+    /// same number is another error.
+    #[test]
+    fn a_failed_look_at_the_file_is_called_a_change_only_when_the_file_is_gone() {
+        use std::io::{Error, ErrorKind};
+        let dir = scratch_dir("failed-looks");
+        let said = |error: Error| unlooked_error(Path::new("/data/x.db"), &error);
+        assert_eq!(said(ErrorKind::NotFound.into()), file_changed_error());
+        assert_eq!(said(WasmGeneration::opened(&dir).unwrap_err()), file_changed_error(), "a folder in its place");
+        for error in [Error::from(ErrorKind::PermissionDenied), Error::other("the network name is gone")] {
+            let sentence = said(error);
+            assert!(sentence.starts_with("ERR_FILE_UNCHECKED: SQLite Explorer could not look at \"x.db\" ("), "{sentence}");
+            assert!(sentence.ends_with(UNCHECKED_BEFORE_SAVE), "{sentence}");
+        }
+        // A Windows share that cannot be reached is "not found" to Rust, and says nothing of the file.
+        for (code, windows, is_gone) in [(2, true, true), (3, true, true), (53, true, false), (67, true, false), (15, true, false), (2, false, true)] {
+            assert_eq!(gone(ErrorKind::NotFound, Some(code), windows), is_gone, "{code}, Windows: {windows}");
+        }
+        assert!(!gone(ErrorKind::PermissionDenied, Some(5), true));
+        for code in [53, 67] {
+            let unreachable = said(Error::from_raw_os_error(code));
+            assert!(unreachable.starts_with("ERR_FILE_UNCHECKED: ") && !unreachable.contains("changed on disk"), "{unreachable}");
+        }
+        let shared_with_no_one = said(Error::from_raw_os_error(32));
+        if cfg!(windows) {
+            assert_eq!(shared_with_no_one, held_open_error(Path::new("/data/x.db")));
+        } else {
+            assert!(shared_with_no_one.starts_with("ERR_FILE_UNCHECKED: "), "{shared_with_no_one}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Windows: a program that opened the file sharing it with no one keeps every other look
+    /// at it out. The save names that program's hold, leaves the file as it is, and goes
+    /// through once the file is let go. A process with the backup privilege turned on (Git Bash
+    /// gives it to what an administrator starts, as CI does) can look all the same
+    /// (`regular_read_options`): there the rename fails, and the words are the same.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_names_a_program_that_shares_the_file_with_no_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch_dir("shared-with-no-one");
+        let db = dir.join("x.db");
+        fs::write(&db, b"SQLite format 3\0mine").unwrap();
+        let state = WindowState::default();
+        record_written(&state, &db, b"SQLite format 3\0mine", None);
+        // As `save_database` runs them.
+        let save = || {
+            assert_generation_current(&state, &db)
+                .and_then(|()| write_over_database(&state, &db, b"SQLite format 3\0ours").map(|_| ()))
+        };
+        let there = || (fs::read(&db).unwrap(), fs::read_dir(&dir).unwrap().count());
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&db).unwrap();
+        let refused = save().unwrap_err();
+        assert_eq!(refused, held_open_error(&db));
+        assert!(refused.contains("Your unsaved changes remain available") && !refused.contains("Reload"), "{refused}");
+        drop(held);
+        assert_eq!(there(), (b"SQLite format 3\0mine".to_vec(), 1), "the file as it was, and nothing beside it");
+        assert_eq!(save(), Ok(()), "let go");
+        assert_eq!(there(), (b"SQLite format 3\0ours".to_vec(), 1));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A change to the file's metadata alone moves its change time and nothing a write
     /// to the bytes changes: an extended attribute (LaunchServices writes
     /// `com.apple.lastuseddate#PS` on each open it delivers, so Finder or `open`
@@ -10697,9 +11185,8 @@ mod tests {
 
         assert_ne!(WasmGeneration::of_path(&db).unwrap(), read, "the change time is part of the generation");
         assert_generation_current(&state, &db).expect("the save goes through");
-        let canonical = fs::canonicalize(&db).unwrap();
         assert_eq!(
-            state.generations.lock().unwrap().get(&canonical).unwrap().generation,
+            state.generations.lock().unwrap().get(&db).unwrap().generation,
             WasmGeneration::of_path(&db).unwrap(),
             "the generation the content check passed is the one recorded now"
         );
@@ -10882,7 +11369,7 @@ mod tests {
         record_written(&state, &db, b"SQLite format 3\0saved", None);
         move_write_time(&db);
         assert_generation_current(&state, &db).expect("a save right after the last");
-        let recorded = state.generations.lock().unwrap().get(&fs::canonicalize(&db).unwrap()).unwrap().generation;
+        let recorded = state.generations.lock().unwrap().get(&db).unwrap().generation;
         assert_eq!(recorded, WasmGeneration::of_path(&db).unwrap(), "the record takes the generation the file has now");
 
         fs::write(&db, b"SQLite format 3\0other").unwrap();
@@ -10941,9 +11428,8 @@ mod tests {
             written(b"SQLite format 3\0mine");
             record_written(&state, &db, b"SQLite format 3\0mine", None);
             written(theirs);
-            let canonical = fs::canonicalize(&db).unwrap();
             let now = WasmGeneration::of_path(&db).unwrap();
-            state.generations.lock().unwrap().get_mut(&canonical).unwrap().generation = now;
+            state.generations.lock().unwrap().get_mut(&db).unwrap().generation = now;
             let checked = assert_generation_current(&state, &db);
             assert_eq!(checked.is_ok(), passes, "{checked:?}");
         }
@@ -11128,7 +11614,12 @@ mod tests {
         let err = assert_generation_current(&state, &db).unwrap_err();
         assert!(err.starts_with("ERR_FILE_CHANGED: "), "{err}");
         assert!(err.contains("no recorded on-disk generation"), "{err}");
-        assert!(err.contains("Reload Database") && err.contains("Export Database"), "{err}");
+        // The remedies a database that stays open has: File > Refresh From Disk, not the button of a
+        // retired one.
+        let names_the_remedies = |err: &str| {
+            err.contains("File > Export Database") && err.contains("File > Refresh From Disk") && !err.contains("Reload")
+        };
+        assert!(names_the_remedies(&err), "{err}");
 
         // Read (what read_database_bytes records): saving is allowed.
         let (_bytes, generation) = read_regular_file_bounded(&db, None).unwrap();
@@ -11141,7 +11632,7 @@ mod tests {
         drop(file);
         let err = assert_generation_current(&state, &db).unwrap_err();
         assert_eq!(err, format!("ERR_FILE_CHANGED: {FILE_CHANGED_SENTENCE}"));
-        assert!(err.contains("Your unsaved changes remain available"), "{err}");
+        assert!(err.contains("Your unsaved changes remain available") && names_the_remedies(&err), "{err}");
 
         // Reload re-records the current generation; the shell's own save then
         // passes, and re-recording after the rename keeps the NEXT save passing.
@@ -11243,9 +11734,9 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
 
         assert!(unpicked.unwrap_err().starts_with("path not allowlisted: "));
-        assert_eq!(answers, (Ok(Writable::File(false)), Ok(Writable::File(true)), Ok(Writable::File(true))));
+        assert_eq!(answers, (Ok(false), Ok(true), Ok(true)));
         #[cfg(windows)]
-        assert_eq!(busy, Ok(Writable::File(true)));
+        assert_eq!(busy, Ok(true));
         let refused = save.0.expect("an in-place save is refused");
         assert!(refused.starts_with("ERR_FILE_READ_ONLY: \"locked.db\" is read-only"), "{refused}");
         assert!(refused.contains("Your unsaved changes remain available") && refused.contains("Export Database"), "{refused}");
@@ -11253,9 +11744,9 @@ mod tests {
         assert!(adopt.0.is_some_and(|e| e.starts_with("ERR_FILE_READ_ONLY: \"locked.db\" is read-only")));
         assert_eq!((adopt.1, adopt.2), (None, None));
         #[cfg(unix)]
-        assert_eq!((through_a_link.0.is_ok_and(|a| a != Writable::File(true)), through_a_link.1, through_a_link.2), (true, true, None));
+        assert_eq!(through_a_link, (Ok(false), true, None));
         assert_eq!((locked_after, open_after), (locked_before, open_before), "asking changed a file");
-        assert_eq!(writable_again, Ok(Writable::File(true)));
+        assert_eq!(writable_again, Ok(true));
 
         // Wired in, on the source: the save asks after the checks that name a change to
         // the file, and before the write.
@@ -11267,38 +11758,719 @@ mod tests {
         assert!(log < asked && asked < save.find("write_over_database(").expect("the write"));
     }
 
-    /// A database picked by a link to it opens read-only, with the file it leads to named,
-    /// and an in-place save there is refused: it would put a new file in place of the link,
-    /// and the database would stay as it was. A link further up the path changes nothing.
+    /// An in-place save never replaces a link: it would put a new file in its place and leave
+    /// the file it leads to as it was. No database is opened by a link, so this is one put at
+    /// an open database's name: the look at the generation calls the file changed, also where
+    /// the window has the file it leads to open as well, or it leads to the same file moved
+    /// away, and the look for a link names it. A link further up the path changes nothing.
     #[cfg(unix)]
     #[test]
-    fn a_database_reached_by_a_link_to_it_is_not_saved_over_the_link() {
+    fn a_link_put_at_an_open_databases_name_is_not_saved_over() {
         let dir = fs::canonicalize(scratch_dir("save-by-link")).unwrap();
-        let (real, link) = (dir.join("real.db"), dir.join("shortcut.db"));
-        fs::write(&real, b"SQLite format 3\0").unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (moved, other) = (dir.join("moved.db"), dir.join("other.db"));
         let folder = dir.with_extension("folder-link");
         std::os::unix::fs::symlink(&dir, &folder).unwrap();
-        let through_folder = folder.join("real.db");
-
+        let through_folder = folder.join("other.db");
         let allowlist = SessionAllowlist::default();
-        for path in [&real, &link, &through_folder] {
+        let (files, state) = (native::OpenFiles::default(), WindowState::default());
+        for (path, bytes) in [(&moved, b"SQLite format 3\0moved"), (&other, b"SQLite format 3\0other")] {
+            fs::write(path, bytes).unwrap();
             allowlist.add_picked(path.clone());
+            read_database(&allowlist, &files, &state, "main", path.to_str().unwrap(), None).unwrap();
         }
-        let ask = |path: &Path| database_is_writable(&allowlist, path.to_str().unwrap());
-        assert!(native::resolve_bound_path(&allowlist, &link).unwrap_err().contains("is a symlink"));
-        assert_eq!(ask(&link), Ok(Writable::LinkTo(real.display().to_string())));
-        assert_eq!(serde_json::to_value(ask(&link).unwrap()).unwrap(), serde_json::json!(real));
-        let refused = read_only_refusal(&link).expect("a save over the link");
-        assert!(refused.starts_with(&format!("ERR_FILE_READ_ONLY: \"shortcut.db\" is a link to {}", real.display())), "{refused}");
+        allowlist.add_picked(through_folder.clone());
+        for path in [&moved, &other, &through_folder] {
+            assert_eq!(database_is_writable(&allowlist, path.to_str().unwrap()), Ok(true));
+            assert_eq!(read_only_refusal(path), None, "{}", path.display());
+        }
+
+        fs::remove_file(&moved).unwrap();
+        std::os::unix::fs::symlink(&other, &moved).unwrap();
+        assert_eq!(assert_generation_current(&state, &moved), Err(file_changed_error()));
+        let refused = read_only_refusal(&moved).expect("a save over the link");
+        assert!(refused.starts_with(&format!("ERR_FILE_READ_ONLY: \"moved.db\" is a link to {} now", other.display())), "{refused}");
         assert!(refused.contains("Your unsaved changes remain available") && refused.contains("Export Database"), "{refused}");
-        for path in [&real, &through_folder] {
-            assert_eq!(ask(path), Ok(Writable::File(true)));
-            assert_eq!(serde_json::to_value(ask(path).unwrap()).unwrap(), serde_json::json!(true));
-            assert_eq!(read_only_refusal(path), None);
-        }
+        let away = dir.join("away.db");
+        fs::rename(&other, &away).unwrap();
+        std::os::unix::fs::symlink(&away, &other).unwrap();
+        assert_eq!(assert_generation_current(&state, &other), Err(file_changed_error()), "the same file, moved away");
         fs::remove_file(&folder).unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A database handed over by a link to it, as GTK's and Windows' Open dialogs, a drop and
+    /// an Apple Event hand one over, is the real file from then on: that path is granted,
+    /// bound by the native engine, read and saved on the other, and the link stays the link it was.
+    /// A link in a folder further up stays part of the path. A link that leads to no file is
+    /// refused by name.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_database_handed_over_by_a_link_is_opened_as_the_real_file() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink as link_to_file, symlink as link_to_folder};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir as link_to_folder, symlink_file as link_to_file};
+        let dir = scratch_dir("handed-over");
+        let (data, desk) = (dir.join("data"), dir.join("desk"));
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&desk).unwrap();
+        let real = data.join("real.db");
+        fs::write(&real, b"SQLite format 3\0real").unwrap();
+        let (link, second, folder) = (desk.join("shortcut.db"), desk.join("second.db"), desk.join("folder"));
+        link_to_file(&real, &link).expect("a file link (on Windows: Developer Mode, or run elevated)");
+        link_to_file(&link, &second).unwrap();
+        link_to_folder(&data, &folder).unwrap();
+        let canonical = fs::canonicalize(&real).unwrap();
+
+        let allowlist = SessionAllowlist::default();
+        for path in [&link, &second] {
+            assert_eq!(real_file(path), Ok(canonical.clone()));
+            assert_eq!(opened_file(&allowlist, path), Ok(canonical.clone()));
+        }
+        let through_folder = folder.join("real.db");
+        for path in [&real, &through_folder] {
+            assert_eq!(opened_file(&allowlist, path), Ok(path.clone()), "no link at the file's own name");
+        }
+
+        // What the drop does with it, and what each engine then does with what is granted.
+        let (paths, refused) = droppable_paths(std::slice::from_ref(&link), |path| opened_file(&allowlist, path));
+        assert_eq!((&paths, refused), (&vec![canonical.clone()], vec![]));
+        allowlist.add_delivered(paths[0].clone());
+        let spelled = canonical.to_str().unwrap().to_string();
+        let (files, state) = (native::OpenFiles::default(), WindowState::default());
+        assert!(assert_allowlisted(&allowlist, &link).is_err(), "the link itself is not granted");
+        assert_eq!(native::resolve_bound_path(&allowlist, &canonical), Ok(canonical.clone()));
+        assert_eq!(read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap(), b"SQLite format 3\0real");
+        assert_eq!(database_is_writable(&allowlist, &spelled), Ok(true));
+        assert_eq!(read_only_refusal(&canonical), None);
+        write_over_database(&state, &canonical, b"SQLite format 3\0saved").unwrap();
+        assert!(is_link(&link).unwrap(), "the link is still one");
+        assert_eq!(fs::read(&link).unwrap(), b"SQLite format 3\0saved", "and leads to the saved file");
+
+        let (gone, not_a_file) = (desk.join("gone.db"), desk.join("folder.db"));
+        link_to_file(data.join("nothing.db"), &gone).unwrap();
+        link_to_folder(&data, &not_a_file).unwrap();
+        assert_eq!(real_file(&gone), Err("\"gone.db\" is a link to a file that no longer exists.".to_string()));
+        let folder_named = path_for_people(&fs::canonicalize(&data).unwrap());
+        assert_eq!(real_file(&not_a_file), Err(format!("\"folder.db\" is a link to {folder_named}, which is not a file.")));
+        let (kept, refused) = droppable_paths(&[gone.clone(), link.clone(), not_a_file], |path| opened_file(&allowlist, path));
+        assert_eq!((kept, refused.len()), (vec![canonical.clone()], 2), "each is named, and the rest of the drop opens");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every route a path is handed over by, in its own body: the Open dialog, a drop, what
+    /// macOS delivers, a start argument. Each answers the files it keeps and the sentences the
+    /// user is told, with what the session was granted.
+    #[cfg(any(unix, windows))]
+    fn handed_over(path: &Path) -> Vec<(&'static str, Vec<PathBuf>, Vec<String>, SessionAllowlist)> {
+        let deliver = |allowlist: &SessionAllowlist, paths: &[PathBuf]| {
+            paths.iter().for_each(|path| allowlist.add_delivered(path.clone()));
+        };
+        let split = |answer: Result<PathBuf, String>| match answer {
+            Ok(file) => (vec![file], vec![]),
+            Err(refusal) => (vec![], vec![refusal]),
+        };
+        let dialog = SessionAllowlist::default();
+        let (picked, picked_refused) = split(keep_picked(&dialog, path).map(|(file, _)| file));
+        let drop = SessionAllowlist::default();
+        let (dropped, drop_refused) = droppable_paths(&[path.to_path_buf()], |path| opened_file(&drop, path));
+        deliver(&drop, &dropped);
+        let delivery = SessionAllowlist::default();
+        let (delivered, delivery_refused) = delivered_files(&delivery, &[path.to_path_buf()]);
+        deliver(&delivery, &delivered);
+        let start = SessionAllowlist::default();
+        let (started, start_refused) = startup_database_paths([path.as_os_str().to_os_string()]);
+        deliver(&start, &started);
+        vec![
+            ("the dialog", picked, picked_refused, dialog),
+            ("a drop", dropped, drop_refused, drop),
+            ("a delivery", delivered, delivery_refused, delivery),
+            ("a start argument", started, start_refused, start),
+        ]
+    }
+
+    /// What a link handed over may lead to is judged by the real file, the same on every route:
+    /// a SQLite database whatever its name, an empty file with a database's name, and nothing
+    /// else. So is a file picked in the dialog or delivered by macOS whose own name has no database
+    /// extension, where a link may have been resolved before the shell saw the path. Dropped or handed over
+    /// at a start by that name it is left alone, with no message. A file with a database's own name
+    /// opens as it did. What is refused is named, with the file a link leads to, and nothing of it
+    /// is granted, so no read and no save of it passes.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn what_a_path_handed_over_leads_to_is_a_database_or_is_refused_by_name() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as link_to_file;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as link_to_file;
+        let dir = fs::canonicalize(scratch_dir("leads-to")).unwrap();
+        let (data, desk) = (dir.join("data"), dir.join("desk"));
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&desk).unwrap();
+        let mut wrong = Vec::new();
+        for (name, contents, itself, by_link) in [
+            ("real.db", &b"SQLite format 3\0 and its pages"[..], true, true),
+            ("History", b"SQLite format 3\0", true, true),
+            ("empty.db", b"", true, true),
+            ("blank", b"", false, false),
+            ("text.db", b"not a database", true, false),
+            ("notes.txt", b"SQLite format 3", false, false),
+        ] {
+            let file = data.join(name);
+            fs::write(&file, contents).unwrap();
+            let link = desk.join(format!("{name}.link.db"));
+            link_to_file(&file, &link).expect("a file link (on Windows: Developer Mode, or run elevated)");
+            let led = format!("\"{name}.link.db\" is a link to {}, which is not a SQLite database.", path_for_people(&file));
+            for (path, taken, sentence) in
+                [(&file, itself, format!("\"{name}\" is not a SQLite database.")), (&link, by_link, led)]
+            {
+                for (route, kept, refused, granted) in handed_over(path) {
+                    let left_alone = path == &file && !has_database_extension(path) && ["a drop", "a start argument"].contains(&route);
+                    let expected = match (left_alone, taken) {
+                        (true, _) => (vec![], vec![]),
+                        (false, true) => (vec![file.clone()], vec![]),
+                        (false, false) => (vec![], vec![sentence.clone()]),
+                    };
+                    let grants: Vec<PathBuf> = granted.0.lock().unwrap().keys().cloned().collect();
+                    if (&kept, &refused) != (&expected.0, &expected.1) || grants != expected.0 {
+                        wrong.push(format!("{route}, {}: {kept:?} {refused:?}, granted {grants:?}", path.display()));
+                    }
+                }
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A folder and a pipe are no database's file: at the path itself each goes the way it did
+    /// (a drop and a start argument leave it out, the engine refuses it), without waiting for
+    /// the pipe; behind a link each is named, a start argument included. A file that cannot be
+    /// read for its header is refused with the reason, but for one with a database's own name,
+    /// which is not read here.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_a_pipe_and_a_file_that_cannot_be_read_are_told_apart_when_handed_over() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = fs::canonicalize(scratch_dir("no-database-file")).unwrap();
+        for name in ["folder", "folder.db", "pipe", "pipe.db"] {
+            let path = dir.join(name);
+            if name.starts_with("folder") {
+                fs::create_dir(&path).unwrap();
+            } else {
+                let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+                assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+            }
+            assert_eq!(real_file(&path), Ok(path.clone()));
+            assert_eq!(droppable_paths(std::slice::from_ref(&path), real_file), (vec![], vec![]), "{name}");
+            assert_eq!(startup_database_paths([path.clone().into_os_string()]), (vec![], vec![]), "{name}");
+            let link = dir.join(format!("{name}.link.db"));
+            symlink(&path, &link).unwrap();
+            let named = format!("\"{name}.link.db\" is a link to {}, which is not a file.", path.display());
+            for (route, kept, refused, _) in handed_over(&link) {
+                assert_eq!((kept, refused), (vec![], vec![named.clone()]), "{route}, {name}");
+            }
+        }
+
+        let (named, unnamed) = (dir.join("closed.db"), dir.join("closed"));
+        for path in [&named, &unnamed] {
+            fs::write(path, b"SQLite format 3\0").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        if File::open(&named).is_err() {
+            assert_eq!(real_file(&named), Ok(named.clone()), "the engine says why");
+            let refused = real_file(&unnamed).unwrap_err();
+            assert!(refused.starts_with("\"closed\" could not be looked at (Permission denied"), "{refused}");
+            let link = dir.join("link.db");
+            symlink(&named, &link).unwrap();
+            let refused = real_file(&link).unwrap_err();
+            let led = format!("\"link.db\" is a link to {}, which could not be looked at (Permission denied", named.display());
+            assert!(refused.starts_with(&led), "{refused}");
+        } else {
+            eprintln!("part skipped: this user reads a file no mode lets it read");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A drop, or the arguments of a start, open the files with a database's name among them and
+    /// leave every other alone: none is opened to look inside, a database without the extension
+    /// included, and no message is shown. So for a database dropped with its `-wal` and `-shm`, and for
+    /// many other files at once.
+    #[test]
+    fn other_files_in_a_drop_or_at_a_start_are_left_alone() {
+        let dir = fs::canonicalize(scratch_dir("others-left-alone")).unwrap();
+        let named = |name: &str, bytes: &[u8]| {
+            fs::write(dir.join(name), bytes).unwrap();
+            dir.join(name)
+        };
+        let (database, last) = (named("x.db", b"SQLite format 3\0"), named("y.db", b"SQLite format 3\0"));
+        let mut paths = vec![database.clone(), named("x.db-wal", b"frames"), named("x.db-shm", &[0; 64]), named("History", b"SQLite format 3\0")];
+        paths.extend((0..3 * MAX_DROPPED_PATHS).map(|n| named(&format!("{n}.jpg"), b"a picture")));
+        paths.push(last.clone());
+        let looked = files_looked_into();
+        let dropped = droppable_paths(&paths, real_file);
+        let started = startup_database_paths(paths.iter().map(|path| path.clone().into_os_string()));
+        let looked = files_looked_into() - looked;
+        let arguments: Vec<_> = paths.iter().map(|path| path.clone().into_os_string()).collect();
+        let apart = [names_a_link(&paths), starts_by_a_link(&arguments)];
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(apart, [false; 2], "taken where they come in, before the call returns");
+        assert_eq!(dropped, (vec![database.clone(), last.clone()], vec![]), "a drop");
+        assert_eq!(started, (vec![database, last], vec![]), "a start");
+        assert_eq!(looked, 0, "files looked into");
+    }
+
+    /// What has to be looked into is known without opening it, so that the look is done off the main
+    /// thread (`hand_over`): a link on every route, and what macOS delivers without a database's
+    /// extension unless the session holds it. Nothing else is.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn what_has_to_be_looked_into_is_known_without_opening_it() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as link_to_file;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_file as link_to_file;
+        let dir = fs::canonicalize(scratch_dir("looked-into")).unwrap();
+        let (database, unnamed, held) = (dir.join("x.db"), dir.join("History"), dir.join("held"));
+        for path in [&database, &unnamed, &held] {
+            fs::write(path, b"SQLite format 3\0").unwrap();
+        }
+        let (link, dangling) = (dir.join("link.db"), dir.join("dangling"));
+        link_to_file(&unnamed, &link).expect("a link (on Windows: Developer Mode, or run elevated)");
+        link_to_file(dir.join("gone"), &dangling).unwrap();
+        let allowlist = SessionAllowlist::default();
+        allowlist.add_picked(held.clone());
+        let looked = files_looked_into();
+        let missing = dir.join("missing.db");
+        for (path, by_macos, elsewhere) in [
+            (&database, true, false),
+            (&unnamed, true, false),
+            (&held, false, false),
+            (&missing, true, false),
+            (&link, true, true),
+            (&dangling, true, true),
+        ] {
+            assert_eq!(is_looked_into(&allowlist, path), by_macos, "macOS delivers {}", path.display());
+            assert_eq!(names_a_link(&[database.clone(), path.clone()]), elsewhere, "a drop of {}", path.display());
+            let url = tauri::Url::from_file_path(path).unwrap().to_string();
+            for argument in [path.clone().into_os_string(), url.into()] {
+                assert_eq!(starts_by_a_link(&["--switch".into(), argument]), elsewhere, "a start with {}", path.display());
+            }
+        }
+        assert_eq!(files_looked_into(), looked, "and none is opened to tell");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The window a file was handed over to is found again by its state once the file has been
+    /// looked into: a window closed meanwhile gets nothing, also where something has made a state
+    /// under its label since.
+    #[test]
+    fn a_window_closed_while_a_file_is_looked_into_is_not_found_again() {
+        let windows = Windows::default();
+        let state = window_state(&windows, "main");
+        assert!(is_current(&windows, "main", &state));
+        forget_window(&windows, "main");
+        assert!(!is_current(&windows, "main", &state));
+        window_state(&windows, "main");
+        assert!(!is_current(&windows, "main", &state));
+    }
+
+    /// One message names a bounded number of the files that were not opened, and counts the rest.
+    #[cfg(unix)]
+    #[test]
+    fn a_drop_of_many_links_to_other_files_is_told_in_one_message() {
+        let dir = fs::canonicalize(scratch_dir("many-links")).unwrap();
+        fs::write(dir.join("picture.jpg"), b"a picture").unwrap();
+        let links: Vec<PathBuf> = (0..3 * MAX_DROPPED_PATHS).map(|n| dir.join(format!("{n}.db"))).collect();
+        links.iter().for_each(|link| std::os::unix::fs::symlink(dir.join("picture.jpg"), link).unwrap());
+        let (kept, refused) = droppable_paths(&links, real_file);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((kept, refused.len()), (vec![], links.len()));
+        let told = for_people(&refused);
+        assert!(told.contains("\"0.db\" is a link to") && told.lines().count() < 20, "{told}");
+        assert!(told.ends_with(&format!("And {} more.", links.len() - TOLD_AT_ONCE)), "{told}");
+    }
+
+    /// The recorded file is the only one a save replaces, so the entry in the folder it writes in
+    /// has to be it: with another file there, a link to the recorded one, or nothing, the save is
+    /// refused as for a changed file, both folders are as they were, and the next save goes through.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_save_replaces_only_the_recorded_file_in_the_folder_it_opened() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink as link_to_file, symlink as link_to_folder};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir as link_to_folder, symlink_file as link_to_file};
+        fn lead(current: &Path, to: &Path) {
+            #[cfg(unix)]
+            let _ = fs::remove_file(current);
+            #[cfg(windows)]
+            let _ = fs::remove_dir(current);
+            link_to_folder(to, current).expect("a link (on Windows: Developer Mode, or run elevated)");
+        }
+        for case in ["another file", "a link to the recorded file", "nothing"] {
+            let dir = fs::canonicalize(scratch_dir("opened-folder")).unwrap();
+            let (current, v1, v2) = (dir.join("current"), dir.join("v1"), dir.join("v2"));
+            fs::create_dir(&v1).unwrap();
+            fs::create_dir(&v2).unwrap();
+            fs::write(v1.join("x.db"), b"SQLite format 3\0one").unwrap();
+            match case {
+                "another file" => fs::write(v2.join("x.db"), b"SQLite format 3\0two").unwrap(),
+                "nothing" => {}
+                _ => link_to_file(v1.join("x.db"), v2.join("x.db")).unwrap(),
+            }
+            lead(&current, &v1);
+            let (allowlist, files, state) = (SessionAllowlist::default(), native::OpenFiles::default(), WindowState::default());
+            let path = current.join("x.db");
+            allowlist.add_picked(path.clone());
+            read_database(&allowlist, &files, &state, "main", path.to_str().unwrap(), None).unwrap();
+            assert_generation_current(&state, &path).unwrap();
+
+            lead(&current, &v2);
+            let (link, back) = (current.clone(), v1.clone());
+            let saved = with_write_hook(
+                move |step, _| {
+                    if step == WriteStep::Resolved {
+                        lead(&link, &back);
+                    }
+                },
+                || write_over_database(&state, &path, b"SQLite format 3\0mine"),
+            );
+            assert_eq!(saved.map(|_| ()), Err(file_changed_error()), "{case}");
+            assert_eq!(fs::read(v1.join("x.db")).unwrap(), b"SQLite format 3\0one", "{case}");
+            match case {
+                "another file" => assert_eq!(fs::read(v2.join("x.db")).unwrap(), b"SQLite format 3\0two"),
+                "nothing" => assert!(fs::symlink_metadata(v2.join("x.db")).is_err()),
+                _ => assert!(is_link(&v2.join("x.db")).unwrap(), "the link is still one"),
+            }
+            for folder in [&v1, &v2] {
+                let names: Vec<_> = fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+                assert!(names.iter().all(|name| name == "x.db"), "{case}: left {names:?}");
+            }
+            assert_generation_current(&state, &path).unwrap();
+            write_over_database(&state, &path, b"SQLite format 3\0next").unwrap();
+            assert_eq!(fs::read(v1.join("x.db")).unwrap(), b"SQLite format 3\0next", "{case}: the next save");
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A window holds the file it read last under a path it has open. The page names a path, and a
+    /// push looks up none it knows, so a read tells the registry where the path led: after a
+    /// refresh through a folder link that moved on, the window holds the file it has now and lets
+    /// the one before go. A read that is refused changes nothing: the page still has the file before.
+    #[cfg(unix)]
+    #[test]
+    fn a_window_holds_the_file_it_read_last_under_a_path_it_has_open() {
+        use std::os::unix::fs::symlink;
+        let dir = fs::canonicalize(scratch_dir("holds-what-it-read")).unwrap();
+        let current = dir.join("current");
+        for (folder, bytes) in [("v1", b"SQLite format 3\0one"), ("v2", b"SQLite format 3\0two")] {
+            fs::create_dir(dir.join(folder)).unwrap();
+            fs::write(dir.join(folder).join("x.db"), bytes).unwrap();
+        }
+        symlink(dir.join("v1"), &current).unwrap();
+        let (first, second, through) = (dir.join("v1").join("x.db"), dir.join("v2").join("x.db"), current.join("x.db"));
+        let (allowlist, files, state) = (SessionAllowlist::default(), native::OpenFiles::default(), WindowState::default());
+        allowlist.add_picked(through.clone());
+        let read = |max| read_database(&allowlist, &files, &state, "main", through.to_str().unwrap(), max);
+        let push = || native::sync_reported(&files, "main", std::slice::from_ref(&through)).unwrap().installed;
+        let held = |path: &Path| native::holder_of(&files, path).is_some();
+        read(None).unwrap();
+        assert_eq!((push(), held(&first), held(&second)), (1, true, false));
+
+        fs::remove_file(&current).unwrap();
+        symlink(dir.join("v2"), &current).unwrap();
+        assert_eq!((push(), held(&first), held(&second)), (1, true, false), "a push looks up no path it knows");
+        assert!(read(Some(4)).unwrap_err().starts_with("ERR_FILE_TOO_LARGE: "));
+        assert_eq!((push(), held(&first), held(&second)), (1, true, false), "a read that was refused");
+
+        assert_eq!(read(None).unwrap(), b"SQLite format 3\0two");
+        assert!(held(&first) && held(&second), "both, until the page says what it has");
+        assert_eq!((push(), held(&first), held(&second)), (1, false, true), "the file it read");
+        assert!(native::claim_native(&files, &second, "db-2").is_err(), "another window is refused it");
+        assert!(native::claim_native(&files, &first, "db-2").is_ok(), "and may open the other");
+
+        // The link moves on while the file is read: the window has the file the bytes came from.
+        let (link, away) = (current.clone(), dir.join("v1"));
+        let moves = move |_| {
+            fs::remove_file(&link).unwrap();
+            symlink(&away, &link).unwrap();
+        };
+        READ_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(moves)));
+        let during = read(None);
+        READ_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(during.unwrap(), b"SQLite format 3\0two");
+        assert_eq!((push(), held(&first), held(&second)), (1, false, true), "the file it was handed");
+        assert_eq!(assert_generation_current(&state, &through), Err(file_changed_error()), "the link leads elsewhere");
+        fs::remove_file(&current).unwrap();
+        symlink(dir.join("v2"), &current).unwrap();
+        assert_eq!(assert_generation_current(&state, &through), Ok(()), "and there again");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An in-place save writes only over the file its database was read from. A folder link on
+    /// the path that leads elsewhere since, here to the folder of another database this window
+    /// has open, makes it a changed file: neither file is written, and the edits stay.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_save_writes_only_over_the_file_its_database_was_read_from() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as link_to_folder;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir as link_to_folder;
+        let dir = fs::canonicalize(scratch_dir("save-its-own")).unwrap();
+        let current = dir.join("current");
+        let lead_to = |folder: &str| {
+            #[cfg(unix)]
+            let _ = fs::remove_file(&current);
+            #[cfg(windows)]
+            let _ = fs::remove_dir(&current);
+            link_to_folder(dir.join(folder), &current).expect("a link (on Windows: Developer Mode, or run elevated)");
+        };
+        let (first, second, through) = (dir.join("v1").join("x.db"), dir.join("v2").join("x.db"), current.join("x.db"));
+        for (path, bytes) in [(&first, b"SQLite format 3\0one"), (&second, b"SQLite format 3\0two")] {
+            fs::create_dir(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        lead_to("v1");
+        let allowlist = SessionAllowlist::default();
+        let (files, state) = (native::OpenFiles::default(), WindowState::default());
+        let read = |path: &Path| read_database(&allowlist, &files, &state, "main", path.to_str().unwrap(), None).unwrap();
+        for path in [&through, &second] {
+            allowlist.add_picked(path.clone());
+            read(path);
+        }
+        assert_eq!(assert_generation_current(&state, &through), Ok(()), "control: the link leads where it did");
+
+        lead_to("v2");
+        let changed = Err(file_changed_error());
+        assert_eq!(assert_generation_current(&state, &through), changed);
+        assert_eq!(write_over_database(&state, &through, b"SQLite format 3\0mine").map(|_| ()), changed, "right before the rename");
+        assert_eq!(fs::read(&first).unwrap(), b"SQLite format 3\0one");
+        assert_eq!(fs::read(&second).unwrap(), b"SQLite format 3\0two");
+        assert_eq!(assert_generation_current(&state, &second), Ok(()), "the other database still saves");
+        lead_to("v1");
+        assert_eq!(assert_generation_current(&state, &through), Ok(()), "the link leads there again");
+
+        // Read again where the link leads now, the database is that file's and no longer the first's.
+        lead_to("v2");
+        assert_eq!(read(&through), b"SQLite format 3\0two");
+        lead_to("v1");
+        assert_eq!(assert_generation_current(&state, &through), changed);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One file under two spellings in one window, by a folder link and, where the volume
+    /// ignores case, by case: a save, and the save after it, go through under the spelling that
+    /// read the file or wrote it last (a Save As adoption included), and are refused under the
+    /// other, whose image is from before that write.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_save_under_another_spelling_of_the_file_does_not_undo_the_last() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink as link_to_folder;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir as link_to_folder;
+        let dir = fs::canonicalize(scratch_dir("two-spellings")).unwrap();
+        let folder = dir.join("folder");
+        fs::create_dir(&folder).unwrap();
+        link_to_folder(&folder, dir.join("alias")).expect("a link (on Windows: Developer Mode, or run elevated)");
+        let (db, aliased, upper) = (folder.join("x.db"), dir.join("alias").join("x.db"), folder.join("X.DB"));
+        fs::write(&db, b"SQLite format 3\0read").unwrap();
+        let ignores_case = fs::metadata(&upper).is_ok();
+        for other in [Some(&aliased), ignores_case.then_some(&upper)].into_iter().flatten() {
+            let allowlist = SessionAllowlist::default();
+            let (files, state) = (native::OpenFiles::default(), WindowState::default());
+            let save = |path: &Path, bytes: &[u8]| -> Result<(), String> {
+                assert_generation_current(&state, path)?;
+                let published = write_over_database(&state, path, bytes)?;
+                record_written(&state, path, bytes, published);
+                Ok(())
+            };
+            for path in [&db, other] {
+                allowlist.add_picked(path.clone());
+                read_database(&allowlist, &files, &state, "main", path.to_str().unwrap(), None).unwrap();
+            }
+            // Each round saves bytes of its own: a new file can be given the number of one just
+            // deleted (ext4), and one with the recorded number and bytes is the recorded one.
+            for (saves, refused, twice) in [(&db, other, b"SQLite format 3\0twice"), (other, &db, b"SQLite format 3\0again")] {
+                assert_eq!(save(saves, b"SQLite format 3\0once"), Ok(()), "{}", saves.display());
+                assert_eq!(save(saves, twice), Ok(()), "{}", saves.display());
+                assert_eq!(save(refused, b"SQLite format 3\0older"), Err(file_changed_error()), "{}", refused.display());
+                assert_eq!(fs::read(&db).unwrap(), twice);
+                read_database(&allowlist, &files, &state, "main", refused.to_str().unwrap(), None).unwrap();
+            }
+            // A Save As that adopts the path, then saves.
+            let published = write_published(other, b"SQLite format 3\0adopted").unwrap();
+            record_written(&state, other, b"SQLite format 3\0adopted", published);
+            assert_eq!(save(other, b"SQLite format 3\0saved"), Ok(()));
+            assert_eq!(save(&db, b"SQLite format 3\0older"), Err(file_changed_error()));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A link put at a path after the path was handed over is not taken for the user's
+    /// choice, however the path comes again and also before its file was first read: it is not
+    /// resolved into a grant of what it leads to, and neither engine follows it. A pick in the
+    /// Open dialog is a new choice.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_put_at_a_path_after_it_was_handed_over_is_not_resolved() {
+        use std::os::unix::fs::symlink;
+        let dir = scratch_dir("link-after");
+        let (shared, private) = (dir.join("shared"), dir.join("private"));
+        fs::create_dir_all(shared.join("sub")).unwrap();
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("x.db"), b"SQLite format 3\0private").unwrap();
+        let elsewhere = fs::canonicalize(private.join("x.db")).unwrap();
+        for (case, read_first) in [("read before", true), ("not read yet", false)] {
+            let path = shared.join("sub").join("x.db");
+            fs::write(&path, b"SQLite format 3\0mine").unwrap();
+            let allowlist = SessionAllowlist::default();
+            let (files, state) = (native::OpenFiles::default(), WindowState::default());
+            let spelled = path.to_str().unwrap().to_string();
+            allowlist.add_delivered(opened_file(&allowlist, &path).unwrap());
+            if read_first {
+                read_database(&allowlist, &files, &state, "main", &spelled, None).unwrap();
+            }
+            fs::remove_file(&path).unwrap();
+            symlink(&elsewhere, &path).unwrap();
+            let again = opened_file(&allowlist, &path).unwrap();
+            assert_eq!(again, path, "{case}: not its target");
+            allowlist.add_delivered(again);
+            assert!(assert_allowlisted(&allowlist, &elsewhere).is_err(), "{case}: the target is not granted");
+            let read = read_database(&allowlist, &files, &state, "main", &spelled, None);
+            assert!(read.as_ref().is_err_and(|e| e.contains("ERR_FILE_LINKED")), "{case}: read {read:?}");
+            let bound = native::resolve_bound_path(&allowlist, &path);
+            assert!(bound.as_ref().is_err_and(|e| e.contains("ERR_FILE_LINKED")), "{case}: bound {bound:?}");
+            assert_eq!(real_file(&path), Ok(elsewhere.clone()), "{case}: picked in the dialog");
+            fs::remove_file(&path).unwrap();
+        }
+
+        // The same for a folder on the path.
+        let path = shared.join("sub").join("x.db");
+        fs::write(&path, b"SQLite format 3\0mine").unwrap();
+        let allowlist = SessionAllowlist::default();
+        allowlist.add_picked(real_file(&path).unwrap());
+        fs::rename(shared.join("sub"), shared.join("away")).unwrap();
+        symlink(&private, shared.join("sub")).unwrap();
+        assert_eq!(opened_file(&allowlist, &path), Ok(path.clone()));
+        assert!(native::resolve_bound_path(&allowlist, &path).unwrap_err().contains("ERR_FILE_LINKED"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An Open Recent entry is an earlier pick and names the file itself, so a link at its name
+    /// was put there since. A click opens nothing then, whether or not the session holds the
+    /// path (a new session holds none): what the link leads to is not granted and the list
+    /// stays as it is. An ordinary file opens, and so does one reached through a link in a
+    /// folder further up. The click itself is held on the source: no unit test has a menu.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn an_open_recent_entry_that_is_a_link_now_opens_nothing() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{symlink as link_to_file, symlink as link_to_folder};
+        #[cfg(windows)]
+        use std::os::windows::fs::{symlink_dir as link_to_folder, symlink_file as link_to_file};
+        let dir = scratch_dir("recent-link");
+        let (shared, private) = (dir.join("shared"), dir.join("private"));
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&private).unwrap();
+        let (entry, other) = (shared.join("x.db"), private.join("other.db"));
+        fs::write(&entry, b"SQLite format 3\0mine").unwrap();
+        fs::write(&other, b"SQLite format 3\0other").unwrap();
+        link_to_folder(&shared, dir.join("folder")).expect("a link (on Windows: Developer Mode, or run elevated)");
+        assert_eq!(recent_link_refusal(&entry), None);
+        assert_eq!(recent_link_refusal(&dir.join("folder").join("x.db")), None, "a link in a folder further up");
+
+        fs::remove_file(&entry).unwrap();
+        link_to_file(&other, &entry).unwrap();
+        let leads_to = fs::canonicalize(&other).unwrap();
+        assert_eq!(
+            recent_link_refusal(&entry),
+            Some(format!(
+                "\"x.db\" is a link to {} now, so it was not opened from Open Recent. To open that file, use File > Open Database.",
+                path_for_people(&leads_to)
+            ))
+        );
+        // A link put there after that look: the path is delivered as it is, and not followed.
+        let allowlist = SessionAllowlist::default();
+        allowlist.add_delivered(entry.clone());
+        let spelled = entry.to_str().unwrap();
+        let read = read_database(&allowlist, &native::OpenFiles::default(), &WindowState::default(), "main", spelled, None);
+        assert!(read.as_ref().is_err_and(|e| e.contains("ERR_FILE_LINKED")), "read {read:?}");
+        assert!(native::resolve_bound_path(&allowlist, &entry).is_err_and(|e| e.contains("ERR_FILE_LINKED")));
+        for path in [&other, &leads_to] {
+            assert!(assert_allowlisted(&allowlist, path).is_err(), "what the link leads to is granted");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+
+        let source = include_str!("lib.rs");
+        let click = source.split("id if id.starts_with(RECENT_MENU_PREFIX) => {").nth(1).expect("the click");
+        let click = &click[..click.find("\"clear-recents\" =>").expect("the next item")];
+        let refused = click.find("recent_link_refusal(&path)").expect("the click asks");
+        let answered = refused + click[refused..].find("return;").expect("and stops there");
+        assert!(answered < click.find("open_into_window(").expect("the open"), "before anything is opened");
+        assert!(!click[refused..answered].contains("_recents("), "and changes no entry");
+        let open = source.split("fn open_into_window(").nth(1).expect("open_into_window");
+        for (part, code) in [("the click", click), ("the open", &open[..open.find("\n}\n").expect("its end")])] {
+            assert!(!code.contains("opened_file(") && !code.contains("real_file("), "{part} resolves the entry");
+        }
+    }
+
+    /// Every way a path comes in resolves it before anything keeps it, and no command does
+    /// with a path the page sends. No unit test can show a dialog or make a window, so this
+    /// is held on the source.
+    #[test]
+    fn a_link_is_resolved_before_the_path_is_kept_and_never_for_the_page() {
+        let source = include_str!("lib.rs");
+        let live = &source[..source.find("#[cfg(test)]\nmod tests").expect("tests module")];
+        let body = |start: &str| {
+            let rest = live.split(start).nth(1).unwrap_or_else(|| panic!("{start}"));
+            &rest[..rest.find("\n}\n").expect("its end")]
+        };
+        let before = |start: &str, first: &str, then: &str| {
+            let body = body(start);
+            let first = body.find(first).unwrap_or_else(|| panic!("{start}: {first}"));
+            assert!(first < body.find(then).unwrap_or_else(|| panic!("{start}: {then}")), "{start}");
+        };
+        before("async fn pick_database(", "keep_picked(&app.state::<SessionAllowlist>(), &path)?;", "add_recents(");
+        for kept in ["fs::metadata(&path)", ".file_name()", "add_picked(path.clone())"] {
+            before("fn keep_picked(", "let path = real_file(picked)?;", kept);
+        }
+        let part = |start: &str, end: &str| {
+            let rest = live.split(start).nth(1).unwrap_or_else(|| panic!("{start}"));
+            &rest[..rest.find(end).unwrap_or_else(|| panic!("{start}: {end}"))]
+        };
+        // A drop, a delivery and a start go through `hand_over`, which looks into a file on another
+        // thread and grants, lists and opens what came of it on this one.
+        for (route, code, files, apart) in [
+            ("a drop", part("tauri::DragDropEvent::Drop { paths, .. }) => {", "tauri::WindowEvent::CloseRequested"), "droppable_paths(&paths, |path| opened_file(allowlist, path))", "names_a_link(paths)"),
+            ("a delivery", part("tauri::RunEvent::Opened { urls } => {", "tauri::RunEvent::Exit"), "delivered_files(allowlist, &paths)", "is_looked_into(&app.state::<SessionAllowlist>(), path)"),
+            ("a start", part("let arguments: Vec<_> = std::env::args_os()", "Ok(())"), "startup_database_paths(arguments)", "starts_by_a_link(&arguments)"),
+        ] {
+            assert!(code.contains("hand_over(") && code.contains(files) && code.contains(apart), "{route}: {code}");
+            for on_main in ["open_into_window(", "drop_into_window(", "tell_user("] {
+                assert!(!code.contains(on_main), "{route}: {on_main}");
+            }
+        }
+        assert!(body("fn delivered_files(").contains("opened_file(allowlist, path)"));
+        before("fn hand_over(", "look_apart(LOOK_WAIT, look,", "app.run_on_main_thread(");
+        before("fn hand_over(", "app.run_on_main_thread(", "is_current(");
+        before("fn hand_over(", "is_current(", ".looked(id, look)");
+        for taken in ["real_file(", "opened_file(", "add_delivered(", "_recents("] {
+            assert!(!body("fn hand_over(").contains(taken) && !body("fn open_due(").contains(taken), "{taken}");
+        }
+        before("fn startup_database_paths(", "real_file(&path)", "resolve_for_guard(&path)");
+        // The definition, `opened_file`, the Open dialog and a start, which holds no path yet.
+        assert_eq!(live.matches("real_file(").count(), 4, "the Open dialog alone starts over");
+        for command in live.split("\n#[tauri::command").skip(1) {
+            let command = &command[..command.find("\n}\n").expect("its end")];
+            if !command.contains("async fn pick_database(") {
+                for resolves in ["real_file(", "opened_file(", "keep_picked("] {
+                    assert!(!command.contains(resolves), "{command}");
+                }
+            }
+        }
     }
 
     /// `database_unchanged` (its body, `database_still_read`) refuses every file the

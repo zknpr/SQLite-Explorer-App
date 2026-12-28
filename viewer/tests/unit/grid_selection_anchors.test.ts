@@ -803,6 +803,49 @@ describe('grid selection anchors', () => {
         }
     });
 
+    it('ends a Reload with what the open it made has to say, once for that open', async () => {
+        const elements = installDocumentStub();
+        const { state } = await import(stateModulePath);
+        const { backendApi } = await import(apiModulePath);
+        const { reloadFromDisk } = await import(sidebarModulePath);
+        const { tellOpenNotice, updateStatus } = await import('../../core/ui/modules/ui.js' as string);
+        const originals = {
+            refreshFile: backendApi.refreshFile, fetchSchema: backendApi.fetchSchema, getTableInfo: backendApi.getTableInfo,
+            fetchTableCount: backendApi.fetchTableCount, fetchTableData: backendApi.fetchTableData
+        };
+        let answer: Record<string, unknown> = { connected: true, readOnly: false, connectionGeneration: 7, openNotice: 'a copy' };
+        backendApi.refreshFile = async () => answer;
+        backendApi.fetchSchema = async () => ({ tables: [{ identifier: 'items', identity: { kind: 'rowid' } }], views: [], indexes: [] });
+        backendApi.getTableInfo = async () => ([{
+            ordinal: 0, identifier: 'value', declaredType: 'TEXT', isRequired: 0, defaultExpression: null, primaryKeyPosition: 0
+        }]);
+        backendApi.fetchTableCount = async () => 1;
+        backendApi.fetchTableData = async () => ({ rows: [[1, 'one']] });
+        state.isDbConnected = true;
+        state.selectedTable = 'items';
+        state.selectedTableType = 'table';
+
+        try {
+            await reloadFromDisk();
+            assert.strictEqual(elements.statusText.textContent, 'a copy');
+            // The refreshes that follow of the same open leave the line alone.
+            updateStatus('1 records');
+            assert.strictEqual(tellOpenNotice(answer), false);
+            assert.strictEqual(elements.statusText.textContent, '1 records');
+            // The next reload is another open, with nothing to say.
+            answer = { connected: true, readOnly: false, connectionGeneration: 8 };
+            await reloadFromDisk();
+            assert.strictEqual(elements.statusText.textContent, 'Reloaded');
+            // Also where the table that was shown is gone.
+            answer = { connected: true, readOnly: false, connectionGeneration: 9, openNotice: 'another copy' };
+            backendApi.fetchSchema = async () => ({ tables: [], views: [], indexes: [] });
+            await reloadFromDisk();
+            assert.strictEqual(elements.statusText.textContent, 'another copy');
+        } finally {
+            Object.assign(backendApi, originals);
+        }
+    });
+
     it('keeps the current grid and selections usable when Reload is cancelled', async () => {
         const elements = installDocumentStub({ withGrid: true });
         const { state } = await import(stateModulePath);
