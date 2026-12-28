@@ -1,18 +1,45 @@
 /**
- * The footer's line for a change Auto-Commit could not save (desktop only). A
- * place of its own, since the answer to the change itself is told in the status
- * line right after it. A database's line stays until nothing in it is unsaved.
+ * The footer's line for changes that are not in the file yet though they were
+ * to be saved (desktop only): one Auto-Commit could not save, and a Save that
+ * waits for another program. A place of its own, since the answer to the change
+ * itself is told in the status line right after it. A database's line stays
+ * until nothing in it is unsaved.
  */
+import { updateStatus } from './ui.js';
 
-/** dbId -> the line. */
+/** dbId -> { dbId, text, waiting }; `waiting`: the line offers to cancel the Save. */
 const notices = new Map();
 /** The open databases as last told, for which one is in front. */
 let databases = [];
+/** The notice the line shows, or null. */
+let shown = null;
+let cancelSave = () => {};
+
+/** `cancel(dbId)` ends the Save of a database that waits (host.cancelSave). */
+export function onCancelSave(cancel) {
+    cancelSave = cancel;
+}
 
 /** The change is in the database and unsaved; only its Save was refused, for `reason`. */
 export function showChangeNotSaved({ dbId, name, reason }) {
-    notices.set(dbId, `Auto-Commit could not save to ${name}: ${reason.replace(/[.\s]+$/, '')}. The change is kept as unsaved.`);
+    setNotice(dbId, `Auto-Commit could not save to ${name}: ${reason.replace(/[.\s]+$/, '')}. The change is kept as unsaved.`);
+}
+
+/** Where a Save stands that another program's lock refused (saveProgress in desktop-host.d.ts). */
+export function showSaveProgress({ dbId, name, state, reason }) {
+    if (state === 'waiting') {
+        setNotice(dbId, `Waiting to save ${name}: another program is using it. It is saved as soon as that program is done.`, true);
+        return;
+    }
+    if (state === 'changed') {
+        setNotice(dbId, `${name} is not saved: it was changed while the Save waited for another program. Save again to write everything.`);
+        return;
+    }
+    notices.delete(dbId);
     render();
+    if (state === 'saved') updateStatus(`Saved ${name}`);
+    else if (state === 'cancelled') updateStatus(`Save cancelled. The changes to ${name} are kept as unsaved.`);
+    else if (state === 'failed') updateStatus(`${name} could not be saved: ${reason}`);
 }
 
 /** Drops the line of each database that is closed or has nothing unsaved. */
@@ -24,12 +51,29 @@ export function syncChangeNotSaved(list) {
     render();
 }
 
+function setNotice(dbId, text, waiting = false) {
+    if (notices.get(dbId)?.text !== text) notices.set(dbId, { dbId, text, waiting });
+    render();
+}
+
 function render() {
     const element = document.getElementById('unsavedNotice');
     if (!element) return;
     const inFront = databases.find(database => database.isActive)?.dbId;
-    const text = notices.get(inFront) ?? [...notices.values()].at(-1) ?? '';
+    const notice = notices.get(inFront) ?? [...notices.values()].at(-1) ?? null;
     // An alert is read out when its text changes, so an unchanged one is left alone.
-    if (element.textContent !== text) element.textContent = text;
-    element.hidden = text === '';
+    if (notice === shown) return;
+    shown = notice;
+    element.textContent = notice?.text ?? '';
+    element.hidden = notice === null;
+    element.className = notice?.waiting ? 'unsaved-notice waiting' : 'unsaved-notice';
+    if (!notice?.waiting) return;
+    const text = document.createElement('span');
+    text.textContent = notice.text;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn-secondary';
+    button.textContent = 'Cancel Save';
+    button.addEventListener('click', () => cancelSave(notice.dbId));
+    element.replaceChildren(text, button);
 }

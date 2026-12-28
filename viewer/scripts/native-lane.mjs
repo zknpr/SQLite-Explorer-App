@@ -65,6 +65,7 @@ import { runHistoryJsonShadowCases } from './lib/native-history-json-shadow.mjs'
 import { runTableReadCases } from './lib/native-table-reads.mjs';
 import { runChangedCellCases } from './lib/native-changed-cell.mjs';
 import { runRefusedChangeCases } from './lib/native-refused-change.mjs';
+import { runIdleLockCases } from './lib/native-idle-lock.mjs';
 import { IMAGE_ONLY_SWITCH } from './lib/native-image.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -178,6 +179,7 @@ let importChecks = 0;
 let tableReadChecks = 0;
 let changedCellChecks = 0;
 let refusedChangeChecks = 0;
+let idleLockChecks = 0;
 const note = (ok, label, detail) => {
     if (!ok) failures += 1;
     console.log(`${ok ? '  ok  ' : ' FAIL '} ${label}${detail ? ` -- ${detail}` : ''}`);
@@ -272,6 +274,7 @@ try {
         console.log('\n-- an edit of a cell another program changed while its page was on screen --');
         changedCellChecks = await runChangedCellCases({ binary, scratch, note });
         refusedChangeChecks = await runRefusedChangeCases({ binary, scratch, note });
+        idleLockChecks = await runIdleLockCases({ binary, scratch, note });
 
         console.log(
             `\n${failures === 0 ? 'native lane PASSED' : `native lane FAILED (${failures} check(s))`}` +
@@ -281,7 +284,8 @@ try {
             `${lockstepChecks} engine lockstep checks, ${oracleChecks} history oracle checks, ` +
             `${writeOrderChecks} history write-order checks, ${lifetimeChecks} history lifetime checks, ${zeroSignChecks} history zero-sign checks, ` +
             `${jsonShadowChecks} history json-shadow checks, ${importChecks} import checks, ${keyTwinChecks} key-order checks, ` +
-            `${tableReadChecks} table-read checks, ${changedCellChecks} changed-cell checks, ${refusedChangeChecks} refused-change checks`
+            `${tableReadChecks} table-read checks, ${changedCellChecks} changed-cell checks, ${refusedChangeChecks} refused-change checks, ` +
+            `${idleLockChecks} idle-lock checks`
         );
         if (failures > 0) process.exitCode = 1;
     }

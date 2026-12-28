@@ -1694,6 +1694,7 @@ async function runConsoleInFrame(content) {
   try {
     if (session?.begin === true && !activeDb.inTransaction) {
       activeDb.run('BEGIN');
+      globalThis.__sqliteExplorerTransactionBegan?.();
       began = true;
     }
     // The run's stop channel for the worker (consoleStop), for exactly as long as it runs.
@@ -1777,9 +1778,11 @@ async function dispatchFrame(event) {
       console.error('[native-worker] a frame before the shell bound this sidecar; exiting');
       tjs.exit(EXIT_USAGE);
     }
-    // Each request gets one lock wait, whichever route serves it.
-    activeDb?.restoreLockWait();
     let content = envelope?.channel === 'rpc' ? envelope.content : undefined;
+    // Each request gets one lock wait, whichever route serves it, but the COMMIT
+    // of a Save the page tries again and again (desktop-host.js waitToSave).
+    activeDb?.restoreLockWait(content?.lockWait === false && content.targetMethod === 'runQuery'
+      && content.payload?.[0] === 'COMMIT' ? 0 : undefined);
     const transferOp = content?.kind === 'invoke' && content.targetMethod === NATIVE_TRANSFER_METHOD
       ? (Array.isArray(content.payload) ? content.payload[0] : undefined)
       : null;
@@ -1832,6 +1835,7 @@ async function dispatchFrame(event) {
     if (content?.kind === 'invoke' && content.inSession === true && activeDb !== null
       && !activeDb.isReadOnly && !activeDb.inTransaction) {
       activeDb.run('BEGIN');
+      globalThis.__sqliteExplorerTransactionBegan?.();
     }
     if (content?.kind === 'invoke' && content.targetMethod === 'exportDatabase') {
       await handleExportDatabase(content.messageId);

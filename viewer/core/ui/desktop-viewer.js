@@ -101,7 +101,7 @@ import {
 // Desktop-only: CSV/JSON import needs the shell's file dialog and bounded file
 // read, which only this build has. Pinned by tests/unit/import_data.test.ts.
 import { initImportData, openImportDialog } from './modules/import-data.js';
-import { showChangeNotSaved, syncChangeNotSaved } from './modules/unsaved-notice.js';
+import { onCancelSave, showChangeNotSaved, showSaveProgress, syncChangeNotSaved } from './modules/unsaved-notice.js';
 
 // Like the demo, ordinary edits get no host-echoed refreshContent, so
 // optimistic count reuse stays off, and a refresh that began while an edit was
@@ -600,6 +600,9 @@ const webviewMethods = {
     /** Auto-Commit could not save a change; the change itself is answered as made. */
     changeNotSaved(notice) { showChangeNotSaved(notice); },
 
+    /** Where a Save that waits for another program stands. */
+    saveProgress(progress) { showSaveProgress(progress); },
+
     /** Another database is about to take this one's place: store what is typed in an open cell editor. */
     leavingDatabase() { leaveCellEdit(); },
 
@@ -812,6 +815,7 @@ if (!bridge) {
     });
     initDesktopApi(host);
     host.setWebviewMethods(webviewMethods);
+    onCancelSave(host.cancelSave);
 
     host.start().then(() => {
         // Registered only after host.start() resolves. Both handlers reach
@@ -843,6 +847,8 @@ if (!bridge) {
             // pending; "Saved" there reads as a completed write of data the
             // file does not contain.
             else if (result?.reason === 'read-only') updateStatus(result.message);
+            // The footer's own line says what it waits for (saveProgress).
+            else if (result?.reason === 'waiting') updateStatus('Not saved yet');
             // 'no-database': nothing to save and nothing to tell the user —
             // the registry is only ever empty when the engine itself died, and
             // initializeApp has already put that on screen.
@@ -855,7 +861,7 @@ if (!bridge) {
             const database = host.activeDatabaseId();
             try {
                 if (await finishCellEdit()) reportSave(await host.saveToDisk(database,
-                    () => updateStatus('Saving when the running change or query ends')));
+                    () => updateStatus('Saving when the running change or query ends'), { waitForLock: true }));
             } catch (error) {
                 surface('Save failed')(error);
             }

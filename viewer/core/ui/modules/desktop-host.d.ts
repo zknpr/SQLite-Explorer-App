@@ -250,10 +250,12 @@ export interface OpenDatabase {
  * Outcome of {@link DesktopHost.saveToDisk} — the same `{ success, savedAs }`
  * contract the host's export/saveFile methods answer, so the page has one shape
  * to surface. `success: false` is never an error (errors reject); it is one of
- * the two ways nothing was written:
+ * the ways nothing was written:
  * - `cancelled` — the user dismissed the Save As dialog.
  * - `no-database` — the registry is empty (only reachable when the WASM runtime
  *   itself died), so ⌘S is a quiet no-op rather than a confusing error.
+ * - `waiting` — another program has the file locked, and the Save finishes by
+ *   itself once that program is done (`saveProgress`); only with `waitForLock`.
  */
 export interface SaveResult {
     success: boolean;
@@ -262,7 +264,7 @@ export interface SaveResult {
      * name when the save was refused for a stated `message`.
      */
     savedAs?: string;
-    reason?: 'cancelled' | 'no-database' | 'read-only';
+    reason?: 'cancelled' | 'no-database' | 'read-only' | 'waiting';
     /** Why nothing was saved, for `read-only` (including a retired connection). */
     message?: string;
 }
@@ -319,6 +321,11 @@ export interface DesktopHost {
      * - `changeNotSaved({ dbId, name, reason })` — Auto-Commit could not save a
      *   change that is in the database and stays unsaved. The change's own call
      *   answers as made, so this is the only place that says so.
+     * - `saveProgress({ dbId, name, state, reason? })` — where a Save stands that
+     *   another program's lock refused: `waiting` (it is tried again until it goes
+     *   through), `saved`, `failed` for `reason`, `changed` (given up because the
+     *   database was changed since), `cancelled` (host.cancelSave), or `ended`
+     *   (there is nothing left to say of it).
      * - `leavingDatabase()` — fired inside `setActiveDb` and an open, BEFORE the
      *   swap, for what cannot survive it: a call it makes synchronously goes to
      *   the outgoing database.
@@ -374,8 +381,14 @@ export interface DesktopHost {
      * path. Never a silent no-op: a genuine failure REJECTS, and
      * `success: false` always carries the `reason` the page reports. It waits
      * for the changes asked for before it; `onWaiting` is called when it has to.
+     * With `waitForLock`, a Save that another program's lock refuses is finished
+     * by itself and answers `waiting`; without it, that is a failure.
      */
-    saveToDisk(dbId?: string | null, onWaiting?: () => void): Promise<SaveResult>;
+    saveToDisk(dbId?: string | null, onWaiting?: () => void, options?: { waitForLock?: boolean }): Promise<SaveResult>;
+    /** Ends the Save of `dbId` that waits for another program, if there is one; its changes stay unsaved. */
+    cancelSave(dbId: string): void;
+    /** Keeps such a Save from finishing until the returned function is called. */
+    holdSave(dbId: string): () => void;
     /**
      * The page is about to ask for a change of the ACTIVE database, after a read:
      * a Save, undo or redo waits until the returned function is called, then for

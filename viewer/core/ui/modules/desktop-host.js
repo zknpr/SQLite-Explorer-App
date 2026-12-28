@@ -221,6 +221,8 @@ const BARRIER_METHODS = new Set([
 
 /** How long a change is out before the shell is told of it (watchChangesOnTheirWay). */
 const CHANGE_REPORT_MS = 200;
+/** The time between two tries of a Save that another program's lock refused (waitToSave). */
+const SAVE_RETRY_MS = 500;
 
 /** One statement that can only read. Any other console text, a WITH or a leading comment included, may write. */
 const ONLY_READS = /^\s*(?:select|values|explain)\b[^;]*(?:;\s*)?$/i;
@@ -599,6 +601,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             turns: new Set(),
             // The changes the page is about to ask for (host.changeComing).
             comingChanges: new Set(),
+            // A Save that another program's lock refused and that is finished
+            // here once it can be (waitToSave), or null; which line the page
+            // shows of it (tellSave), or null; and the questions to close this
+            // database that are open, behind which nothing is saved (host.holdSave).
+            saveWait: null,
+            saveLine: null,
+            saveHolds: 0,
             // While a change is on its way (watchChangesOnTheirWay): the timer
             // set as the first began, and whether the shell was told of it.
             changeTimer: null,
@@ -703,6 +712,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     const inBandRefusalCodes = new WeakMap();
     /** Whether `error` is a native open refused because another program holds the file's lock (worker.js names it). */
     const lockedByAnotherProgram = (error) => inBandRefusalCodes.get(error) === 'ERR_NATIVE_DATABASE_LOCKED';
+    /** Whether `error` is a COMMIT refused because another program has the file locked, with the changes still pending. */
+    const saveLocked = (error) => inBandRefusalCodes.get(error) === 'ERR_NATIVE_COMMIT_LOCKED';
     /** The errors of a Save that left its changes pending, so the next one writes them (saveOnChange). */
     const keptPending = new WeakSet();
 
@@ -837,6 +848,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         };
         entry.turns.add(turn);
         watchChangesOnTheirWay(entry);
+        // A waiting Save is not to write this change. Auto-Commit saves again at
+        // the end of it, so the page is told then, if that Save told it nothing.
+        if (mayChange && endSaveWait(entry) && settings.instantCommit !== 'always') tellSave(entry, 'changed');
         return {
             ready: waits.length === 0 ? null
                 : Promise.all(waits).then(() => assertSameConnection(entry, generation, kind, method)),
@@ -847,6 +861,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             end() {
                 entry.turns.delete(turn);
                 watchChangesOnTheirWay(entry);
+                if (entry.saveLine === 'waiting' && entry.saveWait === null && !changeOnItsWay(entry)) {
+                    tellSave(entry, entry.tracker.hasUncommittedChanges() ? 'changed' : 'ended');
+                }
                 begun();
                 end();
             }
@@ -1351,7 +1368,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
     }
 
-    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, beforeSend } = {}) {
+    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, beforeSend, lockWait } = {}) {
         // A retired connection answers every call with the reason it was
         // retired (the VS Code host rethrows its invalidated error the same
         // way) — never "closed", which would read as a host bug.
@@ -1373,7 +1390,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 kind: 'invoke', messageId, targetMethod: method, payload: args,
                 // Run inside the session transaction, which the sidecar opens
                 // in this frame when none is open (callMutationGuarded).
-                ...(inSession === true && entry.engine === 'native' ? { inSession: true } : {})
+                ...(inSession === true && entry.engine === 'native' ? { inSession: true } : {}),
+                // Refused at once by another program's lock (waitToSave).
+                ...(lockWait === false && entry.engine === 'native' ? { lockWait: false } : {})
             }
         };
         assertWebviewTransportPayload(message, {
@@ -1711,14 +1730,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * engine ended theirs some other way, which is no Save.
      *
      * @param {'COMMIT' | 'ROLLBACK'} statement
+     * @param {{ lockWait?: boolean }} [options]
      */
-    async function endSessionTxn(entry, statement) {
+    async function endSessionTxn(entry, statement, { lockWait } = {}) {
         if (entry.engine !== 'native') return;
         const unsaved = () => statement === 'COMMIT' && entry.tracker.hasUncommittedChanges();
         if (!entry.nativeTxnOpen && !unsaved()) return;
         let session;
         try {
-            await callWorker(entry, 'runQuery', [statement], { nativeContent: (content) => { session = content.nativeSession; } });
+            await callWorker(entry, 'runQuery', [statement], { lockWait, nativeContent: (content) => { session = content.nativeSession; } });
         } catch (error) {
             // Three failure families share this catch and MUST diverge: "no
             // transaction is active" (nothing left to end: tolerated when
@@ -1736,8 +1756,18 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             const open = isNativeSessionState(session) ? session.open : !none && await probeTxnOpen(entry);
             if (open) {
                 entry.nativeTxnOpen = true;
-                keptPending.add(error);
-                throw error;
+                // SQLite's own words name a writer; under a rollback journal
+                // a program that only reads refuses a COMMIT as well.
+                let kept = error;
+                if (saveLocked(error)) {
+                    kept = new Error(
+                        `Another program is using "${entry.currentName}", so its changes are not saved. `
+                        + 'They are kept: save again when that program is done.', { cause: error }
+                    );
+                    inBandRefusalCodes.set(kept, inBandRefusalCodes.get(error));
+                }
+                keptPending.add(kept);
+                throw kept;
             }
             if (statement === 'COMMIT' && (!none || unsaved())) {
                 // The engine ended the transaction while failing the
@@ -2311,7 +2341,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             const answer = await callWorker(entry, method, args, inSession
                 ? { ...callOptions, inSession: true, nativeContent: (content) => { session = content.nativeSession; } }
                 : callOptions);
-            if (inSession) entry.nativeTxnOpen = true;
+            if (inSession) {
+                // An undo or redo that left nothing in the transaction ended it
+                // (worker.js endUndoneTransaction); where it could not write the
+                // undone changes' history again, there is nothing to redo.
+                entry.nativeTxnOpen = isNativeSessionState(session) ? session.open : true;
+                if (session?.historyLost === true && !entry.tracker.hasUncommittedChanges()) entry.tracker.revertToCheckpoint();
+            }
             return answer;
         } catch (error) {
             // The failure may have taken the whole session transaction with
@@ -2888,7 +2924,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * export's save-first) already guards on `entry.currentPath`; the public
      * `host.saveToDisk` routes the path-less case to Save As instead.
      */
-    async function saveToDisk(entry) {
+    async function saveToDisk(entry, { lockWait } = {}) {
         if (!entry.currentPath) {
             throw new Error(
                 `"${entry.currentName}" has no file on disk yet — use Save As (host.saveToDisk `
@@ -2906,9 +2942,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 const failure = await failedCommit(entry, entry.failedCommit);
                 if (!unsaved) throw failure;
             }
-            await endSessionTxn(entry, 'COMMIT');
+            await endSessionTxn(entry, 'COMMIT', { lockWait });
             await entry.tracker.createCheckpoint();
             updateTitle();
+            endSaveWait(entry);
+            // Of a try the page hears in any case: it may have ended the wait since.
+            if (entry.saveLine !== null || lockWait === false) tellSave(entry, 'saved');
             return true;
         }
         // One write at a time: two images of one database written side by side
@@ -2971,9 +3010,74 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         } catch (error) {
             if (!keptPending.has(error)) throw error;
             if (!entry.tracker.hasUncommittedChanges()) return;
+            if (saveLocked(error)) {
+                waitToSave(entry);
+                return;
+            }
+            entry.saveLine = null;
             notifyWebview('changeNotSaved', [{ dbId: entry.dbId, name: entry.currentName, reason: errorText(error) }])
                 .catch(notifyError => console.warn('changeNotSaved notification failed:', notifyError));
         }
+    }
+
+    /**
+     * Finishes by itself a Save that another program's lock refused with its
+     * changes still pending, native only: the COMMIT is sent again every
+     * SAVE_RETRY_MS until it goes through or the wait is ended. It writes what
+     * was there when Save was pressed and nothing else: whatever may change the
+     * database ends the wait as it is asked for (takeTurn), a try takes a turn
+     * of its own when no other is held, and one that finds the history moved
+     * (a change asked for while the refused COMMIT was out) sends nothing. A try
+     * does not wait for the lock in SQLite, where every call of this database
+     * waited behind it, and leaves the way free while one is out.
+     */
+    function waitToSave(entry) {
+        endSaveWait(entry);
+        const { tracker } = entry;
+        const revision = tracker.getMutationRevision();
+        const wait = { timer: null };
+        entry.saveWait = wait;
+        tellSave(entry, 'waiting');
+        const later = () => { wait.timer = setTimeout(() => { void tryAgain(); }, SAVE_RETRY_MS); };
+        const tryAgain = async () => {
+            // A cell read session's own transaction refuses a COMMIT.
+            if (entry.turns.size > 0 || entry.comingChanges.size > 0 || entry.saveHolds > 0 || entry.cellReadSessionOpen
+                || [...pendingCalls.values()].some(call => call.dbId === entry.dbId)) {
+                later();
+                return;
+            }
+            if (entry.tracker !== tracker || tracker.getMutationRevision() !== revision) {
+                endSaveWait(entry);
+                tellSave(entry, entry.tracker.hasUncommittedChanges() ? 'changed' : 'ended');
+                return;
+            }
+            try {
+                await inTurn(entry, 'save', 'Save', () => saveToDisk(entry, { lockWait: false }));
+            } catch (error) {
+                if (saveLocked(error)) {
+                    if (entry.saveWait === wait) later();
+                    return;
+                }
+                endSaveWait(entry);
+                if (databases.get(entry.dbId) === entry) tellSave(entry, 'failed', errorText(error));
+            }
+        };
+        later();
+    }
+
+    /** Ends `entry`'s waiting Save without saving; answers whether there was one. A try that is out ends as it does. */
+    function endSaveWait(entry) {
+        if (entry.saveWait === null) return false;
+        clearTimeout(entry.saveWait.timer);
+        entry.saveWait = null;
+        return true;
+    }
+
+    /** Tells the page where a Save that had to wait stands (saveProgress in desktop-host.d.ts). */
+    function tellSave(entry, state, reason) {
+        entry.saveLine = state === 'waiting' || state === 'changed' ? state : null;
+        notifyWebview('saveProgress', [{ dbId: entry.dbId, name: entry.currentName, state, ...(reason === undefined ? {} : { reason }) }])
+            .catch(notifyError => console.warn('saveProgress notification failed:', notifyError));
     }
 
     /**
@@ -3102,6 +3206,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * close per sidecar, whatever calls this.
      */
     async function disposeEntryTransport(entry) {
+        endSaveWait(entry);
+        entry.saveLine = null;
         if (entry.engine === 'native') {
             const nativeDbId = entry.nativeDbId;
             entry.nativeDbId = null;
@@ -3270,6 +3376,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     async function closeDatabaseById(dbId) {
         const entry = databases.get(dbId);
         if (!entry) throw new Error(`closeDatabase: unknown database id ${String(dbId)}`);
+        endSaveWait(entry);
         await keepImageOnClose(entry);
         await removeEntry(entry);
         // Asked once the close is done, not before: both steps above wait (the
@@ -4111,6 +4218,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         async refreshFile(entry) {
             return inTurn(entry, 'refresh', 'Refresh From Disk', async () => {
                 if (!(await confirmRefreshDiscard(entry))) return { cancelled: true };
+                if (endSaveWait(entry)) tellSave(entry, 'ended');
                 const connectionResult = () => ({
                     connected: true,
                     filename: entry.currentName,
@@ -4995,8 +5103,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // The changes asked for before it are part of what the user saves, so
         // it waits for them, a console run included. `onWaiting` is called when
         // it has to. `dbId` names the database Save was asked for, which a switch
-        // since then does not change; without it, the active one.
-        async saveToDisk(dbId = null, onWaiting = undefined) {
+        // since then does not change; without it, the active one. `waitForLock`: a
+        // Save that another program's lock refuses is finished by itself
+        // (waitToSave) and answers `waiting` instead of rejecting.
+        async saveToDisk(dbId = null, onWaiting = undefined, { waitForLock = false } = {}) {
             const entry = dbId === null ? activeEntry() : databases.get(dbId) ?? null;
             if (!entry) return { success: false, reason: 'no-database' };
             return inTurn(entry, 'save', 'Save', async () => {
@@ -5033,9 +5143,30 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                             ?? `"${entry.currentName}" is open read-only, so there is nothing to save.`
                     };
                 }
-                await saveToDisk(entry);
+                try {
+                    await saveToDisk(entry);
+                } catch (error) {
+                    if (waitForLock && saveLocked(error) && entry.tracker.hasUncommittedChanges()) {
+                        waitToSave(entry);
+                        return { success: false, reason: 'waiting', savedAs: entry.currentName };
+                    }
+                    if (endSaveWait(entry)) tellSave(entry, 'ended');
+                    throw error;
+                }
                 return { success: true, savedAs: entry.currentName };
             }, onWaiting);
+        },
+        /** Ends the waiting Save of `dbId`, if it has one: its changes stay unsaved. */
+        cancelSave(dbId) {
+            const entry = databases.get(dbId);
+            if (entry && endSaveWait(entry)) tellSave(entry, 'cancelled');
+        },
+        /** Keeps a waiting Save of `dbId` from finishing until the returned function is called: while the user is asked whether to close it. */
+        holdSave(dbId) {
+            const entry = databases.get(dbId);
+            if (!entry) return () => {};
+            entry.saveHolds++;
+            return () => { entry.saveHolds--; };
         },
         /**
          * The page is about to ask for a change of the active database, once a

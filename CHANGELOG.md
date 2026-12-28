@@ -26,6 +26,11 @@
 - When another program has a database locked and the app opens a copy of it, the
   status line now says so, and what to do: close that program, then use
   File > Refresh From Disk, which opens the file itself again.
+- When another program is using the database, Save waits and finishes by itself as soon as that
+  program is done. The footer says so and can cancel it. A change made meanwhile ends the wait: save
+  again to write everything.
+- After an undo that leaves nothing unsaved, other programs can write to the database again without a
+  Save. After an undo of a very large change (about 1,600 cells or 1 MB) they still cannot.
 - The message for a database that cannot be opened or read again no longer starts with an
   internal error code.
 - Refresh From Disk no longer closes the tab when another program has the

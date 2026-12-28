@@ -2239,6 +2239,32 @@ let transactionHoldsWork = false;
  * so endEmptyTransaction leaves such a transaction open. Cleared as transactionHoldsWork is.
  */
 let transactionMayHoldMore = false;
+/**
+ * What the open transaction holds of the history, for endUndoneTransaction.
+ * applied: by entry id, how many more times it was applied in the transaction
+ * (made, or redone) than undone, for every entry where the two differ; made:
+ * the entries made in it, whose TEMP history a ROLLBACK takes back; unknown: a
+ * message ran in it whose part is not named here (countsInHistory). An entry
+ * dropped or evicted while it counts stays in applied: nothing can undo it any
+ * more. Cleared as transactionHoldsWork is.
+ */
+let transactionHistory = { applied: new Map(), made: new Set(), unknown: false };
+
+/** A transaction begins, or none is open. */
+function forgetTransactionState() {
+  transactionHoldsWork = transactionMayHoldMore = false;
+  transactionHistory = { applied: new Map(), made: new Set(), unknown: false };
+}
+
+// core/native/native-host.js runs the BEGIN of a frame itself, outside any message here.
+if (import.meta.env.DESKTOP_NATIVE_ENGINE) self.__sqliteExplorerTransactionBegan = forgetTransactionState;
+
+/** An entry made or redone (by 1) or undone (by -1) in the open transaction. */
+function countInHistory(id, by) {
+  const net = (transactionHistory.applied.get(id) ?? 0) + by;
+  if (net === 0) transactionHistory.applied.delete(id);
+  else transactionHistory.applied.set(id, net);
+}
 
 /** engine-history.js settleDrops, after a call that may have ended a transaction; logged, never thrown. */
 function settleHistoryDrops(context) {
@@ -9367,6 +9393,22 @@ const RECORDED_WRITE_METHODS = new Set([
   deleteColumns, addColumn, createTable, createView, editView, dropView,
   undoHistoryEntry, redoHistoryEntry, undoModification, redoModification
 ]);
+/**
+ * Whether what a message leaves in the open transaction is nothing, or is an
+ * entry of the engine's history: transactionHistory counts the ones made, undone
+ * and redone. Everything else counts as unknown, whether it succeeds or fails.
+ * Named one by one: a ROLLBACK discards what a method named here by mistake wrote.
+ */
+const COUNTED_IN_HISTORY = new Set([
+  updateCellBatch, deleteRows, insertRowWithHistory, importRows, undoHistoryEntry, redoHistoryEntry,
+  // These write nothing to the file: the history's own TEMP rows at most.
+  dropHistoryEntries, historyEntriesHeld, getCellMetadata, fetchTableData, fetchTableCount, fetchSchema,
+  getTableInfo, ping, startKeyOrderRead, exportTable, exportDatabase, openCellReadSession, readCellChunk,
+  closeCellReadSession, getPragmas, getViewDefinition, getImportTarget, findDependentIndexes, executeReadQuery
+]);
+const countsInHistory = (handler, payload) => COUNTED_IN_HISTORY.has(handler)
+  || (handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT'
+    || (typeof payload[0] === 'string' && isReadStatement(payload[0]))));
 const MAX_SCHEMA_FACTS = 512;
 let schemaFactsEpoch = 0;
 /** Messages in flight that are not SCHEMA_STABLE_METHODS: while any is, nothing is kept. */
@@ -9513,8 +9555,8 @@ function factAssertMutationHasNoUntrackedPrograms(operation, table, columns = []
  * commit of a transaction or savepoint. Any other message (a console ROLLBACK
  * can bring back rows the scan never saw, a writable_schema write can change
  * the key's collation), any failure (but
- * the two keyOrderAfterFailure keeps: the host's deferred BEGIN refused
- * inside a transaction, and a write refused at statement level whose reply
+ * the three keyOrderAfterFailure keeps: the host's deferred BEGIN refused
+ * inside a transaction, its COMMIT refused by another program's lock, and a write refused at statement level whose reply
  * savepoint the host rolls back, or on the WebAssembly engine in a transaction SQLite
  * kept through the refusal, which keeps what was read before it), a
  * message that ends with the transaction it started in gone other than by
@@ -9592,13 +9634,13 @@ function sqliteCodeOf(error) {
 /**
  * The key order kept when a message begins, as {facts, size}, or null when
  * none is: only for a message that keeps the key order or the host's deferred
- * BEGIN. A kept set only ever grows (keyOrderTables' callers add to it), so its first
+ * BEGIN or COMMIT. A kept set only ever grows (keyOrderTables' callers add to it), so its first
  * `size` tables are what was kept on entry; a table first read inside the
  * message is not among them.
  */
 function keyOrderOnEntry(handler, payload) {
   if (!db || keyOrderUnsafe > 0) return null;
-  if (!KEY_ORDER_STABLE_METHODS.has(handler) && !(handler === runQuery && payload[0] === 'BEGIN')) return null;
+  if (!KEY_ORDER_STABLE_METHODS.has(handler) && !(handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT'))) return null;
   const facts = keyOrderFacts;
   if (facts === null || facts.db !== db || facts.epoch !== keyOrderEpoch
     || facts.generation !== Number(db.schemaGeneration ?? 0) || facts.tables.size === 0) return null;
@@ -9634,7 +9676,9 @@ function keepKeyOrderFrom(entry, open = true) {
  *
  * - The host's deferred BEGIN (desktop-host.js probeTxnOpen, ensureSessionTxn)
  *   refused because a transaction is open ran nothing: what was kept on entry
- *   holds, at once.
+ *   holds, at once. So does it after Save's COMMIT that another program's lock
+ *   refused with the transaction kept: every row is as it was, and the page
+ *   tries it again and again (desktop-host.js waitToSave).
  * - A message that keeps the key order, failing at statement level
  *   (STATEMENT_LEVEL_CODES) in the transaction it began in: it may have
  *   written before its failure, through SQLite's own b-tree writes, and a
@@ -9675,6 +9719,7 @@ function keyOrderAfterFailure(entry, handler, payload, error, openAtStart) {
   const code = sqliteCodeOf(error);
   if (handler === runQuery) {
     if (payload.length === 1 && payload[0] === 'BEGIN' && code === SQLITE_ERROR_CODE) keepKeyOrderFrom(entry);
+    if (payload.length === 1 && payload[0] === 'COMMIT' && code === SQLITE_BUSY_CODE) keepKeyOrderFrom(entry);
     return;
   }
   if (STATEMENT_LEVEL_CODES.has(code)) keyOrderBeforeFailure = entry;
@@ -11094,6 +11139,48 @@ if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
   self.__sqliteExplorerEndEmptyTransaction = endEmptyTransaction;
 }
 
+/**
+ * Ends the session transaction when an undo or a redo has left nothing in it:
+ * every entry made, undone and redone in it is back where the transaction found
+ * it, and nothing else ran in it (transactionHistory). Left open, it would keep
+ * other programs from writing, and after a refused Save under a rollback
+ * journal from reading, with nothing for the user to save. By ROLLBACK, never
+ * COMMIT: the file is as it was saved. TEMP goes back with it, so the history of
+ * the entries made in the transaction, which a redo needs, is read before and
+ * written again after, under no more than a read lock on the file while it runs
+ * (SQLite takes one for json_each, and to read a schema again).
+ *
+ * Answers null when the transaction stays open, also where that history is too
+ * large to carry or would not come back exactly. Else what the answer tells the
+ * host: no transaction is open, and historyLost when the history could not be
+ * written again, none of it (another program kept the file locked past the lock
+ * wait right after the ROLLBACK, or memory was full).
+ */
+function endUndoneTransaction() {
+  if (connectionInTransaction() !== true || activeCellReadSession || transactionHistory.unknown
+    || transactionHistory.applied.size > 0) return null;
+  let carried;
+  try {
+    carried = engineHistory.carryEntries([...transactionHistory.made]);
+    if (carried === null) return null;
+    db.run('ROLLBACK');
+  } catch (error) {
+    console.warn('[Worker] Could not end the undone session transaction:', getErrorMessage(error));
+    // SQLite ends a transaction itself with some failures (no memory).
+    if (connectionInTransaction() !== false) return null;
+    if (carried === undefined) return { open: false, historyLost: true };
+  }
+  // The dispatcher drops the key order, as wherever a transaction ends so: a scan read rows in it that are gone.
+  settleHistoryDrops('endUndoneTransaction');
+  try {
+    engineHistory.restoreCarried(carried);
+  } catch (error) {
+    console.warn('[Worker] Could not keep the history of the undone changes:', getErrorMessage(error));
+    return { open: false, historyLost: true };
+  }
+  return { open: false };
+}
+
 async function updateCellBatchWithEngineHistory(table, request, maxEditValueBytes, maxUndoSnapshotBytes) {
   if (!db) throw new Error('No database initialized');
   assertWritableMutation('Batch cell updates');
@@ -11701,8 +11788,9 @@ self.onmessage = async (event) => {
   const openAtStart = connectionInTransaction() === true;
   // What a failure of this message may keep (keyOrderAfterFailure).
   const keyOrderAtEntry = keyOrderOnEntry(handler, payload);
-  if (!openAtStart) transactionHoldsWork = transactionMayHoldMore = false;
+  if (!openAtStart) forgetTransactionState();
   if (handler === runConsole || handler === setPragma) transactionMayHoldMore = true;
+  if (!countsInHistory(handler, payload)) transactionHistory.unknown = true;
   try {
     // A read of the key order between requests stops for this one
     // (holdKeyOrderBackground; released in the finally below); natively
@@ -11712,6 +11800,14 @@ self.onmessage = async (event) => {
     const result = await handler(...payload);
     if (handler === updateCellBatch || handler === deleteRows || handler === insertRowWithHistory || handler === importRows) {
       noteHistoryEntryTable(payload[0], result);
+      if (Number.isSafeInteger(result?.history?.id)) {
+        transactionHistory.made.add(result.history.id);
+        countInHistory(result.history.id, 1);
+      } else {
+        transactionHistory.unknown = true;
+      }
+    } else if (handler === undoHistoryEntry || handler === redoHistoryEntry) {
+      countInHistory(payload[0], handler === redoHistoryEntry ? 1 : -1);
     }
     // What this message left in the open transaction (transactionHoldsWork).
     // A console run keeps what was there unless it ended that transaction.
@@ -11731,6 +11827,11 @@ self.onmessage = async (event) => {
         data: result
       }
     };
+    if (import.meta.env.DESKTOP_NATIVE_ENGINE && envelope.content.inSession === true
+      && (handler === undoHistoryEntry || handler === redoHistoryEntry)) {
+      const nativeSession = endUndoneTransaction();
+      if (nativeSession !== null) response.content.nativeSession = nativeSession;
+    }
     // A merged database image is already a dedicated Uint8Array from sql.js.
     // Transfer its buffer so the page does not retain a second structured-
     // clone copy before constructing the download Blob.
@@ -11758,7 +11859,11 @@ self.onmessage = async (event) => {
     let error = caught;
     if (import.meta.env.DESKTOP_NATIVE_ENGINE) error = __desktopNativeNameFailure(caught);
     const errorMessage = getErrorMessage(error);
-    console.error('[Worker] Method error:', targetMethod, errorMessage);
+    // A Save refused by another program's lock, with its transaction kept: the host waits for that program (desktop-host.js waitToSave).
+    const saveLocked = import.meta.env.DESKTOP_NATIVE_ENGINE && handler === runQuery && payload[0] === 'COMMIT'
+      && sqliteCodeOf(error) === SQLITE_BUSY_CODE && connectionInTransaction() === true;
+    // One line for the Save, none for each try after it.
+    if (!saveLocked || envelope.content.lockWait !== false) console.error('[Worker] Method error:', targetMethod, errorMessage);
 
     let errorData;
     try {
@@ -11770,6 +11875,7 @@ self.onmessage = async (event) => {
     if (import.meta.env.DESKTOP_NATIVE_ENGINE && handler === initializeDatabase && sqliteCodeOf(error) === SQLITE_BUSY_CODE) {
       errorData = { code: 'ERR_NATIVE_DATABASE_LOCKED' };
     }
+    if (saveLocked) errorData = { code: 'ERR_NATIVE_COMMIT_LOCKED' };
     self.postMessage({
       channel: 'rpc',
       content: {
@@ -11801,7 +11907,7 @@ self.onmessage = async (event) => {
       && !(handler === closeCellReadSession && cellReadSessionEndedItsTransaction)) {
       keyOrderEpoch += 1;
     }
-    if (openAtEnd !== true) transactionHoldsWork = transactionMayHoldMore = false;
+    if (openAtEnd !== true) forgetTransactionState();
     keyOrderOwed.clear();
     if (!import.meta.env.DESKTOP_NATIVE_ENGINE) releaseKeyOrderBackground();
   }

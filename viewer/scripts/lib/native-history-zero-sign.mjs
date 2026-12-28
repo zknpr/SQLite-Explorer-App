@@ -11,7 +11,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { startSidecar } from './native-sidecar-lane.mjs';
 import { ZERO_SIGN_CASES, runZeroSignCase } from '../../tests/unit/helpers/history-zero-sign-cases.mjs';
 
-export async function runHistoryZeroSignCase({ binary, scratch, note }) {
+/** `start`: startSidecar, or a session that sends the changes otherwise (native-idle-lock.mjs). */
+export async function runHistoryZeroSignCase({ binary, scratch, note, start = startSidecar }) {
     let checks = 0;
     const directory = path.join(scratch, 'history-zero-sign');
     fs.mkdirSync(directory, { recursive: true });
@@ -21,7 +22,7 @@ export async function runHistoryZeroSignCase({ binary, scratch, note }) {
         const seed = new DatabaseSync(dbPath);
         seed.exec(kase.schema);
         seed.close();
-        const session = startSidecar(binary, dbPath, 'rw');
+        const session = start(binary, dbPath, 'rw');
         const invoke = async (method, ...payload) => {
             const reply = await session.invoke(method, payload, 60000);
             if (!reply.content?.success) throw new Error(reply.content?.errorMessage ?? JSON.stringify(reply.content?.error));
