@@ -1694,6 +1694,7 @@ async function runConsoleInFrame(content) {
   try {
     if (session?.begin === true && !activeDb.inTransaction) {
       activeDb.run('BEGIN');
+      globalThis.__sqliteExplorerTransactionBegan?.();
       began = true;
     }
     // The run's stop channel for the worker (consoleStop), for exactly as long as it runs.
@@ -1832,6 +1833,7 @@ async function dispatchFrame(event) {
     if (content?.kind === 'invoke' && content.inSession === true && activeDb !== null
       && !activeDb.isReadOnly && !activeDb.inTransaction) {
       activeDb.run('BEGIN');
+      globalThis.__sqliteExplorerTransactionBegan?.();
     }
     if (content?.kind === 'invoke' && content.targetMethod === 'exportDatabase') {
       await handleExportDatabase(content.messageId);

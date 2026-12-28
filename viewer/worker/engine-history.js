@@ -136,6 +136,9 @@ function entryBody(kind, width, extra) {
   };
 }
 
+/** A cells-js entry's own table, after its name (keepJsCells). */
+const JS_CELLS_BODY = 'seq INTEGER PRIMARY KEY, cell TEXT NOT NULL)';
+
 /**
  * The shapes made so far: texts of the integers alone, the same for every
  * connection. A 51-column row's were most of what an added row spent between
@@ -212,6 +215,17 @@ export const MAX_HISTORY_BYTES = 1280 * 1024 * 1024;
  */
 const ADMIT_ENTRY_SQL = 'INSERT INTO ' + HISTORY_CATALOG + '(id, kind, tbl, bytes, meta) SELECT ?1, ?2, ?3, ?5, ?4 WHERE ' +
   '(SELECT count(*) < ' + MAX_HISTORY_ENTRIES + ' AND coalesce(sum(bytes), 0) + ?5 <= ' + MAX_HISTORY_BYTES + ' FROM ' + HISTORY_CATALOG + ')';
+
+/**
+ * What carryEntries takes over a ROLLBACK at most: the entries' charged bytes,
+ * and the work of reading their values back, where JSON is searched from the
+ * start of a row for each value: w * (16 + w) steps for a row of w values.
+ * Past either one the transaction stays open. Undos near the bounds took 4 to
+ * 23 ms on an Apple-silicon Mac instead of 1 (1600 cells 10, a 0.9 MB value 8, a
+ * row of 400 columns 23, most of it compiling), a one-cell edit's 1.1 instead of 0.2.
+ */
+export const MAX_CARRIED_BYTES = 1024 * 1024;
+export const MAX_CARRIED_STEPS = 256 * 1024;
 
 /** An entry id as this module minted it: a positive safe integer. */
 export function assertHistoryId(id) {
@@ -1356,6 +1370,117 @@ export function createEngineHistory(env) {
     if (env.inTransaction() === false) pendingDrops.clear();
   }
 
+  /**
+   * A stored value as the three elements decodeTagged reads, in JSON text. TEXT
+   * travels as its bytes, so one that holds a NUL, or no valid character, is
+   * kept as it is. A REAL's exponent leaves its mantissa a whole number whichever
+   * way log2 rounds, and never one past what a double holds exactly.
+   */
+  function taggedSql(v) {
+    const e = 'max(-1074, CAST(floor(log2(abs(' + v + '))) AS INTEGER) - 53)';
+    return 'CASE typeof(' + v + ") WHEN 'null' THEN '" + TAG.NULL + ",0,0'" +
+      " WHEN 'integer' THEN '" + TAG.INTEGER + ",\"' || " + v + " || '\",0'" +
+      " WHEN 'text' THEN '" + TAG.TEXT_BYTES + ",\"' || hex(CAST(" + v + " AS BLOB)) || '\",0'" +
+      " WHEN 'blob' THEN '" + TAG.BLOB + ",\"' || hex(" + v + ") || '\",0'" +
+      ' ELSE CASE ' + v + " WHEN 9e999 THEN '" + TAG.POS_INF + ",0,0' WHEN -9e999 THEN '" + TAG.NEG_INF + ",0,0'" +
+      ' WHEN 0 THEN CASE WHEN atan2(' + v + ", -1.0) < 0 THEN '" + TAG.NEG_ZERO + ",0,0' ELSE '" + TAG.REAL + ",0,0' END" +
+      " ELSE '" + TAG.REAL + ",' || CAST(" + v + ' / pow(2.0, ' + e + ") AS INTEGER) || ',' || " + e + ' END END';
+  }
+
+  /** A row's values as one JSON array: concat_ws takes at most 1000 arguments (SQLITE_MAX_FUNCTION_ARG). */
+  function taggedRowSql(columns) {
+    const groups = [];
+    for (let start = 0; start < columns.length; start += 500) {
+      groups.push("concat_ws(',', " + columns.slice(start, start + 500).map(taggedSql).join(', ') + ')');
+    }
+    return "'[' || concat_ws(',', " + groups.join(', ') + ") || ']'";
+  }
+
+  /**
+   * The rows of a TEMP table of this module's (those of `ids`, or all) as JSON
+   * text, and the INSERT that stores them again. Read back here, by the same
+   * SQL, and compared with the rows value by value: what would not come back
+   * exactly is refused while the rows still stand.
+   */
+  function carryRows(st, table, columns, order, ids) {
+    const from = table + (ids === null ? '' : ' WHERE id IN (SELECT value FROM pragma.json_each(?1))');
+    const given = ids === null ? [] : [ids];
+    const [count, text] = st.rows('SELECT count(*), \'[\' || group_concat(' + taggedRowSql(columns) + ", ',' ORDER BY " + order + ") || ']' FROM " + from, given)[0];
+    const source = 'SELECT ' + columns.map((c, i) => decodeTagged('value', 3 * i) + ' AS ' + c).join(', ');
+    const rows = Number(count);
+    const packed = rows === 0 ? '[]' : text;
+    const at = given.length + 1;
+    // MATERIALIZED: a value is decoded once, not wherever the comparison names it.
+    const same = Number(st.rows('WITH p AS MATERIALIZED (' + source + ', key AS r FROM pragma.jsonb_each(?' + at + ')) SELECT count(*) FROM p JOIN (SELECT ' +
+      columns.join(', ') + ', row_number() OVER (ORDER BY ' + order + ') - 1 AS r FROM ' + from + ') AS h ON h.r = p.r WHERE ' +
+      joinExpressionTerms(columns.map((c) => exactEq('p.' + c, 'h.' + c)), 'AND'), [...given, packed])[0][0]);
+    if (same !== rows) throw new Error('The undo history in ' + table + ' cannot be written again exactly');
+    return { rows, packed, insert: 'INSERT INTO ' + table + '(' + columns.join(', ') + ') ' + source + ' FROM pragma.jsonb_each(?1)' };
+  }
+
+  /**
+   * The history of those of `ids` this connection holds, read for restoreCarried
+   * to write again after a ROLLBACK took it back, or null when it is too much to
+   * carry (MAX_CARRIED_BYTES, MAX_CARRIED_STEPS). Everything the writing needs is
+   * read and checked here, while the transaction still stands.
+   */
+  function carryEntries(ids) {
+    ids.forEach(assertHistoryId);
+    const carried = { parts: [], shapes: [], tables: [] };
+    if (ids.length === 0) return carried;
+    const st = env.statements();
+    try {
+      assertTempUntouched(st, true);
+      const held = heldEntries(ids);
+      if (held.length === 0) return carried;
+      const json = JSON.stringify(held);
+      const bytes = Number(st.rows('SELECT sum(bytes) FROM ' + HISTORY_CATALOG + ' WHERE id IN (SELECT value FROM pragma.json_each(?1))', [json])[0][0]);
+      if (!(bytes <= MAX_CARRIED_BYTES)) return null;
+      let steps = 0;
+      const own = [];
+      for (const id of held) {
+        const { kind, meta } = catalogEntry(st, id);
+        const columns = kind === 'cells-js' ? ['seq', 'cell']
+          : entryBody(kind, meta.width, kind === 'cells' ? meta.moves : meta.columns.length).columns;
+        steps += meta.n * columns.length * (16 + columns.length);
+        const shape = kind === 'cells-js' ? null : shapeOfEntry(kind, meta);
+        if (shape === null) {
+          own.push([id, columns, kind === 'cells-js' ? JS_CELLS_BODY
+            : entryBody(kind, meta.width, kind === 'cells' ? meta.moves : meta.columns.length).own]);
+        } else if (!carried.shapes.includes(shape)) {
+          carried.shapes.push(shape);
+        }
+      }
+      if (steps > MAX_CARRIED_STEPS) return null;
+      for (const shape of carried.shapes) {
+        ensureTemp(st, shape);
+        carried.parts.push(carryRows(st, shape.store, ['id', ...shape.columns.split(', ')], 'id, seq', json));
+      }
+      for (const [id, columns, body] of own) {
+        carried.tables.push('CREATE TEMP TABLE "__sqlx_h' + id + '"(' + body);
+        carried.parts.push(carryRows(st, entryTable(id), columns, 'seq', null));
+      }
+      carried.parts.push(carryRows(st, HISTORY_CATALOG, ['id', 'kind', 'tbl', 'bytes', 'meta'], 'id', json));
+      return carried;
+    } finally {
+      st.free();
+    }
+  }
+
+  /** Writes what carryEntries read, all of it or nothing. */
+  function restoreCarried(carried) {
+    if (carried.parts.length === 0) return;
+    withSavepoint('sp_history_carry', 'restoreCarried', (st) => {
+      ensureTemp(st);
+      for (const shape of carried.shapes) ensureTemp(st, shape);
+      for (const ddl of carried.tables) st.run(ddl, []);
+      for (const { rows, packed, insert } of carried.parts) {
+        st.run(insert, [packed]);
+        if (env.changes() !== rows) throw new Error('The undo history was not written again whole');
+      }
+    });
+  }
+
   const IDENTITY_KINDS = ['rowid', 'primaryKey'];
   const isCount = (v) => Number.isSafeInteger(v) && v >= 1;
   /** A catalog meta as this module writes it, for its kind. */
@@ -1704,7 +1829,7 @@ export function createEngineHistory(env) {
       ensureTemp(st);
       const id = mintId();
       const H = entryTable(id);
-      st.run('CREATE TEMP TABLE "__sqlx_h' + id + '"(seq INTEGER PRIMARY KEY, cell TEXT NOT NULL)', []);
+      st.run('CREATE TEMP TABLE "__sqlx_h' + id + '"(' + JS_CELLS_BODY, []);
       st.run('INSERT INTO ' + H + '(seq, cell) SELECT key, value FROM pragma.json_each(?)', [cellsJson]);
       if (env.changes() !== count) throw new Error('Could not keep the history of an edit of ' + table);
       // At least what it stores, whatever the caller's estimate.
@@ -1743,6 +1868,8 @@ export function createEngineHistory(env) {
     replayCells,
     dropEntries,
     heldEntries,
+    carryEntries,
+    restoreCarried,
     settleDrops,
     reset,
     /** The table an entry's catalog row names, or null when its history is gone. */

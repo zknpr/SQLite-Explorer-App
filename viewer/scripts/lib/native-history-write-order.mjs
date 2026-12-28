@@ -32,7 +32,8 @@ Database.prototype.prepare = function (sql) {
 await import(${JSON.stringify(pathToFileURL(LOADER_PATH).href)});
 `;
 
-export async function runHistoryWriteOrderCase({ binary, scratch, note }) {
+/** `start` and `compared`: startSidecar, or a session that sends the changes otherwise, and what of a trace is compared then (native-idle-lock.mjs). */
+export async function runHistoryWriteOrderCase({ binary, scratch, note, start = startSidecar, compared = (trace) => trace }) {
     let checks = 0;
     const directory = path.join(scratch, 'history-write-order');
     fs.mkdirSync(directory, { recursive: true });
@@ -47,7 +48,7 @@ export async function runHistoryWriteOrderCase({ binary, scratch, note }) {
         const seed = new DatabaseSync(dbPath);
         seed.exec(schema);
         seed.close();
-        const session = startSidecar(binary, dbPath, 'rw', options);
+        const session = start(binary, dbPath, 'rw', options);
         const invoke = async (method, ...payload) => {
             const reply = await session.invoke(method, payload, 120000);
             if (!reply.content?.success) throw new Error(reply.content?.errorMessage ?? JSON.stringify(reply.content?.error));
@@ -74,7 +75,7 @@ export async function runHistoryWriteOrderCase({ binary, scratch, note }) {
         const trace = await onItsOwnFile('case-' + index, kase.schema, { script }, (invoke) => runWriteOrderCase(invoke, kase, encodeCellEdits));
         const want = expected.native[kase.name] ?? expected.wasm[index].trace;
         const at = want.findIndex((step, i) => JSON.stringify(step) !== JSON.stringify(trace[i]));
-        const same = JSON.stringify(trace) === JSON.stringify(want);
+        const same = JSON.stringify(compared(trace)) === JSON.stringify(compared(want));
         note(same, 'history-write-order/' + kase.name,
             same ? '' : 'step ' + at + ': expected ' + JSON.stringify(want[at])?.slice(0, 300) + ', got ' + JSON.stringify(trace[at])?.slice(0, 300));
         checks++;

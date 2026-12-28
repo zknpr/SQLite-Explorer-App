@@ -2237,6 +2237,32 @@ let transactionHoldsWork = false;
  * so endEmptyTransaction leaves such a transaction open. Cleared as transactionHoldsWork is.
  */
 let transactionMayHoldMore = false;
+/**
+ * What the open transaction holds of the history, for endUndoneTransaction.
+ * applied: by entry id, how many more times it was applied in the transaction
+ * (made, or redone) than undone, for every entry where the two differ; made:
+ * the entries made in it, whose TEMP history a ROLLBACK takes back; unknown: a
+ * message ran in it whose part is not named here (countsInHistory). An entry
+ * dropped or evicted while it counts stays in applied: nothing can undo it any
+ * more. Cleared as transactionHoldsWork is.
+ */
+let transactionHistory = { applied: new Map(), made: new Set(), unknown: false };
+
+/** A transaction begins, or none is open. */
+function forgetTransactionState() {
+  transactionHoldsWork = transactionMayHoldMore = false;
+  transactionHistory = { applied: new Map(), made: new Set(), unknown: false };
+}
+
+// core/native/native-host.js runs the BEGIN of a frame itself, outside any message here.
+if (import.meta.env.DESKTOP_NATIVE_ENGINE) self.__sqliteExplorerTransactionBegan = forgetTransactionState;
+
+/** An entry made or redone (by 1) or undone (by -1) in the open transaction. */
+function countInHistory(id, by) {
+  const net = (transactionHistory.applied.get(id) ?? 0) + by;
+  if (net === 0) transactionHistory.applied.delete(id);
+  else transactionHistory.applied.set(id, net);
+}
 
 /** engine-history.js settleDrops, after a call that may have ended a transaction; logged, never thrown. */
 function settleHistoryDrops(context) {
@@ -9358,6 +9384,16 @@ const RECORDED_WRITE_METHODS = new Set([
   deleteColumns, addColumn, createTable, createView, editView, dropView,
   undoHistoryEntry, redoHistoryEntry, undoModification, redoModification
 ]);
+/**
+ * Whether what a message leaves in the open transaction is nothing, or is an
+ * entry of the engine's history: transactionHistory counts the ones made, undone
+ * and redone. Everything else counts as unknown, whether it succeeds or fails.
+ */
+const COUNTED_IN_HISTORY = new Set([updateCellBatch, deleteRows, insertRowWithHistory, importRows, undoHistoryEntry, redoHistoryEntry]);
+const countsInHistory = (handler, payload) => COUNTED_IN_HISTORY.has(handler)
+  || (KEY_ORDER_STABLE_METHODS.has(handler) && !RECORDED_WRITE_METHODS.has(handler))
+  || (handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT'
+    || (typeof payload[0] === 'string' && isReadStatement(payload[0]))));
 const MAX_SCHEMA_FACTS = 512;
 let schemaFactsEpoch = 0;
 /** Messages in flight that are not SCHEMA_STABLE_METHODS: while any is, nothing is kept. */
@@ -11036,6 +11072,48 @@ if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
   self.__sqliteExplorerEndEmptyTransaction = endEmptyTransaction;
 }
 
+/**
+ * Ends the session transaction when an undo or a redo has left nothing in it:
+ * every entry made, undone and redone in it is back where the transaction found
+ * it, and nothing else ran in it (transactionHistory). Left open, it would keep
+ * other programs from writing, and after a refused Save under a rollback
+ * journal from reading, with nothing for the user to save. By ROLLBACK, never
+ * COMMIT: the file is as it was saved. TEMP goes back with it, so the history of
+ * the entries made in the transaction, which a redo needs, is read before and
+ * written again after, under no more than a read lock on the file while it runs
+ * (SQLite takes one for json_each, and to read a schema again).
+ *
+ * Answers null when the transaction stays open, also where that history is too
+ * large to carry or would not come back exactly. Else what the answer tells the
+ * host: no transaction is open, and historyLost when the history could not be
+ * written again, none of it (another program kept the file locked past the lock
+ * wait right after the ROLLBACK, or memory was full).
+ */
+function endUndoneTransaction() {
+  if (connectionInTransaction() !== true || activeCellReadSession || transactionHistory.unknown
+    || transactionHistory.applied.size > 0) return null;
+  let carried;
+  try {
+    carried = engineHistory.carryEntries([...transactionHistory.made]);
+    if (carried === null) return null;
+    db.run('ROLLBACK');
+  } catch (error) {
+    console.warn('[Worker] Could not end the undone session transaction:', getErrorMessage(error));
+    // SQLite ends a transaction itself with some failures (no memory).
+    if (connectionInTransaction() !== false) return null;
+    if (carried === undefined) return { open: false, historyLost: true };
+  }
+  // The dispatcher drops the key order, as wherever a transaction ends so: a scan read rows in it that are gone.
+  settleHistoryDrops('endUndoneTransaction');
+  try {
+    engineHistory.restoreCarried(carried);
+  } catch (error) {
+    console.warn('[Worker] Could not keep the history of the undone changes:', getErrorMessage(error));
+    return { open: false, historyLost: true };
+  }
+  return { open: false };
+}
+
 async function updateCellBatchWithEngineHistory(table, request, maxEditValueBytes, maxUndoSnapshotBytes) {
   if (!db) throw new Error('No database initialized');
   assertWritableMutation('Batch cell updates');
@@ -11642,8 +11720,9 @@ self.onmessage = async (event) => {
   const openAtStart = connectionInTransaction() === true;
   // What a failure of this message may keep (keyOrderAfterFailure).
   const keyOrderAtEntry = keyOrderOnEntry(handler, payload);
-  if (!openAtStart) transactionHoldsWork = transactionMayHoldMore = false;
+  if (!openAtStart) forgetTransactionState();
   if (handler === runConsole || handler === setPragma) transactionMayHoldMore = true;
+  if (!countsInHistory(handler, payload)) transactionHistory.unknown = true;
   try {
     // A read of the key order between requests stops for this one
     // (holdKeyOrderBackground; released in the finally below); natively
@@ -11653,6 +11732,14 @@ self.onmessage = async (event) => {
     const result = await handler(...payload);
     if (handler === updateCellBatch || handler === deleteRows || handler === insertRowWithHistory || handler === importRows) {
       noteHistoryEntryTable(payload[0], result);
+      if (Number.isSafeInteger(result?.history?.id)) {
+        transactionHistory.made.add(result.history.id);
+        countInHistory(result.history.id, 1);
+      } else {
+        transactionHistory.unknown = true;
+      }
+    } else if (handler === undoHistoryEntry || handler === redoHistoryEntry) {
+      countInHistory(payload[0], handler === redoHistoryEntry ? 1 : -1);
     }
     // What this message left in the open transaction (transactionHoldsWork).
     // A console run keeps what was there unless it ended that transaction.
@@ -11672,6 +11759,11 @@ self.onmessage = async (event) => {
         data: result
       }
     };
+    if (import.meta.env.DESKTOP_NATIVE_ENGINE && envelope.content.inSession === true
+      && (handler === undoHistoryEntry || handler === redoHistoryEntry)) {
+      const nativeSession = endUndoneTransaction();
+      if (nativeSession !== null) response.content.nativeSession = nativeSession;
+    }
     // A merged database image is already a dedicated Uint8Array from sql.js.
     // Transfer its buffer so the page does not retain a second structured-
     // clone copy before constructing the download Blob.
@@ -11742,7 +11834,7 @@ self.onmessage = async (event) => {
       && !(handler === closeCellReadSession && cellReadSessionEndedItsTransaction)) {
       keyOrderEpoch += 1;
     }
-    if (openAtEnd !== true) transactionHoldsWork = transactionMayHoldMore = false;
+    if (openAtEnd !== true) forgetTransactionState();
     keyOrderOwed.clear();
     if (!import.meta.env.DESKTOP_NATIVE_ENGINE) releaseKeyOrderBackground();
   }

@@ -2310,7 +2310,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             const answer = await callWorker(entry, method, args, inSession
                 ? { ...callOptions, inSession: true, nativeContent: (content) => { session = content.nativeSession; } }
                 : callOptions);
-            if (inSession) entry.nativeTxnOpen = true;
+            if (inSession) {
+                // An undo or redo that left nothing in the transaction ended it
+                // (worker.js endUndoneTransaction); where it could not write the
+                // undone changes' history again, there is nothing to redo.
+                entry.nativeTxnOpen = isNativeSessionState(session) ? session.open : true;
+                if (session?.historyLost === true && !entry.tracker.hasUncommittedChanges()) entry.tracker.revertToCheckpoint();
+            }
             return answer;
         } catch (error) {
             // The failure may have taken the whole session transaction with

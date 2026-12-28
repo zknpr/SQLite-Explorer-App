@@ -61,7 +61,8 @@ function nativeDriver(session) {
     };
 }
 
-export async function runHistoryOracleCase({ binary, scratch, note }) {
+/** `start`: startSidecar, or a session that sends the changes otherwise (native-idle-lock.mjs). */
+export async function runHistoryOracleCase({ binary, scratch, note, start = startSidecar }) {
     let checks = 0;
     const directory = path.join(scratch, 'history-oracle');
     fs.mkdirSync(directory, { recursive: true });
@@ -75,7 +76,7 @@ export async function runHistoryOracleCase({ binary, scratch, note }) {
         const seed = new DatabaseSync(dbPath);
         seed.exec(kase.schema);
         seed.close();
-        const session = startSidecar(binary, dbPath, 'rw');
+        const session = start(binary, dbPath, 'rw');
         let trace;
         try {
             const opened = await session.invoke('initializeDatabase', [path.basename(dbPath), { path: dbPath, readOnlyMode: false, queryTimeout: 60000 }]);

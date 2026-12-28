@@ -17,7 +17,19 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   `endEmptyTransaction`) and says that nothing went with it (`heldNothing`, on which the host keeps its
   history), so nothing is held against other programs with nothing for the user to save, and the next
   change starts from the file as it is. It stays open where a change made in it holds work (one undone since
-  included, which redo needs), or a console run or a pragma change ran in it. A change whose failure ended the
+  included, where its undo did not end the transaction), or a console run or a pragma change ran in it.
+  An undo or a redo that leaves nothing in the transaction ends it too (`worker.js` `endUndoneTransaction`):
+  every entry made, undone or redone in it is back where the transaction found it (`transactionHistory` counts
+  them by id), and nothing else ran in it. A console run, a pragma, a schema or view change, any other message
+  that is not known to leave nothing (`countsInHistory`), an applied entry that was dropped, and an open cell
+  read keep it open. It is ended by `ROLLBACK`, never `COMMIT`. TEMP goes back with it, so the history of the
+  entries made in it, which a redo needs, is read before, checked value by value against what stands there
+  (`engine-history.js` `carryEntries`), and written again after (`restoreCarried`), under no more than a read
+  lock while it runs (SQLite takes one for `json_each`). A history past `MAX_CARRIED_BYTES` (1 MiB) or
+  `MAX_CARRIED_STEPS` (about 1,600 cells, or 70 rows of 50 columns), or one that would not come back exactly,
+  leaves the transaction open and other programs locked out, as an unsaved change does. A history that cannot
+  be written again is lost whole, and the answer says so (`historyLost`), on which the host forgets what could
+  be redone. The answer's `nativeSession` tells the host that no transaction is open. A change whose failure ended the
   transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). A
   statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
   refuses its writes and rolls it back at the `COMMIT`: with unsaved changes, that statement's error
@@ -199,7 +211,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   are read where sql.js reports the failure, `recordSqlJsFailures`, since its errors carry neither). Every
   rollback drops it, but a cell read session's, which takes back only its own reads (its close
   ends the transaction its `SAVEPOINT` began: `cellReadSessionEndedItsTransaction`), and the one that
-  ends a refused change's transaction, in which nothing was written (`endEmptyTransaction`). A sidecar ends on stdin EOF, else on its orphan watchdog
+  ends a refused change's transaction, in which nothing was written (`endEmptyTransaction`); the one that ends an
+  undone change's drops it (`endUndoneTransaction`). A sidecar ends on stdin EOF, else on its orphan watchdog
   (`parent-watch.js`). Before it exits it interrupts what runs on the thread pool and takes an unsaved
   change back (`native-host.js` `closeDatabaseForExit`): under a rollback journal the close rolls the
   open transaction back, so the main file, which holds part of a change larger than the page cache
