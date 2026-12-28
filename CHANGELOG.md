@@ -26,6 +26,10 @@
 - When another program has a database locked and the app opens a copy of it, the
   status line now says so, and what to do: close that program, then use
   File > Refresh From Disk, which opens the file itself again.
+- When another program has changed a row since the table was read, deleting or editing it now asks
+  first, on the native engine. The question shows the first difference and offers to load the table
+  again or to go on anyway. A delete asks when any value shown has changed; an edit when its own cell
+  has, or most of the row's other values.
 - When another program is using the database, Save waits and finishes by itself as soon as that
   program is done. The footer says so and can cancel it. A change made meanwhile ends the wait: save
   again to write everything.

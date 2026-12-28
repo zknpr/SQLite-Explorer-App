@@ -378,7 +378,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     exact text. A cell shows what was typed, so a number and the text affinity makes of it are the same
     (`isShownValue`). A shown column the table no longer has is a difference. A row the page has no values of
     is always asked about, and rows read under different versions, or under none, always send their values.
-  - The refusal is `ERR_ROWS_CHANGED`: how many rows, and the first difference, shortened. The page asks
+  - The refusal is `ERR_ROWS_CHANGED`: how many rows, and the first difference, shortened; its message, which the
+    worker logs, names no value. The page asks
     (`core/ui/modules/shown-rows.js`): Reload, the default, loads the table again; "Go on anyway" sends the
     change once more with the question's number; Escape does nothing. The engine keeps the differences of its
     last questions (`rowQuestions`), so a yes covers what was asked about and more found by then is asked
