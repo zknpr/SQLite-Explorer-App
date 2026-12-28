@@ -1107,7 +1107,7 @@ button.section-title:focus-visible,
 
 /* A Save that waits for another program: nothing is wrong yet. */
 .unsaved-notice.waiting {
-    color: var(--text-secondary);
+    color: var(--text-primary);
 }
 
 .unsaved-notice .btn-secondary {

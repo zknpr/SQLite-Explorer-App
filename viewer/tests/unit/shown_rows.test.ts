@@ -116,6 +116,10 @@ test('the finding counts the rows, and quotes the first difference shortened', (
   assert.deepEqual([...found!.differences], [['2', new Set(['b', 'd'])], ['3', null]]);
   const quotes = (was: unknown, now: unknown) => { const { found } = compare({ 1: [was, 1, 1, 1] }, { 1: [now, 1, 1, 1] }); return [found!.shown, found!.now]; };
   assert.deepEqual(quotes('NULL', null), ['"NULL"', 'NULL']);
+  // Alike as far as a quote goes: from shortly before the difference.
+  assert.deepEqual(quotes('s'.repeat(200) + 'old end', 's'.repeat(200) + 'new'), ['"…' + 's'.repeat(20) + 'old end"', '"…' + 's'.repeat(20) + 'new"']);
+  assert.deepEqual(quotes('s'.repeat(100), 's'.repeat(100) + 't'), ['"…' + 's'.repeat(20) + '"', '"…' + 's'.repeat(20) + 't"']);
+  for (const quote of quotes(long + 'x'.repeat(100), long + '\ud83d\ude01' + 'x'.repeat(99))) assert.ok(quote!.length <= 85 && !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(quote!), quote!);
   assert.deepEqual(quotes(null, new Uint8Array(0)), ['NULL', 'bytes']);
   assert.deepEqual(quotes(5, undefined), ['5', 'no value (the column is gone)']);
 });
@@ -143,14 +147,14 @@ test('a row that is gone is left to the change, and a malformed comparison is re
 test('both refusals cross the RPC as plain data, and a malformed one does not', () => {
   const error = new RowsChangedError({ question: 3, rows: 4, changed: 2, unknown: 1, column: 'b"', shown: '"x"', now: 'NULL' });
   // The message is logged, so it names no value; the question does.
-  assert.equal(error.message, '2 of 4 rows no longer hold what the page showed. Nothing was changed.');
+  assert.equal(error.message, '2 of 4 rows have changed since they were shown. Nothing was changed.');
   assert.equal(describeRowsChanged(error).map(part => (typeof part === 'string' ? part : part.name)).join(''),
-    '2 of 4 rows no longer hold what the page showed. The first difference: column "b"" showed "x" and holds NULL now. The page has no values left of 1 of them.');
+    '2 of 4 rows have changed since they were shown. The first difference: column "b"" showed "x" and is now NULL. 1 of them cannot be compared.');
   const data = toRowsChangedErrorData(error)!;
   assert.deepEqual(toRowsChangedErrorData(fromRowsChangedErrorData(JSON.parse(JSON.stringify(data)))), data);
   assert.equal((fromRowsChangedErrorData(toRowsChangedErrorData(new ShownRowsNeededError())) as any).code, 'ERR_SHOWN_ROWS_NEEDED');
   for (const bad of [{ question: 0 }, { rows: '4' }, { changed: 5 }, { unknown: 3 }, { shown: 5 }, { now: 'x'.repeat(2000) }]) {
     assert.equal(toRowsChangedErrorData({ ...data, ...bad }), undefined, JSON.stringify(bad).slice(0, 40));
   }
-  assert.deepEqual(describeRowsChanged({ question: 1, rows: 1, changed: 1, unknown: 1 }), ['This row cannot be compared: the page has no values left that it showed of it.']);
+  assert.deepEqual(describeRowsChanged({ question: 1, rows: 1, changed: 1, unknown: 1 }), ['This row cannot be compared: the page no longer has the values it showed.']);
 });

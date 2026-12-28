@@ -71,11 +71,11 @@ test('a Save that waits for another program has a line that can cancel it, and s
   assert.deepEqual(cancelled, ['a']);
   progress('a', 'cancelled');
   assert.deepEqual([element.hidden, element.children.length, element.className], [true, 0, 'unsaved-notice']);
-  assert.equal(status(), 'Save cancelled. The changes to a.db are kept as unsaved.');
+  assert.equal(status(), 'Save cancelled. Other programs cannot read a.db until you save or undo its changes.');
   progress('a', 'waiting');
   progress('a', 'changed');
   assert.deepEqual([element.textContent, element.children.length],
-    ['a.db is not saved: it was changed while the Save waited for another program. Save again to write everything.', 0]);
+    ['a.db is not saved: it was changed while the Save waited for another program. Save again to write everything: other programs cannot read it until then.', 0]);
   progress('b', 'waiting');
   assert.match(element.textContent, /^a\.db is not saved/, 'the line is about the database in front');
   progress('b', 'saved');

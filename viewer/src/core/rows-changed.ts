@@ -46,17 +46,17 @@ type RowCounts = Pick<RowsChangedFields, 'rows' | 'changed'>;
 const rowsAskedAbout = ({ rows, changed }: RowCounts) =>
   (rows === 1 ? 'This row' : `${changed.toLocaleString('en-US')} of ${rows.toLocaleString('en-US')} rows`);
 const countChanged = ({ rows, changed }: RowCounts) =>
-  `${rowsAskedAbout({ rows, changed })} no longer ${rows === 1 || changed === 1 ? 'holds' : 'hold'} what the page showed.`;
+  `${rowsAskedAbout({ rows, changed })} ${rows === 1 || changed === 1 ? 'has changed since it was' : 'have changed since they were'} shown.`;
 
 /** What changed, in the app's words and, as `{ name }` parts, the file's (modals.js confirmDestructiveAction). */
 export function describeRowsChanged({ rows, changed, unknown, column, shown, now }: RowsChangedFields): Array<string | { name: string }> {
   if (column === undefined) {
-    return [`${rowsAskedAbout({ rows, changed })} cannot be compared: the page has no values left that it showed ${rows === 1 ? 'of it' : 'of them'}.`];
+    return [`${rowsAskedAbout({ rows, changed })} cannot be compared: the page no longer has the values it showed.`];
   }
   return [
     `${countChanged({ rows, changed })} ${changed > 1 ? 'The first difference: c' : 'C'}olumn "`,
-    { name: column }, '" showed ', { name: shown ?? '' }, ' and holds ', { name: now ?? '' }, ' now.',
-    ...(unknown > 0 ? [` The page has no values left of ${unknown.toLocaleString('en-US')} of them.`] : [])
+    { name: column }, '" showed ', { name: shown ?? '' }, ' and is now ', { name: now ?? '' }, '.',
+    ...(unknown > 0 ? [` ${unknown.toLocaleString('en-US')} of them cannot be compared.`] : [])
   ];
 }
 

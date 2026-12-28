@@ -107,21 +107,22 @@ async function sendBehindOthers(guard, send) {
 
 /**
  * Makes a change of rows the page showed: `send` sends it with what goes along
- * (`page`), `does` says in the question what "Go on anyway" does. Where the
+ * (`page`), `does` says in the question what "Go on anyway" does, `reloads`
+ * what Reload does. Where the
  * engine finds the rows changed, the user is asked, and their yes covers what
  * the question was about: more found by then is asked about again. With any
  * other answer nothing was changed, and the engine's refusal is thrown, with
  * `answer` 'reload' when the user wants the table loaded again
  * (reloadChangedTable), which is the caller's to do.
  */
-export async function changeShownRows(guard, send, does) {
+export async function changeShownRows(guard, send, does, reloads = 'loads the table again') {
     const database = operationDatabase();
     for (let page = guard; ;) {
         try {
             return await sendBehindOthers(page, send);
         } catch (error) {
             if (error?.code !== ROWS_CHANGED_CODE || !database.isCurrent()) throw error;
-            const answer = await askAboutChangedRows(error, database, does);
+            const answer = await askAboutChangedRows(error, database, does, reloads);
             if (!database.isCurrent()) throw error;
             if (answer !== true) throw Object.assign(error, { answer });
             page = { ...guard, anyway: error.question };
@@ -130,7 +131,7 @@ export async function changeShownRows(guard, send, does) {
 }
 
 /** 'reload', true for "Go on anyway", or false: Escape, the close button, another database put in front. */
-async function askAboutChangedRows(error, database, does) {
+async function askAboutChangedRows(error, database, does, reloads) {
     // Two changes can be on their way: one question at a time.
     while (openConfirmation()) await openConfirmation();
     if (!database.isCurrent()) return false;
@@ -138,7 +139,7 @@ async function askAboutChangedRows(error, database, does) {
         title: error.rows === 1 ? 'Row changed' : 'Rows changed',
         message: [
             describeRowsChanged(error),
-            `Nothing was changed. Reload loads the table again. Go on anyway ${does}.`
+            `Nothing was changed. Reload ${reloads}. Go on anyway ${does}.`
         ],
         cancelLabel: 'Reload',
         cancelAnswer: 'reload',

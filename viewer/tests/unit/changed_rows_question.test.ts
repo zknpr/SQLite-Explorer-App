@@ -256,7 +256,7 @@ test('the question has Reload in front, and shows the file\'s text as text', asy
     assert.equal(doc.activeElement, button('modal-cancel'));
     assert.equal(button('modal-cancel').textContent, 'Reload');
     const shown = text(dialog()!);
-    assert.ok(shown.includes('2 of 3 rows no longer hold what the page showed.'), shown);
+    assert.ok(shown.includes('2 of 3 rows have changed since they were shown.'), shown);
     assert.ok(shown.includes(`olumn "${column}" showed "<b>1</b>`) && !shown.includes('\u202e'), shown);
     assert.equal([...dialog()!.walk()].some(node => node.tagName === 'IMG' || node.tagName === 'B'), false);
     doc.dispatchKeydown('Escape');
@@ -281,7 +281,7 @@ test('Escape and the close button change nothing and lose nothing', async () => 
         dismiss();
         assert.equal(await saving, false);
         assert.deepEqual([sent.length, pageReads, state.activeCellInput, input.value], [2, 0, input, 'typed']);
-        assert.match(status(), /no longer holds what the page showed/);
+        assert.match(status(), /has changed since it was shown/);
         (await import(modules + 'edit.js')).cancelCellEdit();
     }
 });
@@ -301,6 +301,23 @@ test('typed text outlives Reload, and is held to the row loaded by it', async ()
     assert.deepEqual(sent.map(({ args }) => args), [['people', 1, 'note', 'typed'], ['people', 1, 'note', 'typed']]);
     assert.equal(sent[1].page.readAt, 'v2');
     assert.deepEqual(state.gridData[1][2], 'typed');
+});
+
+test('the question taking the focus from the cell editor stores nothing, however fast it is answered', async () => {
+    const { cancelCellEdit, onCellInputBlur } = await import(modules + 'edit.js');
+    for (const answer of [reload, () => doc.dispatchKeydown('Escape')]) {
+        sent = [];
+        answers = [changed(5), changed(6)];
+        const saving = WAYS['the cell editor']();
+        await asked();
+        const input = state.activeCellInput;
+        onCellInputBlur();
+        answer();
+        assert.equal(await saving, false);
+        await settle(150);
+        assert.deepEqual([sent.length, isAsking(), state.activeCellInput === input, input.value], [1, false, true, 'typed']);
+        cancelCellEdit();
+    }
 });
 
 test('a change asked for twice asks one question and is made once', async () => {

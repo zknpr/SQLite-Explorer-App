@@ -670,7 +670,8 @@ export async function applyBatchUpdate() {
         const outcomes = await changeShownRows(
             shown,
             (page) => backendApi.updateCellBatch(targetTable, backendUpdates, label, page),
-            updates.length === 1 ? 'writes the cell all the same' : `writes the ${cellCountLabel} all the same`
+            updates.length === 1 ? 'writes the cell all the same' : `writes the ${cellCountLabel} all the same`,
+            'loads the table again and clears the selection and what you typed'
         );
         applied = true;
         // The edit landed in the database it was issued against and lives in
@@ -773,6 +774,7 @@ export async function applyBatchUpdate() {
         isApplyingBatchUpdate = false;
         // Refused, failed or cancelled: nothing was written, and the fields
         // keep what was typed so it can be corrected. Only Apply comes back.
+        // (A Reload has cleared them with the selection, as the question says.)
         if (applied) updateBatchSidebar();
         else if (applyButton) {
             applyButton.disabled = !!getBatchMutationBlockReason()

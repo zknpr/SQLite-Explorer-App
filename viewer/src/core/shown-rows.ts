@@ -254,7 +254,8 @@ export function differencesFromShown(comparison: ShownRowsComparison): ShownRows
       if (first === undefined) {
         // The first the user has not been asked about, if they have been asked at all.
         const i = allowed ? different.find(d => !allowed.has(columns[compared[d]]))! : editedDifferent ?? different[0];
-        first = { column: quoted(columns[compared[i]], ''), shown: describeValue(shownValues[i]), now: describeValue(values[i]) };
+        const from = quotedFrom(shownValues[i], values[i]);
+        first = { column: quoted(columns[compared[i]], ''), shown: describeValue(shownValues[i], from), now: describeValue(values[i], from) };
       }
     }
   }
@@ -270,16 +271,25 @@ function decodeShown(element: unknown, decode: ShownRowsComparison['decode']): C
 const plainInteger = (value: unknown) =>
   (typeof value === 'bigint' && Number.isSafeInteger(Number(value)) ? Number(value) : value);
 
-function quoted(text: string, mark: string): string {
-  if (text.length <= QUOTED_VALUE_UNITS) return mark + text + mark;
-  // Not half a surrogate pair.
-  return mark + text.slice(0, QUOTED_VALUE_UNITS).replace(/[\ud800-\udbff]$/, '') + '…' + mark;
+function quoted(text: string, mark: string, from = 0): string {
+  // Not half a surrogate pair, at either end.
+  const start = from > 0 && /[\udc00-\udfff]/.test(text.charAt(from)) ? from + 1 : from;
+  const rest = (start > 0 ? '…' : '') + text.slice(start, start + QUOTED_VALUE_UNITS);
+  return mark + (text.length - start <= QUOTED_VALUE_UNITS ? rest : rest.replace(/[\ud800-\udbff]$/, '') + '…') + mark;
+}
+
+/** Where the quotes of two texts start: at their start, unless they are alike as far as a quote goes. */
+function quotedFrom(shown: unknown, now: unknown): number {
+  if (typeof shown !== 'string' || typeof now !== 'string') return 0;
+  let alike = 0;
+  while (alike < shown.length && shown[alike] === now[alike]) alike++;
+  return alike < QUOTED_VALUE_UNITS ? 0 : alike - QUOTED_VALUE_UNITS / 4;
 }
 
 /** A value as a refusal quotes it: text in quotes, so 'NULL' is not NULL and '5' is not 5. */
-function describeValue(value: unknown): string {
+function describeValue(value: unknown, from = 0): string {
   if (value === undefined) return 'no value (the column is gone)';
   if (value === null) return 'NULL';
   if (value instanceof Uint8Array) return value.length === 0 ? 'bytes' : 'a longer text';
-  return typeof value === 'string' ? quoted(value, '"') : String(value);
+  return typeof value === 'string' ? quoted(value, '"', from) : String(value);
 }

@@ -34,6 +34,7 @@ import { closeModal, openModal, registerModalCloseHandler, showModalError } from
 import { saveHint } from './platform.js';
 import { operationDatabase } from './operation-database.js';
 import { changeShownRows, reloadChangedTable, shownRowAt } from './shown-rows.js';
+import { ROWS_CHANGED_CODE } from '../../../src/core/rows-changed.ts';
 
 let blobInspector;
 // Both cell editors: `saves` holds what each database has on its way from one,
@@ -620,6 +621,8 @@ async function saveCellEditOnce() {
 
     } catch (err) {
         console.error('Save failed:', err);
+        // The question took the focus: the user did not leave the cell (onCellInputBlur).
+        if (err?.code === ROWS_CHANGED_CODE && state.editingCellInfo === editSession) clearTimeout(blurCommit);
         if (err?.answer === 'reload') {
             editSession.sent = undefined;
             await reloadUnderEditor(inlineEditor, editSession);

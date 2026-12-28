@@ -89,7 +89,7 @@ const CASES = [
             const page = await read('p');
             other.exec("UPDATE p SET phone = '334' WHERE name = 'carol'");
             const asked = await del(page, [0, 2, 3]);
-            expectAsked(asked, /^1 of 3 rows no longer holds what the page showed\. Column "phone" showed "333" and holds "334" now\.$/);
+            expectAsked(asked, /^1 of 3 rows has changed since it was shown\. Column "phone" showed "333" and is now "334"\.$/);
             expect(asked.rows === 3 && asked.changed === 1 && asked.column === 'phone' && asked.shown === '"333"' && asked.now === '"334"', asked);
         }
     },
@@ -99,7 +99,7 @@ const CASES = [
         async run({ read, del, batch, edit, save, other }) {
             const page = await read('p');
             other.exec('UPDATE p SET last_seen = last_seen + 1');
-            expectAsked(await del(page, [1]), /Column "last_seen" showed 100 and holds 101 now/);
+            expectAsked(await del(page, [1]), /Column "last_seen" showed 100 and is now 101/);
             expectAsked(await edit(page, 1, 'last_seen', 5), /Column "last_seen"/);
             expectAsked(await batch(page, [[0, 'phone', '1'], [1, 'last_seen', 5]]), /^1 of 2 rows/);
             expectMade(await edit(page, 0, 'phone', '1'));
@@ -130,7 +130,7 @@ const CASES = [
             const del = (anyway) => host.invoke('deleteRows', ['p', picks.map(([page, index]) => page.rows[index][0]), guardOf(picks, { anyway })]).then(() => ({ made: true }), error => error);
             other.exec("UPDATE p SET name = 'bobby' WHERE name = 'bob'");
             await read('p', { limit: 2, offset: 2 });
-            expectAsked(await del(), /^1 of 2 rows.*Column "name" showed "bob" and holds "bobby" now/);
+            expectAsked(await del(), /^1 of 2 rows.*Column "name" showed "bob" and is now "bobby"/);
             other.exec("UPDATE p SET name = 'bob' WHERE name = 'bobby'");
             expectMade(await del());
             await save();
@@ -186,7 +186,7 @@ const CASES = [
             ]).then(() => ({ made: true }), error => error);
             other.exec("UPDATE p SET name = 'zoe'");
             const asked = await replace();
-            expectAsked(asked, /Column "name" showed "erin" and holds "zoe" now/);
+            expectAsked(asked, /Column "name" showed "erin" and is now "zoe"/);
             expectMade(await replace(asked.question));
             await save();
             expect(people(other) === 'zoe:555', people(other));
@@ -322,7 +322,7 @@ const CASES = [
                 // One past 2^53 to its neighbour, which the page holds as the same number.
                 const big = VALUES.indexOf('9007199254740993');
                 other.exec(`UPDATE z SET v = 9007199254740992 WHERE id = ${page.rows[big][0]}`);
-                expectAsked(await del(page, [big]), /Column "v" showed 9007199254740993 and holds 9007199254740992 now/);
+                expectAsked(await del(page, [big]), /Column "v" showed 9007199254740993 and is now 9007199254740992/);
             }
         }
     ]),
@@ -353,7 +353,7 @@ const CASES = [
             // As the page has the row until it reads it again.
             page.rows[0][3] = '9';
             other.exec('UPDATE p SET last_seen = 1 WHERE id = 1');
-            expectAsked(await del(page, [0, 1]), /^1 of 2 rows.*Column "last_seen" showed NULL and holds 1 now/);
+            expectAsked(await del(page, [0, 1]), /^1 of 2 rows.*Column "last_seen" showed NULL and is now 1/);
         }
     },
     {
@@ -376,7 +376,7 @@ const CASES = [
             }
             const del = (anyway) => host.invoke('deleteRows', ['p', picks.map(([page, index]) => page.rows[index][0]), guardOf(picks, { anyway })]).then(() => ({ made: true }), error => error);
             other.exec("UPDATE p SET phone = 'changed' WHERE id = 1400");
-            expectAsked(await del(), /^1 of 1,500 rows.*Column "phone" showed "1400" and holds "changed" now/);
+            expectAsked(await del(), /^1 of 1,500 rows.*Column "phone" showed "1400" and is now "changed"/);
             other.exec("UPDATE p SET phone = '1400' WHERE id = 1400");
             expectMade(await del());
             await save();

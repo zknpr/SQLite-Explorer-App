@@ -32,13 +32,13 @@ export function showSaveProgress({ dbId, name, state, reason }) {
         return;
     }
     if (state === 'changed') {
-        setNotice(dbId, `${name} is not saved: it was changed while the Save waited for another program. Save again to write everything.`);
+        setNotice(dbId, `${name} is not saved: it was changed while the Save waited for another program. Save again to write everything: other programs cannot read it until then.`);
         return;
     }
     notices.delete(dbId);
     render();
     if (state === 'saved') updateStatus(`Saved ${name}`);
-    else if (state === 'cancelled') updateStatus(`Save cancelled. The changes to ${name} are kept as unsaved.`);
+    else if (state === 'cancelled') updateStatus(`Save cancelled. Other programs cannot read ${name} until you save or undo its changes.`);
     else if (state === 'failed') updateStatus(`${name} could not be saved: ${reason}`);
 }
 
