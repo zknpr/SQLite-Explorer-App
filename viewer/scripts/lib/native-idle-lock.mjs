@@ -190,6 +190,18 @@ const CASES = [
         }
     },
     {
+        name: 'an undo keeps a change that undo cannot take back',
+        setup: "INSERT INTO t VALUES (4, 'longer than the limit');",
+        async run({ edit, undo, call, save, elsewhere: at, host }) {
+            await call('replaceOversizedCell', 't', 4, 'code', 'short', { storageClass: 'text', byteLength: 21 }, 8);
+            await edit(1, 'mine');
+            await undo();
+            same([at('BEGIN IMMEDIATE'), host.hasUnsavedChanges()], ['refused: database is locked', true], 'after the undo');
+            await save();
+            same(at(CODES), 'a b c short', 'the file');
+        }
+    },
+    {
         name: 'the undo of a change too large to carry keeps the transaction, and its redo works',
         async run({ call, undo, redo, save, elsewhere: at }) {
             await call('updateCellBatch', 'big', Array.from({ length: 200 }, (_, i) => ({ rowId: i + 1, column: 'body', value: 'x'.repeat(20000) })), 'Edit 200 cells', EDIT_LIMIT);

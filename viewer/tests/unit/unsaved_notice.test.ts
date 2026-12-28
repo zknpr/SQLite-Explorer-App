@@ -81,10 +81,10 @@ test('a Save that waits for another program has a line that can cancel it, and s
   progress('b', 'saved');
   assert.equal(status(), 'Saved b.db');
   progress('a', 'failed', 'disk I/O error');
-  assert.deepEqual([status(), element.hidden], ['Save failed: disk I/O error', true]);
+  assert.deepEqual([status(), element.hidden], ['a.db could not be saved: disk I/O error', true]);
   progress('a', 'waiting');
   progress('a', 'ended');
-  assert.deepEqual([status(), element.hidden], ['Save failed: disk I/O error', true]);
+  assert.deepEqual([status(), element.hidden], ['a.db could not be saved: disk I/O error', true]);
 });
 
 test('the page hands the host\'s notice and its databases to the line, which the template holds hidden', () => {

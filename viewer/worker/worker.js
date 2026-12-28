@@ -9388,10 +9388,16 @@ const RECORDED_WRITE_METHODS = new Set([
  * Whether what a message leaves in the open transaction is nothing, or is an
  * entry of the engine's history: transactionHistory counts the ones made, undone
  * and redone. Everything else counts as unknown, whether it succeeds or fails.
+ * Named one by one: a ROLLBACK discards what a method named here by mistake wrote.
  */
-const COUNTED_IN_HISTORY = new Set([updateCellBatch, deleteRows, insertRowWithHistory, importRows, undoHistoryEntry, redoHistoryEntry]);
+const COUNTED_IN_HISTORY = new Set([
+  updateCellBatch, deleteRows, insertRowWithHistory, importRows, undoHistoryEntry, redoHistoryEntry,
+  // These write nothing to the file: the history's own TEMP rows at most.
+  dropHistoryEntries, historyEntriesHeld, getCellMetadata, fetchTableData, fetchTableCount, fetchSchema,
+  getTableInfo, ping, startKeyOrderRead, exportTable, exportDatabase, openCellReadSession, readCellChunk,
+  closeCellReadSession, getPragmas, getViewDefinition, getImportTarget, findDependentIndexes, executeReadQuery
+]);
 const countsInHistory = (handler, payload) => COUNTED_IN_HISTORY.has(handler)
-  || (KEY_ORDER_STABLE_METHODS.has(handler) && !RECORDED_WRITE_METHODS.has(handler))
   || (handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT'
     || (typeof payload[0] === 'string' && isReadStatement(payload[0]))));
 const MAX_SCHEMA_FACTS = 512;

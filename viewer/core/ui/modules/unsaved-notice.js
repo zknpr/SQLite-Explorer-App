@@ -39,7 +39,7 @@ export function showSaveProgress({ dbId, name, state, reason }) {
     render();
     if (state === 'saved') updateStatus(`Saved ${name}`);
     else if (state === 'cancelled') updateStatus(`Save cancelled. The changes to ${name} are kept as unsaved.`);
-    else if (state === 'failed') updateStatus(`Save failed: ${reason}`);
+    else if (state === 'failed') updateStatus(`${name} could not be saved: ${reason}`);
 }
 
 /** Drops the line of each database that is closed or has nothing unsaved. */
