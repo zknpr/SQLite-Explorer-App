@@ -17,6 +17,14 @@ export const MAX_SHOWN_ROWS_UNITS = 64 * 1024 * 1024;
 /** The same for a request that has to fit one frame (replaceOversizedCell): at most three bytes a unit. */
 export const MAX_SHOWN_ROW_UNITS = 4 * 1024 * 1024;
 
+/**
+ * What an undo entry keeps of the rows its edit named: at most this many, and
+ * this much text. An undo sends no more either, and the shell admits no more
+ * (native.rs MAX_KEPT_ROWS_UNITS).
+ */
+export const MAX_KEPT_ROWS = 64;
+export const MAX_KEPT_ROWS_UNITS = 64 * 1024;
+
 /** A row as a page showed it. Both sparse records are keyed as the page's: the identity is index 0, column i is i + 1. */
 export interface ShownRow {
   rowId: RecordId;
@@ -36,11 +44,19 @@ export interface EncodedShownRows {
   rows: string;
 }
 
+/** What was shown of an edit's rows, for its undo and redo (keptRowsRequest), and the memory it takes. */
+export interface KeptShownRows {
+  bytes: number;
+  shown: () => EncodedShownRows;
+}
+
 /** What goes with a change inside the page; the host makes the request from it (sendHeldToPage). */
 export interface ShownRowsGuard {
   readAt: string | null;
   /** The rows as they are shown when the engine asks. */
   shown: (maxUnits?: number) => EncodedShownRows | Promise<EncodedShownRows>;
+  /** The rows as they are shown now, or null where there is more than an entry keeps, or a row without values. */
+  keep?: () => KeptShownRows | null;
   /** The question (RowsChangedError) the user answered with "Go on anyway". */
   anyway?: number;
 }
@@ -70,8 +86,36 @@ export function shownRowsGuard(columns: readonly string[], rows: readonly ShownR
         encoded.push(known && columns.length > 0 ? `[${identity},${values}]` : `[${identity}]`);
       });
       return { columns: [...columns], rows: `[${encoded.join(',')}]` };
+    },
+    // A copy, as the page goes on writing into its rows, and not yet encoded:
+    // that takes a batch of 64 rows most of its own time again.
+    keep: (): KeptShownRows | null => {
+      if (rows.length > MAX_KEPT_ROWS) return null;
+      let units = columns.join('').length;
+      const kept: ShownRow[] = [];
+      for (const { rowId, values, exactTexts, oversized, unknownColumns } of rows) {
+        if (values === undefined) return null;
+        const compared = values.slice();
+        for (const at in oversized) compared[at as unknown as number] = undefined;
+        for (const at of unknownColumns ?? []) compared[at + 1] = undefined;
+        for (let at = 0; at < compared.length; at++) {
+          const value = compared[at];
+          if (typeof value === 'string') units += value.length;
+          else units += 8;
+          if (value instanceof Uint8Array) compared[at] = undefined;
+        }
+        if (units > MAX_KEPT_ROWS_UNITS) return null;
+        kept.push({ rowId, values: compared, exactTexts: exactTexts && { ...exactTexts } });
+      }
+      return { bytes: 2 * units, shown: () => shownRowsGuard(columns, kept).shown() };
     }
   };
+}
+
+/** The `page` of an undo or a redo, or undefined where the text of what was kept is more than one sends: quoting makes it longer. */
+export function keptRowsRequest(madeUnder: string, kept: KeptShownRows): ShownRowsRequest | undefined {
+  const { columns, rows } = kept.shown();
+  return rows.length + columns.join('').length > MAX_KEPT_ROWS_UNITS ? undefined : { readAt: madeUnder, columns, rows };
 }
 
 /**
@@ -139,12 +183,12 @@ export type RowDifferences = Map<string, Set<string> | null>;
 
 export interface ShownRowsComparison {
   page: ShownRowsRequest;
-  /** The request's own elements, [identity] of a delete or [identity, column index, ...] of an edit. */
-  targets: readonly unknown[];
+  /** The request's own elements, [identity] of a delete or [identity, column index, ...] of an edit. Without any, the shown rows are the ones. */
+  targets?: readonly unknown[];
   /** The columns an edit names; undefined for a delete. */
   editedColumns?: readonly string[];
-  /** Columns that are the row's identity: the row was found by them. */
-  isIdentity: (column: string) => boolean;
+  /** Columns that are not compared: the row's identity, by which it was found, and what a replay leaves out. */
+  isLeftOut: (column: string) => boolean;
   foldName: (column: string) => string;
   decode: (element: unknown[]) => CellValue | bigint;
   /**
@@ -181,7 +225,7 @@ const COMPARED_ROWS = 256;
  * well when a row is gone: the change itself refuses that.
  */
 export function differencesFromShown(comparison: ShownRowsComparison): ShownRowsFinding | null {
-  const { page, targets, editedColumns, isIdentity, foldName, decode, read, accepted } = comparison;
+  const { page, targets, editedColumns, isLeftOut, foldName, decode, read, accepted } = comparison;
   const shownRows = JSON.parse(page.rows!) as unknown;
   if (!Array.isArray(shownRows) || !shownRows.every(Array.isArray)) throw malformed('rows');
   const known = new Map<string, unknown[]>(shownRows.map(row => [JSON.stringify(row[0]), row]));
@@ -189,16 +233,17 @@ export function differencesFromShown(comparison: ShownRowsComparison): ShownRows
   const columnOf = new Map(columns.map((name, at) => [foldName(name), at]));
   // Each row once, with the cells edited in it.
   const rows = new Map<string, { identity: unknown; edited: Set<number> }>();
-  for (const target of targets) {
+  for (const target of targets ?? shownRows) {
     if (!Array.isArray(target)) throw malformed('a row identity');
     const key = JSON.stringify(target[0]);
     let row = rows.get(key);
     if (row === undefined) rows.set(key, row = { identity: target[0], edited: new Set() });
-    const edited = editedColumns && columnOf.get(foldName(String(editedColumns[target[1] as number])));
+    const editedColumn = editedColumns?.[target[1] as number];
+    const edited = editedColumn === undefined ? undefined : columnOf.get(foldName(String(editedColumn)));
     if (edited !== undefined) row.edited.add(edited);
   }
 
-  const compared = columns.flatMap((name, at) => (isIdentity(name) ? [] : [at]));
+  const compared = columns.flatMap((name, at) => (isLeftOut(name) ? [] : [at]));
   const differences: RowDifferences = new Map();
   let changed = 0;
   let unknown = 0;

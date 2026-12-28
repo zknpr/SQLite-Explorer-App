@@ -220,10 +220,14 @@ const CASES = [
             const other = await reader();
             same(await host.saveToDisk().catch(error => error.message), `Another program is using "${host.currentFilename()}", so its changes are not saved. They are kept: save again when that program is done.`, 'a Save that does not wait');
             same((await saveWaiting()).reason, 'waiting', 'the Save');
-            for (const end = Date.now() + 1300; Date.now() < end; await sleep(50)) same(await page(), 'mine b c', 'the page meanwhile');
+            // Two tries: one that meets a call on its way comes only with the next turn.
+            for (const end = Date.now() + 10_000; commits.length < 4; await sleep(50)) {
+                same(await page(), 'mine b c', 'the page meanwhile');
+                if (Date.now() > end) throw new Error('the tries: ' + JSON.stringify(commits));
+            }
             same([at(CODES), host.hasUnsavedChanges()], ['refused: database is locked', true], 'while it waits');
             const tries = commits.slice(2);
-            if (tries.length < 2 || tries.some(({ ms }) => ms > 300)) throw new Error('the tries: ' + JSON.stringify(commits));
+            if (tries.some(({ ms }) => ms > 300)) throw new Error('the tries: ' + JSON.stringify(commits));
             await other.end();
             for (const end = Date.now() + 5000; host.hasUnsavedChanges(); await sleep(10)) if (Date.now() > end) throw new Error('never saved');
             same(codes(), 'mine b c', 'the file');

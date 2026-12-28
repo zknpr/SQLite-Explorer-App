@@ -391,7 +391,23 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     until the page is read again the row's generated columns and a merged JSON value are not compared
     (`noteRowWritten`). No trigger changed the others: an edit with a trigger that writes its own table is refused
     (`assertUpdateHasNoTargetTableTriggerWrites`).
-  - WebAssembly edits its own copy of the file, so the host sends none of this there.
+  - An undo or a redo of a cell edit is held to the same rows. The history compares the edited cells itself, but a
+    row that was given the identity since can hold the same there. The edit's answer names the version it was
+    made under (`madeUnder`), the host keeps with the tracker's entry a copy of what the page showed of the rows
+    (`ShownRowsGuard.keep`), and the replay's request carries both (`replayPayload`). The engine compares the
+    version in the replay's savepoint and, only where it moved, the rows (`refuseReplayOnOtherRows`): with more than
+    half of a row's other columns different, the step is refused as for a changed cell
+    (`CellHistoryConflictError`) and stays where it is. Nothing is asked. Left out are the batch's edited columns
+    and those that follow other cells: generated ones, and a foreign key that is updated with its parent. The
+    user's own later edits are undone before this one, and any other trigger or foreign key action that could write
+    the row from another table is refused with the edit that would run it.
+  - An entry keeps at most 64 rows and 64 Ki units of text (`MAX_KEPT_ROWS`, `MAX_KEPT_ROWS_UNITS`), counted against
+    `maxUndoMemory`. They are copied at the edit and encoded at the undo: to encode 64 rows of 51 columns takes
+    nearly as long as their edit. Nothing is kept of an edit of more, of one that moved an identity, that was made
+    with "Go on anyway", that names a row the page has no values of, or that was asked for while another change or
+    step was on its way (the page may not show that one yet); and nothing is sent where the quoted text is over
+    the limit. There, and in a table with no other column to compare, the edited cells alone decide.
+  - WebAssembly edits its own copy of the file, so the host sends and keeps none of this there.
 - **The schema answer.** Natively SQLite writes `fetchSchema`'s answer as the JSON its frame carries
   (`row-identity.ts` `schemaAnswerJsonSql`, `worker.js` `readSchemaAnswerText`), and
   `native-host.js` puts that text into the frame as it is (`sendJsonAnswer`): with thousands of tables,
@@ -613,7 +629,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   changes the TEMP schema), and a row of
   `temp."__sqlx_history"`, in the savepoint of the change itself, and answers a handle
   (`history: {id, bytes, …}`). The page's `ModificationTracker` keeps the handle, never the
-  cell or row values (a view's entry still carries its definitions); undo and redo send `undoHistoryEntry`/`redoHistoryEntry` with the id. A replay is
+  cell or row values (a view's entry still carries its definitions); undo and redo send `undoHistoryEntry`/`redoHistoryEntry` with the id
+  and, natively, what the page showed of a cell edit's rows, to be compared ("A change of rows is held against what their page showed"). A replay is
   set based (`UPDATE … FROM`, OR ABORT) where nothing can see the write order, else ordered
   (a TEMP view whose INSTEAD OF triggers run one UPDATE a unit), and writes a cell only where
   it still holds exactly what the history recorded. A unit is a cell of a rowid edit, else a run
@@ -639,7 +656,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   rollback took back is made again (`settleDrops`); a reopen, Refresh From Disk or
   `temp_store` change drops it all; a page reload loses it. The native engine sets `temp_store = MEMORY` at open, so no
   history reaches a temp file beside a guarded database. The tracker charges each entry's
-  `history.bytes` against `maxUndoMemory` and keeps 100 entries. An unsaved change whose entry it let
+  `history.bytes`, and what it keeps of the shown rows, against `maxUndoMemory` and keeps 100 entries. An unsaved change whose entry it let
   go is still in the database, so that stays Edited until a Save or a whole rollback, whatever is
   undone (`uncommittedEntriesEvicted`). A change undo cannot cross (a schema change, a console write)
   leaves the history like any other: nothing replays the desktop's history onto a file, so the

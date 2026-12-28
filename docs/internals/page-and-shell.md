@@ -297,8 +297,9 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
 - **Undo and redo carry ids, not values** (`check_history_payload`). The four engine-history
   methods (`undoHistoryEntry`, `redoHistoryEntry`, `dropHistoryEntries`,
   `historyEntriesHeld`; `KNOWN_METHODS` is 43) take one integer from 1 to 2^53−1, or one
-  array of at most 4,096 of them, and the gate admits nothing else on them; the worker checks
-  the same (`assertHistoryId`). TEMP table names are built only from those minted integers,
+  array of at most 4,096 of them; the worker checks
+  the same (`assertHistoryId`). Beside its id an undo or a redo may carry what the page showed of a cell edit's
+  rows (the next entry), which is compared and never written; the gate admits nothing else on them. TEMP table names are built only from those minted integers,
   identifiers are quoted, and a page value reaches SQL only as a bound parameter or inside
   the one bound JSON edit list. `undoModification`/`redoModification` replay only a view's
   history (`view_create`, `view_edit`, `view_drop`: `check_view_history_payload`); a cell
@@ -315,14 +316,16 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   (`check_shown_rows_payload`; the rule is in `engines.md`). `page` of `updateCellBatch`, `deleteRows` and
   `replaceOversizedCell` is `{readAt, columns?, rows?, anyway?}` and nothing else: a version of at most 64
   units or null, at most 2,000 column names, the shown rows as one JSON text, and the number of a question
-  the engine asked. The gate checks the shape and the worker checks it again (`assertShownRowsRequest`,
+  the engine asked. `undoHistoryEntry` and `redoHistoryEntry` take the same as a second argument, there always with the
+  rows, never with `anyway`, and at most 64 Ki UTF-16 units of names and rows together (`kept_rows_ok`,
+  `MAX_KEPT_ROWS_UNITS`). The gate checks the shape and the worker checks it again (`assertShownRowsRequest`,
   `differencesFromShown`), since a request in pieces is assembled only in the sidecar. The size of `rows` and of
   a name is bounded by the frame (`MAX_FRAME_BYTES`) or, in pieces, by `MAX_TRANSFER_UNITS`, like any other
   argument's; the page sends at most `MAX_SHOWN_ROWS_UNITS` of values, and the rows past it as rows without any. Column names are quoted
   identifiers of columns the table has, any other name is a difference; row identities are the one bound JSON
   text; the values are compared in JavaScript and never reach SQL. The answer quotes one stored value, at
   most 80 units, of a table the page can read whole. `anyway` gives a page nothing it cannot do today: a
-  change without `page` is made without the comparison. The comparison protects the user from another
+  change or an undo without `page` is made without the comparison. The comparison protects the user from another
   program's commit, not from the page.
 - **The page's word that a table is about to be edited carries one name** (`startKeyOrderRead`,
   `check_key_order_intent_payload`). The gate admits exactly one string of 1 to 1,024 UTF-16

@@ -30,6 +30,9 @@
   first, on the native engine. The question shows the first difference and offers to load the table
   again or to go on anyway. A delete asks when any value shown has changed; an edit when its own cell
   has, or most of the row's other values.
+- Undo and redo of a saved cell edit no longer write into another row when another program has
+  deleted the edited row and its id was used again, or has run `VACUUM`. They are refused, as for a
+  cell that has changed.
 - When another program is using the database, Save waits and finishes by itself as soon as that
   program is done. The footer says so and can cancel it. A change made meanwhile ends the wait: save
   again to write everything.

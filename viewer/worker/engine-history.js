@@ -1199,7 +1199,8 @@ export function createEngineHistory(env) {
 
   /**
    * Undo (phase 'undo') or redo ('redo') a cell entry from its TEMP history.
-   * ctx: {identity, aliasColumn, conflictColumns(table, columns, firstDiffer)}.
+   * ctx: {identity, aliasColumn, conflictColumns(table, columns, firstDiffer),
+   * refuseOtherRows(columns) (throws where the rows are other ones now)}.
    * Guarded: a cell is written only where it still holds exactly what the
    * history recorded; any miss rolls the whole replay back and refuses it.
    */
@@ -1218,6 +1219,7 @@ export function createEngineHistory(env) {
         if (ctx.identity.kind !== meta.identity || identitySql(ctx.identity).width !== meta.width) {
           throw new CellHistoryConflictError(entry.table, meta.columns);
         }
+        ctx.refuseOtherRows(meta.columns);
         // The entry's table and its catalog row are written in one savepoint,
         // so a ROLLBACK leaves both or neither; a history table changed behind
         // them fails the write's own counts or the landed count below. A

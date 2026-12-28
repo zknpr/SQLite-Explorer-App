@@ -470,11 +470,12 @@ const KNOWN_METHODS: [&str; 43] = [
     // Engine-side history (viewer/worker/engine-history.js): the history of a
     // batch edit, a delete, an insert or an import stays in the sidecar's own
     // TEMP tables, and the page holds a handle. `undoHistoryEntry(id)` and
-    // `redoHistoryEntry(id)` take ONE positive safe integer the worker minted;
-    // `dropHistoryEntries(ids)` and `historyEntriesHeld(ids)` (which of them
-    // the connection still holds, after a ROLLBACK the page did not make) an
-    // array of them. No path, no SQL, no values: `gate_envelope` holds each
-    // payload to exactly that shape.
+    // `redoHistoryEntry(id)` take ONE positive safe integer the worker minted,
+    // and after it maybe what the page showed of a cell edit's rows, which is
+    // only compared; `dropHistoryEntries(ids)` and `historyEntriesHeld(ids)`
+    // (which of them the connection still holds, after a ROLLBACK the page did
+    // not make) an array of them. No path, no SQL, no value that is written:
+    // `gate_envelope` holds each payload to exactly that shape.
     "undoHistoryEntry",
     "redoHistoryEntry",
     "dropHistoryEntries",
@@ -630,17 +631,35 @@ fn history_id_ok(value: &serde_json::Value) -> bool {
     value.as_u64().is_some_and(|id| (1..=MAX_HISTORY_ENTRY_ID).contains(&id))
 }
 
-/// The engine-history methods carry ids only: `undoHistoryEntry` and
+/// The most text of shown rows an undo or a redo carries, in UTF-16 units:
+/// MAX_KEPT_ROWS_UNITS of viewer/src/core/shown-rows.ts, which sends none
+/// where there is more.
+const MAX_KEPT_ROWS_UNITS: usize = 64 * 1024;
+
+/// What an undo or a redo of a cell edit may carry beside its id: what the page
+/// showed of the edit's rows (`check_shown_rows_payload`), always with the
+/// rows, never with an answered question, and small.
+fn kept_rows_ok(page: &serde_json::Value) -> bool {
+    let units = |v: &serde_json::Value| v.as_str().map_or(0, |s| s.encode_utf16().count());
+    let names = page.get("columns").and_then(|c| c.as_array()).map_or(0, |c| c.iter().map(units).sum::<usize>());
+    page.get("anyway").is_none()
+        && page.get("rows").is_some_and(|rows| rows.is_string() && names + units(rows) <= MAX_KEPT_ROWS_UNITS)
+}
+
+/// The engine-history methods carry ids: `undoHistoryEntry` and
 /// `redoHistoryEntry` exactly one, `dropHistoryEntries` one array of at most
 /// MAX_DROPPED_HISTORY_ENTRIES. The history itself (prior values, row images)
-/// stays in the sidecar's TEMP tables and never crosses the shell, so the gate
-/// admits nothing else on these methods.
+/// stays in the sidecar's TEMP tables and never crosses the shell. Beside its
+/// id an undo or a redo may carry what the page showed of the rows, which the
+/// engine only compares (`kept_rows_ok`); the gate admits nothing else.
 fn check_history_payload(method: &str, payload: Option<&serde_json::Value>) -> Result<(), String> {
-    let args = payload.and_then(|p| p.as_array());
+    let args = payload.and_then(|p| p.as_array()).map(|args| args.as_slice());
     let ok = match (method, args) {
-        ("dropHistoryEntries" | "historyEntriesHeld", Some(args)) => args.len() == 1
-            && args[0].as_array().is_some_and(|ids| ids.len() <= MAX_DROPPED_HISTORY_ENTRIES && ids.iter().all(history_id_ok)),
-        (_, Some(args)) => args.len() == 1 && history_id_ok(&args[0]),
+        ("dropHistoryEntries" | "historyEntriesHeld", Some([ids])) => ids
+            .as_array()
+            .is_some_and(|ids| ids.len() <= MAX_DROPPED_HISTORY_ENTRIES && ids.iter().all(history_id_ok)),
+        ("undoHistoryEntry" | "redoHistoryEntry", Some([id])) => history_id_ok(id),
+        ("undoHistoryEntry" | "redoHistoryEntry", Some([id, page])) => history_id_ok(id) && kept_rows_ok(page),
         _ => false,
     };
     if ok {
@@ -652,7 +671,8 @@ fn check_history_payload(method: &str, payload: Option<&serde_json::Value>) -> R
         ))
     } else {
         Err(format!(
-            "ERR_NATIVE_ENVELOPE_MALFORMED: {method} payload must be [id], an integer from 1 to {MAX_HISTORY_ENTRY_ID}"
+            "ERR_NATIVE_ENVELOPE_MALFORMED: {method} payload must be [id], an integer from 1 to {MAX_HISTORY_ENTRY_ID}, \
+             or [id, page] with the shown rows of a cell edit, at most {MAX_KEPT_ROWS_UNITS} UTF-16 units"
         ))
     }
 }
@@ -721,7 +741,7 @@ fn check_view_history_payload(method: &str, payload: Option<&serde_json::Value>)
 const MAX_FILE_VERSION_UNITS: usize = 64;
 const MAX_SHOWN_COLUMNS: usize = 2000;
 
-/// What a change of rows carries of what its page showed (`page`:
+/// What a change of rows, or its undo, carries of what its page showed (`page`:
 /// viewer/src/core/shown-rows.ts), where it has any: the version of the file
 /// the rows were read under or null, then maybe the shown values as one JSON
 /// text with their column names, and with those maybe the id of the question the
@@ -729,10 +749,10 @@ const MAX_SHOWN_COLUMNS: usize = 2000;
 /// again, since a payload in pieces is assembled past this gate.
 fn check_shown_rows_payload(method: &str, payload: Option<&serde_json::Value>) -> Result<(), String> {
     let args = payload.and_then(|p| p.as_array());
-    let page = if method == "replaceOversizedCell" {
-        args.and_then(|a| a.get(6))
-    } else {
-        args.and_then(|a| a.get(1)).and_then(|request| request.get("page"))
+    let page = match method {
+        "replaceOversizedCell" => args.and_then(|a| a.get(6)),
+        "undoHistoryEntry" | "redoHistoryEntry" => args.and_then(|a| a.get(1)),
+        _ => args.and_then(|a| a.get(1)).and_then(|request| request.get("page")),
     };
     let Some(page) = page else { return Ok(()) };
     let ok = page.as_object().is_some_and(|fields| {
@@ -857,9 +877,11 @@ pub(crate) fn gate_envelope(envelope_json: &str, bound_path: &str) -> Result<Mes
     check_payload_transfer(method, content)?;
     match method {
         "nativeTransfer" => check_native_transfer(content.get("payload"))?,
-        "undoHistoryEntry" | "redoHistoryEntry" | "dropHistoryEntries" | "historyEntriesHeld" => {
-            check_history_payload(method, content.get("payload"))?
+        "undoHistoryEntry" | "redoHistoryEntry" => {
+            check_history_payload(method, content.get("payload"))?;
+            check_shown_rows_payload(method, content.get("payload"))?
         }
+        "dropHistoryEntries" | "historyEntriesHeld" => check_history_payload(method, content.get("payload"))?,
         "undoModification" | "redoModification" => check_view_history_payload(method, content.get("payload"))?,
         "startKeyOrderRead" => check_key_order_intent_payload(content)?,
         "updateCellBatch" | "deleteRows" | "replaceOversizedCell" => {
@@ -8393,7 +8415,32 @@ mod tests {
                 let err = gate_envelope(&invoke(method, payload.clone()), BOUND).unwrap_err();
                 assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED") && err.contains("[id]"), "{method} {payload}: {err}");
             }
-            // Never in pieces: an id fits any frame.
+            // With an id, what the page showed of a cell edit's rows: whole and small.
+            let page = |rows: usize| json!({ "readAt": "7:12", "columns": ["a", "b"], "rows": "\u{e9}".repeat(rows) });
+            for payload in [json!([1, page(0)]), json!([MAX_HISTORY_ENTRY_ID, page(MAX_KEPT_ROWS_UNITS - 2)])] {
+                let admitted = gate_envelope(&invoke(method, payload), BOUND);
+                assert!(admitted.is_ok(), "{method}: {admitted:?}");
+            }
+            for payload in [
+                json!([1, page(MAX_KEPT_ROWS_UNITS - 1)]),
+                json!([1, { "readAt": "7:12", "columns": ["a".repeat(MAX_KEPT_ROWS_UNITS)], "rows": "[]" }]),
+                json!([1, { "readAt": "7:12" }]),
+                json!([1, { "readAt": "7:12", "rows": "[]" }]),
+                json!([1, { "columns": ["a"], "rows": "[]" }]),
+                json!([1, { "readAt": 7, "columns": ["a"], "rows": "[]" }]),
+                json!([1, { "readAt": "7:12", "columns": ["a"], "rows": ["[]"] }]),
+                json!([1, { "readAt": "7:12", "columns": ["a"], "rows": "[]", "anyway": 1 }]),
+                json!([1, { "readAt": "7:12", "columns": ["a"], "rows": "[]", "values": [] }]),
+                json!([1, null]),
+                json!([1, "[]"]),
+                json!([0, page(0)]),
+                json!([page(0)]),
+                json!([1, page(0), 1]),
+            ] {
+                let err = gate_envelope(&invoke(method, payload), BOUND).unwrap_err();
+                assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED"), "{method}: {err}");
+            }
+            // Never in pieces: either fits any frame.
             let transfer = json!({ "payloadTransfer": { "id": "t", "length": 5, "parts": 1 } });
             assert!(gate_envelope(&invoke_with(method, transfer), BOUND).is_err());
         }
@@ -8403,7 +8450,7 @@ mod tests {
             for payload in [json!([[]]), json!([[1, 2, 3]]), json!([many])] {
                 assert!(gate_envelope(&invoke(method, payload), BOUND).is_ok(), "{method}");
             }
-            for payload in [json!([]), json!([1]), json!([[0]]), json!([[1, "2"]]), json!([[1.5]]), json!([[1], [2]]), json!([too_many])] {
+            for payload in [json!([]), json!([1]), json!([[0]]), json!([[1, "2"]]), json!([[1.5]]), json!([[1], [2]]), json!([[1], { "readAt": null }]), json!([too_many])] {
                 let err = gate_envelope(&invoke(method, payload.clone()), BOUND).unwrap_err();
                 assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED"), "{method} {payload}: {err}");
             }

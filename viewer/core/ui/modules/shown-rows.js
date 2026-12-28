@@ -28,6 +28,7 @@ function shownRow(rowIdx) {
         readAt: state.gridSource?.dataVersion ?? null,
         columns,
         values,
+        isOnGrid: () => state.gridData[rowIdx] === values,
         get exactTexts() { return exactTexts?.[rowIdx]; },
         get oversized() { return oversized?.[rowIdx]; },
         get unknownColumns() { return getUnknownColumns(values, columns); }
@@ -74,7 +75,10 @@ function guardOf(rows) {
         if (!alike.has(others)) alike.set(others, others.length === names.length && others.every((column, at) => column.name === names[at]));
         return alike.get(others);
     };
-    return shownRowsGuard(names, rows.map(row => (row.columns && isAlike(row.columns) ? row : { rowId: row.rowId })));
+    const guard = shownRowsGuard(names, rows.map(row => (row.columns && isAlike(row.columns) ? row : { rowId: row.rowId })));
+    // For an edit's undo only rows the grid still shows: since it read them again, or will, the user can have changed others.
+    const keep = () => (!state.isRefreshingContent && rows.every(row => row.isOnGrid?.()) ? guard.keep() : null);
+    return { ...guard, keep };
 }
 
 /** Changes on their way to the engine -> their database. */

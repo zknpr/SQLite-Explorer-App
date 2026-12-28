@@ -398,6 +398,20 @@ test('a row selected on another page is held to what that page showed', async ()
     assert.deepEqual([...state.selectedRowsShown.keys()], ['2']);
 });
 
+test('an edit keeps for its undo only rows the grid still shows as they were read', async () => {
+    const { shownRowAt, shownRowsOf } = await import(modules + 'shown-rows.js');
+    const opened = shownRowAt(0);
+    assert.ok(opened.keep().shown().rows.includes('"one"'));
+    // The user undid something, and the page is about to read the row again.
+    state.isRefreshingContent = true;
+    assert.equal(opened.keep(), null);
+    state.isRefreshingContent = false;
+    state.gridData = state.gridData.map((row: unknown[]) => [...row]);
+    assert.equal(opened.keep(), null, 'read again since');
+    assert.ok(shownRowsOf([1, 2]).keep());
+    assert.equal(shownRowsOf([1, 99]).keep(), null, 'a row the page does not have');
+});
+
 test('what the user wrote is what the page shows, and what followed from it is not known', async () => {
     const { shownRowsOf } = await import(modules + 'shown-rows.js');
     const typed = [TAG.TEXT, 'typed'];

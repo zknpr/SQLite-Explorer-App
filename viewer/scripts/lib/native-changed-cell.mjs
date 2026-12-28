@@ -48,6 +48,7 @@ const expectAsked = (outcome, pattern = /./) => {
     expect(!outcome.made, 'made without a question');
     expect(outcome.code === 'ERR_ROWS_CHANGED' && pattern.test(told(outcome)), 'not asked: ' + told(outcome));
 };
+const expectHistoryRefused = (outcome) => expect(!outcome.made && /Cell changed outside SQLite Explorer history/.test(outcome.message), 'not refused: ' + (outcome.message ?? 'made'));
 const at = (page, name) => page.rows.findIndex(row => row.includes(name));
 
 /** Each: the tables, and what the page's user and the other program do. */
@@ -326,6 +327,176 @@ const CASES = [
             }
         }
     ]),
+    // An undo or a redo of a saved edit, where the row is another one now and holds what the replay expects in the edited cell.
+    ...[
+        ['a row whose id was given to a new one', KEYED],
+        ['a row whose key was given to a new one, WITHOUT ROWID', NO_ROWID],
+        ['a row VACUUM renumbered', PLAIN]
+    ].flatMap(([what, ddl]) => [
+        ['edit of one cell', '9', ({ edit }, page) => edit(page, 2, 'phone', '9')],
+        ['batch edit', '9', ({ batch }, page) => batch(page, [[1, 'phone', '9'], [2, 'phone', '9']])],
+        ['JSON merge', '{"a":1}', ({ batch }, page) => batch(page, [[2, 'phone', '{"a":1}', 'json_patch']])]
+    ].flatMap(([action, value, change]) => ['undo', 'redo'].map(phase => ({
+        name: `refused: ${phase} of a saved ${action} of ${what}`,
+        ddl: ddl + (ddl === PLAIN ? UNKEYED_PEOPLE : PEOPLE),
+        async run(lane) {
+            const { read, save, undo, redo, other } = lane;
+            expectMade(await change(lane, await read('p')));
+            await save();
+            if (phase === 'redo') {
+                expectMade(await undo());
+                await save();
+            }
+            const [bob, carol] = phase === 'redo' ? ['222', '333'] : [action === 'batch edit' ? value : '222', value];
+            other.exec(ddl === PLAIN
+                ? `UPDATE p SET phone = '${bob}' WHERE name = 'carol'; UPDATE p SET phone = '${carol}' WHERE name = 'dave'; ${RENUMBER}`
+                : `DELETE FROM p WHERE name = 'carol'; INSERT INTO p(id, name, phone) VALUES (3, 'zoe', '${carol}')`);
+            const before = people(other);
+            const step = phase === 'undo' ? undo : redo;
+            expectHistoryRefused(await step());
+            // Nothing was changed, and nothing is held against the other program.
+            other.exec(ddl === PLAIN
+                ? "UPDATE p SET name = 'carol' WHERE rowid = 3; UPDATE p SET name = 'bob' WHERE rowid = 2"
+                : "UPDATE p SET name = 'carol' WHERE id = 3");
+            await save();
+            expect(people(other).replace(/[a-z]+:/g, '') === before.replace(/[a-z]+:/g, ''), people(other));
+            // The step stays: it is made once the row is the one it was.
+            expectMade(await step());
+            await save();
+            expect(people(other).includes('carol:' + (phase === 'undo' ? '333' : value)), people(other));
+        }
+    })))),
+    {
+        name: 'an undo is refused where more than half of the other columns that hold something changed, as an edit asks',
+        ddl: DEVICES,
+        async run({ read, batch, edit, undo, redo, save, other }) {
+            expectMade(await batch(await read('p'), [[0, 'phone', '1'], [1, 'phone', '2'], [2, 'phone', '3']]));
+            await save();
+            // Bob: 2 of name, a, b, c, last_seen. Carol: 2 of the 4 that are not NULL both times.
+            other.exec("UPDATE p SET a = 0, last_seen = 0 WHERE name = 'bob'; UPDATE p SET a = 0, b = 0 WHERE name = 'carol'");
+            expectMade(await undo());
+            await save();
+            other.exec("UPDATE p SET b = 0 WHERE name = 'bob'");
+            expectHistoryRefused(await redo());
+            other.exec("UPDATE p SET b = 5 WHERE name = 'bob'");
+            expectMade(await redo());
+            await save();
+            expect(people(other) === 'alice:1 bob:2 carol:3', people(other));
+        }
+    },
+    {
+        name: 'an edit made with "Go on anyway" is undone as it was, whatever the row holds',
+        ddl: KEYED + PEOPLE + OTHER_TABLE,
+        async run({ read, edit, undo, save, other }) {
+            const page = await read('p');
+            other.exec(REUSE);
+            const asked = await edit(page, 4, 'phone', '9');
+            expectAsked(asked);
+            expectMade(await edit(page, 4, 'phone', '9', { anyway: asked.question }));
+            await save();
+            other.exec(COMMIT_ELSEWHERE);
+            expectMade(await undo());
+            await save();
+            expect(people(other).endsWith('zoe:555'), people(other));
+        }
+    },
+    // The user's own work is undone and redone while the other program commits elsewhere before every step.
+    ...[
+        ['edits of one row', KEYED + PEOPLE + OTHER_TABLE],
+        ['edits of one row, WITHOUT ROWID', NO_ROWID + PEOPLE + OTHER_TABLE],
+        ['edits of a row with generated columns', "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, phone TEXT, a AS (phone || '!'), b AS (phone || '?') STORED, c AS (length(phone) || phone));" + PEOPLE.replace('p VALUES', 'p(id, name, phone) VALUES') + OTHER_TABLE]
+    ].map(([what, ddl]) => ({
+        name: `made: undo and redo to and fro, ${what}`,
+        ddl,
+        async run({ read, edit, batch, undo, redo, save, other }) {
+            const states = [];
+            const state = () => JSON.stringify(other.prepare('SELECT id, name, phone FROM p').all());
+            const page = await read('p');
+            const changes = [
+                [[2, 'phone', '9']], [[2, 'name', 'cleo']], [[2, 'phone', '8'], [1, 'phone', '8']], [[2, 'phone', '7'], [2, 'name', 'clara']], [[1, 'name', 'ben']]
+            ];
+            states.push(state());
+            for (const cells of changes) {
+                other.exec(COMMIT_ELSEWHERE);
+                expectMade(await (cells.length === 1 ? edit(page, ...cells[0]) : batch(page, cells)));
+                // As the page shows its own edits before it reads them again: the generated columns are not known until then.
+                for (const [row, column, value] of cells) {
+                    page.rows[row][page.headers.indexOf(column)] = value;
+                    for (const own of ['a', 'b', 'c']) if (page.headers.includes(own)) page.rows[row][page.headers.indexOf(own)] = undefined;
+                }
+                await save();
+                states.push(state());
+            }
+            let place = changes.length;
+            for (const [steps, by] of [[5, -1], [5, 1], [3, -1], [2, 1], [4, -1], [5, 1], [5, -1]]) {
+                for (let step = 0; step < steps; step++) {
+                    other.exec(COMMIT_ELSEWHERE);
+                    const outcome = await (by < 0 ? undo() : redo());
+                    expect(outcome.made, `${by < 0 ? 'undo' : 'redo'} at ${place}: ${outcome.message}`);
+                    place += by;
+                    await save();
+                    expect(state() === states[place], `at ${place}: ${state()}`);
+                }
+            }
+        }
+    })),
+    {
+        name: 'made: undo of an edit beside a foreign key that was updated with its parent and back',
+        ddl: 'CREATE TABLE q(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE UNIQUE); CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT REFERENCES q(name) ON UPDATE CASCADE, phone TEXT);'
+            + " INSERT INTO q VALUES (1, 'alice'); INSERT INTO p VALUES (1, 'Alice', '111');" + OTHER_TABLE,
+        async run({ read, edit, undo, save, other }) {
+            expectMade(await edit(await read('p'), 0, 'phone', '9'));
+            await save();
+            expectMade(await edit(await read('q'), 0, 'name', 'ann'));
+            await save();
+            for (const expected of ['alice:9', 'alice:111']) {
+                other.exec(COMMIT_ELSEWHERE);
+                expectMade(await undo());
+                await save();
+                expect(people(other) === expected, people(other));
+            }
+        }
+    },
+    ...['Save', 'Auto-Commit'].map(saving => ({
+        name: `made: undo of two edits of one row sent together, ${saving}`,
+        ddl: KEYED + PEOPLE + OTHER_TABLE,
+        settings: saving === 'Save' ? {} : { instantCommit: 'always' },
+        async run({ read, edit, undo, save, other }) {
+            const page = await read('p');
+            // The page shows neither when the second is answered.
+            for (const outcome of await Promise.all([edit(page, 2, 'name', 'cleo'), edit(page, 2, 'phone', '9')])) expectMade(outcome);
+            await save();
+            for (const expected of ['cleo:333', 'carol:333']) {
+                other.exec(COMMIT_ELSEWHERE);
+                expectMade(await undo());
+                await save();
+                expect(people(other).includes(expected), people(other));
+            }
+        }
+    })),
+    ...['UTF-8', 'UTF-16le'].map(encoding => ({
+        name: 'made: undo and redo beside every kind of value, the other program committing before each, ' + encoding,
+        encoding,
+        ddl: EVERY_KIND + "INSERT INTO z(v, t) VALUES (printf('%.*c', 15000, char(1)), 'escaped');",
+        async run({ read, edit, undo, redo, save, other }) {
+            const page = await read('z');
+            const all = () => JSON.stringify(other.prepare('SELECT quote(v) AS v, quote(t) AS t, quote(i) AS i, quote(r) AS r, quote(n) AS n FROM z').all());
+            const before = all();
+            for (const index of page.rows.keys()) {
+                for (const column of ['v', 't']) {
+                    expectMade(await edit(page, index, column, 'edited'));
+                    await save();
+                    for (const step of [undo, redo, undo]) {
+                        other.exec(COMMIT_ELSEWHERE);
+                        const outcome = await step();
+                        expect(outcome.made, (VALUES[index] ?? 'escaped') + ' in ' + column + ': ' + outcome.message);
+                        await save();
+                    }
+                }
+            }
+            expect(all() === before, 'not as before');
+        }
+    })),
     {
         name: 'made: a cell shown as it was typed, not yet as it is stored',
         ddl: 'CREATE TABLE z(id INTEGER PRIMARY KEY, t TEXT, i INTEGER, r REAL); INSERT INTO z VALUES (1, NULL, NULL, NULL);' + OTHER_TABLE,
@@ -365,6 +536,17 @@ const CASES = [
             expect(!outcome.made && /trigger can write the target table/.test(outcome.message), outcome.message ?? 'made');
         }
     },
+    ...[
+        ['a trigger', "CREATE TRIGGER other AFTER UPDATE ON q BEGIN UPDATE p SET name = upper(name); END;", KEYED],
+        ['a foreign key', '', 'CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT REFERENCES q(name) ON UPDATE SET NULL, phone TEXT);']
+    ].map(([by, more, ddl]) => ({
+        name: `refused as before: an edit of another table that writes this one by ${by}, which alone could keep the user's own undo from its row`,
+        ddl: "CREATE TABLE q(id INTEGER PRIMARY KEY, name TEXT UNIQUE); INSERT INTO q VALUES (1, 'alice');" + ddl + "INSERT INTO p VALUES (1, 'alice', '111');" + more,
+        async run({ read, edit }) {
+            const outcome = await edit(await read('q'), 0, 'name', 'ann');
+            expect(!outcome.made && /Cannot update q while/.test(outcome.message), outcome.message ?? 'made');
+        }
+    })),
     {
         name: 'the shown rows of a large selection cross in pieces',
         ddl: "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT, phone TEXT); INSERT INTO p(name, phone) SELECT printf('%.*c', 15000, 'n') || value, value FROM (WITH RECURSIVE n(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM n WHERE value < 1500) SELECT value FROM n);" + OTHER_TABLE,
@@ -442,6 +624,7 @@ export async function runChangedCellCases({ binary, scratch, note, only }) {
                     ...(anyway === undefined ? {} : { anyway })
                 });
                 const send = (method, args) => host.invoke(method, args).then(() => ({ made: true }), error => error);
+                const step = (method) => host.invoke(method, []).then(answer => (answer?.performed === true ? { made: true } : { message: JSON.stringify(answer) }), error => error);
                 await run({
                     host,
                     other,
@@ -460,6 +643,8 @@ export async function runChangedCellCases({ binary, scratch, note, only }) {
                     edit: (page, row, column, value, options) => send('updateCell', [
                         page.table, page.rows[row][0], column, value, undefined, EDIT_LIMIT, guardOf([[page, row]], options)
                     ]),
+                    undo: () => step('triggerUndo'),
+                    redo: () => step('triggerRedo'),
                     save: () => host.saveToDisk()
                 });
                 note(true, label, '');
