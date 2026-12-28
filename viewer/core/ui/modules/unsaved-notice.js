@@ -42,11 +42,12 @@ export function showSaveProgress({ dbId, name, state, reason }) {
     else if (state === 'failed') updateStatus(`${name} could not be saved: ${reason}`);
 }
 
-/** Drops the line of each database that is closed or has nothing unsaved. */
+/** Drops the line of each database that is closed, or has nothing unsaved and no Save that waits. */
 export function syncChangeNotSaved(list) {
     databases = list;
     for (const dbId of notices.keys()) {
-        if (!list.some(database => database.dbId === dbId && database.isDirty)) notices.delete(dbId);
+        // A Save can wait with nothing unsaved, to end the transaction an undo left open.
+        if (!list.some(database => database.dbId === dbId && (database.isDirty || notices.get(dbId).waiting))) notices.delete(dbId);
     }
     render();
 }

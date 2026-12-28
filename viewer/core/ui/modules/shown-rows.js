@@ -93,7 +93,10 @@ function guardOf(rows) {
             placesIn.set(row.columns, isAlike ? null : places);
         }
         const places = placesIn.get(row.columns);
-        return places ? underColumns(row, places) : row;
+        if (!places) return row;
+        // With nothing but its key left of what was shown, the row can be any: it is asked about.
+        const isOther = row.columns.some(column => !column.isPrimaryKey) && places.every(place => place === 0 || row.columns[place - 1].isPrimaryKey);
+        return isOther ? { rowId: row.rowId } : underColumns(row, places);
     };
     const guard = shownRowsGuard(names, rows.map(inTheseColumns));
     // For an edit's undo only rows the grid still shows: since it read them again, or will, the user can have changed others.

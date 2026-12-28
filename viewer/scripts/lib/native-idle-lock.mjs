@@ -213,6 +213,20 @@ const CASES = [
         }
     },
     {
+        name: 'a Save that only ends such a transaction waits for the other program as well',
+        only: 'DELETE',
+        async run({ call, undo, saveWaiting, free, host, reader }) {
+            await call('updateCellBatch', 'big', Array.from({ length: 200 }, (_, i) => ({ rowId: i + 1, column: 'body', value: 'x'.repeat(20000) })), 'Edit 200 cells', EDIT_LIMIT);
+            await undo();
+            same(host.hasUnsavedChanges(), false, 'unsaved after the undo');
+            const other = await reader();
+            same((await saveWaiting()).reason, 'waiting', 'the Save');
+            await other.end();
+            await sleep(1500);
+            free();
+        }
+    },
+    {
         name: 'a refused Save finishes by itself once the other program is done',
         only: 'DELETE',
         async run({ edit, saveWaiting, free, codes, page, host, reader, elsewhere: at, commits }) {

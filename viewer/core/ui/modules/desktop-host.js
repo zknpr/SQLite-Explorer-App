@@ -3032,11 +3032,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             await saveToDisk(entry);
         } catch (error) {
             if (!keptPending.has(error)) throw error;
-            if (!entry.tracker.hasUncommittedChanges()) return;
             if (saveLocked(error)) {
                 waitToSave(entry);
                 return;
             }
+            if (!entry.tracker.hasUncommittedChanges()) return;
             entry.saveLine = null;
             notifyWebview('changeNotSaved', [{ dbId: entry.dbId, name: entry.currentName, reason: errorText(error) }])
                 .catch(notifyError => console.warn('changeNotSaved notification failed:', notifyError));
@@ -3047,7 +3047,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * Finishes by itself a Save that another program's lock refused with its
      * changes still pending, native only: the COMMIT is sent again every
      * SAVE_RETRY_MS until it goes through or the wait is ended. It writes what
-     * was there when Save was pressed and nothing else: whatever may change the
+     * was there when Save was pressed and nothing else, or only ends the
+     * transaction an undo left open with nothing unsaved: whatever may change the
      * database ends the wait as it is asked for (takeTurn), a try takes a turn
      * of its own when no other is held, and one that finds the history moved
      * (a change asked for while the refused COMMIT was out) sends nothing. A try
@@ -5169,7 +5170,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 try {
                     await saveToDisk(entry);
                 } catch (error) {
-                    if (waitForLock && saveLocked(error) && entry.tracker.hasUncommittedChanges()) {
+                    if (waitForLock && saveLocked(error)) {
                         waitToSave(entry);
                         return { success: false, reason: 'waiting', savedAs: entry.currentName };
                     }

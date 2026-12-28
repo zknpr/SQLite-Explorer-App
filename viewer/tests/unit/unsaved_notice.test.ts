@@ -82,6 +82,13 @@ test('a Save that waits for another program has a line that can cancel it, and s
   assert.equal(status(), 'Saved b.db');
   progress('a', 'failed', 'disk I/O error');
   assert.deepEqual([status(), element.hidden], ['a.db could not be saved: disk I/O error', true]);
+  // A waiting Save can have nothing unsaved to write, only a transaction to end; its line goes with its database.
+  progress('a', 'waiting');
+  notice.syncChangeNotSaved(list(['a', false, true], ['b', true, false]));
+  assert.equal(element.className, 'unsaved-notice waiting');
+  notice.syncChangeNotSaved(list(['b', true, true]));
+  assert.equal(element.hidden, true);
+  notice.syncChangeNotSaved(list(['a', true, true], ['b', true, false]));
   progress('a', 'waiting');
   progress('a', 'ended');
   assert.deepEqual([status(), element.hidden], ['a.db could not be saved: disk I/O error', true]);

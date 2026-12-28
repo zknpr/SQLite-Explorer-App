@@ -488,6 +488,18 @@ test('a row selected before the table got other columns is held to the ones it w
     assert.deepEqual(now.slice(1, 3), [[TAG.TEXT, 'three'], [TAG.TEXT, 'new']]);
 });
 
+test('a row selected in a table whose columns were all replaced since cannot be compared', async () => {
+    const { shownRowsOf } = await import(modules + 'shown-rows.js');
+    state.selectedRowIds = new Set([1]);
+    state.tableColumns = [{ ...state.tableColumns[0], isPrimaryKey: true }, ...state.tableColumns.slice(1)];
+    state.gridSource = { ...state.gridSource, columns: state.tableColumns };
+    const [id] = state.tableColumns;
+    state.tableColumns = [id, { name: 'other', type: 'TEXT' }];
+    stored = { rows: [[3, 3, 'three']], dataVersion: 'v2' };
+    assert.equal(await grid.loadTableData(false), true);
+    assert.deepEqual(shownNow(shownRowsOf([1])), [[1]], 'asked about, as a row the page does not have');
+});
+
 test('an edit keeps for its undo only rows the grid still shows as they were read', async () => {
     const { shownRowAt, shownRowsOf } = await import(modules + 'shown-rows.js');
     const opened = shownRowAt(0);

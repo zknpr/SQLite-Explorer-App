@@ -138,6 +138,47 @@ test('Cancel ends the wait and keeps the changes', async () => {
   assert.equal(states().length, 2, 'nothing left to cancel');
 });
 
+test('Cancel while a try is out: the page is told last how that try ended', async () => {
+  for (const [locked, last] of [[false, 'saved'], [true, 'cancelled']] as const) {
+    const { host, engine, states, dbId } = await refused();
+    engine.locked = locked;
+    const tried = engine.commits().length;
+    engine.before = async ({ payload }) => {
+      if (payload[0] !== 'COMMIT') return;
+      host.cancelSave(dbId);
+      await pause(20);
+    };
+    await until(() => engine.commits().length > tried, 'the try');
+    await pause(TRY);
+    assert.deepEqual([states().at(-1), host.hasUnsavedChanges(), engine.commits().length], [last, locked, tried + 1]);
+  }
+});
+
+// An undo of a very large change, or of a view's, keeps the transaction and its lock.
+test('a Save with nothing unsaved but its transaction to end waits too', async () => {
+  const { host, engine, edit, states } = await openSession();
+  await edit('one');
+  await host.invoke('triggerUndo', []);
+  assert.equal(host.hasUnsavedChanges(), false);
+  engine.locked = true;
+  assert.deepEqual(await save(host), { success: false, reason: 'waiting', savedAs: 'a.db' });
+  assert.equal(engine.open, true);
+  engine.locked = false;
+  await until(() => !engine.open, 'the end of the transaction');
+  assert.deepEqual(states(), ['waiting', 'saved']);
+});
+
+test('nor does Auto-Commit leave that transaction open', async () => {
+  const { host, engine, edit, states } = await openSession({}, { instantCommit: 'always' });
+  engine.locked = true;
+  await edit('one');
+  await host.invoke('triggerUndo', []);
+  assert.deepEqual([states().at(-1), host.hasUnsavedChanges(), engine.open], ['waiting', false, true]);
+  engine.locked = false;
+  await until(() => !engine.open, 'the end of the transaction');
+  assert.equal(states().at(-1), 'saved');
+});
+
 test('Refresh From Disk: no try behind its question, and none after it discarded the changes', async () => {
   let answer = false;
   let asked = async () => {};

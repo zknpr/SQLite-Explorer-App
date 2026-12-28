@@ -337,7 +337,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
 
 - **A Save that another program's lock refuses** (native). Under a rollback journal a program that only
   reads refuses the `COMMIT` too (in WAL mode a reader refuses none); SQLite keeps the transaction, and with it a lock
-  under which no other program can begin to read, until the `COMMIT` goes through or the transaction ends. The
+  under which no other program can begin to read, until the `COMMIT` goes through or the transaction ends. So does one with
+  nothing unsaved, which an undo of a very large change or of a view's leaves open. The
   `COMMIT` waits for the lock in SQLite for `LOCK_WAIT_MS` (600 ms, `native-host.js`), during which every other
   call on the database waits; the worker then names the refusal `ERR_NATIVE_COMMIT_LOCKED`, and the host words
   it (`desktop-host.js` `endSessionTxn`). The user's Save and Auto-Commit's finish by themselves (`waitToSave`):
