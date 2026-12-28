@@ -21,8 +21,16 @@ test('a shown value is sent where it is the stored one, and 0 where it need not 
   assert.deepEqual(encodedValue('a\ud83d\ude00'), [TAG.TEXT, 'a\ud83d\ude00']);
   assert.deepEqual(encodedValue(Number.MAX_SAFE_INTEGER), [TAG.INTEGER, Number.MAX_SAFE_INTEGER]);
   assert.equal(encodedValue(0.1)[0], TAG.REAL);
-  // Rounded, not decoded, bytes, or not known.
-  for (const value of [2 ** 53, -(2 ** 60), 'a\ufffd', 'a\ud83d', new Uint8Array([1]), undefined]) assert.equal(encodedValue(value), 0, String(value));
+  // Rounded, not decoded, or not known.
+  for (const value of [2 ** 53, -(2 ** 60), 'a\ufffd', 'a\ud83d', undefined]) assert.equal(encodedValue(value), 0, String(value));
+  // Bytes, and what the page has of a value it does not show whole, with the size of the stored one.
+  const bytes = new Uint8Array([1, 255]);
+  const oversized = (storageClass: 'text' | 'blob') => ({ oversized: { 1: { storageClass, byteLength: 9 } } });
+  assert.deepEqual(encodedValue(bytes), [TAG.BLOB, '01ff', 2]);
+  assert.deepEqual(encodedValue(bytes, oversized('blob')), [TAG.BLOB, '01ff', 9]);
+  assert.deepEqual(encodedValue(bytes, oversized('text')), [TAG.TEXT_BYTES, '01ff', 9]);
+  assert.deepEqual(encodedValue('the start', oversized('text')), [TAG.TEXT, 'the start', 9]);
+  assert.deepEqual(encodedValue('', oversized('blob')), [TAG.BLOB, '', 9]);
   assert.equal(encodedValue('the start', { oversized: { 1: {} } }), 0);
   assert.equal(encodedValue('a', { unknownColumns: new Set([0]) }), 0);
   const exact = encodedValue(2 ** 60, { exactTexts: { 1: '1152921504606846977' } });
@@ -39,6 +47,9 @@ test('the version goes along only where all rows were read under it and are know
   // Past the bound a row goes as one that is not known.
   const long = (rowId: number): ShownRow => ({ rowId, readAt: 'p', values: [rowId, 'x'.repeat(100)] });
   assert.deepEqual(rowsOf([long(1), long(2)], ['v'], 150).map((sent: unknown[]) => sent.length), [2, 1]);
+  // Bytes are left out first.
+  const heavy: ShownRow = { rowId: 1, readAt: 'p', values: [1, new Uint8Array(100), 'x'] };
+  assert.deepEqual(rowsOf([heavy], ['v', 'w'], 150), [[1, [TAG.BLOB, '', 100], [TAG.TEXT, 'x']]]);
 });
 
 test('the shown rows are sent once the engine asks, and again with the answered question', async () => {
@@ -66,7 +77,7 @@ test('an undo is held to a copy of the shown rows, kept only where it is small',
   const shown = guard.shown();
   const kept = guard.keep()!;
   values.splice(1, 2, 'y', 6);
-  assert.deepEqual(keptRowsRequest('v', kept), { readAt: 'v', ...shown }, 'as the page showed them then');
+  assert.deepEqual(keptRowsRequest('v', kept), { readAt: 'v', ...shown, rows: shown.rows.replace(/\[8,"0+",1000\]/, '0') }, 'as the page showed them then, without bytes');
   assert.ok(!guard.shown().rows.includes('"x"'), 'the page wrote into its row');
   assert.equal(kept.bytes, 2 * (names.length + 'x'.length + 7 * 8));
 
@@ -165,7 +176,9 @@ test('the finding counts the rows, and quotes the first difference shortened', (
   assert.deepEqual(quotes('s'.repeat(200) + 'old end', 's'.repeat(200) + 'new'), ['"…' + 's'.repeat(20) + 'old end"', '"…' + 's'.repeat(20) + 'new"']);
   assert.deepEqual(quotes('s'.repeat(100), 's'.repeat(100) + 't'), ['"…' + 's'.repeat(20) + '"', '"…' + 's'.repeat(20) + 't"']);
   for (const quote of quotes(long + 'x'.repeat(100), long + '\ud83d\ude01' + 'x'.repeat(99))) assert.ok(quote!.length <= 85 && !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(quote!), quote!);
-  assert.deepEqual(quotes(null, new Uint8Array(0)), ['NULL', 'bytes']);
+  assert.deepEqual(quotes(null, new Uint8Array(0)), ['NULL', 'a BLOB']);
+  // Half a pair, as the native engine decodes some bytes: the shell takes no answer with one.
+  assert.deepEqual(quotes('plain', 'a\udc00b'), ['"plain"', '"a\ufffdb"']);
   assert.deepEqual(quotes(5, undefined), ['5', 'no value (the column is gone)']);
 });
 
@@ -182,9 +195,29 @@ test('an answered question covers its own differences and no others', () => {
   assert.equal(compare({ 1: [] }, { 1: ['X', 1, 1, 1] }, { accepted: new Map([['1', null]]) }).found, null);
 });
 
+test('large starts are read a few rows at a time', () => {
+  const start = '00'.repeat(2 * 1024 * 1024);
+  const reads: Array<{ rows: number; bytes: number }> = [];
+  const found = differencesFromShown({
+    page: { readAt: 'p', columns: ['a'], rows: `[${[1, 2, 3, 4, 5].map(id => `[${id},[${TAG.BLOB},"${start}",9000000]]`).join(',')}]` },
+    targets: [[1], [2], [3], [4], [5]],
+    isLeftOut: () => false,
+    foldName: name => name,
+    decode: () => { throw new Error('not a whole value'); },
+    read: (idsJson, _columns, _maxUnits, [part]) => {
+      const ids = JSON.parse(idsJson) as number[][];
+      reads.push({ rows: ids.length, bytes: part!.bytes });
+      return ids.map(([id], index) => [index, { value: new Uint8Array(0), bytes: 9000000, hex: start.slice(1) + (id === 5 ? '1' : '0'), text: null }]);
+    }
+  });
+  assert.deepEqual(reads, [{ rows: 4, bytes: start.length / 2 }, { rows: 1, bytes: start.length / 2 }]);
+  assert.deepEqual([found?.changed, found?.shown, found?.now], [1, 'a BLOB of 9,000,000 bytes', 'a different BLOB of 9,000,000 bytes']);
+});
+
 test('a row that is gone is left to the change, and a malformed comparison is refused', () => {
   assert.equal(compare({ 1: ['a', 1, 1, 1], 2: ['a', 1, 1, 1] }, { 1: ['X', 1, 1, 1] }).found, null);
-  for (const rows of ['{}', '[1]', '[[1,0]]', '[[1,0,"a",0,0,0]]', '[[1,0,[9,"a"],0,0,0]]', '[[1,0,[],0,0,0]]', '[[1,0,[[6,"a"]],0,0,0]]']) {
+  for (const rows of ['{}', '[1]', '[[1,0]]', '[[1,0,"a",0,0,0]]', '[[1,0,[9,"a"],0,0,0]]', '[[1,0,[],0,0,0]]', '[[1,0,[[6,"a"]],0,0,0]]',
+    '[[1,0,[8,"0"],0,0,0]]', '[[1,0,[8,"00"],0,0,0]]', '[[1,0,[8,"zz",1],0,0,0]]', '[[1,0,[8,"00",-1],0,0,0]]', '[[1,0,[7,"00","1"],0,0,0]]', '[[1,0,[6,"a",0.5],0,0,0]]', '[[1,0,[6,1,1],0,0,0]]', '[[1,0,["8","00",1],0,0,0]]']) {
     assert.throws(() => compare({ 1: ['a', 1, 1, 1] }, { 1: ['a', 1, 1, 1] }, { rows }), /Malformed shown rows/, rows);
   }
 });

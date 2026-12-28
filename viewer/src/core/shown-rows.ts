@@ -3,11 +3,12 @@
  * The page half makes what goes with a change: the version of the file its rows
  * were read under and, only when the engine asks for them, the values shown.
  * The engine half compares those with what is stored. Everything the page sends
- * here is compared with stored values and reaches SQL only as bound parameters.
+ * here is compared with stored values and reaches SQL only as bound parameters,
+ * or as lengths measured here.
  */
 import { encodeRowIds, HISTORY_VALUE_TAG as TAG, isShownValue, pushHistoryValue } from './history-codec';
 import { QUOTED_VALUE_UNITS, SHOWN_ROWS_NEEDED_CODE } from './rows-changed';
-import type { CellValue, RecordId } from './types';
+import type { CellValue, OversizedCellMetadata, RecordId } from './types';
 
 /**
  * The most text of shown rows one change sends. The rows past it go as rows
@@ -33,7 +34,7 @@ export interface ShownRow {
   /** [identity, value, ...] in the order of the columns; absent when the page no longer has it. */
   values?: readonly (CellValue | undefined)[];
   exactTexts?: Readonly<Record<number, string>>;
-  oversized?: Readonly<Record<number, unknown>>;
+  oversized?: Readonly<Record<number, Partial<OversizedCellMetadata>>>;
   /** Columns whose stored value the page cannot know, since it wrote the row itself. */
   unknownColumns?: ReadonlySet<number>;
 }
@@ -80,7 +81,10 @@ export function shownRowsGuard(columns: readonly string[], rows: readonly ShownR
       let units = 0;
       rows.forEach((row, index) => {
         const identity = JSON.stringify(identities[index][0]);
-        const values = row.values && columns.map((_, at) => encodeShown(row, at)).join(',');
+        const encode = (starts: boolean) => row.values && columns.map((_, at) => encodeShown(row, at, starts)).join(',');
+        const whole = encode(true);
+        // Starts are most of a request that is too long: without them the sizes and the rest are still compared.
+        const values = whole !== undefined && units + whole.length > maxUnits ? encode(false) : whole;
         const known = values !== undefined && units + values.length <= maxUnits;
         if (known) units += values.length;
         encoded.push(known && columns.length > 0 ? `[${identity},${values}]` : `[${identity}]`);
@@ -119,13 +123,15 @@ export function keptRowsRequest(madeUnder: string, kept: KeptShownRows): ShownRo
 }
 
 /**
- * One shown value, or 0 where the page's value need not be the stored one:
- * bytes, the shown start of an oversized value, text with bytes that did not
- * decode, and a whole number past 2^53 without its exact text.
+ * One shown value, or 0 where the page's value need not be the stored one, as
+ * a whole number past 2^53 without its exact text. `starts`: with what the
+ * page has of a BLOB or of a value it does not show whole (encodePart).
  */
-function encodeShown({ values, exactTexts, oversized, unknownColumns }: ShownRow, at: number): string {
+function encodeShown({ values, exactTexts, oversized, unknownColumns }: ShownRow, at: number, starts: boolean): string {
   const value = values![at + 1];
-  if (value === undefined || oversized?.[at + 1] !== undefined || unknownColumns?.has(at)) return '0';
+  if (value === undefined || unknownColumns?.has(at)) return '0';
+  const metadata = oversized?.[at + 1];
+  if (metadata !== undefined || value instanceof Uint8Array) return encodePart(starts ? value : '', metadata?.storageClass === 'text', metadata ? metadata.byteLength : (value as Uint8Array).length);
   const element: unknown[] = [];
   if (typeof value === 'number') {
     const exact = exactTexts?.[at + 1];
@@ -138,6 +144,15 @@ function encodeShown({ values, exactTexts, oversized, unknownColumns }: ShownRow
     return '0';
   }
   return JSON.stringify(element);
+}
+
+/** [tag, start, bytes]: what the page has of a BLOB, or of a text it does not have whole, and the size of the stored value. */
+function encodePart(value: CellValue, isText: boolean, bytes: number | undefined): string {
+  if (!Number.isSafeInteger(bytes)) return '0';
+  const element: unknown[] = [];
+  pushHistoryValue(element, value);
+  const isHex = element[0] === TAG.BLOB;
+  return JSON.stringify([isText ? (isHex ? TAG.TEXT_BYTES : TAG.TEXT) : TAG.BLOB, isHex || isText ? element[1] ?? '' : '', bytes]);
 }
 
 /**
@@ -195,11 +210,34 @@ export interface ShownRowsComparison {
    * What is stored now: [index, value, ...] for each identity that names a row.
    * Integers may come as bigint; bytes come as an empty Uint8Array, a text of
    * more than `maxUnits` units (the longest shown) maybe as one of one byte,
-   * and a column the table lacks as undefined.
+   * and a column the table lacks as undefined. A column with `starts` comes as
+   * a StoredPart.
    */
-  read: (idsJson: string, columns: string[], maxUnits: number) => unknown[][];
+  read: (idsJson: string, columns: string[], maxUnits: number, starts: ReadonlyArray<PartStart | undefined>) => unknown[][];
   /** The differences the user said to go over. */
   accepted?: RowDifferences;
+}
+
+/** How much of a column's values to read from their start: bytes as hex, characters of a text. */
+export interface PartStart {
+  bytes: number;
+  characters: number;
+}
+
+/** A stored value of a column the page has parts of: the value as `read` answers any, its size, and its start in either form. */
+export interface StoredPart {
+  value: unknown;
+  bytes: number;
+  hex: string | null;
+  text: string | null;
+}
+
+/** What the page has of a value it does not show whole, or of a BLOB: encodePart. */
+interface ShownPart {
+  isBlob: boolean;
+  isHex: boolean;
+  start: string;
+  bytes: number;
 }
 
 export interface ShownRowsFinding {
@@ -214,8 +252,9 @@ export interface ShownRowsFinding {
 
 /** More than any number's text, which a typed number can be stored as. */
 const NUMBER_TEXT_UNITS = 64;
-/** Rows read and compared at a time. */
+/** Rows read and compared at a time, and how much of the starts of their values. */
 const COMPARED_ROWS = 256;
+const COMPARED_START_UNITS = 16 * 1024 * 1024;
 
 /**
  * The rows of a change to ask about, or null: a delete's where any shown value
@@ -250,17 +289,31 @@ export function differencesFromShown(comparison: ShownRowsComparison): ShownRows
   let first: { column: string; shown: string; now: string } | undefined;
   let toAsk = false;
   const entries = [...rows];
-  for (let from = 0; from < entries.length; from += COMPARED_ROWS) {
-    const batch = entries.slice(from, from + COMPARED_ROWS);
-    const shown = batch.map(([key]) => {
-      const row = known.get(key);
-      if (row === undefined || row.length < 2) return null;
-      if (row.length !== columns.length + 1) throw malformed('a row of another width');
-      return compared.map(at => (row[at + 1] === 0 ? undefined : decodeShown(row[at + 1], decode)));
-    });
+  const shownValuesOf = (key: string) => {
+    const row = known.get(key);
+    if (row === undefined || row.length < 2) return null;
+    if (row.length !== columns.length + 1) throw malformed('a row of another width');
+    return compared.map(at => (row[at + 1] === 0 ? undefined : decodeShown(row[at + 1], decode)));
+  };
+  for (let from = 0; from < entries.length;) {
+    const batch: typeof entries = [];
+    const shown: Array<ReturnType<typeof shownValuesOf>> = [];
     let maxUnits = NUMBER_TEXT_UNITS;
-    for (const row of shown) for (const value of row ?? []) if (typeof value === 'string') maxUnits = Math.max(maxUnits, value.length);
-    const stored = read(JSON.stringify(batch.map(([, { identity }]) => [identity])), compared.map(at => columns[at]), maxUnits);
+    // Each row is read as far as the longest start in every column.
+    const longest: number[] = compared.map(() => 0);
+    while (from < entries.length && batch.length < COMPARED_ROWS) {
+      const row = shownValuesOf(entries[from][0]);
+      if (row?.some(isPart)) {
+        const wider = longest.map((units, i) => { const value = row[i]; return isPart(value) ? Math.max(units, value.start.length) : units; });
+        if (batch.length > 0 && wider.reduce((sum, units) => sum + units, 0) * (batch.length + 1) > COMPARED_START_UNITS) break;
+        longest.splice(0, longest.length, ...wider);
+      }
+      for (const value of row ?? []) if (typeof value === 'string') maxUnits = Math.max(maxUnits, value.length);
+      batch.push(entries[from++]);
+      shown.push(row);
+    }
+    const starts = compared.map((_, i) => startOf(shown.map(row => row?.[i])));
+    const stored = read(JSON.stringify(batch.map(([, { identity }]) => [identity])), compared.map(at => columns[at]), maxUnits, starts);
     if (stored.length !== batch.length) return null;
     for (const [index, ...values] of stored) {
       const [key, { edited }] = batch[Number(index)];
@@ -280,8 +333,9 @@ export function differencesFromShown(comparison: ShownRowsComparison): ShownRows
       compared.forEach((at, i) => {
         const was = shownValues[i];
         if (was === undefined) return;
-        const now = values[i];
-        const same = now !== undefined && isShownValue(plainInteger(now), was);
+        const part = starts[i] && (values[i] as StoredPart | undefined);
+        const now = part ? part.value : values[i];
+        const same = now !== undefined && (isPart(was) ? isShownPart(part!, was) : isShownValue(plainInteger(now), was));
         if (!same) different.push(i);
         if (edited.has(at)) {
           if (!same) editedDifferent ??= i;
@@ -299,19 +353,46 @@ export function differencesFromShown(comparison: ShownRowsComparison): ShownRows
       if (first === undefined) {
         // The first the user has not been asked about, if they have been asked at all.
         const i = allowed ? different.find(d => !allowed.has(columns[compared[d]]))! : editedDifferent ?? different[0];
-        const from = quotedFrom(shownValues[i], values[i]);
-        first = { column: quoted(columns[compared[i]], ''), shown: describeValue(shownValues[i], from), now: describeValue(values[i], from) };
+        first = { column: quoted(columns[compared[i]], ''), ...describeDifference(shownValues[i], values[i], starts[i] !== undefined) };
       }
     }
   }
   return toAsk ? { differences, rows: rows.size, changed, unknown, ...first } : null;
 }
 
-function decodeShown(element: unknown, decode: ShownRowsComparison['decode']): CellValue | bigint {
-  // Bytes are never compared, so a request that carries some is not the page's.
-  if (!Array.isArray(element) || !(Number(element[0]) >= TAG.NULL && Number(element[0]) <= TAG.TEXT)) throw malformed('a value');
-  return decode(element);
+function decodeShown(element: unknown, decode: ShownRowsComparison['decode']): CellValue | bigint | ShownPart {
+  const tag = Array.isArray(element) ? element[0] : undefined;
+  if (typeof tag !== 'number' || !(tag >= TAG.NULL && tag <= TAG.BLOB)) throw malformed('a value');
+  const [, start, bytes] = element as unknown[];
+  if (tag < TAG.TEXT || (tag === TAG.TEXT && bytes === undefined)) return decode(element as unknown[]);
+  const isHex = tag !== TAG.TEXT;
+  if (typeof start !== 'string' || !Number.isSafeInteger(bytes) || (bytes as number) < 0 || (isHex && !/^(?:[0-9a-f]{2})*$/.test(start))) throw malformed('a value');
+  return { isBlob: tag === TAG.BLOB, isHex, start, bytes: bytes as number };
 }
+
+const isPart = (value: unknown): value is ShownPart => typeof value === 'object' && value !== null;
+
+/** What has to be read of a column to compare the parts shown of it, or undefined without any. */
+function startOf(values: unknown[]): PartStart | undefined {
+  const parts = values.filter(isPart);
+  if (parts.length === 0) return undefined;
+  const longest = (isHex: boolean) => parts.reduce((units, part) => (part.isHex === isHex ? Math.max(units, part.start.length) : units), 0);
+  return { bytes: longest(true) / 2, characters: longest(false) };
+}
+
+/** Text as either engine decodes bytes that are none: how many marks a run of them gives differs. */
+const withoutBadRuns = (text: string) => text.replace(/[\ufffd\ud800-\udfff]+/gu, '\ufffd');
+
+function isShownPart(stored: StoredPart, shown: ShownPart): boolean {
+  if (stored.bytes !== shown.bytes || isStoredBlob(stored.value) !== shown.isBlob || !(isStoredBlob(stored.value) || isStoredText(stored.value))) return false;
+  return shown.isHex
+    ? stored.hex !== null && stored.hex.startsWith(shown.start)
+    : stored.text !== null && withoutBadRuns(stored.text).startsWith(withoutBadRuns(shown.start.replace(/[\ud800-\udbff]$/, '')));
+}
+
+// As `read` answers them.
+const isStoredBlob = (value: unknown) => value instanceof Uint8Array && value.length === 0;
+const isStoredText = (value: unknown) => typeof value === 'string' || (value instanceof Uint8Array && value.length > 0);
 
 const plainInteger = (value: unknown) =>
   (typeof value === 'bigint' && Number.isSafeInteger(Number(value)) ? Number(value) : value);
@@ -320,7 +401,9 @@ function quoted(text: string, mark: string, from = 0): string {
   // Not half a surrogate pair, at either end.
   const start = from > 0 && /[\udc00-\udfff]/.test(text.charAt(from)) ? from + 1 : from;
   const rest = (start > 0 ? '…' : '') + text.slice(start, start + QUOTED_VALUE_UNITS);
-  return mark + (text.length - start <= QUOTED_VALUE_UNITS ? rest : rest.replace(/[\ud800-\udbff]$/, '') + '…') + mark;
+  const whole = text.length - start <= QUOTED_VALUE_UNITS ? rest : rest.replace(/[\ud800-\udbff]$/, '') + '…';
+  // Nor one that is stored so: the shell takes no answer with one.
+  return mark + whole.replace(/[\ud800-\udfff]/gu, '\ufffd') + mark;
 }
 
 /** Where the quotes of two texts start: at their start, unless they are alike as far as a quote goes. */
@@ -331,10 +414,27 @@ function quotedFrom(shown: unknown, now: unknown): number {
   return alike < QUOTED_VALUE_UNITS ? 0 : alike - QUOTED_VALUE_UNITS / 4;
 }
 
-/** A value as a refusal quotes it: text in quotes, so 'NULL' is not NULL and '5' is not 5. */
-function describeValue(value: unknown, from = 0): string {
+/** A value as a refusal quotes it: text in quotes, so 'NULL' is not NULL and '5' is not 5. `bytes`: the size, where it is known. */
+function describeValue(value: unknown, from: number, bytes?: number): string {
   if (value === undefined) return 'no value (the column is gone)';
   if (value === null) return 'NULL';
-  if (value instanceof Uint8Array) return value.length === 0 ? 'bytes' : 'a longer text';
+  // Grouped by hand: the native engine's runtime has no locales.
+  const size = bytes === undefined ? '' : ` of ${String(bytes).replace(/\B(?=(\d{3})+$)/g, ',')} ${bytes === 1 ? 'byte' : 'bytes'}`;
+  if (isStoredBlob(value)) return 'a BLOB' + size;
+  if (value instanceof Uint8Array) return size ? 'a text' + size : 'a longer text';
   return typeof value === 'string' ? quoted(value, '"', from) : String(value);
+}
+
+/** Both values of a difference: texts from where they differ, and what cannot be quoted by its size. */
+function describeDifference(was: unknown, stored: unknown, hasPart: boolean): { shown: string; now: string } {
+  const part = hasPart ? stored as StoredPart | undefined : undefined;
+  const quotable = (value: unknown, start: string | null) => (value instanceof Uint8Array && value.length > 0 && start ? start : value);
+  let shown: unknown = isPart(was) ? quotable(new Uint8Array(was.isBlob ? 0 : 1), was.isHex ? null : was.start) : was;
+  let now = part ? quotable(part.value, part.text) : stored;
+  // Alike as far as they are shown: only their sizes tell them apart.
+  if (typeof shown === 'string' && typeof now === 'string' && isPart(was) && now.startsWith(shown)) shown = now = new Uint8Array(1);
+  const from = quotedFrom(shown, now);
+  const texts = { shown: describeValue(shown, from, isPart(was) ? was.bytes : undefined), now: describeValue(now, from, part?.bytes) };
+  if (texts.shown === texts.now) texts.now = texts.now.replace(/^a /, 'a different ');
+  return texts;
 }

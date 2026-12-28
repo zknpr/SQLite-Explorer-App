@@ -29,7 +29,8 @@
 - When another program has changed a row since the table was read, deleting or editing it now asks
   first, on the native engine. The question shows the first difference and offers to load the table
   again or to go on anyway. A delete asks when any value shown has changed; an edit when its own cell
-  has, or most of the row's other values.
+  has, or most of the row's other values. Of a value too large for the grid to show in full, it notices
+  a change of the size or of the part shown.
 - Undo and redo of a saved cell edit no longer write into another row when another program has
   deleted the edited row and its id was used again, or has run `VACUUM`. They are refused, as for a
   cell that has changed.

@@ -323,7 +323,8 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   a name is bounded by the frame (`MAX_FRAME_BYTES`) or, in pieces, by `MAX_TRANSFER_UNITS`, like any other
   argument's; the page sends at most `MAX_SHOWN_ROWS_UNITS` of values, and the rows past it as rows without any. Column names are quoted
   identifiers of columns the table has, any other name is a difference; row identities are the one bound JSON
-  text; the values are compared in JavaScript and never reach SQL. The answer quotes one stored value, at
+  text; the values are compared in JavaScript and never reach SQL, only the lengths the worker measured of them do
+  (how much of a large value to read). The answer quotes one stored value, at
   most 80 units, of a table the page can read whole. `anyway` gives a page nothing it cannot do today: a
   change or an undo without `page` is made without the comparison. The comparison protects the user from another
   program's commit, not from the page.

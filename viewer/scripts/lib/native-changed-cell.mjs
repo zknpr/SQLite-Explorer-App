@@ -284,6 +284,7 @@ const CASES = [
                         expect(outcome.made, VALUES[index] + ' in ' + column + ': ' + outcome.message);
                         // As the page shows it: the generated columns are not known until it is read again.
                         page.rows[index][page.headers.indexOf(column)] = 'edited';
+                        delete page.oversizedCells?.[index]?.[page.headers.indexOf(column)];
                         for (const own of ['g', 's']) page.rows[index][page.headers.indexOf(own)] = undefined;
                         await save();
                     }
@@ -313,9 +314,7 @@ const CASES = [
             ddl: EVERY_KIND,
             async run({ read, del, other }) {
                 const page = await read('z');
-                // Not compared: bytes, text the page has as bytes or as its start only.
-                const compared = VALUES.map((value, index) => index).filter(index => !/^(CAST|x'|printf)|char\(0\)/.test(VALUES[index]));
-                for (const index of compared) {
+                for (const index of VALUES.keys()) {
                     other.exec(`UPDATE z SET v = ${VALUES[index] === 'NULL' ? "'x'" : 'NULL'} WHERE id = ${page.rows[index][0]}`);
                     const outcome = await del(page, [index]);
                     expect(!outcome.made && /Column "v"/.test(told(outcome)), VALUES[index] + ': ' + (told(outcome) ?? 'made'));
@@ -327,6 +326,52 @@ const CASES = [
             }
         }
     ]),
+    // Bytes, and values the grid shows the start of: by their size and by what it shows.
+    ...['UTF-8', 'UTF-16le'].flatMap(encoding => [
+        ['a BLOB, another of the same size', "x'0001'", "x'0002'", /showed a BLOB of 2 bytes and is now a different BLOB of 2 bytes/],
+        ['a BLOB, now longer', "x'00'", "x'0000'", /showed a BLOB of 1 byte and is now a BLOB of 2 bytes/],
+        ['a BLOB, now text', "x'61'", "'a'", /showed a BLOB of 1 byte and is now "a"/],
+        ['text that does not decode', "CAST(x'61ff62ff' AS TEXT)", "CAST(x'61ff63ff' AS TEXT)", /showed a text of 4 bytes and is now/],
+        ['a text, now one with half a surrogate pair', "'plain'", "CAST(x'61edb08062' AS TEXT)", /showed "plain" and is now "a\ufffd+b"/],
+        ['a very large BLOB, at its start', "zeroblob(3000000)", "CAST(x'01' || zeroblob(2999999) AS BLOB)", /showed a BLOB of 3,000,000 bytes and is now a different BLOB of 3,000,000 bytes/],
+        ['a very large BLOB, longer', "zeroblob(3000000)", "zeroblob(3000001)", /3,000,000 bytes and is now a BLOB of 3,000,001 bytes/],
+        ['a very large text, at its start', "printf('%.*c', 3000000, 'x')", "'y' || printf('%.*c', 2999999, 'x')", /showed "x+…" and is now "yx+…"/],
+        ['a very large text, longer', "printf('%.*c', 3000000, 'x')", "printf('%.*c', 3000001, 'x')", /showed a text of 3,000,000 bytes and is now a text of 3,000,001 bytes/]
+    ].filter(([what]) => encoding === 'UTF-8' || !/longer|decode|surrogate/.test(what)).map(([what, was, now, words]) => ({
+        name: `asked: a delete where only ${what} changed, ${encoding}`,
+        encoding,
+        ddl: `CREATE TABLE p(id INTEGER PRIMARY KEY, v); INSERT INTO p(v) VALUES (${was}), (${was});${OTHER_TABLE}`,
+        async run({ read, del, edit, save, other }) {
+            const page = await read('p');
+            other.exec(COMMIT_ELSEWHERE);
+            expectMade(await del(page, [0]));
+            await save();
+            other.exec(`UPDATE p SET v = ${now} WHERE id = 2`);
+            expectAsked(await del(page, [1]), words);
+            expectAsked(await edit(page, 1, 'v', 'mine'), words);
+        }
+    }))),
+    {
+        name: 'asked: a delete where only the BLOB in the last of 1,201 columns changed',
+        ddl: `CREATE TABLE p(id INTEGER PRIMARY KEY, ${Array.from({ length: 1200 }, (_, n) => 'c' + n).join(', ')}); INSERT INTO p(c0, c399, c400, c1199) VALUES (x'01', x'02', x'03', x'04'), (x'01', x'02', x'03', x'04');${OTHER_TABLE}`,
+        async run({ read, del, save, other }) {
+            const page = await read('p');
+            other.exec(COMMIT_ELSEWHERE);
+            expectMade(await del(page, [0]));
+            await save();
+            other.exec("UPDATE p SET c1199 = x'05' WHERE id = 2");
+            expectAsked(await del(page, [1]), /Column "c1199" showed a BLOB of 1 byte and is now a different BLOB of 1 byte/);
+        }
+    },
+    {
+        name: 'made: a delete where a very large value changed behind what the grid shows of it',
+        ddl: `CREATE TABLE p(id INTEGER PRIMARY KEY, v); INSERT INTO p(v) VALUES (zeroblob(3000000)), (printf('%.*c', 3000000, 'x'));`,
+        async run({ read, del, other }) {
+            const page = await read('p');
+            other.exec("UPDATE p SET v = CAST(zeroblob(2999999) || x'01' AS BLOB) WHERE id = 1; UPDATE p SET v = printf('%.*c', 2999999, 'x') || 'y' WHERE id = 2");
+            expectMade(await del(page, [0, 1]));
+        }
+    },
     // An undo or a redo of a saved edit, where the row is another one now and holds what the replay expects in the edited cell.
     ...[
         ['a row whose id was given to a new one', KEYED],

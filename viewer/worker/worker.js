@@ -11045,7 +11045,7 @@ const rowQuestions = new Map();
 const MAX_ROW_QUESTIONS = 8;
 let lastRowQuestion = 0;
 /** Columns one read of refuseChangedRows takes: a statement answers SQLITE_MAX_RESULT_COLUMNS at most. */
-const COMPARED_COLUMNS = 500;
+const COMPARED_COLUMNS = 400;
 
 /**
  * Refuses a change whose rows no longer hold what its page showed, natively
@@ -11125,22 +11125,35 @@ function compareWithShown(table, identity, { isLeftOut, ...comparison }) {
       : identity.columns.some(key => sqliteIdentifiersEqual(key.identifier, column))) || isLeftOut?.(column) === true,
     foldName: foldSqliteIdentifier,
     decode: (element) => decodeHistoryValueForJs(element, 0),
-    read: (idsJson, columns, maxUnits) => {
-      // Bytes are not compared, and a text longer than every shown one is another: neither is copied out.
-      const selects = columns.map((column) => {
-        if (declaredTypeOf(column) === undefined) return null;
+    read: (idsJson, columns, maxUnits, starts) => {
+      // Of bytes only the start the page shows is read, and a text longer than every shown one is another: neither is copied out.
+      const selects = columns.map((column, at) => {
+        if (declaredTypeOf(column) === undefined) return [];
         const cell = 't.' + escapeIdentifier(column);
-        return "CASE typeof(" + cell + ") WHEN 'blob' THEN x'' WHEN 'text' THEN CASE WHEN octet_length(" + cell + ") > ?2 THEN x'00' ELSE " +
+        const value = "CASE typeof(" + cell + ") WHEN 'blob' THEN x'' WHEN 'text' THEN CASE WHEN octet_length(" + cell + ") > ?2 THEN x'00' ELSE " +
           cell + ' END ELSE ' + cell + ' END';
+        const start = starts[at];
+        if (start === undefined) return [value];
+        // Numbers differencesFromShown measured.
+        const isBytes = "typeof(" + cell + ") IN ('blob', 'text')";
+        return [
+          value,
+          'CASE WHEN ' + isBytes + ' THEN octet_length(' + cell + ') END',
+          'CASE WHEN ' + isBytes + ' THEN lower(hex(substr(CAST(' + cell + ' AS BLOB), 1, ' + start.bytes + '))) END',
+          "CASE typeof(" + cell + ") WHEN 'text' THEN substr(" + cell + ', 1, ' + start.characters + ') END'
+        ];
       });
       const stored = new Map();
       for (let from = 0; from === 0 || from < columns.length; from += COMPARED_COLUMNS) {
         const part = selects.slice(from, from + COMPARED_COLUMNS);
-        const read = part.filter(select => select !== null);
-        for (const [seq, ...values] of engineHistory.readNamedRows(table, identity, idsJson, read, 3 * maxUnits)) {
+        for (const [seq, ...values] of engineHistory.readNamedRows(table, identity, idsJson, part.flat(), 3 * maxUnits)) {
           const row = stored.get(Number(seq)) ?? [Number(seq)];
           let next = 0;
-          for (const select of part) row.push(select === null ? undefined : values[next++]);
+          for (const { length } of part) {
+            const [value, bytes, hex, text] = values.slice(next, next + length);
+            next += length;
+            row.push(length > 1 ? { value, bytes: Number(bytes ?? 0), hex, text } : value);
+          }
           stored.set(Number(seq), row);
         }
       }

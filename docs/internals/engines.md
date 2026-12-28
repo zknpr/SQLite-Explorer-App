@@ -374,9 +374,13 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   - A delete is asked about when any shown value of a row is another one; an edit when an edited cell is, or
     when more than half of the row's other shown columns are, so one column that always changes does not ask
     in a table of some width.
-  - Not compared, and not counted: the identity; a value the page cannot know exactly (bytes, the shown
-    start of an oversized value, text that did not decode); NULL both times. An integer past 2^53 goes by its
-    exact text. A cell shows what was typed, so a number and the text affinity makes of it are the same
+  - Not compared, and not counted: the identity; an integer past 2^53 without its exact text; NULL both times.
+    A BLOB, and a value the page has the start of or only the bytes of (`oversizedCells`: cut for the page's room, or text
+    that did not decode), goes as `[tag, start, size]` (`encodePart`) and is compared by its class, its exact size and
+    that start (`isShownPart`). So a change behind the start that leaves the size is not noticed: seeing it would take a
+    read of every large value whole with each page. The engine reads no more of a stored value than the longest start shown in
+    its column, for so many rows at a time that it stays within `COMPARED_START_UNITS`. Runs of replacement marks count as
+    one, since the engines decode broken bytes to different numbers of them. A cell shows what was typed, so a number and the text affinity makes of it are the same
     (`isShownValue`). A shown column the table no longer has is a difference. A row the page has no values of
     is always asked about, and rows read under different versions, or under none, always send their values.
   - The refusal is `ERR_ROWS_CHANGED`: how many rows, and the first difference, shortened to the part that
