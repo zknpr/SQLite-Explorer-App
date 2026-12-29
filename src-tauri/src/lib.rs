@@ -5209,7 +5209,8 @@ fn opens_for_later_starts(app: &AppHandle) -> impl Fn(running_app::Request, Box<
         let (files, refused) = startup_database_paths(files);
         let shell = app.clone();
         let queued = app.run_on_main_thread(move || {
-            running_app::take(line, || open_for_a_later_start(&shell, &activation, files, refused));
+            let takes = || shell.try_state::<running_app::RunningApp>().is_some_and(|running| running.takes());
+            running_app::take(line, || takes() && open_for_a_later_start(&shell, &activation, files, refused));
         });
         if let Err(e) = queued {
             eprintln!("could not open what another start asked for: {e}");

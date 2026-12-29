@@ -180,9 +180,8 @@ fn ask(line: &mut dyn Line, request: &[u8], waits: Waits) -> Asked {
         _ => return Asked::NotTaken,
     }
     let until = Instant::now() + waits.given_up;
-    if line.send(&[GIVEN_UP]).is_err() {
-        return Asked::GaveUp;
-    }
+    // Not sent where the app has just hung up, which it does with its answer: that is read below.
+    let _ = line.send(&[GIVEN_UP]);
     loop {
         match answer(line, until) {
             Ok(TAKEN) => return Asked::Taken,
@@ -294,6 +293,12 @@ impl RunningApp {
     /// The app has started: what waited is opened now.
     pub(crate) fn opens(&self, open: impl Fn(Request, Box<dyn Line>) + Send + Sync + 'static) {
         self.shared.set(Phase::Running(Arc::new(open)));
+    }
+
+    /// Whether it takes files now. Asked right before they are opened (`take`): a request can be on its
+    /// way to the main thread when `stop` comes.
+    pub(crate) fn takes(&self) -> bool {
+        matches!(*self.shared.phase.lock().unwrap(), Phase::Running(_))
     }
 
     /// Takes nothing more and gives the address up, before the app ends or is replaced: the next
@@ -544,6 +549,23 @@ mod tests {
         assert!(matches!(start_at(address(&place), &files(&["/a.db"]), waits), Start::HandedOver));
     }
 
+    /// The app took the files and hung up before the start said that it gives up: the answer is there to be read.
+    #[test]
+    fn files_taken_right_before_the_start_gives_up_are_the_apps() {
+        struct HungUp(Vec<Option<u8>>);
+        impl Line for HungUp {
+            fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
+                if bytes == [GIVEN_UP] { Err(io::ErrorKind::BrokenPipe.into()) } else { Ok(()) }
+            }
+            fn receive(&mut self, buffer: &mut [u8], _: Instant) -> io::Result<()> {
+                buffer[0] = self.0.remove(0).ok_or(io::ErrorKind::TimedOut)?;
+                Ok(())
+            }
+        }
+        assert_eq!(ask(&mut HungUp(vec![Some(RUNNING), None, Some(TAKEN)]), b"", SHORT), Asked::Taken);
+        assert_eq!(ask(&mut HungUp(vec![Some(RUNNING), None, None]), b"", SHORT), Asked::GaveUp);
+    }
+
     /// The app does not take them, and goes on not taking them: opened by the start.
     #[test]
     fn a_start_opens_what_the_app_refuses() {
@@ -577,6 +599,23 @@ mod tests {
         next.go_on(move |request, line| take(line, || opened.send(request).is_ok()));
         assert!(matches!(start_at(address(&place), &files(&["/c.db"]), SHORT), Start::HandedOver));
         assert_eq!(again.try_iter().count(), 1);
+    }
+
+    /// A request that is on its way to the main thread when the app stops taking them: opened by its start.
+    #[test]
+    fn a_request_that_crosses_the_apps_end_is_not_the_apps() {
+        let place = place();
+        let app = becomes_the_app(start_at(address(&place), &files(&[]), SHORT));
+        let (asked, on_its_way) = mpsc::channel();
+        app.opens(move |_, line| asked.send(line).unwrap());
+        assert!(app.takes());
+        std::thread::scope(|scope| {
+            let start = scope.spawn(|| start_at(address(&place), &files(&["/a.db"]), Waits { again: Duration::ZERO, ..SHORT }));
+            let line = on_its_way.recv().unwrap();
+            app.stop();
+            take(line, || app.takes());
+            assert!(matches!(start.join().unwrap(), Start::Here(_)));
+        });
     }
 
     /// What is not a request of this version is refused before anything is opened or much is read.
@@ -639,8 +678,12 @@ mod tests {
         assert!(matches!(start_at(address(&place), &files(&[]), SHORT), Start::Here(None)));
 
         let on = |screen: &str| transport::Address::in_folder(private.clone(), &[None, Some(screen.into())]);
-        let _here = becomes_the_app(start_at(on(":0"), &files(&[]), SHORT));
+        let here = becomes_the_app(start_at(on(":0"), &files(&[]), SHORT));
         let _there = becomes_the_app(start_at(on(":10"), &files(&[]), SHORT));
+        let _second = becomes_the_app(start_at(on(":0.1"), &files(&[]), SHORT));
+        let opened = opens_all(&here);
+        assert!(matches!(start_at(on(":0.0"), &files(&["/a.db"]), SHORT), Start::HandedOver), "the same screen as :0");
+        assert_eq!(opened.try_iter().count(), 1);
     }
 
     #[test]

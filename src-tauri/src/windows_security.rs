@@ -27,12 +27,12 @@ use windows_sys::Win32::Security::{
     AddAccessAllowedAceEx, EqualSid, GetAce, GetFileSecurityW, GetKernelObjectSecurity, GetLengthSid,
     GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation, InitializeAcl,
     InitializeSecurityDescriptor, SetKernelObjectSecurity, SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
-    TokenElevationType, TokenElevationTypeFull, TokenOwner, TokenSessionId, TokenUser,
+    TokenElevationType, TokenElevationTypeFull, TokenIntegrityLevel, TokenOwner, TokenSessionId, TokenUser,
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, INHERITED_ACE,
     OBJECT_INHERIT_ACE,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
     SECURITY_DESCRIPTOR, SE_DACL_AUTO_INHERITED, SE_DACL_AUTO_INHERIT_REQ, SE_DACL_PROTECTED, TOKEN_INFORMATION_CLASS,
-    TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+    TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FileDispositionInfo, FileDispositionInfoEx, FileRemoteProtocolInfo,
@@ -128,8 +128,8 @@ impl TokenSid {
     }
 }
 
-/// Whether process `id` is this process's user's and runs without an administrator's rights beside
-/// their own: not started with "Run as administrator" or a prompt for them. Where Windows gives an
+/// Whether process `id` is this process's user's, at the same integrity level (Windows gives what it
+/// confines a lower one), and runs without an administrator's rights beside their own: not started with "Run as administrator" or a prompt for them. Where Windows gives an
 /// account no second, lesser token (its built-in administrator, or no such prompts at all), every
 /// process of it has the same rights and is a plain one.
 pub(crate) fn is_plain_copy_of_this_user(id: u32) -> io::Result<bool> {
@@ -142,8 +142,15 @@ pub(crate) fn is_plain_copy_of_this_user(id: u32) -> io::Result<bool> {
     let process = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(process) };
     let theirs = TokenSid { buffer: token_information_of(process.as_raw_handle(), TokenUser)?, owner: false };
     let elevation = token_information_of(process.as_raw_handle(), TokenElevationType)?;
-    // SAFETY: both SIDs are live in their buffers. The second buffer holds a TOKEN_ELEVATION_TYPE.
-    Ok(unsafe { EqualSid(theirs.sid(), TokenSid::user()?.sid()) != 0 && *(elevation.as_ptr() as *const i32) != TokenElevationTypeFull })
+    let (their_level, level) = (token_information_of(process.as_raw_handle(), TokenIntegrityLevel)?, token_information(TokenIntegrityLevel)?);
+    // SAFETY: a buffer of that class holds a TOKEN_MANDATORY_LABEL.
+    let level_in = |buffer: &[u64]| unsafe { (*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid };
+    // SAFETY: the SIDs are live in their buffers. The elevation's holds a TOKEN_ELEVATION_TYPE.
+    Ok(unsafe {
+        EqualSid(theirs.sid(), TokenSid::user()?.sid()) != 0
+            && EqualSid(level_in(&their_level), level_in(&level)) != 0
+            && *(elevation.as_ptr() as *const i32) != TokenElevationTypeFull
+    })
 }
 
 /// This process's user and logon session, as a name can hold them.

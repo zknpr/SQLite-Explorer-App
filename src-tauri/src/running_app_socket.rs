@@ -62,7 +62,9 @@ impl Address {
     pub(crate) fn in_folder(folder: PathBuf, screen: &[Option<OsString>]) -> Address {
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
         for part in screen {
-            digest.update(part.as_deref().unwrap_or_default().as_bytes());
+            let part = part.as_deref().unwrap_or_default().as_bytes();
+            // ":0.0" is ":0": Xfce's panel starts programs with the one, its file manager with the other.
+            digest.update(part.strip_suffix(b".0").unwrap_or(part));
             digest.update(&[0]);
         }
         // Short: a socket's whole path has room for 107 bytes.

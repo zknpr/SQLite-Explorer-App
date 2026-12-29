@@ -282,3 +282,66 @@ impl Listener {
         self.next.lock().unwrap().take();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Security::{
+        CreateWellKnownSid, DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenIntegrityLevel, TokenPrimary,
+        WinLowLabelSid, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, TerminateProcess, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+        PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    fn done(ok: windows_sys::core::BOOL) {
+        assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+    }
+
+    /// A process of this user at a lower integrity level is not this user's app.
+    #[test]
+    fn a_confined_process_takes_no_part() {
+        assert!(is_plain_copy_of_this_user(std::process::id()).unwrap());
+        let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY;
+        let (mut own, mut confined) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let mut low = [0u64; 9];
+        let mut size = std::mem::size_of_val(&low) as u32;
+        let mut command: Vec<u16> = "cmd.exe\0".encode_utf16().collect();
+        // SAFETY: every pointer is to a live local of the type and size the call takes; both structures may
+        // start as zero. The process never runs: it is ended while still suspended.
+        let (process, id) = unsafe {
+            done(OpenProcessToken(GetCurrentProcess(), access, &mut own));
+            let own = owned(own).unwrap();
+            done(DuplicateTokenEx(own.as_raw_handle(), access, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut confined));
+            let confined = owned(confined).unwrap();
+            done(CreateWellKnownSid(WinLowLabelSid, std::ptr::null_mut(), low.as_mut_ptr().cast(), &mut size));
+            let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: low.as_mut_ptr().cast(), Attributes: 0x20 } };
+            let length = std::mem::size_of_val(&label) as u32 + size;
+            done(SetTokenInformation(confined.as_raw_handle(), TokenIntegrityLevel, (&raw const label).cast(), length));
+            let mut startup: STARTUPINFOW = std::mem::zeroed();
+            startup.cb = std::mem::size_of_val(&startup) as u32;
+            let mut started: PROCESS_INFORMATION = std::mem::zeroed();
+            done(CreateProcessAsUserW(
+                confined.as_raw_handle(),
+                std::ptr::null(),
+                command.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                std::ptr::null(),
+                std::ptr::null(),
+                &startup,
+                &mut started,
+            ));
+            drop(owned(started.hThread));
+            (owned(started.hProcess).unwrap(), started.dwProcessId)
+        };
+        let taken = is_plain_copy_of_this_user(id);
+        // SAFETY: the process this test started.
+        done(unsafe { TerminateProcess(process.as_raw_handle(), 1) });
+        assert!(!taken.unwrap());
+    }
+}
