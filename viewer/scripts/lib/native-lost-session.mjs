@@ -267,6 +267,7 @@ async function exportCase(binary, scratch) {
         same(exported.content?.success, false, 'the export');
         const packed = await session.invoke('fetchTableData', ['t', { columns: ['rowid', 'code'], limit: 10, offset: 0, pageTransport: 'packed' }]);
         same([packed.packed !== undefined, nativePageResponse(packed.packed, parsePackedPagePayload(packed.packed).head.messageId).content.sessionsLost], [true, 1], 'a packed page');
+        same((await ask('fetchSchema', [])).sessionsLost, 1, 'the list of tables');
         same([(await pageOf({})).sessionsLost, (await ask('runQuery', ['COMMIT'])).sessionsLost], [1, 1], 'a page of rows, and a refused COMMIT');
         await ask('runQuery', ['BEGIN']);
         same((await ask('runQuery', ['ROLLBACK'])).sessionsLost, 1, 'a transaction the host ends is none of them');

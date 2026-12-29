@@ -968,8 +968,9 @@ const NATIVE_JSON_ANSWER = Symbol.for('sqlite-explorer.native-json-answer');
 
 /** Such an answer, written into its frame as it is; one over the cap is answered as sendGuarded answers it. */
 function sendJsonAnswer(messageId, json) {
+  noteLostSession();
   try {
-    transport.postFrame(encodeResponseFrame(messageId, json));
+    transport.postFrame(encodeResponseFrame(messageId, json, undefined, lostSessions()));
   } catch (error) {
     sendGuarded(frameErrorResponse(nameEngineFailure(error), messageId));
   }
