@@ -1738,7 +1738,7 @@ async function runConsoleInFrame(content) {
   }
   const sessionState = () => ({ open: activeDb?.inTransaction === true });
 
-  consoleReply = { reserveBytes: session === undefined ? 0 : NATIVE_SESSION_RESERVE_BYTES, measured: null };
+  consoleReply = { reserveBytes: NATIVE_SESSION_RESERVE_BYTES, measured: null };
   let captured;
   let measured;
   // Whether this frame's BEGIN ran: only a transaction it began is its to
@@ -1760,6 +1760,7 @@ async function runConsoleInFrame(content) {
       activeConsoleRun = null;
     }
   } catch (error) {
+    noteLostSession();
     sendGuarded({
       channel: 'rpc',
       content: {
@@ -1773,6 +1774,10 @@ async function runConsoleInFrame(content) {
     consoleReply = null;
   }
 
+  // The end of a transaction that the run does not name as its own is SQLite's:
+  // of an explained statement, or of a run refused before its first one.
+  const ran = captured.success === true ? captured.data : undefined;
+  if (ran?.committed !== true && ran?.rolledBackTo !== 'transaction' && ran?.rolledBack !== null) noteLostSession();
   let nativeSession;
   if (session !== undefined) {
     nativeSession = sessionState();
@@ -1785,7 +1790,7 @@ async function runConsoleInFrame(content) {
       }
     }
   }
-  const more = nativeSession === undefined ? undefined : { nativeSession, ...lostSessions() };
+  const more = nativeSession === undefined ? lostSessions() : { nativeSession, ...lostSessions() };
   if (captured.success === true) {
     let frame = null;
     try {
@@ -1885,7 +1890,7 @@ async function dispatchFrame(event) {
     refusalNamesSession = servesSessionChange || (activeDb !== null && content?.kind === 'invoke'
       && content.targetMethod === 'runQuery' && content.payload?.[0] === 'COMMIT');
     if (content?.kind === 'invoke') {
-      // A console run's answer, and its `nativeSession`, say what it ended.
+      // A console run may end it itself: runConsoleInFrame tells that from a loss.
       if (content.targetMethod === 'runConsole' || content.targetMethod === 'closeCellReadSession'
         || content.targetMethod === 'initializeDatabase') frameEndsSession = 'always';
       else if (servesSessionChange || content.targetMethod === 'runQuery') frameEndsSession = 'answered';

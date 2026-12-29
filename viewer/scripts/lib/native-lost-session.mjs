@@ -19,6 +19,7 @@ import { startSidecar } from './native-sidecar-lane.mjs';
 const EDIT_LIMIT = 1048576;
 const TABLES = 'PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;' +
     "CREATE TABLE t(id INTEGER PRIMARY KEY, code TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');" +
+    "CREATE VIRTUAL TABLE words USING fts5(word); INSERT INTO words VALUES ('one');" +
     'CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT);' +
     'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO big SELECT i, hex(randomblob(3000)) FROM n;';
 
@@ -30,6 +31,18 @@ const refusedFor = (outcome, reason, what) => {
 };
 /** Rows of `big` at a page the connection has not read yet. */
 const BIG_PAGE = ['big', { columns: ['rowid', 'v'], limit: 20, offset: 300 }];
+
+/**
+ * An edit, and a DDL statement taken back: SQLite then opens each virtual table
+ * again when a statement first names it, and a full-text table reads its own
+ * tables for that, as the statement compiles. The small cache holds none of them.
+ */
+async function editThenForgetSchema({ host, edit }) {
+    await host.invoke('runConsole', ['PRAGMA cache_size = 10', {}]);
+    same(await edit(1, 'first'), 'ok', 'the edit');
+    const run = await host.invoke('runConsole', ['SAVEPOINT s; CREATE TABLE later(x); ROLLBACK TO s; RELEASE s; SELECT sum(length(v)) FROM big', {}]);
+    same([run.error, run.mutated, host.hasUnsavedChanges()], [undefined, false, true], 'the DDL taken back');
+}
 
 const CASES = [
     {
@@ -132,6 +145,46 @@ const CASES = [
             await edit(2, 'second');
             await host.saveToDisk();
             same(codes(), 'a second c', 'the file');
+        }
+    },
+    // editThenForgetSchema: the statement below fails as it compiles.
+    ...['SELECT * FROM words', "INSERT INTO words VALUES ('two')", "UPDATE t SET code = 'third' WHERE id = 3; SELECT * FROM words"].map((sql) => ({
+        name: `a console statement that fails before it runs: ${sql}`,
+        async run({ host, edit, failing, page, codes }) {
+            await editThenForgetSchema({ host, edit });
+            const run = await failing(() => host.invoke('runConsole', [sql, {}]));
+            refusedFor(JSON.stringify(run), /vtable constructor failed.*were discarded/, 'the statement');
+            same([run.rolledBackTo, host.hasUnsavedChanges(), await page()], ['transaction', false, 'a b c'], 'after it');
+            await edit(2, 'second');
+            await host.saveToDisk();
+            same(codes(), 'a second c', 'the file');
+        }
+    })),
+    {
+        name: 'an explained statement that fails',
+        async run({ host, edit, failing, page, codes, told }) {
+            await editThenForgetSchema({ host, edit });
+            const run = await failing(() => host.invoke('runConsole', ['SELECT * FROM words', { explain: true }]));
+            refusedFor(run.error ?? 'ok', /vtable constructor failed/, 'the plan');
+            same([host.hasUnsavedChanges(), told.length, await page()], [false, 1, 'a b c'], 'after it');
+            await edit(2, 'second');
+            await host.saveToDisk();
+            same([codes(), told.length], ['a second c', 1], 'the file');
+        }
+    },
+    {
+        name: 'a console script that ends the transaction itself loses nothing',
+        async run({ host, edit, page, codes, told }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            await host.invoke('runConsole', ['COMMIT', {}]);
+            same([codes(), host.hasUnsavedChanges(), told.length], ['first b c', false, 0], 'after a COMMIT');
+            same(await edit(2, 'second'), 'ok', 'an edit after it');
+            await host.invoke('runConsole', ['ROLLBACK', {}]);
+            same([await page(), host.hasUnsavedChanges(), told.length], ['first b c', false, 0], 'after a ROLLBACK');
+            await host.invoke('runConsole', ['ROLLBACK', {}]);
+            same([await edit(3, 'third'), told.length], ['ok', 0], 'an edit after a ROLLBACK of nothing');
+            await host.saveToDisk();
+            same(codes(), 'first b third', 'the file');
         }
     },
     {

@@ -47,7 +47,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   (`desktop-host.js` `noteLostSessions`), or a change made next would be recorded beside the lost ones and the Save
   after it, which commits only that one, would say that all are saved. It clears the history, ends a waiting Save, loads
   the table again and tells the user in a message that stays (`changesLost`). A refusal that names its own loss is left
-  to its caller. A `COMMIT` sent before the host knew fails. The native lane's `lost-session` cases provoke it: a
+  to its caller. A console run may end the transaction itself, so its frame counts only an end its answer does not name
+  (an explained statement, a run refused before its first). A statement can lose it as it compiles, before it runs: a
+  virtual table is opened then and reads its own tables (`trackConsoleTransaction` `settle`). A `COMMIT` sent before the host knew fails. The native lane's `lost-session` cases provoke it: a
   `-wal` cut short under the sidecar. The WebAssembly engine has no session transaction, and its file is in memory.
   A WebAssembly Save writes the image the worker exports, and marks as saved the history as it stood when
   that image was taken (`exportForSave`): a change made while the file is written, or while the user

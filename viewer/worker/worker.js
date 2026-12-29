@@ -3142,6 +3142,21 @@ function trackConsoleTransaction(countersAtStart) {
         startLive = false;
       }
       inTxn = now;
+    },
+    /**
+     * At the run's end: a transaction no statement above ended is one SQLite
+     * rolled back between them. A statement can fail that way as it compiles
+     * (a virtual table is opened then, and reads its own tables).
+     */
+    settle() {
+      if (inTxn !== true || connectionInTransaction() !== false) return;
+      inTxn = false;
+      pending = false;
+      made.length = 0;
+      if (startLive) {
+        startLive = false;
+        state.ended = 'rollback';
+      }
     }
   };
 }
@@ -3552,6 +3567,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     // executes, and `mutated` here is what proves it to the host on every
     // run (the host skips its session-transaction bracket for EXPLAIN on the
     // strength of this contract, and still honours a `mutated: true`).
+    const openBefore = connectionInTransaction() === true;
     try {
       const plan = executeWithProgressHandler(
         () => readQueryPlan(sql, typed.params),
@@ -3567,7 +3583,10 @@ async function runConsole(sql, options = {}, cancellationFlag) {
         explain: true,
         multiStatement: false,
         statementsSkipped: false,
-        ...mutationMetadataAfterFailure()
+        ...mutationMetadataAfterFailure(),
+        // A failure that made SQLite roll the transaction back left nothing in
+        // it, though the counters may not read any more to say so.
+        ...(openBefore && connectionInTransaction() === false ? { mutated: false } : {})
       };
     }
   }
@@ -3976,8 +3995,9 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     const message = error?.name === 'ConsoleStoppedError' && error.before !== undefined
       ? getErrorMessage(error)
       : `statement ${statementIndex}: ${getErrorMessage(error)}`;
-    // A statement that ran and failed; one that failed to prepare changed nothing.
+    // A statement that ran and failed; one that failed to prepare changed no row.
     if (currentStatementText !== null) consoleTransaction.after(currentStatementText, false);
+    consoleTransaction.settle();
     // A failed statement may have rolled the transaction back with it.
     keyOrderConsoleDrops += 1;
     const metadata = { ...mutationMetadataAfterFailure(), ...consoleMutation(consoleTransaction) };
@@ -4005,6 +4025,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   // pragma is left alone), so they are still the database's. Where they could
   // not be read, they are read again, and a run they still cannot be read
   // after answers as the failure path does: its statements ran.
+  consoleTransaction.settle();
   const metadata = { ...mutationMetadataAfterFailure(consoleTransaction.lastCounters), ...consoleMutation(consoleTransaction) };
   const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
   settleHistoryDrops('runConsole');

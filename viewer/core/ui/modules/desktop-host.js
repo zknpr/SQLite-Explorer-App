@@ -1479,7 +1479,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                             nativeContent(envelope.content);
                         }
                         // Before the call settles: what its caller records next belongs to the session after the loss.
-                        noteLostSessions(entry, nativeDbId, envelope?.content, unsaved);
+                        noteLostSessions(entry, nativeDbId, envelope?.content, method, unsaved);
                         settleFromEnvelope(envelope, entry.dbId);
                         // The Rust proxy routes by dbId + messageId, so the
                         // response is ours; if it somehow wasn't, fail this call
@@ -1747,17 +1747,18 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * Save committed only what came after them and called everything saved. So
      * the history goes at once, and the user is told. A refusal that names its
      * own loss is left to its caller (reconcileTxnAfterMutationFailure,
-     * endSessionTxn), which knows what it was for. `unsaved`: whether anything was
+     * endSessionTxn), which knows what it was for; a refused console run has
+     * none that does. `unsaved`: whether anything was
      * unsaved before the call, where the history has moved already (an undo or redo).
      */
-    function noteLostSessions(entry, nativeDbId, content, unsaved = entry.tracker.hasUncommittedChanges()) {
+    function noteLostSessions(entry, nativeDbId, content, method, unsaved = entry.tracker.hasUncommittedChanges()) {
         const count = content?.sessionsLost;
         if (!Number.isSafeInteger(count) || entry.engine !== 'native' || entry.nativeDbId !== nativeDbId || entry.invalidatedError) return;
         const known = entry.lostSessions.nativeDbId === nativeDbId ? entry.lostSessions.count : 0;
         if (count <= known) return;
         entry.lostSessions = { nativeDbId, count };
         const refused = content.success === false;
-        if (refused && count === known + 1 && isNativeSessionState(content.nativeSession)
+        if (refused && method !== 'runConsole' && count === known + 1 && isNativeSessionState(content.nativeSession)
             && !content.nativeSession.open && content.nativeSession.heldNothing !== true) return;
         // Only a cell read session's own transaction: it held no change.
         if (!entry.nativeTxnOpen && !unsaved) return;

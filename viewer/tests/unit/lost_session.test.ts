@@ -23,6 +23,7 @@ async function losingSession() {
       lose();
       delete answer.content.data;
       Object.assign(answer.content, { success: false, errorMessage: 'disk I/O error' });
+      if (answer.content.nativeSession) answer.content.nativeSession = { open: false };
     }
     if (lost > 0) answer.content.sessionsLost = lost;
     return JSON.stringify(answer);
@@ -50,6 +51,19 @@ test('a read that fails and takes the unsaved changes with it is told once, with
   assert.equal(host.hasUnsavedChanges(), true);
   await host.saveToDisk();
   assert.deepEqual(engine.saved, [1], 'the Save holds the change made after it');
+});
+
+test('a console run refused before its first statement tells of them like a read', async () => {
+  const { host, edit, failNext, losses, engine } = await losingSession();
+  await edit('one');
+  failNext('runConsole');
+  await assert.rejects(host.invoke('runConsole', ["UPDATE t SET v = 'x'", {}]), /disk I\/O error/);
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.deepEqual(losses().map(loss => loss.reason), ['disk I/O error']);
+  await edit('two');
+  engine.pending.splice(0, engine.pending.length, 'edit');
+  await host.saveToDisk();
+  assert.deepEqual([engine.saved, losses().length], [[1], 1]);
 });
 
 test('one that no answer named is told with the next answer, before that one is recorded', async () => {
