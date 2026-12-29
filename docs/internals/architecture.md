@@ -27,7 +27,8 @@ What the parts are, every command with its details, and how the repository came 
   dialog-mediated file access behind a **session allowlist**, atomic saves, the settings
   store, zoom persistence, the recents store, Finder file associations
   (`bundle.fileAssociations` mirrors `DB_EXTENSIONS` — a cargo test holds them in
-  lockstep), and a strict CSP. `RunEvent::Opened` delivers association opens; they park in
+  lockstep), and a strict CSP. One process runs for all windows, also on Windows and Linux, where a later
+  start hands its files over (`running_app.rs`, `files.md`). `RunEvent::Opened` delivers association opens on macOS; they park in
   `PendingOpen` until the page signals `viewer_ready`, then flush in arrival order through
   `deliver_opens` — a QUEUE bounded by `MAX_PARKED_OPENS`, because a cold-start Finder
   multi-selection admits every path before the page is ready and a single slot kept only

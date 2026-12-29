@@ -46,6 +46,14 @@ mod update_key;
 /// main thread.
 mod handed_over;
 use handed_over::{look_apart, HandedOver, LOOK_WAIT};
+/// A start while the app is already running hands it its files (Windows, Linux).
+#[cfg(any(windows, target_os = "linux", all(test, unix)))]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+mod running_app;
+#[cfg(windows)]
+mod running_app_pipe;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod running_app_socket;
 /// The writer of the shell's own small files, off the main thread.
 mod state_writer;
 use state_writer::StateWriter;
@@ -3747,6 +3755,9 @@ fn set_unsaved_state(
         // A file the page has open that the shell cannot key is not guarded: said once.
         Ok(synced) => {
             let state = window_state(&windows, window.label());
+            // What it has opened is no longer on its way there.
+            #[cfg(any(windows, target_os = "linux"))]
+            databases_in(&windows, &app.state::<OpenFiles>(), window.label(), std::time::Instant::now());
             for (path, sentence) in synced.unresolvable {
                 if state.unguarded_told.lock().unwrap().insert(path) {
                     tell_user(&app, Some(window.label()), "Database Not Guarded", &[sentence]);
@@ -3897,6 +3908,16 @@ impl Drop for QuitPrompt {
     }
 }
 
+/// The window that question is on, or was last.
+static QUIT_ASKED_ON: Mutex<Option<String>> = Mutex::new(None);
+
+/// The window the open question about every window's unsaved work is on, if it is open. It stays in
+/// front: behind another window of the app it would be out of sight, and Quit seem to do nothing.
+#[cfg(any(windows, target_os = "linux"))]
+fn quit_asked_on() -> Option<String> {
+    QUIT_PROMPT.load(Ordering::Acquire).then(|| QUIT_ASKED_ON.lock().unwrap().clone()).flatten()
+}
+
 /// The quit counterpart. Same discipline: ask, and exit only on confirm.
 fn confirm_then_quit(app: &AppHandle, databases: u32) {
     // At most ONE question on screen, app-wide — see `QuitPrompt`. A quit
@@ -3915,6 +3936,7 @@ fn confirm_then_quit(app: &AppHandle, databases: u32) {
     // `confirm_then_close`. With no window left there is nothing to attach to,
     // and rfd's unattached alert is the fallback.
     let parent = target_window(app).and_then(|label| app.get_webview_window(&label));
+    *QUIT_ASKED_ON.lock().unwrap() = parent.as_ref().map(|window| window.label().to_string());
     let app = app.clone();
     // Same shape, and the same reason, as `confirm_then_close`: the non-blocking
     // form presented nothing from this menu-event handler, so Quit with unsaved
@@ -4082,6 +4104,9 @@ pub(crate) struct WindowState {
     /// The paths this window's page reported open that could not be resolved, and so
     /// are not guarded, which the user has been told about (once per path).
     unguarded_told: Mutex<HashSet<PathBuf>>,
+    /// The files sent to this window's page that it has not opened yet, by when (`databases_in`).
+    #[cfg(any(test, windows, target_os = "linux"))]
+    opening: Mutex<HashMap<PathBuf, std::time::Instant>>,
 }
 
 /// How many of a window's open databases have unsaved changes, as last pushed by
@@ -4217,6 +4242,8 @@ impl Default for WindowState {
             unsaved_reports: AtomicU64::new(0),
             generations: Mutex::new(HashMap::new()),
             unguarded_told: Mutex::new(HashSet::new()),
+            #[cfg(any(test, windows, target_os = "linux"))]
+            opening: Mutex::default(),
         }
     }
 }
@@ -4324,6 +4351,8 @@ fn finish_state_writes(app: &AppHandle) {
 }
 
 fn finish_app_exit(app: &AppHandle) {
+    // First: a file opened from here on, and this app's own restart, is an app of its own.
+    take_later_starts(app, false);
     #[cfg(target_os = "macos")]
     clipboard::remove_input_monitor();
     close_all_sidecars(app);
@@ -4409,7 +4438,8 @@ fn request_quit(app: &AppHandle) {
     }
 }
 
-fn open_new_window(app: &AppHandle) {
+/// Answers its label, or `None` where there is none: the user has been told, or stderr.
+fn open_new_window(app: &AppHandle) -> Option<String> {
     let label = next_window_label();
     // New windows inherit the persisted zoom as their starting point — the same
     // value the main window restores at boot — rather than starting at 1.0 and
@@ -4433,7 +4463,7 @@ fn open_new_window(app: &AppHandle) {
                 if let Err(e) = webview.destroy() {
                     eprintln!("could not destroy the unprotected window: {e}");
                 }
-                return;
+                return None;
             }
             if let Err(e) = fit_window_to_work_area(&webview) {
                 eprintln!("could not fit the new window to the desktop: {e}");
@@ -4442,6 +4472,7 @@ fn open_new_window(app: &AppHandle) {
             if let Err(e) = webview.set_zoom(zoom) {
                 eprintln!("could not apply zoom {zoom} to the new window: {e}");
             }
+            Some(label)
         }
         Err(e) => {
             // No silent failures: a menu click that produced nothing looks like a
@@ -4454,6 +4485,7 @@ fn open_new_window(app: &AppHandle) {
                 format!("Could not open a new window: {e}"),
                 tauri_plugin_dialog::MessageDialogKind::Info,
             );
+            None
         }
     }
 }
@@ -5022,6 +5054,8 @@ fn deliver_opens(app: &AppHandle, target: &str, paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    count_as_opening(app, target, paths);
     {
         let allowlist = app.state::<SessionAllowlist>();
         for path in paths {
@@ -5112,15 +5146,16 @@ fn names_a_link(paths: &[PathBuf]) -> bool {
 
 /// Opens in `target`'s window what was handed over to it at once: a drop (`dropped`), what macOS
 /// delivers or the start arguments. `files_of` answers the files and what the user is told about
-/// the others. Where it looks into a file (`apart`) it runs off the main thread, which this is, and
-/// its answer comes back here for the grant, the recents and the open. Everything keeps the order
-/// it came in (`handed_over::Queue`), here and then before the page is ready (`open_into_window`,
-/// `drop_into_window`). A window closed meanwhile gets nothing: no grant, no recent and no message.
+/// the others. Where it looks into a file (`apart`: how many files it can come to) it runs off the main
+/// thread, which this is, and its answer comes back here for the grant, the recents and the open.
+/// Everything keeps the order it came in (`handed_over::Queue`), here and then before the page is ready
+/// (`open_into_window`, `drop_into_window`). A window closed meanwhile gets nothing: no grant, no recent
+/// and no message.
 fn hand_over(
     app: &AppHandle,
     target: &str,
     dropped: bool,
-    apart: bool,
+    apart: Option<usize>,
     files_of: impl FnOnce(&SessionAllowlist) -> (Vec<PathBuf>, Vec<String>) + Send + 'static,
 ) {
     let state = window_state(&app.state::<Windows>(), target);
@@ -5129,12 +5164,12 @@ fn hand_over(
         let (files, refused) = files_of(&shell.state::<SessionAllowlist>());
         HandedOver { files, refused, dropped }
     };
-    if !apart {
+    let Some(files) = apart else {
         let handed = look();
         let due = state.handed_over.lock().unwrap().known(handed);
         return open_due(app, target, due);
-    }
-    let Some(id) = state.handed_over.lock().unwrap().ask(MAX_PARKED_OPENS) else {
+    };
+    let Some(id) = state.handed_over.lock().unwrap().ask(MAX_PARKED_OPENS, files.min(MAX_DROPPED_PATHS)) else {
         let waiting = format!(
             "SQLite Explorer is still waiting for {MAX_PARKED_OPENS} files opened before, as on a network drive that does \
              not answer. Open this one again later."
@@ -5169,6 +5204,214 @@ fn open_due(app: &AppHandle, target: &str, due: Vec<HandedOver>) {
         } else {
             files.into_iter().for_each(|path| open_into_window(app, target, path));
         }
+    }
+}
+
+/// The start arguments as the running app is asked to open them (`running_app`), which judges them
+/// as it would its own: a path is made absolute here, in the folder it was given in, and a link stays
+/// one. A switch is this process's, not a file.
+#[cfg(any(test, windows, target_os = "linux"))]
+fn arguments_to_hand_over(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let files = arguments.into_iter().filter(|argument| !is_launch_switch(argument, || fs::symlink_metadata(argument).is_ok()));
+    files
+        .map(|argument| match argument.to_str() {
+            Some(url) if url.starts_with("file://") => argument,
+            _ => std::path::absolute(&argument).map_or(argument, PathBuf::into_os_string),
+        })
+        .collect()
+}
+
+/// How this app opens what a later start asks for: on a thread of that start's own its files are
+/// looked at, which can wait for a volume, and on the main thread they are opened and the start is
+/// answered (`running_app::take`). A start that is not answered opens them itself.
+#[cfg(any(windows, target_os = "linux"))]
+fn opens_for_later_starts(app: &AppHandle) -> impl Fn(running_app::Request, Box<dyn running_app::Line>) + Send + Sync + 'static {
+    let app = app.clone();
+    move |running_app::Request { activation, files }, line| {
+        let (files, refused) = startup_database_paths(files);
+        let shell = app.clone();
+        let open = move || {
+            let running = || shell.try_state::<running_app::RunningApp>().is_some_and(|running| running.takes());
+            running_app::take(line, running, || open_for_a_later_start(&shell, &activation, files, refused));
+        };
+        // By GTK's loop, not Tauri's, which stands still while GTK has a box open over its file dialog
+        // (to replace a file): the start would give up and open a file here a second time.
+        #[cfg(target_os = "linux")]
+        gtk::glib::timeout_add_once(std::time::Duration::ZERO, open);
+        #[cfg(windows)]
+        if let Err(e) = app.run_on_main_thread(open) {
+            eprintln!("could not open what another start asked for: {e}");
+        }
+    }
+}
+
+/// Whether files opened from outside come to this app (Windows, Linux) or start one of their own: not
+/// once this one is ending, nor while an update has hidden its windows. macOS decides that itself.
+pub(crate) fn take_later_starts(app: &AppHandle, take: bool) {
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(running) = app.try_state::<running_app::RunningApp>() {
+        if take {
+            running.go_on(opens_for_later_starts(app));
+        } else {
+            running.stop();
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let _ = (app, take);
+}
+
+/// How long a file sent to a window's page counts as being opened there. One the page has opened is
+/// known sooner, by its report; this is for one it could not open.
+#[cfg(any(test, windows, target_os = "linux"))]
+const OPENING: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `paths` are sent to window `label`'s page now: they count for it until it has opened them.
+#[cfg(any(windows, target_os = "linux"))]
+fn count_as_opening(app: &AppHandle, label: &str, paths: &[PathBuf]) {
+    let now = std::time::Instant::now();
+    window_state(&app.state::<Windows>(), label).opening.lock().unwrap().extend(paths.iter().map(|path| (path.clone(), now)));
+}
+
+/// How many databases window `label` has open or is about to, those included that wait for its page to
+/// load (`pending_open`), are looked into or wait for one that is (`handed_over`). A new one that was never saved has no path and is not counted: the
+/// page then has to say itself that it takes no more.
+#[cfg(any(test, windows, target_os = "linux"))]
+fn databases_in(windows: &Windows, open_files: &OpenFiles, label: &str, now: std::time::Instant) -> usize {
+    let open = native::open_in(open_files, label);
+    let state = window_state(windows, label);
+    let mut opening = state.opening.lock().unwrap();
+    opening.retain(|path, sent| now.duration_since(*sent) < OPENING && !open.contains(path));
+    let (parked, handed_over) = (state.pending_open.lock().unwrap(), state.handed_over.lock().unwrap());
+    let waiting = handed_over.waiting().flat_map(|handed| &handed.files).chain(parked.parked()).filter(|path| !open.contains(*path));
+    open.len() + opening.keys().chain(waiting).collect::<HashSet<_>>().len() + handed_over.looked_into()
+}
+
+/// The one of the `live` windows that has `file` open, or is about to.
+#[cfg(any(test, windows, target_os = "linux"))]
+fn window_with(windows: &Windows, open_files: &OpenFiles, live: &[String], file: &Path) -> Option<String> {
+    let about_to = |label: &&String| {
+        let state = window_state(windows, label);
+        let sent = state.opening.lock().unwrap().get(file).is_some_and(|sent| sent.elapsed() < OPENING);
+        sent
+            || state.pending_open.lock().unwrap().parked().any(|parked| parked == file)
+            || state.handed_over.lock().unwrap().waiting().any(|handed| handed.files.iter().any(|waiting| waiting == file))
+    };
+    native::window_with(open_files, file).filter(|label| live.contains(label)).or_else(|| live.iter().find(about_to).cloned())
+}
+
+/// The window that opens `more` databases: `target`, or where it has no room for all of them, another
+/// that has. `None` where none does. A window opens `MAX_NATIVE_SIDECARS` at most, and says of the next
+/// one only that it cannot.
+#[cfg(any(test, windows, target_os = "linux"))]
+fn window_with_room(windows: &Windows, open_files: &OpenFiles, live: &[String], target: &str, more: usize) -> Option<String> {
+    let has_room = |label: &&str| databases_in(windows, open_files, label, std::time::Instant::now()) + more <= native::MAX_NATIVE_SIDECARS;
+    let others = live.iter().map(String::as_str).filter(|label| *label != target);
+    std::iter::once(target).chain(others).find(has_room).map(str::to_string)
+}
+
+/// Each window with those of `files` it is to open, in order: the one that has a file open already
+/// (`window_with`) shows it, and `target` opens the others.
+#[cfg(any(test, windows, target_os = "linux"))]
+fn windows_to_open_in(files: Vec<PathBuf>, target: &str, window_with: impl Fn(&Path) -> Option<String>) -> Vec<(String, Vec<PathBuf>)> {
+    let mut opens: Vec<(String, Vec<PathBuf>)> = Vec::new();
+    for file in files {
+        let label = window_with(&file).unwrap_or_else(|| target.to_string());
+        match opens.iter_mut().find(|(window, _)| *window == label) {
+            Some((_, files)) => files.push(file),
+            None => opens.push((label, vec![file])),
+        }
+    }
+    opens
+}
+
+/// Opens a later start's files as tabs in the window used last, or where that one is full, in another
+/// or a new one. Where it has none to open and none to tell about, it gets a new window, as that start
+/// by itself would have shown one. The window comes to the front. Whether they are this app's now: not
+/// where no window is left or a page still loading has no room for them, which would lose them.
+#[cfg(any(windows, target_os = "linux"))]
+fn open_for_a_later_start(app: &AppHandle, activation: &str, files: Vec<PathBuf>, refused: Vec<String>) -> bool {
+    let mut live: Vec<String> = app.webview_windows().into_keys().collect();
+    live.sort();
+    let Some(target) = target_window(app) else { return false };
+    if files.is_empty() && refused.is_empty() {
+        let Some(label) = open_new_window(app) else { return false };
+        bring_to_front(app, &label, activation);
+        return true;
+    }
+    let (windows, open_files) = (app.state::<Windows>(), app.state::<OpenFiles>());
+    let with = |file: &Path| window_with(&windows, &open_files, &live, file);
+    // Together in one window, as they were selected.
+    let more = files.iter().filter(|file| with(file).is_none()).count();
+    let target = match window_with_room(&windows, &open_files, &live, &target, more) {
+        Some(label) => label,
+        None => match open_new_window(app) {
+            Some(label) => label,
+            None => return false,
+        },
+    };
+    let opens = windows_to_open_in(files, &target, with);
+    if !opens.iter().all(|(label, files)| has_room_for(&window_state(&windows, label).pending_open.lock().unwrap(), files)) {
+        return false;
+    }
+    if !refused.is_empty() {
+        tell_user(app, Some(&target), "Could Not Open", &refused);
+    }
+    let front = opens.last().map_or_else(|| target.clone(), |(label, _)| label.clone());
+    for (label, files) in opens {
+        let handed = HandedOver { files, refused: Vec::new(), dropped: false };
+        let due = window_state(&windows, &label).handed_over.lock().unwrap().known(handed);
+        open_due(app, &label, due);
+    }
+    bring_to_front(app, &front, activation);
+    true
+}
+
+/// Shows window `label`, or the one Quit's question is on (`quit_asked_on`), in front of the other
+/// programs' windows, as the user's own click that started the other process allows: with what the
+/// desktop gave that process (Linux, `running_app::activation`), or by its leave (Windows,
+/// `running_app_pipe`). A system that refuses marks the window as wanting attention instead.
+#[cfg(any(windows, target_os = "linux"))]
+fn bring_to_front(app: &AppHandle, label: &str, activation: &str) {
+    let asked_on = quit_asked_on();
+    let Some(window) = app.get_webview_window(asked_on.as_deref().unwrap_or(label)) else { return };
+    #[cfg(target_os = "linux")]
+    let shown = window.gtk_window().map(|window| {
+        use gtk::prelude::GtkWindowExt;
+        if !activation.is_empty() {
+            window.set_startup_id(activation);
+        }
+        window.present_with_time(running_app::time_of(activation));
+    });
+    #[cfg(windows)]
+    let shown = {
+        let _ = activation;
+        show_window_or_its_question(&window)
+    };
+    if let Err(e) = shown {
+        eprintln!("could not bring window {label} to the front: {e}");
+    }
+}
+
+/// Shows `window` in front (Windows), or the message box open over it: a window behind its own
+/// question has the keyboard and can do nothing with it. A menu left open in it is closed first,
+/// which would hold the opening of a file until it is.
+#[cfg(windows)]
+fn show_window_or_its_question(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EndMenu, GetLastActivePopup, SetForegroundWindow};
+    let hwnd = window.hwnd()?.0 as windows_sys::Win32::Foundation::HWND;
+    // Looked up before the window is restored, which makes it the last active one itself. A window is
+    // disabled while a message box is open over it. SAFETY: a live window of this app, on its own thread,
+    // whose menu, if one is open, `EndMenu` ends.
+    let question = unsafe {
+        EndMenu();
+        (IsWindowEnabled(hwnd) == 0).then(|| GetLastActivePopup(hwnd)).filter(|&popup| popup != hwnd)
+    };
+    window.unminimize()?;
+    match question {
+        // SAFETY: takes a window, which may be gone by now: 0 then.
+        Some(question) if unsafe { SetForegroundWindow(question) } != 0 => Ok(()),
+        _ => window.set_focus(),
     }
 }
 
@@ -5267,7 +5510,9 @@ fn startup_database_paths(arguments: impl IntoIterator<Item = std::ffi::OsString
             }
         }
     }).collect();
-    (regular_files(paths), refused)
+    let (files, past) = regular_files(paths);
+    refused.extend(past);
+    (files, refused)
 }
 
 /// The subset of a drop worth opening: the paths with a database's extension, and of the links
@@ -5278,17 +5523,19 @@ fn droppable_paths(
     file_of: impl Fn(&Path) -> Result<PathBuf, String>,
 ) -> (Vec<PathBuf>, Vec<String>) {
     let mut refused: Vec<String> = Vec::new();
-    let files = regular_files(paths.iter().filter_map(|path| {
+    let (files, past) = regular_files(paths.iter().filter_map(|path| {
         if !has_database_extension(path) && !is_link(path).unwrap_or(false) {
             eprintln!("ignoring dropped file (not a database extension): {}", path.display());
             return None;
         }
         file_of(path).map_err(|refusal| refused.push(refusal)).ok()
     }));
+    refused.extend(past);
     (files, refused)
 }
 
-/// The regular files among `paths`, at most `MAX_DROPPED_PATHS` of them.
+/// The regular files among `paths`, at most `MAX_DROPPED_PATHS` of them, and where there are more, what
+/// the user is told: they are not looked at past the first of those.
 ///
 /// The regular-file check is a USABILITY filter, not the security boundary — a dropped
 /// `.sqlite` that is really a FIFO or a device node still has to get past
@@ -5296,10 +5543,10 @@ fn droppable_paths(
 /// byte is read. What it buys is that dropping a folder on the window does nothing at
 /// all instead of allowlisting a path and handing the page one it cannot open.
 ///
-/// Every rejection says so on stderr: a drop that silently does nothing is
+/// Every other rejection says so on stderr: a drop that silently does nothing is
 /// indistinguishable from a broken feature, which is exactly how this feature spent a
 /// release being dead code.
-fn regular_files(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+fn regular_files(paths: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>, Option<String>) {
     let mut keep: Vec<PathBuf> = Vec::new();
     for path in paths {
         match fs::metadata(&path) {
@@ -5317,16 +5564,12 @@ fn regular_files(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
             }
         }
         if keep.len() == MAX_DROPPED_PATHS {
-            eprintln!(
-                "dropped more than {MAX_DROPPED_PATHS} databases at once; ignoring the rest, \
-                 starting at {}",
-                path.display()
-            );
-            break;
+            let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            return (keep, Some(format!("SQLite Explorer opens at most {MAX_DROPPED_PATHS} databases at once. \"{name}\" and any after it were not opened.")));
         }
         keep.push(path);
     }
-    keep
+    (keep, None)
 }
 
 /// `deliver_open`'s sibling for a native window drag-drop: the same allowlist grant
@@ -5349,6 +5592,8 @@ fn deliver_drop(app: &AppHandle, target: &str, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    count_as_opening(app, target, &paths);
     {
         let allowlist = app.state::<SessionAllowlist>();
         for path in &paths {
@@ -5449,6 +5694,14 @@ struct PendingOpenState {
     dropped: Option<Vec<PathBuf>>,
 }
 
+#[cfg(any(test, windows, target_os = "linux"))]
+impl PendingOpenState {
+    /// The files in both slots.
+    fn parked(&self) -> impl Iterator<Item = &PathBuf> {
+        self.open.iter().chain(self.dropped.iter().flatten())
+    }
+}
+
 /// What one `viewer_ready` releases. Both slots are drained under the same lock, so
 /// a page that signals twice cannot re-flush either.
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -5480,11 +5733,13 @@ enum OpenAdmission {
 /// Arrival ORDER is the contract, both here and in `mark_ready`'s oldest-first drain: the
 /// page opens them in the order it receives them, so the last file the user asked for is
 /// the last one opened and the one left active — matching what a warm multi-selection
-/// already does.
+/// already does. So one that is parked already moves to the end, and takes no second place.
 fn admit_open(state: &mut PendingOpenState, path: PathBuf) -> OpenAdmission {
     if state.ready {
-        OpenAdmission::Deliver(path)
-    } else if state.open.len() >= MAX_PARKED_OPENS {
+        return OpenAdmission::Deliver(path);
+    }
+    state.open.retain(|parked| *parked != path);
+    if state.open.len() >= MAX_PARKED_OPENS {
         OpenAdmission::Refused(path)
     } else {
         state.open.push(path);
@@ -5545,6 +5800,13 @@ fn mark_not_ready(state: &mut PendingOpenState) {
 #[tauri::command]
 fn opens_waiting(window: tauri::Window, windows: State<Windows>) -> bool {
     has_waiting_open(&window_state(&windows, window.label()).pending_open.lock().unwrap())
+}
+
+/// Whether `files` can be opened in a window or parked for it without one being refused
+/// (`admit_open`). One that is parked already takes no more room.
+#[cfg(any(test, windows, target_os = "linux"))]
+fn has_room_for(state: &PendingOpenState, files: &[PathBuf]) -> bool {
+    state.ready || state.open.len() + files.iter().filter(|file| !state.open.contains(file)).count() <= MAX_PARKED_OPENS
 }
 
 fn has_waiting_open(state: &PendingOpenState) -> bool {
@@ -5644,6 +5906,12 @@ pub fn run() {
     // Before anything else, while this is the only thread (Linux).
     #[cfg(target_os = "linux")]
     share_memory_with_web_workers();
+    // Before anything is built: a start while the app runs hands it its files and ends here.
+    #[cfg(any(windows, target_os = "linux"))]
+    let running = match running_app::start(arguments_to_hand_over(std::env::args_os().skip(1))) {
+        running_app::Start::HandedOver => return,
+        running_app::Start::Here(running) => running,
+    };
     // Read first: a bench build without its run directory stops here, before
     // anything starts.
     #[cfg(feature = "qa-ipc-bench")]
@@ -5740,7 +6008,7 @@ pub fn run() {
             // event to `on_webview_event` instead —
             // `drag_drop_rides_the_window_event` is the lockstep.
             tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
-                let apart = names_a_link(paths);
+                let apart = names_a_link(paths).then_some(paths.len());
                 let paths = paths.clone();
                 hand_over(window.app_handle(), window.label(), true, apart, move |allowlist| {
                     droppable_paths(&paths, |path| opened_file(allowlist, path))
@@ -5850,7 +6118,7 @@ pub fn run() {
     let commands = qa_ipc_bench::with_commands(commands);
     builder
         .invoke_handler(commands)
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(feature = "qa-ipc-bench")]
             qa_ipc_bench::setup(app);
             #[cfg(target_os = "linux")]
@@ -5916,7 +6184,7 @@ pub fn run() {
                 // answer that matches what the user just clicked or typed.
                 let id = event.id().0.as_str();
                 match id {
-                    "new-window" => open_new_window(app),
+                    "new-window" => drop(open_new_window(app)),
                     // Quit asks the same question ⌘W does, over every window —
                     // see the `quit` item in `build_menu` for why this is not
                     // `PredefinedMenuItem::quit`.
@@ -6047,8 +6315,13 @@ pub fn run() {
             #[cfg(any(windows, target_os = "linux"))]
             {
                 let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-                let apart = starts_by_a_link(&arguments);
+                let apart = starts_by_a_link(&arguments).then_some(arguments.len());
                 hand_over(app.handle(), MAIN_WINDOW_LABEL, false, apart, move |_| startup_database_paths(arguments));
+                // After this start's own files: the later ones have waited for it.
+                if let Some(running) = running {
+                    running.opens(opens_for_later_starts(app.handle()));
+                    app.manage(running);
+                }
             }
             Ok(())
         })
@@ -6087,7 +6360,7 @@ pub fn run() {
                 // windows are built before `run`, so every `Opened` — cold
                 // start included — already has one.)
                 let label = target_window(app).unwrap_or_else(|| MAIN_WINDOW_LABEL.to_string());
-                let apart = paths.iter().any(|path| is_looked_into(&app.state::<SessionAllowlist>(), path));
+                let apart = paths.iter().any(|path| is_looked_into(&app.state::<SessionAllowlist>(), path)).then_some(paths.len());
                 hand_over(app, &label, false, apart, move |allowlist| delivered_files(allowlist, &paths));
             }
             tauri::RunEvent::Exit => finish_app_exit(app),
@@ -8279,7 +8552,7 @@ mod tests {
         let step = body("fn change_zoom(app: &AppHandle");
         assert!(step.contains(".queue(\"zoom\", window_state_path(app)?"));
         assert!(!step.contains("write_atomically"), "a step does not wait for the disk");
-        let window = body("fn open_new_window(app: &AppHandle) {");
+        let window = body("fn open_new_window(app: &AppHandle) -> Option<String> {");
         let saved = window.find("finish_state_writes(app);").expect("waits for the save");
         assert!(saved < window.find("load_window_state_from(").expect("reads the zoom"));
     }
@@ -8305,6 +8578,124 @@ mod tests {
         let hook = include_str!("updater.rs").split("builder.on_before_exit(move || {").nth(1).expect("the updater's hook");
         let hook = &hook[..hook.find("})").expect("its end")];
         assert!(hook.contains("crate::finish_state_writes(&app);"));
+    }
+
+    /// What a later start hands over: files as paths that hold in any folder, a link as it is, and no switch.
+    #[cfg(unix)]
+    #[test]
+    fn a_later_start_hands_its_files_over_as_absolute_paths() {
+        let here = std::env::current_dir().unwrap();
+        let handed = |argument: &str| arguments_to_hand_over([std::ffi::OsString::from(argument)]);
+        assert_eq!(handed("data/a.db"), [here.join("data/a.db")]);
+        assert_eq!(handed("/data/../a.db"), ["/data/../a.db"], "a folder on the way can be a link: not resolved in text");
+        assert_eq!(handed("file:///data/a%20b.db"), ["file:///data/a%20b.db"]);
+        assert!(handed("--remote-debugging-port=9333").is_empty());
+        assert_eq!(arguments_to_hand_over([]), Vec::<std::ffi::OsString>::new());
+    }
+
+    /// A file one of the windows has open is shown there; the others go to the window used last, in
+    /// order, and a window that cannot take all of them takes none.
+    #[test]
+    fn a_later_starts_files_go_to_the_window_that_has_them() {
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let open = |file: &Path| (file == Path::new("/open.db")).then(|| "db-1".to_string());
+        assert_eq!(
+            windows_to_open_in(paths(&["/a.db", "/open.db", "/b.db"]), "main", open),
+            [("main".to_string(), paths(&["/a.db", "/b.db"])), ("db-1".to_string(), paths(&["/open.db"]))]
+        );
+        assert!(windows_to_open_in(Vec::new(), "main", open).is_empty());
+
+        // Until its page is ready a window holds sixteen; one it holds is taken again, and opened last.
+        let all: Vec<PathBuf> = (0..=MAX_PARKED_OPENS).map(|at| PathBuf::from(format!("/{at}.db"))).collect();
+        let (held, more) = all.split_at(MAX_PARKED_OPENS);
+        let mut state = PendingOpenState::default();
+        assert!(has_room_for(&state, held) && !has_room_for(&state, &all));
+        for path in held {
+            assert_eq!(admit_open(&mut state, path.clone()), OpenAdmission::Parked);
+        }
+        assert!(has_room_for(&state, &held[..2]) && !has_room_for(&state, more));
+        assert_eq!(admit_open(&mut state, held[0].clone()), OpenAdmission::Parked);
+        assert_eq!(admit_open(&mut state, more[0].clone()), OpenAdmission::Refused(more[0].clone()));
+        assert_eq!(mark_ready(&mut state).open, [&held[1..], &held[..1]].concat());
+        assert!(has_room_for(&state, &all));
+    }
+
+    /// A full window is sent no more files: the next go together to a window with room, or to a new one.
+    /// What a window has just been sent counts, and it gets the same file again.
+    #[test]
+    fn a_later_starts_files_go_to_a_window_with_room() {
+        let (windows, files) = (Windows::default(), native::OpenFiles::default());
+        let live = ["db-1".to_string(), "main".to_string()];
+        let dir = fs::canonicalize(scratch_dir("window-with-room")).unwrap();
+        let paths: Vec<PathBuf> = (0..native::MAX_NATIVE_SIDECARS).map(|at| dir.join(format!("{at}.db"))).collect();
+        paths.iter().for_each(|path| fs::write(path, b"").unwrap());
+        let room = |more| window_with_room(&windows, &files, &live, "main", more);
+        let now = std::time::Instant::now();
+
+        native::sync_reported(&files, "main", &paths[..10]).unwrap();
+        assert_eq!(room(6).as_deref(), Some("main"));
+        assert_eq!(room(7).as_deref(), Some("db-1"), "all of them together");
+        let main = window_state(&windows, "main");
+        main.opening.lock().unwrap().extend(paths[8..].iter().map(|path| (path.clone(), now)));
+        assert_eq!(databases_in(&windows, &files, "main", now), 16, "8 and 9 are open by now and count once");
+        assert_eq!(room(1).as_deref(), Some("db-1"));
+        assert_eq!(room(0).as_deref(), Some("main"), "a file it has already");
+        assert_eq!(window_with(&windows, &files, &live, &paths[15]).as_deref(), Some("main"), "on its way there");
+        assert_eq!(window_with(&windows, &files, &live, &dir.join("other.db")), None);
+        window_state(&windows, "db-1").opening.lock().unwrap().extend((0..16).map(|at| (dir.join(format!("other-{at}")), now)));
+        assert_eq!(room(1), None, "a new window");
+
+        // Ten open, and six it could not open.
+        assert_eq!(databases_in(&windows, &files, "main", now + OPENING), 10);
+
+        // Two that are looked into count, and what waits for them, which is on its way there.
+        main.opening.lock().unwrap().clear();
+        let handed = HandedOver { files: paths[8..13].to_vec(), ..HandedOver::default() };
+        let look = main.handed_over.lock().unwrap().ask(16, 2).unwrap();
+        assert_eq!(main.handed_over.lock().unwrap().known(handed), []);
+        assert_eq!(databases_in(&windows, &files, "main", now), 15, "ten open, three that wait and two looked into");
+        assert_eq!(room(1).as_deref(), Some("main"));
+        assert_eq!(room(2), None);
+        assert_eq!(window_with(&windows, &files, &live, &paths[12]).as_deref(), Some("main"));
+        assert_eq!(main.handed_over.lock().unwrap().looked(look, handed_over::Look::Failed).len(), 1);
+        assert_eq!(databases_in(&windows, &files, "main", now), 10);
+
+        // What waits for its page to load counts, a drop too, until the page has it.
+        admit_open(&mut main.pending_open.lock().unwrap(), paths[10].clone());
+        admit_drop(&mut main.pending_open.lock().unwrap(), paths[9..13].to_vec());
+        assert_eq!(databases_in(&windows, &files, "main", now), 13, "9 is open, and 10 waits twice");
+        assert_eq!(room(4), None);
+        assert_eq!(window_with(&windows, &files, &live, &paths[12]).as_deref(), Some("main"));
+        mark_ready(&mut main.pending_open.lock().unwrap());
+        assert_eq!(databases_in(&windows, &files, "main", now), 10);
+        for sent in ["fn deliver_opens(", "fn deliver_drop("] {
+            let sends = include_str!("lib.rs").split(sent).nth(1).expect(sent);
+            assert!(sends[..sends.find("\n}\n").expect("its end")].contains("count_as_opening(app, target, "), "{sent}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A later start is asked for before anything of this one is built, taken only once this one's own
+    /// files are on their way, and no more from the moment the app ends or hides for an update. Read
+    /// from the code: it takes two processes to see.
+    #[test]
+    fn later_starts_are_taken_from_the_start_to_the_exit() {
+        let source = include_str!("lib.rs");
+        let live = &source[..source.find("#[cfg(test)]\nmod tests").expect("tests module")];
+        let run = &live[live.find("pub fn run() {").expect("run")..];
+        let at = |step: &str| run.find(step).unwrap_or_else(|| panic!("{step}"));
+        assert!(at("share_memory_with_web_workers();") < at("running_app::start(") && at("running_app::start(") < at("tauri::Builder::default()"));
+        assert!(at("startup_database_paths(arguments));") < at("running.opens("));
+        let opens = live.split("fn opens_for_later_starts(").nth(1).expect("opens_for_later_starts");
+        let opens = &opens[..opens.find("\n}\n").expect("its end")];
+        assert!(opens.contains("running.takes());") && opens.contains("running_app::take(line, running, || open_for_a_later_start("), "not once it has stopped");
+        assert!(opens.contains("#[cfg(target_os = \"linux\")]\n        gtk::glib::timeout_add_once(std::time::Duration::ZERO, open);"), "GTK's loop");
+        assert!(opens.contains("#[cfg(windows)]\n        if let Err(e) = app.run_on_main_thread(open)"));
+        let exit = live.split("fn finish_app_exit(app: &AppHandle) {").nth(1).expect("finish_app_exit");
+        assert!(exit.find("take_later_starts(app, false);").expect("the end") < exit.find("close_all_sidecars(app);").expect("the engines"));
+        let updater = include_str!("updater.rs");
+        let hide = updater.split("fn hide(app: &AppHandle) -> Result<Self, String> {").nth(1).expect("hide");
+        assert!(hide.find("take_later_starts(app, false);").expect("the hiding") < hide.find("window.hide()").expect("hide()"));
     }
 
     /// The Open Recent ids used to be INDICES into `RecentsStore`, and
@@ -9201,6 +9592,9 @@ mod tests {
             ("folder.rs", live(include_str!("folder.rs"))),
             ("state_writer.rs", live(include_str!("state_writer.rs"))),
             ("handed_over.rs", live(include_str!("handed_over.rs"))),
+            ("running_app.rs", live(include_str!("running_app.rs"))),
+            ("running_app_pipe.rs", live(include_str!("running_app_pipe.rs"))),
+            ("running_app_socket.rs", live(include_str!("running_app_socket.rs"))),
         ] {
             scanned.push(name);
             for (at, _) in code.match_indices("Command::new(") {
@@ -9834,7 +10228,7 @@ mod tests {
     #[test]
     fn the_copy_gates_input_monitor_is_installed_in_setup_and_removed_at_exit() {
         let source = include_str!("lib.rs");
-        let setup = source.split(".setup(|app| {").nth(1).expect("setup");
+        let setup = source.split(".setup(move |app| {").nth(1).expect("setup");
         let install = setup.find("if let Err(e) = clipboard::install_input_monitor() {").expect("installed, its failure reported");
         assert!(setup[install..install + 200].contains("eprintln!"), "reported on stderr");
         let exit = source.split("fn finish_app_exit(app: &AppHandle) {").nth(1).expect("finish_app_exit");
@@ -9987,6 +10381,19 @@ mod tests {
             QuitPrompt::begin(&IN_FLIGHT).is_some(),
             "the claim must clear every time, not once"
         );
+    }
+
+    /// Both askers name the window the question is on before they ask, and a file handed over by another
+    /// start brings that window to the front, not the file's, which would cover the question.
+    #[test]
+    fn a_file_handed_over_does_not_cover_the_question_about_every_window() {
+        for (source, asker) in [(include_str!("lib.rs"), "fn confirm_then_quit("), (include_str!("updater.rs"), "fn agreed_to_close(")] {
+            let body = source.split(asker).nth(1).unwrap();
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(body.find("*QUIT_ASKED_ON").unwrap() < body.find("agrees_to_discard(").unwrap(), "{asker}");
+        }
+        let front = include_str!("lib.rs").split("fn bring_to_front(").nth(1).unwrap();
+        assert!(front.find("quit_asked_on()").unwrap() < front.find("get_webview_window(").unwrap());
     }
 
     /// …and the shipping path has to take that claim in the one order that
@@ -12018,6 +12425,25 @@ mod tests {
         assert_eq!(dropped, (vec![database.clone(), last.clone()], vec![]), "a drop");
         assert_eq!(started, (vec![database, last], vec![]), "a start");
         assert_eq!(looked, 0, "files looked into");
+    }
+
+    /// Of more databases than a window holds, dropped or in one start, the first ones open and the user
+    /// is told of the others.
+    #[test]
+    fn databases_past_what_a_window_holds_are_told() {
+        let dir = fs::canonicalize(scratch_dir("past-a-window")).unwrap();
+        let paths: Vec<PathBuf> = (0..MAX_DROPPED_PATHS + 2).map(|n| dir.join(format!("{n}.db"))).collect();
+        paths.iter().for_each(|path| fs::write(path, b"SQLite format 3\0").unwrap());
+        let of = |many: usize| {
+            let paths = &paths[..many];
+            [droppable_paths(paths, real_file), startup_database_paths(paths.iter().map(|path| path.clone().into_os_string()))]
+        };
+        let (all, past) = (of(MAX_DROPPED_PATHS), of(MAX_DROPPED_PATHS + 2));
+        fs::remove_dir_all(&dir).unwrap();
+        let first = paths[..MAX_DROPPED_PATHS].to_vec();
+        assert_eq!(all, [(first.clone(), vec![]), (first.clone(), vec![])]);
+        let told = "SQLite Explorer opens at most 16 databases at once. \"16.db\" and any after it were not opened.".to_string();
+        assert_eq!(past, [(first.clone(), vec![told.clone()]), (first, vec![told])]);
     }
 
     /// What has to be looked into is known without opening it, so that the look is done off the main

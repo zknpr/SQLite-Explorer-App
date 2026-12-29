@@ -23,10 +23,12 @@ Who may update the app, what is trusted, and what is checked before a release.
   gives it none); a download past `MAX_UPDATE_BYTES` is dropped mid-transfer
   (`within_cap`: the plugin holds the package in memory to verify it). After an install
   whose restart the user put off, no check runs until the app restarts
-  (`AWAITING_RESTART`). An
+  (`AWAITING_RESTART`); until then a file opened from outside goes to the version that runs, on every
+  system. An
   install asks Quit's unsaved-changes question before, and again before restarting
   (Linux and macOS wait on an authorization prompt meanwhile). Windows hides the windows after the
-  unsaved-work answer (a window that fails to hide or still reads visible fails the handoff: the
+  unsaved-work answer, and takes no files from later starts from then on: such a start is a copy of its own, which the
+  installer waits for (a window that fails to hide or still reads visible fails the handoff: the
   windows come back, nothing is closed, the user is told) and asks again before the handoff when a
   window with unsaved work has reported since the answer (`out_of_reach_for_install`; the shell
   keeps a count per window, not which databases), stops every sidecar and waits for the

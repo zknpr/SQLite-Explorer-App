@@ -140,6 +140,7 @@ windows = "0.62"
 # memory and the last input's tick for a copy's HTML (src/win_clipboard.rs); a
 # rename relative to a held folder (src/windows_security.rs rename_by_handle:
 # NtSetInformationFile, since SetFileInformationByHandle refuses a rename
-# relative to a folder handle).
-windows-sys = { version = "0.60", features = ["Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_System_IO", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_JobObjects", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Registry", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_SystemInformation"] }
+# relative to a folder handle); the pipe a later start hands its files over
+# (src/running_app_pipe.rs).
+windows-sys = { version = "0.60", features = ["Wdk_Storage_FileSystem", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Shutdown", "Win32_System_Threading", "Win32_System_IO", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_JobObjects", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Registry", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Pipes"] }
 percent-encoding = "2"

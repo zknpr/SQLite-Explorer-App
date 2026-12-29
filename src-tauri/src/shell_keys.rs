@@ -176,7 +176,7 @@ fn run(app: &tauri::AppHandle, label: &str, key: ShellKey) {
             let handle = app.clone();
             let queued = app.run_on_main_thread(move || match key {
                 ShellKey::Quit => crate::request_quit(&handle),
-                ShellKey::NewWindow => crate::open_new_window(&handle),
+                ShellKey::NewWindow => drop(crate::open_new_window(&handle)),
                 ShellKey::Refresh => crate::forward_menu_item(&handle, &label, "refresh-db"),
                 ShellKey::SqlConsole => crate::forward_menu_item(&handle, &label, "sql-console"),
                 ShellKey::Minimize => {

@@ -69,28 +69,28 @@ pub(crate) struct Queue<T> {
     asked: u64,
     /// The looks that have not ended. One that is overdue has given up its place and still runs.
     looking: usize,
-    /// `None` while it is looked into.
-    waiting: VecDeque<(u64, Option<T>)>,
+    /// While it is looked into, how many files it can be.
+    waiting: VecDeque<(u64, Result<T, usize>)>,
 }
 
 impl<T> Queue<T> {
     /// Takes what needs no look: due at once unless something before it is still looked into.
     pub(crate) fn known(&mut self, handed: T) -> Vec<T> {
         self.asked += 1;
-        self.waiting.push_back((self.asked, Some(handed)));
+        self.waiting.push_back((self.asked, Ok(handed)));
         self.due()
     }
 
-    /// Takes the place of what is about to be looked into; `looked` fills it. `None` while `most`
-    /// looks run already: each keeps its threads until it ends, so files on a volume that never
-    /// answers would add up.
-    pub(crate) fn ask(&mut self, most: usize) -> Option<u64> {
+    /// Takes the place of what is about to be looked into, at most `files` files; `looked` fills it.
+    /// `None` while `most` looks run already: each keeps its threads until it ends, so files on a volume
+    /// that never answers would add up.
+    pub(crate) fn ask(&mut self, most: usize, files: usize) -> Option<u64> {
         if self.looking >= most {
             return None;
         }
         self.looking += 1;
         self.asked += 1;
-        self.waiting.push_back((self.asked, None));
+        self.waiting.push_back((self.asked, Err(files)));
         Some(self.asked)
     }
 
@@ -101,7 +101,7 @@ impl<T> Queue<T> {
         }
         let place = self.waiting.iter().position(|(asked, _)| *asked == id);
         match (place, look) {
-            (Some(place), Look::Answered(handed)) => self.waiting[place].1 = Some(handed),
+            (Some(place), Look::Answered(handed)) => self.waiting[place].1 = Ok(handed),
             (Some(place), Look::Overdue | Look::Failed) => {
                 self.waiting.remove(place);
             }
@@ -111,13 +111,26 @@ impl<T> Queue<T> {
         self.due()
     }
 
+    /// What is known already and waits for a look before it.
+    #[cfg(any(test, windows, target_os = "linux"))]
+    pub(crate) fn waiting(&self) -> impl Iterator<Item = &T> {
+        self.waiting.iter().filter_map(|(_, handed)| handed.as_ref().ok())
+    }
+
+    /// How many files can come of the looks something may still wait for. An overdue one is not counted:
+    /// it may never end.
+    #[cfg(any(test, windows, target_os = "linux"))]
+    pub(crate) fn looked_into(&self) -> usize {
+        self.waiting.iter().filter_map(|(_, handed)| handed.as_ref().err()).sum()
+    }
+
     fn due(&mut self) -> Vec<T> {
         let mut due = Vec::new();
         while let Some((id, handed)) = self.waiting.pop_front() {
             match handed {
-                Some(handed) => due.push(handed),
-                None => {
-                    self.waiting.push_front((id, None));
+                Ok(handed) => due.push(handed),
+                Err(files) => {
+                    self.waiting.push_front((id, Err(files)));
                     break;
                 }
             }
@@ -138,9 +151,9 @@ mod tests {
     fn files_are_opened_in_the_order_they_were_handed_over() {
         let mut queue = Queue::default();
         assert_eq!(queue.known("before"), ["before"], "nothing waits");
-        let first = queue.ask(16).unwrap();
+        let first = queue.ask(16, 1).unwrap();
         assert_eq!(queue.known("second"), NONE);
-        let third = queue.ask(16).unwrap();
+        let third = queue.ask(16, 1).unwrap();
         assert_eq!(queue.known("fourth"), NONE);
         assert_eq!(queue.looked(third, Look::Answered("third")), NONE);
         assert_eq!(queue.looked(first, Look::Answered("first")), ["first", "second", "third", "fourth"]);
@@ -154,7 +167,7 @@ mod tests {
         let (reports, on_main) = mpsc::channel();
         let (let_go, held) = mpsc::channel::<()>();
         let mut queue = Queue::default();
-        let slow = queue.ask(16).unwrap();
+        let slow = queue.ask(16, 1).unwrap();
         look_apart(
             Duration::from_millis(50),
             move || {
@@ -187,7 +200,7 @@ mod tests {
     fn a_look_that_fails_lets_the_next_one_go() {
         let (reports, on_main) = mpsc::channel();
         let mut queue = Queue::default();
-        let failing = queue.ask(16).unwrap();
+        let failing = queue.ask(16, 1).unwrap();
         assert_eq!(queue.known("later"), NONE);
         look_apart(SOON, || -> &str { panic!("a look that panics, on purpose") }, move |look| reports.send(look).unwrap());
         let look = on_main.recv_timeout(SOON).unwrap();
@@ -200,17 +213,19 @@ mod tests {
     #[test]
     fn looks_at_once_are_bounded() {
         let mut queue = Queue::default();
-        let first = queue.ask(2).unwrap();
-        let second = queue.ask(2).unwrap();
-        assert_eq!(queue.ask(2), None);
+        let first = queue.ask(2, 1).unwrap();
+        let second = queue.ask(2, 1).unwrap();
+        assert_eq!(queue.ask(2, 1), None);
         assert_eq!(queue.known("file"), NONE);
+        assert_eq!(queue.looked_into(), 2);
         assert_eq!(queue.looked(first, Look::Overdue), NONE);
+        assert_eq!(queue.looked_into(), 1);
         assert_eq!(queue.looked(second, Look::Overdue), ["file"]);
-        assert_eq!(queue.ask(2), None, "both still run");
+        assert_eq!(queue.ask(2, 1), None, "both still run");
         assert_eq!(queue.known("another"), ["another"]);
         assert_eq!(queue.looked(first, Look::Failed), NONE);
         assert_eq!(queue.looked(second, Look::Answered("second")), ["second"]);
-        assert!(queue.ask(2).is_some() && queue.ask(2).is_some(), "both have ended");
-        assert_eq!(queue.ask(2), None);
+        assert!(queue.ask(2, 1).is_some() && queue.ask(2, 1).is_some(), "both have ended");
+        assert_eq!(queue.ask(2, 1), None);
     }
 }

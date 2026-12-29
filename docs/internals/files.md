@@ -77,6 +77,47 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   `a_path_delivered_again_keeps_the_route_it_was_picked_by` and
   `a_picked_file_replaced_by_another_files_second_name_is_not_opened` hold this.
 
+- **A start while the app runs hands it its files** (Windows, Linux: `running_app.rs`; macOS does it
+  itself, `RunEvent::Opened`). The first thing `run` does. The process that holds the address is the
+  running app; a later start sends it absolute paths and `file://` URLs (`arguments_to_hand_over`; links
+  unresolved, names as the system's own bytes, 64 KiB at most) and ends once they are taken. The app judges them as
+  its own start arguments (`startup_database_paths`), so a path that comes this way is granted nothing a
+  start would not grant, and opens them as tabs: in the window that has the file, else in the one used last
+  (`open_for_a_later_start`). A start with nothing to open gets a new window. What must hold:
+  - **No file is lost.** Whatever goes wrong, the start goes on as a copy of its own. The app answers from the
+    main thread, once it has the files; it takes none where no window is left, where a page still loading has no
+    room for them (`has_room_for`; one that waits there already takes no more), and from
+    `take_later_starts(app, false)` on: at the very start of the exit
+    (its own restart must find nobody), and while an update has hidden the windows. A request on its way to the
+    main thread by then is turned down there (`RunningApp::takes`). Where the app goes on after all (an installer that
+    did not start, `RunningApp::go_on`), it asks for the address until 30 s after
+    the last start from before is served: on Windows such a start keeps the pipe's name taken. The app looks once more
+    right after it has opened a start's files: where it stopped meanwhile (an update hides the windows from another
+    thread), the start opens them too. A full window is sent none: they go together
+    to another with room, or to a new one (`window_with_room`), counted by what `OpenFiles` holds for it, what
+    its page was sent and has not opened yet, what waits for that page to load, and what `handed_over::Queue` holds, looked into or waiting for a look (`databases_in`;
+    a look that is overdue is not counted, and what comes of it the page refuses where it has no room). A database that was never saved has no path and is not
+    counted: past it, the page says itself that it takes no more. Of more than 16 in one start (or one drop) the
+    first 16 open, and a message names the first of the others (`regular_files`).
+  - **No file is opened twice.** A start that has waited long enough (`WAITS`: 3 s for a running app, 30 s for
+    one still starting) says so and waits for the answer once more; the app looks for that right before it takes
+    anything (`take`). Only a process stopped between that look and its answer for over a second would do it.
+  - **Nothing waits on the main thread**: each start is served on a thread of its own, where its files are looked at
+    too. A file on a volume that does not answer is given back to its start that way. On Linux the work reaches the
+    main thread through GTK's loop (`glib::timeout_add_once`), not `run_on_main_thread`: Tauri's stands still while
+    GTK has a box open over its file dialog, and the start would give up.
+  - **Only this user reaches it, from the same place.** Linux (`running_app_socket.rs`): a socket in
+    `XDG_RUNTIME_DIR`, in a folder checked to be private, one for each screen (`DISPLAY`, `WAYLAND_DISPLAY`;
+    `:0.0` is `:0`), held with a lock so that a crash leaves nothing in the way; `SO_PEERCRED` on both ends.
+    Windows (`running_app_pipe.rs`): a named pipe for the session and the user, with an access list of this user
+    alone, from this computer only; each end looks up the other's process, which has to be this user's with the
+    rights this one has, the same kind of token at the same integrity level (`is_a_process_like_this`). A copy run
+    as administrator takes no part on either side: files opened normally do not get its rights.
+  - One byte is all that comes back. No command and no capability belongs to this: the page has no part in it.
+  A development or QA build takes no part (`takes_part`), or it would hand its files to the installed app;
+  `SQLITE_EXPLORER_QA_RUNNING_APP=1` lets a debug build. The tests of `running_app` run on the system's real
+  socket or pipe; the front, the file manager and two real processes need a window.
+
 - **Atomic, symlink-safe writes.** `write_atomically` creates the temp file exclusively
   (O_EXCL, so a planted symlink at the temp path fails closed), preserves the target's mode,
   group and access list, and `fsync`s before rename. Over an existing file the temp file is
