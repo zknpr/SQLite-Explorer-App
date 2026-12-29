@@ -86,11 +86,14 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   (`open_for_a_later_start`). A start with nothing to open gets a new window. What must hold:
   - **No file is lost.** Whatever goes wrong, the start goes on as a copy of its own. The app answers from the
     main thread, once it has the files; it takes none where no window is left, where a page still loading has no
-    room for them (`has_room_for`), and from `take_later_starts(app, false)` on: at the very start of the exit
+    room for them (`has_room_for`; one that waits there already takes no more), and from
+    `take_later_starts(app, false)` on: at the very start of the exit
     (its own restart must find nobody), and while an update has hidden the windows. A request on its way to the
     main thread by then is turned down there (`RunningApp::takes`). Where the app goes on after all (an installer that
-    did not start, `RunningApp::go_on`), it asks for the address for up to 30 s: on Windows a start that is still
-    served keeps the pipe's name taken. A full window is sent none: they go together
+    did not start, `RunningApp::go_on`), it asks for the address until 30 s after
+    the last start from before is served: on Windows such a start keeps the pipe's name taken. The app looks once more
+    right after it has opened a start's files: where it stopped meanwhile (an update hides the windows from another
+    thread), the start opens them too. A full window is sent none: they go together
     to another with room, or to a new one (`window_with_room`), counted by what `OpenFiles` holds for it, what
     it was sent and has not opened yet, and what `handed_over::Queue` holds, looked into or waiting for a look (`databases_in`;
     a look that is overdue is not counted, and what comes of it the page refuses where it has no room). A database that was never saved has no path and is not

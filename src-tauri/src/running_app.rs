@@ -280,11 +280,13 @@ fn serve(mut line: Box<dyn Line>, app: &Shared) {
     }
 }
 
-/// Answers a start: `takes` opens its files, unless the start has given up or is gone, and says
-/// whether it did. Where `takes` runs, nothing may wait: on the main thread.
-pub(crate) fn take(mut line: Box<dyn Line>, takes: impl FnOnce() -> bool) {
+/// Answers a start: `opens` opens its files, unless the start has given up or is gone or the app takes
+/// none any more (`running`), and says whether it did. An update hides the windows from another thread:
+/// where the app stopped while the files were opened, the start opens them too. Twice is better than
+/// where nobody sees them. This runs on the main thread, where nothing may wait.
+pub(crate) fn take(mut line: Box<dyn Line>, running: impl Fn() -> bool, opens: impl FnOnce() -> bool) {
     let waiting = matches!(answer(&mut *line, Instant::now()), Err(e) if e.kind() == io::ErrorKind::TimedOut);
-    let taken = waiting && takes();
+    let taken = waiting && running() && opens() && running();
     if let Err(e) = line.send(&[if taken { TAKEN } else { NOT_TAKEN }]) {
         if taken {
             eprintln!("another start asked for files and ended before it was told they are open: {e}");
@@ -310,8 +312,8 @@ impl RunningApp {
         self.shared.set(Phase::Running(Arc::new(open)));
     }
 
-    /// Whether it takes files now. Asked right before they are opened (`take`): a request can be on its
-    /// way to the main thread when `stop` comes.
+    /// Whether it takes files now. Asked right before they are opened and right after (`take`): a request can be
+    /// on its way to the main thread, or on it, when `stop` comes.
     pub(crate) fn takes(&self) -> bool {
         matches!(*self.shared.phase.lock().unwrap(), Phase::Running(_))
     }
@@ -336,13 +338,16 @@ impl RunningApp {
         }
         let shared = Arc::clone(&self.shared);
         std::thread::spawn(move || {
-            let until = Instant::now() + shared.waits.starting;
+            let mut until = Instant::now() + shared.waits.starting;
             while matches!(*shared.phase.lock().unwrap(), Phase::Running(_)) {
                 std::thread::sleep(Duration::from_millis(25));
                 if shared.take_address() {
                     return;
                 }
-                if Instant::now() >= until {
+                // Counted from when the last of those starts is served: its file can be on a volume that does not answer.
+                if shared.served.load(Ordering::Acquire) > 0 {
+                    until = Instant::now() + shared.waits.starting;
+                } else if Instant::now() >= until {
                     return eprintln!("another copy of the app opens files from now on");
                 }
             }
@@ -489,8 +494,18 @@ mod tests {
     /// Opens everything and says what.
     fn opens_all(app: &RunningApp) -> mpsc::Receiver<Request> {
         let (opened, all) = mpsc::channel();
-        app.opens(move |request, line| take(line, || opened.send(request).is_ok()));
+        app.opens(move |request, line| take(line, || true, || opened.send(request).is_ok()));
         all
+    }
+
+    /// Waits until `app` has the address: a process another test starts just then holds what it was let go
+    /// with (the lock's file, elsewhere than on Windows) until it has become its own program.
+    fn has_the_address(app: &RunningApp) {
+        let until = Instant::now() + SHORT.first;
+        while app.shared.listener.lock().unwrap().is_none() {
+            assert!(Instant::now() < until, "it does not have the address");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -557,7 +572,7 @@ mod tests {
         let (asked, hung) = mpsc::channel();
         app.opens(move |_, line| asked.send(line).unwrap());
         assert!(matches!(start_at(address(&place), &files(&["/a.db"]), waits), Start::Here(None)));
-        take(hung.recv().unwrap(), || panic!("opened twice"));
+        take(hung.recv().unwrap(), || true, || panic!("opened twice"));
     }
 
     /// The answer of an app that took the files crosses the start's giving up: the start believes it.
@@ -598,7 +613,7 @@ mod tests {
         let place = place();
         let waits = Waits { again: Duration::from_millis(100), ..SHORT };
         let app = becomes_the_app(start_at(address(&place), &files(&[]), waits));
-        app.opens(|_, line| take(line, || false));
+        app.opens(|_, line| take(line, || true, || false));
         assert!(matches!(start_at(address(&place), &files(&["/a.db"]), waits), Start::Here(None)));
     }
 
@@ -622,7 +637,8 @@ mod tests {
         // Windows: an update whose installer did not start.
         next.stop();
         let (opened, again) = mpsc::channel();
-        next.go_on(move |request, line| take(line, || opened.send(request).is_ok()));
+        next.go_on(move |request, line| take(line, || true, || opened.send(request).is_ok()));
+        has_the_address(&next);
         assert!(matches!(start_at(address(&place), &files(&["/c.db"]), SHORT), Start::HandedOver));
         assert_eq!(again.try_iter().count(), 1);
     }
@@ -642,12 +658,13 @@ mod tests {
                 let start = scope.spawn(|| start_at(address(&place), &files(&["/a.db"]), Waits { again: Duration::ZERO, ..SHORT }));
                 let line = served.recv().unwrap();
                 app.stop();
-                app.go_on(move |request, line| take(line, || opened.send(request).is_ok()));
-                assert_eq!(listens(), cfg!(unix), "the pipe's name is taken");
+                app.go_on(move |request, line| take(line, || true, || opened.send(request).is_ok()));
+                #[cfg(windows)]
+                assert!(!listens(), "the pipe's name is taken");
                 if ends {
                     app.stop();
                 }
-                take(line, || false);
+                take(line, || false, || panic!("opened"));
                 assert!(matches!(start.join().unwrap(), Start::Here(None)));
             });
             if ends {
@@ -656,31 +673,68 @@ mod tests {
                 becomes_the_app(start_at(address(&place), &files(&["/b.db"]), SHORT));
                 continue;
             }
-            let until = Instant::now() + SHORT.first;
-            while !listens() {
-                assert!(Instant::now() < until, "nobody has the address");
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            has_the_address(&app);
             assert!(matches!(start_at(address(&place), &files(&["/b.db"]), SHORT), Start::HandedOver));
             assert_eq!(again.try_iter().count(), 1);
         }
     }
 
-    /// A request that is on its way to the main thread when the app stops taking them: opened by its start.
+    /// A request that is on its way to the main thread when the app stops taking them, or whose files are
+    /// just being opened there: opened by its start.
     #[test]
     fn a_request_that_crosses_the_apps_end_is_not_the_apps() {
+        for opening in [false, true] {
+            let place = place();
+            let app = becomes_the_app(start_at(address(&place), &files(&[]), SHORT));
+            let (asked, on_its_way) = mpsc::channel();
+            app.opens(move |_, line| asked.send(line).unwrap());
+            assert!(app.takes());
+            std::thread::scope(|scope| {
+                let start = scope.spawn(|| start_at(address(&place), &files(&["/a.db"]), Waits { again: Duration::ZERO, ..SHORT }));
+                let line = on_its_way.recv().unwrap();
+                if !opening {
+                    app.stop();
+                }
+                let opens = || {
+                    assert!(opening, "opened by an app that has stopped");
+                    app.stop();
+                    true
+                };
+                take(line, || app.takes(), opens);
+                assert!(matches!(start.join().unwrap(), Start::Here(_)));
+            });
+        }
+    }
+
+    /// An app that goes on asks for the address for as long as it serves a start that came before, whose
+    /// file can be on a volume that does not answer. On Windows that start's end of the pipe keeps the
+    /// name taken; elsewhere another app has the address here.
+    #[test]
+    fn an_app_that_goes_on_asks_for_the_address_while_it_serves_a_start() {
         let place = place();
-        let app = becomes_the_app(start_at(address(&place), &files(&[]), SHORT));
-        let (asked, on_its_way) = mpsc::channel();
-        app.opens(move |_, line| asked.send(line).unwrap());
-        assert!(app.takes());
-        std::thread::scope(|scope| {
-            let start = scope.spawn(|| start_at(address(&place), &files(&["/a.db"]), Waits { again: Duration::ZERO, ..SHORT }));
-            let line = on_its_way.recv().unwrap();
-            app.stop();
-            take(line, || app.takes());
-            assert!(matches!(start.join().unwrap(), Start::Here(_)));
+        let soon = Duration::from_millis(50);
+        let waits = Waits { starting: soon, running: soon, given_up: soon, again: Duration::ZERO, ..SHORT };
+        let app = becomes_the_app(start_at(address(&place), &files(&[]), waits));
+        let (answers, volume) = mpsc::channel::<()>();
+        let volume = Mutex::new(volume);
+        app.opens(move |_, line| {
+            volume.lock().unwrap().recv_timeout(SHORT.first).expect("the volume answers in the end");
+            take(line, || true, || panic!("opened, and the start has given up"));
         });
+        assert!(matches!(start_at(address(&place), &files(&["/a.db"]), waits), Start::Here(None)));
+        app.stop();
+        #[cfg(unix)]
+        let other = becomes_the_app(start_at(address(&place), &files(&[]), SHORT));
+        app.go_on(|_, line| take(line, || true, || true));
+        std::thread::sleep(8 * soon);
+        assert!(app.shared.listener.lock().unwrap().is_none(), "the address is taken");
+        #[cfg(unix)]
+        other.stop();
+        #[cfg(windows)]
+        answers.send(()).unwrap();
+        has_the_address(&app);
+        #[cfg(unix)]
+        answers.send(()).unwrap();
     }
 
     /// What is not a request of this version is refused before anything is opened or much is read.

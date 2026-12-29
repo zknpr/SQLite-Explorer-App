@@ -5231,8 +5231,8 @@ fn opens_for_later_starts(app: &AppHandle) -> impl Fn(running_app::Request, Box<
         let (files, refused) = startup_database_paths(files);
         let shell = app.clone();
         let open = move || {
-            let takes = || shell.try_state::<running_app::RunningApp>().is_some_and(|running| running.takes());
-            running_app::take(line, || takes() && open_for_a_later_start(&shell, &activation, files, refused));
+            let running = || shell.try_state::<running_app::RunningApp>().is_some_and(|running| running.takes());
+            running_app::take(line, running, || open_for_a_later_start(&shell, &activation, files, refused));
         };
         // By GTK's loop, not Tauri's, which stands still while GTK has a box open over its file dialog
         // (to replace a file): the start would give up and open a file here a second time.
@@ -5341,7 +5341,7 @@ fn open_for_a_later_start(app: &AppHandle, activation: &str, files: Vec<PathBuf>
         },
     };
     let opens = windows_to_open_in(files, &target, with);
-    if !opens.iter().all(|(label, files)| has_room_for(&window_state(&windows, label).pending_open.lock().unwrap(), files.len())) {
+    if !opens.iter().all(|(label, files)| has_room_for(&window_state(&windows, label).pending_open.lock().unwrap(), files)) {
         return false;
     }
     if !refused.is_empty() {
@@ -5714,11 +5714,13 @@ enum OpenAdmission {
 /// Arrival ORDER is the contract, both here and in `mark_ready`'s oldest-first drain: the
 /// page opens them in the order it receives them, so the last file the user asked for is
 /// the last one opened and the one left active — matching what a warm multi-selection
-/// already does.
+/// already does. So one that is parked already moves to the end, and takes no second place.
 fn admit_open(state: &mut PendingOpenState, path: PathBuf) -> OpenAdmission {
     if state.ready {
-        OpenAdmission::Deliver(path)
-    } else if state.open.len() >= MAX_PARKED_OPENS {
+        return OpenAdmission::Deliver(path);
+    }
+    state.open.retain(|parked| *parked != path);
+    if state.open.len() >= MAX_PARKED_OPENS {
         OpenAdmission::Refused(path)
     } else {
         state.open.push(path);
@@ -5781,11 +5783,11 @@ fn opens_waiting(window: tauri::Window, windows: State<Windows>) -> bool {
     has_waiting_open(&window_state(&windows, window.label()).pending_open.lock().unwrap())
 }
 
-/// Whether `more` files can be opened in a window or parked for it without one being refused
-/// (`admit_open`).
+/// Whether `files` can be opened in a window or parked for it without one being refused
+/// (`admit_open`). One that is parked already takes no more room.
 #[cfg(any(test, windows, target_os = "linux"))]
-fn has_room_for(state: &PendingOpenState, more: usize) -> bool {
-    state.ready || state.open.len() + more <= MAX_PARKED_OPENS
+fn has_room_for(state: &PendingOpenState, files: &[PathBuf]) -> bool {
+    state.ready || state.open.len() + files.iter().filter(|file| !state.open.contains(file)).count() <= MAX_PARKED_OPENS
 }
 
 fn has_waiting_open(state: &PendingOpenState) -> bool {
@@ -8584,12 +8586,19 @@ mod tests {
         );
         assert!(windows_to_open_in(Vec::new(), "main", open).is_empty());
 
+        // Until its page is ready a window holds sixteen; one it holds is taken again, and opened last.
+        let all: Vec<PathBuf> = (0..=MAX_PARKED_OPENS).map(|at| PathBuf::from(format!("/{at}.db"))).collect();
+        let (held, more) = all.split_at(MAX_PARKED_OPENS);
         let mut state = PendingOpenState::default();
-        assert!(has_room_for(&state, MAX_PARKED_OPENS));
-        admit_open(&mut state, PathBuf::from("/a.db"));
-        assert!(has_room_for(&state, MAX_PARKED_OPENS - 1) && !has_room_for(&state, MAX_PARKED_OPENS));
-        mark_ready(&mut state);
-        assert!(has_room_for(&state, MAX_PARKED_OPENS));
+        assert!(has_room_for(&state, held) && !has_room_for(&state, &all));
+        for path in held {
+            assert_eq!(admit_open(&mut state, path.clone()), OpenAdmission::Parked);
+        }
+        assert!(has_room_for(&state, &held[..2]) && !has_room_for(&state, more));
+        assert_eq!(admit_open(&mut state, held[0].clone()), OpenAdmission::Parked);
+        assert_eq!(admit_open(&mut state, more[0].clone()), OpenAdmission::Refused(more[0].clone()));
+        assert_eq!(mark_ready(&mut state).open, [&held[1..], &held[..1]].concat());
+        assert!(has_room_for(&state, &all));
     }
 
     /// A full window is sent no more files: the next go together to a window with room, or to a new one.
@@ -8647,7 +8656,7 @@ mod tests {
         assert!(at("startup_database_paths(arguments));") < at("running.opens("));
         let opens = live.split("fn opens_for_later_starts(").nth(1).expect("opens_for_later_starts");
         let opens = &opens[..opens.find("\n}\n").expect("its end")];
-        assert!(opens.contains("running.takes());") && opens.contains("running_app::take(line, || takes() && open_for_a_later_start("), "not once it has stopped");
+        assert!(opens.contains("running.takes());") && opens.contains("running_app::take(line, running, || open_for_a_later_start("), "not once it has stopped");
         assert!(opens.contains("#[cfg(target_os = \"linux\")]\n        gtk::glib::timeout_add_once(std::time::Duration::ZERO, open);"), "GTK's loop");
         assert!(opens.contains("#[cfg(windows)]\n        if let Err(e) = app.run_on_main_thread(open)"));
         let exit = live.split("fn finish_app_exit(app: &AppHandle) {").nth(1).expect("finish_app_exit");
