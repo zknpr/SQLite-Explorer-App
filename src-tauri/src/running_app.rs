@@ -206,6 +206,9 @@ struct Shared {
     phase: Mutex<Phase>,
     changed: Condvar,
     served: AtomicUsize,
+    address: transport::Address,
+    listener: Mutex<Option<Arc<transport::Listener>>>,
+    waits: Waits,
 }
 
 impl Shared {
@@ -213,11 +216,47 @@ impl Shared {
         *self.phase.lock().unwrap() = phase;
         self.changed.notify_all();
     }
+
+    /// Serves the starts that come to `listener`, unless `RunningApp::stop` came first.
+    fn listen(self: &Arc<Self>, listener: transport::Listener) {
+        let listener = Arc::new(listener);
+        let mut held = self.listener.lock().unwrap();
+        if matches!(*self.phase.lock().unwrap(), Phase::Stopped) {
+            return listener.stop();
+        }
+        *held = Some(Arc::clone(&listener));
+        let shared = Arc::clone(self);
+        std::thread::spawn(move || {
+            while let Some(line) = listener.accept() {
+                // One past the bound is let go, and starts a copy of its own.
+                if shared.served.fetch_add(1, Ordering::AcqRel) < MAX_SERVED {
+                    let shared = Arc::clone(&shared);
+                    std::thread::spawn(move || {
+                        serve(Box::new(line), &shared);
+                        shared.served.fetch_sub(1, Ordering::AcqRel);
+                    });
+                } else {
+                    shared.served.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        });
+    }
+
+    /// Asks for the address once. Whether that settled it: not where another process has it, or a start
+    /// this app still serves.
+    fn take_address(self: &Arc<Self>) -> bool {
+        match self.address.listen() {
+            Ok(Some(listener)) => self.listen(listener),
+            Ok(None) => return false,
+            Err(e) => eprintln!("files opened from now on start a copy of the app: {e}"),
+        }
+        true
+    }
 }
 
 /// The running app's side, on a thread of its own for each start.
-fn serve(mut line: Box<dyn Line>, app: &Shared, waits: Waits) {
-    let request = match Request::receive(&mut *line, Instant::now() + waits.first) {
+fn serve(mut line: Box<dyn Line>, app: &Shared) {
+    let request = match Request::receive(&mut *line, Instant::now() + app.waits.first) {
         Ok(request) => request,
         Err(e) => return eprintln!("not opening what another start asked for: {e}"),
     };
@@ -225,7 +264,7 @@ fn serve(mut line: Box<dyn Line>, app: &Shared, waits: Waits) {
     if matches!(*phase, Phase::Starting) {
         // The start may be gone: found out before anything is opened (`take`).
         let _ = line.send(&[STARTING]);
-        phase = app.changed.wait_timeout_while(phase, waits.starting, |phase| matches!(phase, Phase::Starting)).unwrap().0;
+        phase = app.changed.wait_timeout_while(phase, app.waits.starting, |phase| matches!(phase, Phase::Starting)).unwrap().0;
     }
     let open = match &*phase {
         Phase::Running(open) => Some(Arc::clone(open)),
@@ -256,38 +295,14 @@ pub(crate) fn take(mut line: Box<dyn Line>, takes: impl FnOnce() -> bool) {
 /// The address, held by the app that is running.
 pub(crate) struct RunningApp {
     shared: Arc<Shared>,
-    address: transport::Address,
-    listener: Mutex<Option<Arc<transport::Listener>>>,
-    waits: Waits,
 }
 
 impl RunningApp {
     fn at(address: transport::Address, listener: transport::Listener, waits: Waits) -> RunningApp {
-        let shared = Arc::new(Shared { phase: Mutex::new(Phase::Starting), changed: Condvar::new(), served: AtomicUsize::new(0) });
-        let app = RunningApp { shared, address, listener: Mutex::new(None), waits };
-        app.listen(listener);
-        app
-    }
-
-    fn listen(&self, listener: transport::Listener) {
-        let listener = Arc::new(listener);
-        *self.listener.lock().unwrap() = Some(Arc::clone(&listener));
-        let shared = Arc::clone(&self.shared);
-        let waits = self.waits;
-        std::thread::spawn(move || {
-            while let Some(line) = listener.accept() {
-                // One past the bound is let go, and starts a copy of its own.
-                if shared.served.fetch_add(1, Ordering::AcqRel) < MAX_SERVED {
-                    let shared = Arc::clone(&shared);
-                    std::thread::spawn(move || {
-                        serve(Box::new(line), &shared, waits);
-                        shared.served.fetch_sub(1, Ordering::AcqRel);
-                    });
-                } else {
-                    shared.served.fetch_sub(1, Ordering::AcqRel);
-                }
-            }
-        });
+        let (phase, changed) = (Mutex::new(Phase::Starting), Condvar::new());
+        let shared = Arc::new(Shared { phase, changed, served: AtomicUsize::new(0), address, listener: Mutex::new(None), waits });
+        shared.listen(listener);
+        RunningApp { shared }
     }
 
     /// The app has started: what waited is opened now.
@@ -305,22 +320,33 @@ impl RunningApp {
     /// start is an app of its own.
     pub(crate) fn stop(&self) {
         self.shared.set(Phase::Stopped);
-        if let Some(listener) = self.listener.lock().unwrap().take() {
+        if let Some(listener) = self.shared.listener.lock().unwrap().take() {
             listener.stop();
         }
     }
 
-    /// After `stop`, where the app goes on after all. Another start may have the address by now.
+    /// After `stop`, where the app goes on after all. On Windows the address is taken for as long as a
+    /// start that came before `stop` is served, so it is asked for until that is over. Another start may
+    /// have it by now, and keeps it.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn go_on(&self, open: impl Fn(Request, Box<dyn Line>) + Send + Sync + 'static) {
-        match self.address.listen() {
-            Ok(Some(listener)) => {
-                self.opens(open);
-                self.listen(listener);
-            }
-            Ok(None) => eprintln!("another copy of the app opens files from now on"),
-            Err(e) => eprintln!("files opened from now on start a copy of the app: {e}"),
+        self.opens(open);
+        if self.shared.take_address() {
+            return;
         }
+        let shared = Arc::clone(&self.shared);
+        std::thread::spawn(move || {
+            let until = Instant::now() + shared.waits.starting;
+            while matches!(*shared.phase.lock().unwrap(), Phase::Running(_)) {
+                std::thread::sleep(Duration::from_millis(25));
+                if shared.take_address() {
+                    return;
+                }
+                if Instant::now() >= until {
+                    return eprintln!("another copy of the app opens files from now on");
+                }
+            }
+        });
     }
 }
 
@@ -599,6 +625,45 @@ mod tests {
         next.go_on(move |request, line| take(line, || opened.send(request).is_ok()));
         assert!(matches!(start_at(address(&place), &files(&["/c.db"]), SHORT), Start::HandedOver));
         assert_eq!(again.try_iter().count(), 1);
+    }
+
+    /// Windows: an update's installer did not start while a start was still served, whose end of the pipe
+    /// keeps the name taken. The app has it again once that start is let go, unless it ends first.
+    #[test]
+    fn an_app_that_goes_on_has_the_address_again_once_the_starts_before_are_let_go() {
+        for ends in [false, true] {
+            let place = place();
+            let app = becomes_the_app(start_at(address(&place), &files(&[]), SHORT));
+            let (asked, served) = mpsc::channel();
+            app.opens(move |_, line| asked.send(line).unwrap());
+            let listens = || app.shared.listener.lock().unwrap().is_some();
+            let (opened, again) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let start = scope.spawn(|| start_at(address(&place), &files(&["/a.db"]), Waits { again: Duration::ZERO, ..SHORT }));
+                let line = served.recv().unwrap();
+                app.stop();
+                app.go_on(move |request, line| take(line, || opened.send(request).is_ok()));
+                assert_eq!(listens(), cfg!(unix), "the pipe's name is taken");
+                if ends {
+                    app.stop();
+                }
+                take(line, || false);
+                assert!(matches!(start.join().unwrap(), Start::Here(None)));
+            });
+            if ends {
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!listens());
+                becomes_the_app(start_at(address(&place), &files(&["/b.db"]), SHORT));
+                continue;
+            }
+            let until = Instant::now() + SHORT.first;
+            while !listens() {
+                assert!(Instant::now() < until, "nobody has the address");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(matches!(start_at(address(&place), &files(&["/b.db"]), SHORT), Start::HandedOver));
+            assert_eq!(again.try_iter().count(), 1);
+        }
     }
 
     /// A request that is on its way to the main thread when the app stops taking them: opened by its start.

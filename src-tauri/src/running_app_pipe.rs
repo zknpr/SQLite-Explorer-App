@@ -57,7 +57,7 @@ fn owned(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<OwnedHand
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-/// An event that stays set until the next call resets it.
+/// An event that stays set until the next overlapped call, which the system resets it for as it begins.
 fn event() -> io::Result<OwnedHandle> {
     // SAFETY: no attributes and no name.
     owned(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) })

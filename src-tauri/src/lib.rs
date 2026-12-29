@@ -5264,21 +5264,28 @@ pub(crate) fn take_later_starts(app: &AppHandle, take: bool) {
 #[cfg(any(test, windows, target_os = "linux"))]
 const OPENING: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How many databases window `label` has open or is about to. A new one that was never saved has no
-/// path and is not counted: the page then has to say itself that it takes no more.
+/// How many databases window `label` has open or is about to, those included that wait for a file handed
+/// over before them to be looked into. A new one that was never saved has no path and is not counted: the
+/// page then has to say itself that it takes no more.
 #[cfg(any(test, windows, target_os = "linux"))]
 fn databases_in(windows: &Windows, open_files: &OpenFiles, label: &str, now: std::time::Instant) -> usize {
     let open = native::open_in(open_files, label);
     let state = window_state(windows, label);
     let mut opening = state.opening.lock().unwrap();
     opening.retain(|path, sent| now.duration_since(*sent) < OPENING && !open.contains(path));
-    open.len() + opening.len()
+    let handed_over = state.handed_over.lock().unwrap();
+    let waiting = handed_over.waiting().flat_map(|handed| &handed.files).filter(|path| !open.contains(*path));
+    open.len() + opening.keys().chain(waiting).collect::<HashSet<_>>().len()
 }
 
 /// The one of the `live` windows that has `file` open, or is about to.
 #[cfg(any(test, windows, target_os = "linux"))]
 fn window_with(windows: &Windows, open_files: &OpenFiles, live: &[String], file: &Path) -> Option<String> {
-    let about_to = |label: &&String| window_state(windows, label).opening.lock().unwrap().get(file).is_some_and(|sent| sent.elapsed() < OPENING);
+    let about_to = |label: &&String| {
+        let state = window_state(windows, label);
+        let sent = state.opening.lock().unwrap().get(file).is_some_and(|sent| sent.elapsed() < OPENING);
+        sent || state.handed_over.lock().unwrap().waiting().any(|handed| handed.files.iter().any(|waiting| waiting == file))
+    };
     native::window_with(open_files, file).filter(|label| live.contains(label)).or_else(|| live.iter().find(about_to).cloned())
 }
 
@@ -8611,6 +8618,18 @@ mod tests {
 
         // Ten open, and six it could not open.
         assert_eq!(databases_in(&windows, &files, "main", now + OPENING), 10);
+
+        // What waits for a file before it to be looked into counts too, and is on its way there.
+        main.opening.lock().unwrap().clear();
+        let handed = HandedOver { files: paths[8..15].to_vec(), ..HandedOver::default() };
+        let look = main.handed_over.lock().unwrap().ask(16).unwrap();
+        assert_eq!(main.handed_over.lock().unwrap().known(handed), []);
+        assert_eq!(databases_in(&windows, &files, "main", now), 15);
+        assert_eq!(room(1).as_deref(), Some("main"));
+        assert_eq!(room(2), None);
+        assert_eq!(window_with(&windows, &files, &live, &paths[14]).as_deref(), Some("main"));
+        assert_eq!(main.handed_over.lock().unwrap().looked(look, handed_over::Look::Failed).len(), 1);
+        assert_eq!(databases_in(&windows, &files, "main", now), 10);
         fs::remove_dir_all(&dir).unwrap();
     }
 

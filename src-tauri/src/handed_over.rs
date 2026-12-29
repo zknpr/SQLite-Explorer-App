@@ -111,6 +111,12 @@ impl<T> Queue<T> {
         self.due()
     }
 
+    /// What is known already and waits for a look before it.
+    #[cfg(any(test, windows, target_os = "linux"))]
+    pub(crate) fn waiting(&self) -> impl Iterator<Item = &T> {
+        self.waiting.iter().filter_map(|(_, handed)| handed.as_ref())
+    }
+
     fn due(&mut self) -> Vec<T> {
         let mut due = Vec::new();
         while let Some((id, handed)) = self.waiting.pop_front() {
