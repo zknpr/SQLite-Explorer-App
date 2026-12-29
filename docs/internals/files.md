@@ -86,13 +86,13 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   (`open_for_a_later_start`). A start with nothing to open gets a new window. What must hold:
   - **No file is lost.** Whatever goes wrong, the start goes on as a copy of its own. The app answers from the
     main thread, once it has the files; it takes none where no window is left, where a page still loading has no
-    room for them (`has_room_for`), where they are more than one window takes, and from
-    `take_later_starts(app, false)` on: at the very start of the exit (its own restart must find nobody), and
-    while an update has hidden the windows. A request on its way to the main thread by then is turned down there
-    (`RunningApp::takes`). A full window is sent none: they go together to another with room, or to a new one
-    (`window_with_room`), counted by what `OpenFiles` holds for it and what it was sent and has not opened yet
-    (`databases_in`). A database that was never saved has no path and is not counted: past it, the page says
-    itself that it takes no more.
+    room for them (`has_room_for`), and from `take_later_starts(app, false)` on: at the very start of the exit
+    (its own restart must find nobody), and while an update has hidden the windows. A request on its way to the
+    main thread by then is turned down there (`RunningApp::takes`). A full window is sent none: they go together
+    to another with room, or to a new one (`window_with_room`), counted by what `OpenFiles` holds for it and what
+    it was sent and has not opened yet (`databases_in`). A database that was never saved has no path and is not
+    counted: past it, the page says itself that it takes no more. Of more than 16 in one start (or one drop) the
+    first 16 open, and a message names the first of the others (`regular_files`).
   - **No file is opened twice.** A start that has waited long enough (`WAITS`: 3 s for a running app, 30 s for
     one still starting) says so and waits for the answer once more; the app looks for that right before it takes
     anything (`take`). Only a process stopped between that look and its answer for over a second would do it.

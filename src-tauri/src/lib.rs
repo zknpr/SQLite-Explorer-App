@@ -5310,8 +5310,7 @@ fn windows_to_open_in(files: Vec<PathBuf>, target: &str, window_with: impl Fn(&P
 /// Opens a later start's files as tabs in the window used last, or where that one is full, in another
 /// or a new one. Where it has none to open and none to tell about, it gets a new window, as that start
 /// by itself would have shown one. The window comes to the front. Whether they are this app's now: not
-/// where no window is left, a page still loading has no room for them, or they are more than a window
-/// takes, which would lose them.
+/// where no window is left or a page still loading has no room for them, which would lose them.
 #[cfg(any(windows, target_os = "linux"))]
 fn open_for_a_later_start(app: &AppHandle, activation: &str, files: Vec<PathBuf>, refused: Vec<String>) -> bool {
     let mut live: Vec<String> = app.webview_windows().into_keys().collect();
@@ -5328,7 +5327,6 @@ fn open_for_a_later_start(app: &AppHandle, activation: &str, files: Vec<PathBuf>
     let more = files.iter().filter(|file| with(file).is_none()).count();
     let target = match window_with_room(&windows, &open_files, &live, &target, more) {
         Some(label) => label,
-        None if more > native::MAX_NATIVE_SIDECARS => return false,
         None => match open_new_window(app) {
             Some(label) => label,
             None => return false,
@@ -5495,7 +5493,9 @@ fn startup_database_paths(arguments: impl IntoIterator<Item = std::ffi::OsString
             }
         }
     }).collect();
-    (regular_files(paths), refused)
+    let (files, past) = regular_files(paths);
+    refused.extend(past);
+    (files, refused)
 }
 
 /// The subset of a drop worth opening: the paths with a database's extension, and of the links
@@ -5506,17 +5506,19 @@ fn droppable_paths(
     file_of: impl Fn(&Path) -> Result<PathBuf, String>,
 ) -> (Vec<PathBuf>, Vec<String>) {
     let mut refused: Vec<String> = Vec::new();
-    let files = regular_files(paths.iter().filter_map(|path| {
+    let (files, past) = regular_files(paths.iter().filter_map(|path| {
         if !has_database_extension(path) && !is_link(path).unwrap_or(false) {
             eprintln!("ignoring dropped file (not a database extension): {}", path.display());
             return None;
         }
         file_of(path).map_err(|refusal| refused.push(refusal)).ok()
     }));
+    refused.extend(past);
     (files, refused)
 }
 
-/// The regular files among `paths`, at most `MAX_DROPPED_PATHS` of them.
+/// The regular files among `paths`, at most `MAX_DROPPED_PATHS` of them, and where there are more, what
+/// the user is told: they are not looked at past the first of those.
 ///
 /// The regular-file check is a USABILITY filter, not the security boundary — a dropped
 /// `.sqlite` that is really a FIFO or a device node still has to get past
@@ -5524,10 +5526,10 @@ fn droppable_paths(
 /// byte is read. What it buys is that dropping a folder on the window does nothing at
 /// all instead of allowlisting a path and handing the page one it cannot open.
 ///
-/// Every rejection says so on stderr: a drop that silently does nothing is
+/// Every other rejection says so on stderr: a drop that silently does nothing is
 /// indistinguishable from a broken feature, which is exactly how this feature spent a
 /// release being dead code.
-fn regular_files(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+fn regular_files(paths: impl IntoIterator<Item = PathBuf>) -> (Vec<PathBuf>, Option<String>) {
     let mut keep: Vec<PathBuf> = Vec::new();
     for path in paths {
         match fs::metadata(&path) {
@@ -5545,16 +5547,12 @@ fn regular_files(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
             }
         }
         if keep.len() == MAX_DROPPED_PATHS {
-            eprintln!(
-                "dropped more than {MAX_DROPPED_PATHS} databases at once; ignoring the rest, \
-                 starting at {}",
-                path.display()
-            );
-            break;
+            let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+            return (keep, Some(format!("SQLite Explorer opens at most {MAX_DROPPED_PATHS} databases at once. \"{name}\" and any after it were not opened.")));
         }
         keep.push(path);
     }
-    keep
+    (keep, None)
 }
 
 /// `deliver_open`'s sibling for a native window drag-drop: the same allowlist grant
@@ -12366,6 +12364,25 @@ mod tests {
         assert_eq!(dropped, (vec![database.clone(), last.clone()], vec![]), "a drop");
         assert_eq!(started, (vec![database, last], vec![]), "a start");
         assert_eq!(looked, 0, "files looked into");
+    }
+
+    /// Of more databases than a window holds, dropped or in one start, the first ones open and the user
+    /// is told of the others.
+    #[test]
+    fn databases_past_what_a_window_holds_are_told() {
+        let dir = fs::canonicalize(scratch_dir("past-a-window")).unwrap();
+        let paths: Vec<PathBuf> = (0..MAX_DROPPED_PATHS + 2).map(|n| dir.join(format!("{n}.db"))).collect();
+        paths.iter().for_each(|path| fs::write(path, b"SQLite format 3\0").unwrap());
+        let of = |many: usize| {
+            let paths = &paths[..many];
+            [droppable_paths(paths, real_file), startup_database_paths(paths.iter().map(|path| path.clone().into_os_string()))]
+        };
+        let (all, past) = (of(MAX_DROPPED_PATHS), of(MAX_DROPPED_PATHS + 2));
+        fs::remove_dir_all(&dir).unwrap();
+        let first = paths[..MAX_DROPPED_PATHS].to_vec();
+        assert_eq!(all, [(first.clone(), vec![]), (first.clone(), vec![])]);
+        let told = "SQLite Explorer opens at most 16 databases at once. \"16.db\" and any after it were not opened.".to_string();
+        assert_eq!(past, [(first.clone(), vec![told.clone()]), (first, vec![told])]);
     }
 
     /// What has to be looked into is known without opening it, so that the look is done off the main
