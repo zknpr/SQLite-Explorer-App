@@ -25,7 +25,7 @@
  * they can never disagree about whether this window is showing "a database" or
  * "several databases".
  */
-import { confirmDestructiveAction } from './modals.js';
+import { confirmDestructiveAction, nameParts, showNotice } from './modals.js';
 
 const MIN_DATABASES_FOR_CHROME = 2;
 
@@ -46,6 +46,26 @@ let surface = (label) => (err) => console.error(label, err);
  * editor has stored its value (edit.js leaveDatabaseEdit).
  */
 let leaveDatabase = () => null;
+
+/**
+ * Says which files were not opened because the window has as many databases as
+ * it takes. A message, not the status line alone: the user waits for a tab that
+ * does not come, and the next thing said takes that line.
+ *
+ * @param {string[]} names
+ * @param {number} limit
+ */
+export function tellWindowFull(names, limit) {
+    const one = names.length === 1;
+    return showNotice({
+        title: 'Could not open',
+        message: [
+            one ? ['"', ...nameParts(names), `" was not opened: ${limit} databases are already open in this window.`]
+                : [`These files were not opened, because ${limit} databases are already open in this window: `, ...nameParts(names)],
+            `Close one first, or choose File > Open in New Window and open ${one ? 'it' : 'them'} there.`
+        ]
+    }).catch(err => console.error('The files that were not opened could not be named:', err));
+}
 
 /**
  * @param {object} options

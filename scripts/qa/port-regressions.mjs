@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { access, chmod, constants, mkdtemp, readFile, writeFile, stat } from 'node:fs/promises';
+import { access, chmod, constants, copyFile, mkdtemp, readFile, writeFile, stat } from 'node:fs/promises';
 import { basename, dirname, extname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
@@ -1474,6 +1474,23 @@ try {
         assert.equal((await seen(several)).opens, 3, 'each file once');
         assert.deepEqual(await tabs(several), ['dialogs.sqlite', 'secondary.sqlite']);
         await several.close();
+
+        // What a full window has no room for is named in a message that stays.
+        const many = Array.from({ length: 18 }, (_, at) => join(evidence, `full-${at + 1}.sqlite`));
+        for (const path of many) { await copyFile(secondaryDb, path); allowed.add(path); }
+        const full = await launch(many);
+        await full.locator('#noticeModal:not(.hidden)').waitFor();
+        assert.equal((await tabs(full)).length, 16);
+        assert.equal(await full.locator('#noticeModalTitle').innerText(), 'Could not open');
+        assert.deepEqual(await full.locator('#noticeModalBody p').allTextContents(), [
+            'These files were not opened, because 16 databases are already open in this window: full-17.sqlite, full-18.sqlite',
+            'Close one first, or choose File > Open in New Window and open them there.'
+        ]);
+        await full.screenshot({ path: join(evidence, '09-window-full.png') });
+        await full.keyboard.press('Escape');
+        await full.locator('#noticeModal').waitFor({ state: 'hidden' });
+        assert.match(await status(full), /Could not open full-17\.sqlite: .* Could not open full-18\.sqlite: /);
+        await full.close();
 
         // Each database another program has locked says once that it is a copy, and says it where it can be read.
         const copies = await launch([dialogsDb, secondaryDb], true);

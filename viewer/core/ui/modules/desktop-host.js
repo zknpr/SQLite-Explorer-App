@@ -3951,13 +3951,16 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * WASM engine, which is the one lane that holds the whole file in
      * renderer memory. Two caps over the same resource must agree or one of
      * them lies.
+     *
+     * The error's `windowFull` is the refused file's name, which the page says
+     * in a message of its own (db-tabs.js tellWindowFull).
      */
     function assertRoomForAnotherDatabase(name) {
         if (databases.size + openingEntries < MAX_OPEN_DATABASES) return;
-        throw new Error(
+        throw Object.assign(new Error(
             `Cannot open "${name}": ${MAX_OPEN_DATABASES} databases are already open. `
             + 'Close one first.'
-        );
+        ), { windowFull: name });
     }
 
     async function openPathOnce(path, name) {
