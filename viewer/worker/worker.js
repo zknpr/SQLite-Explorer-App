@@ -5665,7 +5665,8 @@ async function readTablePage(table, options, snapshot, uncollated) {
         : {})
     };
     // The messageId the frame adds is at most 256 units, six bytes each as JSON;
-    // the version fetchTableData adds is under 64 bytes.
+    // the version fetchTableData adds is under 64 bytes, and the count of lost
+    // sessions (native-host.js lostSessions) under 40.
     const headBytes = utf8ByteLength(JSON.stringify(head)) + 1700;
     if (headBytes <= MAX_PACKED_PAGE_HEAD_BYTES
       && PACKED_PAGE_PREFIX_BYTES + headBytes + packedPageBodyBytes(read.rows.length, chunkCount, read.chunkBytes)

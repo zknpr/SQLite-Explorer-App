@@ -43,7 +43,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   grid page, a count, an export (its answer goes to the shell), a key-order read between frames, a read whose answer
   came too late. So the sidecar counts the transactions that ended without a frame that may end one
   (`native-host.js` `noteLostSession`), and every answer after the first carries the count (`sessionsLost`), a packed
-  page and an answer in pieces included. The host compares it with what it knows before it settles the call
+  page and an answer in pieces included (one that only the count would push over the frame limit goes without it, and
+  the next one says it: `onlyLostSessionsOver`). The host compares it with what it knows before it settles the call
   (`desktop-host.js` `noteLostSessions`), or a change made next would be recorded beside the lost ones and the Save
   after it, which commits only that one, would say that all are saved. It clears the history, ends a waiting Save, loads
   the table again and tells the user in a message that stays (`changesLost`). An answer that names its own loss is left

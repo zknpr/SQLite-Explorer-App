@@ -364,13 +364,50 @@ async function expiredReadSessionCase(binary, scratch) {
     }
 }
 
+/** The count stays for good, so an answer that fits its frame without it only would fail each time it is asked for. */
+async function fullFrameCase(binary, scratch) {
+    const dbPath = path.join(scratch, 'lost-session-full-frame.db');
+    const other = new DatabaseSync(dbPath, { timeout: 0 });
+    const session = startSidecar(binary, dbPath, 'rw');
+    try {
+        other.exec(TABLES + '; CREATE TABLE "x"(a)');
+        const ask = async (method, payload = []) => (await session.invoke(method, payload, 20000)).content;
+        await ask('initializeDatabase', ['x.db', { path: dbPath, readOnlyMode: false }]);
+        const size = (content) => Buffer.byteLength(JSON.stringify({ channel: 'rpc', content }));
+        const small = await ask('fetchSchema');
+        const longer = 16 * 1048576 - 8 - size(small);
+        other.exec(`ALTER TABLE "x" RENAME TO "${'x'.repeat(longer + 1)}"`);
+        same(size(await ask('fetchSchema')), 16 * 1048576 - 8, 'the frame of the list of tables');
+        await ask('runConsole', ["BEGIN; UPDATE t SET code = 'first' WHERE id = 1", {}]);
+        same((await withoutLog(dbPath, () => ask('fetchTableData', BIG_PAGE))).sessionsLost, 1, 'the read that fails');
+        for (let asked = 0; asked < 2; asked++) {
+            const schema = await ask('fetchSchema');
+            same([schema.success, schema.errorMessage, schema.sessionsLost], [true, undefined, undefined], 'the list of tables after it');
+        }
+        // The usual way an answer is sent.
+        const query = (units) => ask('runQuery', [`SELECT substr(hex(zeroblob(${units})), 1, ${units}) AS v`]);
+        const { sessionsLost, ...answer } = await query(1);
+        same([answer.success, sessionsLost], [true, 1], 'a query');
+        const full = 16 * 1048576 - 8 - size(answer) + 1;
+        const filled = await query(full);
+        same([filled.success, filled.errorMessage, filled.sessionsLost], [true, undefined, undefined], 'a query that fills its frame');
+        same((await query(full + 100)).sessionsLost, 1, 'the refusal of one that does not fit');
+        same((await ask('fetchTableCount', ['t', {}])).sessionsLost, 1, 'the next answer');
+    } finally {
+        other.close();
+        session.endStdin();
+        await session.untilExit();
+    }
+}
+
 /** Answers the number of checks. */
 export async function runLostSessionCases({ binary, scratch, note, only }) {
     let checks = 0;
     for (const [name, run] of [
         ['an export that fails is told by the answers after it', exportCase],
         ['an answer given while a read between frames holds the connection', answerBesideReadCase],
-        ['a change made after a read session expired', expiredReadSessionCase]
+        ['a change made after a read session expired', expiredReadSessionCase],
+        ['an answer that fills its frame goes without the count, which the next one carries', fullFrameCase]
     ]) {
         const label = 'lost-session/' + name;
         if (only && !only.test(label)) continue;

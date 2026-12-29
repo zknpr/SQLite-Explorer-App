@@ -860,6 +860,13 @@ function noteLostSession() {
 }
 /** What every answer says of them; nothing while there is none. */
 const lostSessions = () => (sessionsLost === 0 ? undefined : { sessionsLost });
+/**
+ * Whether only that kept an answer out of its frame. It stays for good, so such
+ * an answer would fail each time it is asked for: it goes without the count,
+ * and the next one says it.
+ */
+const onlyLostSessionsOver = (error) => sessionsLost > 0 && isNativeFrameError(error) && error.code === NATIVE_FRAME_TOO_LARGE
+  && error.actualBytes - error.limitBytes <= `,"sessionsLost":${sessionsLost}`.length;
 
 /**
  * An answer with what the page has to know of the session: the transactions
@@ -912,6 +919,11 @@ const sendGuarded = (message) => {
       return;
     } catch (error) {
       failure = error;
+    }
+    if (reply?.content?.sessionsLost !== undefined && onlyLostSessionsOver(failure)) {
+      const { sessionsLost: _lost, ...content } = reply.content;
+      reply = { ...reply, content };
+      continue;
     }
     // A page is contained as the WebAssembly worker contains it, a string at
     // its UTF-8 bytes, while the frame writes a control character as six, so
@@ -978,7 +990,14 @@ const NATIVE_JSON_ANSWER = Symbol.for('sqlite-explorer.native-json-answer');
 function sendJsonAnswer(messageId, json) {
   noteLostSession();
   try {
-    transport.postFrame(encodeResponseFrame(messageId, json, undefined, lostSessions()));
+    let frame;
+    try {
+      frame = encodeResponseFrame(messageId, json, undefined, lostSessions());
+    } catch (error) {
+      if (!onlyLostSessionsOver(error)) throw error;
+      frame = encodeResponseFrame(messageId, json);
+    }
+    transport.postFrame(frame);
   } catch (error) {
     sendGuarded(frameErrorResponse(nameEngineFailure(error), messageId));
   }
