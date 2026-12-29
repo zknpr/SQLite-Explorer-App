@@ -5150,7 +5150,7 @@ fn names_a_link(paths: &[PathBuf]) -> bool {
 
 /// Opens in `target`'s window what was handed over to it at once: a drop (`dropped`), what macOS
 /// delivers or the start arguments. `files_of` answers the files and what the user is told about
-/// the others. Where it looks into a file (`apart`: how many files it can come to) it runs off the main
+/// the others. Where it looks into a file (`apart`: what was handed over) it runs off the main
 /// thread, which this is, and its answer comes back here for the grant, the recents and the open.
 /// Everything keeps the order it came in (`handed_over::Queue`), here and then before the page is ready
 /// (`open_into_window`, `drop_into_window`). A window closed meanwhile gets nothing: no grant, no recent
@@ -5159,7 +5159,7 @@ fn hand_over(
     app: &AppHandle,
     target: &str,
     dropped: bool,
-    apart: Option<usize>,
+    apart: Option<Vec<PathBuf>>,
     files_of: impl FnOnce(&SessionAllowlist) -> (Vec<PathBuf>, Vec<String>) + Send + 'static,
 ) {
     let state = window_state(&app.state::<Windows>(), target);
@@ -5173,12 +5173,8 @@ fn hand_over(
         let due = state.handed_over.lock().unwrap().known(handed);
         return open_due(app, target, due);
     };
-    let Some(id) = state.handed_over.lock().unwrap().ask(MAX_LOOKS, files.min(MAX_DROPPED_PATHS)) else {
-        let waiting = format!(
-            "SQLite Explorer is still waiting for {MAX_LOOKS} files opened before, as on a network drive that does \
-             not answer. Open this one again later."
-        );
-        return tell_user(app, Some(target), "Could Not Open", &[waiting]);
+    let Some(id) = state.handed_over.lock().unwrap().ask(MAX_LOOKS, files.len().min(MAX_DROPPED_PATHS)) else {
+        return tell_user(app, Some(target), "Could Not Open", &past_the_looks(&files));
     };
     let (app, target) = (app.clone(), target.to_string());
     look_apart(LOOK_WAIT, look, move |look| {
@@ -5195,6 +5191,16 @@ fn hand_over(
             eprintln!("could not open what was handed over to window {target}: {e}");
         }
     });
+}
+
+/// What the user is told of `files`, handed over while `MAX_LOOKS` looks still run: each by its name.
+fn past_the_looks(files: &[PathBuf]) -> Vec<String> {
+    let waiting = format!(
+        "SQLite Explorer is still waiting for {MAX_LOOKS} files opened before, as on a network drive that does \
+         not answer. Not opened, try again later:"
+    );
+    let names = files.iter().map(|path| path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned());
+    std::iter::once(waiting).chain(names).collect()
 }
 
 /// Opens what is due in `target`'s window, oldest first, and tells the user what is not opened.
@@ -6014,7 +6020,7 @@ pub fn run() {
             // event to `on_webview_event` instead —
             // `drag_drop_rides_the_window_event` is the lockstep.
             tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
-                let apart = names_a_link(paths).then_some(paths.len());
+                let apart = names_a_link(paths).then(|| paths.clone());
                 let paths = paths.clone();
                 hand_over(window.app_handle(), window.label(), true, apart, move |allowlist| {
                     droppable_paths(&paths, |path| opened_file(allowlist, path))
@@ -6321,7 +6327,7 @@ pub fn run() {
             #[cfg(any(windows, target_os = "linux"))]
             {
                 let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-                let apart = starts_by_a_link(&arguments).then_some(arguments.len());
+                let apart = starts_by_a_link(&arguments).then(|| arguments.iter().map(PathBuf::from).collect());
                 hand_over(app.handle(), MAIN_WINDOW_LABEL, false, apart, move |_| startup_database_paths(arguments));
                 // After this start's own files: the later ones have waited for it.
                 if let Some(running) = running {
@@ -6366,7 +6372,7 @@ pub fn run() {
                 // windows are built before `run`, so every `Opened` — cold
                 // start included — already has one.)
                 let label = target_window(app).unwrap_or_else(|| MAIN_WINDOW_LABEL.to_string());
-                let apart = paths.iter().any(|path| is_looked_into(&app.state::<SessionAllowlist>(), path)).then_some(paths.len());
+                let apart = paths.iter().any(|path| is_looked_into(&app.state::<SessionAllowlist>(), path)).then(|| paths.clone());
                 hand_over(app, &label, false, apart, move |allowlist| delivered_files(allowlist, &paths));
             }
             tauri::RunEvent::Exit => finish_app_exit(app),
@@ -7307,6 +7313,15 @@ mod tests {
         assert_eq!(kept, vec![db, sqlite], "only regular files with a database extension survive");
         assert_eq!(refused, Vec::<String>::new(), "the rest is said on stderr");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Files past the looks that may run at once are named, a long list cut as every other.
+    #[test]
+    fn files_past_the_running_looks_are_named() {
+        let told = for_people(&past_the_looks(&["/Volumes/share/a.db".into(), "/Volumes/share/b c.sqlite".into()]));
+        assert!(told.ends_with("Not opened, try again later:\n\na.db\n\nb c.sqlite"), "{told}");
+        let many: Vec<PathBuf> = (0..20).map(|at| format!("/data/{at}.db").into()).collect();
+        assert!(for_people(&past_the_looks(&many)).ends_with("6.db\n\nAnd 13 more."));
     }
 
     #[test]
