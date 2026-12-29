@@ -206,7 +206,8 @@
     // also pins the file's identity (device + inode) at open and refuses every later
     // nativeRpc for this dbId with ERR_NATIVE_FILE_CHANGED once the file at the
     // bound path is a different file (replaced by an atomic rename, moved, deleted);
-    // ordinary writes by another process keep the inode and never trigger it.
+    // ordinary writes by another process keep the inode and never trigger it. A call
+    // whose file cannot be looked at is refused as ERR_NATIVE_FILE_UNREACHABLE, unsent.
     nativeOpen: (path, readOnly, maxBytes) => invoke('native_open', {
       path,
       readOnly: !!readOnly,

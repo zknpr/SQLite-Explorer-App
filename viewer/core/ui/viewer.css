@@ -1510,11 +1510,12 @@ input[type="checkbox"]:focus-visible {
 }
 
 .btn-danger {
-    /* No dedicated danger-button token exists. The background is the theme's
-       error color (always a saturated red), so a fixed white label stays
-       readable. button-foreground is NOT used here: a theme may set it dark to
-       pair with a light button background, which would be illegible on red. */
-    background: var(--error-color);
+    /* No dedicated danger-button token exists. One red for every theme: the
+       error color is made to be read as text on the theme's background, so in
+       a dark theme it is too light for a label. button-foreground is NOT used
+       here: a theme may set it dark to pair with a light button background,
+       which would be illegible on red. */
+    background: #c42b1c;
     border: none;
     color: #ffffff;
     padding: 6px 14px;

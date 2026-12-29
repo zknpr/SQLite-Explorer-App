@@ -90,6 +90,13 @@ test('every desktop palette is measured by this file', () => {
     assert.deepEqual([...THEMES.keys()].sort(), EXPECTED_THEMES);
 });
 
+test('the label of a button that deletes is readable in every theme', () => {
+    const rule = /\.btn-danger \{([^}]*)\}/.exec(readFileSync(path.resolve('core/ui/viewer.css'), 'utf8'))![1];
+    const of = (name: string) => new RegExp(`^\\s*${name}: (#[0-9a-f]{6});`, 'm').exec(rule)?.[1] ?? assert.fail(`${name} is one color for every theme`);
+    const ratio = contrast(of('color'), of('background'));
+    assert.ok(ratio >= PRIMARY_MIN_CONTRAST, `${ratio.toFixed(2)}:1`);
+});
+
 for (const [theme, vars] of THEMES) {
     /** Reads a var that a contrast floor applies to, so it must be plain 6-digit hex. */
     const hex = (name: string): string => {

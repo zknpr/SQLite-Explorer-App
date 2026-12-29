@@ -2680,7 +2680,7 @@ async function autoCommitHost(engine: 'native' | 'wasm') {
     const said = [title.includes('Edited'), shell.at(-1)![0], host.listDatabases()[0].isDirty];
     return said.every(value => value === said[0]) ? said[0] : said;
   };
-  return { host, refusal, notices, edit, unsaved, refreshes: () => refreshes };
+  return { host, bridge: made.bridge, refusal, notices, edit, unsaved, refreshes: () => refreshes };
 }
 
 for (const engine of ['native', 'wasm'] as const) {
@@ -2734,6 +2734,23 @@ test('Auto-Commit: a change whose COMMIT ended the transaction is refused, since
   txn.autoRollbackNextCommit = true;
   await assert.rejects(host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]), /may or may not be in the database file/);
   assert.deepEqual([host.hasUnsavedChanges(), notices], [false, []]);
+});
+
+test('Auto-Commit: a change whose Save was not sent, since the file could not be looked at, stays unsaved and the page is told why', async () => {
+  const { bridge, host, edit, unsaved, notices } = await autoCommitHost('native');
+  const native = bridge as unknown as { nativeRpc: (dbId: string, json: string) => Promise<string> };
+  const send = native.nativeRpc;
+  let gone = false;
+  native.nativeRpc = async (dbId, json) => {
+    gone ||= json.includes('"COMMIT"');
+    if (gone) throw new Error('ERR_NATIVE_FILE_UNREACHABLE: could not look at "y.db"');
+    return send(dbId, json);
+  };
+  assert.equal(await edit(), 1);
+  assert.deepEqual([unsaved(), notices.map(notice => notice.reason)], [true, ['could not look at "y.db"']]);
+  native.nativeRpc = send;
+  await host.saveToDisk();
+  assert.equal(unsaved(), false);
 });
 
 test('Auto-Commit: an undo back to what the file holds ends the transaction its refused Save left open', async () => {
@@ -6967,13 +6984,16 @@ test('a console run the worker refuses in band leaves its database open, edits p
 
 const FILE_CHANGED_REFUSAL = 'ERR_NATIVE_FILE_CHANGED: the database file at the bound path is not the file this '
   + 'sidecar opened (device/inode differ): replaced, moved, or deleted outside SQLite Explorer';
+const FILE_UNREACHABLE_MESSAGE = 'SQLite Explorer could not look at "a.db" (Operation timed out (os error 60)), so this was not done. '
+  + 'Unsaved changes are kept: try again when the file can be reached.';
 const FILE_CHANGED_MESSAGE = 'The database file was replaced, moved, deleted, or became unavailable outside SQLite Explorer. '
   + 'Use Reload Database to open the current file. The previous undo/redo history has been invalidated.';
 
 /**
  * A native host whose shell can be told to refuse every envelope as
- * file-changed (`shell.replaced = true`, or one sidecar's by its id), plus a readDatabaseBytes the test
- * can fail, so both reload lanes can be driven.
+ * file-changed (`shell.replaced = true`, or one sidecar's by its id), or not to send those `shell.unreachable`
+ * picks since it cannot look at the file, plus a readDatabaseBytes the test can fail, so both reload lanes can be
+ * driven.
  */
 function makeReplaceableNativeHost(nativeOpts: { available?: boolean; openError?: string } = {}) {
   const { txn, exec } = makeTxnFake();
@@ -6985,18 +7005,26 @@ function makeReplaceableNativeHost(nativeOpts: { available?: boolean; openError?
     fetchSchema: () => ({ tables: [], views: [], indexes: [] }),
     ping: () => true
   }, nativeOpts);
-  const shell: { replaced: boolean | string; failRead: boolean } = { replaced: false, failRead: false };
+  const shell: { replaced: boolean | string; failRead: boolean; unreachable: ((method: string, sql: unknown) => boolean) | null } =
+    { replaced: false, failRead: false, unreachable: null };
+  const refuse = (dbId: string, json: string) => {
+    if (shell.replaced === true || shell.replaced === dbId) throw new Error(FILE_CHANGED_REFUSAL);
+    const { targetMethod, payload } = (JSON.parse(json) as Envelope).content;
+    if (shell.unreachable?.(targetMethod, (payload as unknown[] | undefined)?.[0])) {
+      throw new Error(`ERR_NATIVE_FILE_UNREACHABLE: ${FILE_UNREACHABLE_MESSAGE}`);
+    }
+  };
   const reads: unknown[][] = [];
   const refreshes: Array<Record<string, unknown>> = [];
   const made = makeHost({}, {
     ...members,
     nativeRpc: async (dbId: string, json: string) => {
-      if (shell.replaced === true || shell.replaced === dbId) throw new Error(FILE_CHANGED_REFUSAL);
+      refuse(dbId, json);
       return members.nativeRpc(dbId, json);
     },
     // The page route, refused alike; otherwise the sidecar's JSON answer.
     nativeReadPage: async (dbId: string, json: string) => {
-      if (shell.replaced === true || shell.replaced === dbId) throw new Error(FILE_CHANGED_REFUSAL);
+      refuse(dbId, json);
       return new TextEncoder().encode(await members.nativeRpc(dbId, json));
     },
     readDatabaseBytes: async (...args: unknown[]) => {
@@ -7078,6 +7106,63 @@ test('the shell\'s ERR_NATIVE_FILE_CHANGED refusal retires the database: typed e
   });
   // Settings and other host-only methods still answer.
   assert.equal(typeof await host.invoke('getExtensionSettings', []), 'object');
+});
+
+test('while the file cannot be looked at every call says so and the unsaved changes stay; Save writes them once it can', async () => {
+  const { host, nativeLog, txn, shell } = makeReplaceableNativeHost();
+  await host.start();
+  await host.openFromShellPath('/tmp/a.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  const sent = nativeLog.envelopes.length;
+  const said = { message: FILE_UNREACHABLE_MESSAGE };
+  shell.unreachable = () => true;
+  for (const [method, args] of [
+    // Changes and a run first: a lost answer of theirs is one that may have run.
+    ['updateCell', ['t', 1, 'c', 'w', 'v', 1048576]],
+    ['runConsole', ['UPDATE t SET c = 1', {}]],
+    ['triggerUndo', []],
+    ['fetchSchema', []],
+    ['fetchTableData', ['t', { columns: ['c'], limit: 5, offset: 0 }]],
+    ['refreshFile', []]
+  ] as Array<[string, unknown[]]>) {
+    await assert.rejects(() => host.invoke(method, args), said, method);
+  }
+  await assert.rejects(() => host.saveToDisk(), said);
+  await settle();
+  assert.equal(nativeLog.envelopes.length, sent, 'none reached the sidecar');
+  assert.deepEqual([nativeLog.closedIds, txn.open, host.hasUnsavedChanges()], [[], true, true]);
+  const live = await host.invoke('initialize', []) as Record<string, unknown>;
+  assert.deepEqual([live.reloadRequiredReason, live.isReadOnly], [undefined, false]);
+
+  shell.unreachable = null;
+  assert.deepEqual(await host.invoke('triggerUndo', []), { performed: true }, 'the refused undo is still there to make');
+  await host.invoke('updateCell', ['t', 1, 'c', 'w', 'o', 1048576]);
+  assert.equal((await host.saveToDisk()).success, true);
+  assert.equal(txn.applied.at(-1), 'COMMIT');
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.equal(nativeLog.openedIds.length, 1, 'on the sidecar it was opened with');
+});
+
+test('a Refresh From Disk that cannot look at the file leaves the database as it is, or beside Reload Database once its changes are discarded', async () => {
+  const nativeOpts: { openError?: string } = {};
+  const { host, nativeLog, txn, shell } = makeReplaceableNativeHost(nativeOpts);
+  await host.start();
+  await host.openFromShellPath('/tmp/a.db');
+  shell.unreachable = method => method === 'initializeDatabase';
+  await assert.rejects(host.refreshFromDisk(), { message: FILE_UNREACHABLE_MESSAGE });
+  assert.deepEqual([nativeLog.closedIds, host.listDatabases().map(d => d.engine)], [[], ['native']]);
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+
+  // The ROLLBACK went through, and the file was gone from reach right after it.
+  nativeOpts.openError = 'ERR_NATIVE_PATH_NOT_ALLOWED: cannot resolve /tmp/a.db';
+  shell.failRead = true;
+  await assert.rejects(host.refreshFromDisk(), { message: 'EACCES: permission denied' });
+  assert.deepEqual([txn.open, host.hasUnsavedChanges(), host.listDatabases().length], [false, false, 1]);
+  assert.match(String((await host.invoke('initialize', []) as Record<string, unknown>).reloadRequiredReason), /EACCES/);
+  nativeOpts.openError = undefined;
+  shell.unreachable = null;
+  await host.refreshFromDisk();
+  await host.invoke('fetchSchema', []);
 });
 
 test('Reload of a retired database reopens the same file in place: a fresh sidecar, the same entry, clean history, no transaction', async () => {

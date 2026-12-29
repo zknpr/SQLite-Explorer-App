@@ -2324,7 +2324,8 @@ fn handshake(
 /// `mv new.db x.db`), a move, a delete — the descriptor still points at the
 /// OLD inode: every later statement, a COMMIT above all, lands where the user
 /// cannot see it, and the shell would report "saved". So the identity is
-/// pinned at open and compared around every envelope (`assert_file_current`),
+/// pinned at open and compared around every envelope
+/// (`assert_file_current_before_sending`, `assert_file_current`),
 /// and a mismatch is refused with `ERR_NATIVE_FILE_CHANGED` before the sidecar
 /// sees the envelope; the page retires the database and offers Reload.
 ///
@@ -2355,17 +2356,24 @@ impl FileIdentity {
     /// planted there later resolves to a DIFFERENT inode and is refused too.
     /// A non-regular file is refused rather than identified.
     pub(crate) fn of(path: &Path) -> Result<Self, String> {
+        Self::look(path).map_err(|e| format!("cannot look at {}: {e}", path.display()))
+    }
+
+    /// `of`, with the failure kept. What is there and is no regular file is `InvalidData`,
+    /// which no failed look is (as `WasmGeneration::opened`).
+    fn look(path: &Path) -> io::Result<Self> {
+        let no_file = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
         #[cfg(windows)]
         {
-            let file = crate::regular_read_options().open(path).map_err(|e| e.to_string())?;
-            let meta = file.metadata().map_err(|e| e.to_string())?;
-            Self::of_file(path, &file, &meta)
+            let file = crate::regular_read_options().open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(no_file(format!("{} is not a regular file", path.display())));
+            }
+            Self::of_file(path, &file, &meta).map_err(io::Error::other)
         }
         #[cfg(unix)]
-        {
-            let meta = fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-            Self::of_metadata(path, &meta)
-        }
+        Self::of_metadata(path, &fs::metadata(path)?).map_err(no_file)
     }
 
     /// The identity of the open `file` and how many names it has (the WebAssembly
@@ -2657,24 +2665,48 @@ fn file_changed_error(bound: &str, detail: &str) -> String {
     )
 }
 
-/// Refuses when `bound_path` no longer names the file the sidecar opened —
-/// the pre-check of every envelope (so the sidecar never executes against an
-/// orphaned inode) and the post-check of every answer (so a replacement that
-/// landed DURING the statement is reported instead of a stale success: dev's
-/// `withCurrentFile` checks both sides for the same reason). A bounded local
-/// `stat` per envelope; orders of magnitude under the RPC it guards.
-fn assert_file_current(core: &SidecarCore) -> Result<(), String> {
+/// Fails when `bound_path` no longer names the file the sidecar opened, or
+/// nobody can tell. A bounded local `stat` per envelope; orders of magnitude
+/// under the RPC it guards.
+fn look_at_file(core: &SidecarCore) -> io::Result<()> {
     let Some(opened) = core.identity else {
         return Ok(()); // unpinned: test fakes only (see SidecarCore::identity)
     };
-    match FileIdentity::of(Path::new(&core.bound_path)) {
-        Ok(current) if current == opened => Ok(()),
-        Ok(_) => Err(file_changed_error(
-            &core.bound_path,
-            "device/inode differ from the file opened",
-        )),
-        Err(detail) => Err(file_changed_error(&core.bound_path, &detail)),
+    if FileIdentity::look(Path::new(&core.bound_path))? == opened {
+        return Ok(());
     }
+    Err(io::Error::new(io::ErrorKind::InvalidData, "device/inode differ from the file opened"))
+}
+
+/// The pre-check of every envelope, so the sidecar never executes against an
+/// orphaned inode. A look that failed (`unsent_error`) refuses too: nothing is
+/// ever sent to a file nobody could check.
+fn assert_file_current_before_sending(core: &SidecarCore) -> Result<(), String> {
+    look_at_file(core).map_err(|e| unsent_error(&core.bound_path, &e))
+}
+
+/// The post-check of every answer, so a replacement that landed DURING the
+/// statement is reported instead of a stale success (dev's `withCurrentFile`
+/// checks both sides for the same reason). Here a look that failed counts as a
+/// change: the statement ran, on a file nobody can name now.
+fn assert_file_current(core: &SidecarCore) -> Result<(), String> {
+    look_at_file(core).map_err(|e| file_changed_error(&core.bound_path, &e.to_string()))
+}
+
+/// Why an envelope is not sent when the look at its file failed with `error`. Only a file
+/// gone from its name, or something else in its place, has changed, and the page retires the
+/// database on that, its unsaved edits with it. Any other failure (a network drive that does
+/// not answer) says nothing of the file: the session stays as it is, and the next call looks
+/// again. The WebAssembly save makes the same difference (`crate::unlooked_error`).
+fn unsent_error(bound: &str, error: &io::Error) -> String {
+    if crate::says_gone(error) || error.kind() == io::ErrorKind::InvalidData {
+        return file_changed_error(bound, &error.to_string());
+    }
+    let name = Path::new(bound).file_name().map_or_else(|| bound.into(), |n| n.to_string_lossy());
+    format!(
+        "ERR_NATIVE_FILE_UNREACHABLE: SQLite Explorer could not look at \"{name}\" ({error}), so this was not done. \
+         Unsaved changes are kept: try again when the file can be reached."
+    )
 }
 
 /// A sidecar's process: its id, the handle that can kill it, and the regular files it
@@ -4536,7 +4568,7 @@ fn rpc_prepare(
 ) -> Result<(Arc<SidecarCore>, MessageKey), String> {
     let core = core_for(manager, db_id)?; // ROUTING (by id, never by content)
     let key = gate_envelope(envelope, &core.bound_path)?; // LAYER 3, per sidecar
-    assert_file_current(&core)?; // the file is still the one this sidecar opened
+    assert_file_current_before_sending(&core)?; // the file is still the one this sidecar opened
     Ok((core, key))
 }
 
@@ -4665,7 +4697,7 @@ async fn page_awaited(manager: &NativeSidecar, db_id: &str, envelope: String) ->
     let core = core_for(manager, db_id)?; // ROUTING (by id, never by content)
     let (core, key, envelope) = crate::blocking(move || {
         let key = gate_page_envelope(&envelope, &core.bound_path)?; // LAYER 3, per sidecar
-        assert_file_current(&core)?; // the file is still the one this sidecar opened
+        assert_file_current_before_sending(&core)?; // the file is still the one this sidecar opened
         Ok((core, key, envelope))
     })
     .await?;
@@ -6940,7 +6972,7 @@ fn export_command(
 ) -> Result<serde_json::Value, String> {
     // No dialog for a database whose file was replaced underneath the sidecar:
     // the export would copy the orphaned inode. The page retires it on this.
-    assert_file_current(core)?;
+    assert_file_current_before_sending(core)?;
     let Some(dest) = crate::file_dialog(app, window).set_file_name(default_name).blocking_save_file()? else {
         return Ok(serde_json::json!({ "success": false }));
     };
@@ -9585,6 +9617,87 @@ mod tests {
 
         close_all_inner(&manager, "test over");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file nobody can look at has not changed: the call is refused before the sidecar
+    /// sees it, in words that do not make the page retire the database, and the next one
+    /// is answered once the file can be looked at. A look that fails after the statement
+    /// ran still counts as a change.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_looked_at_refuses_the_call_and_keeps_the_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fs::canonicalize(scratch("identity-unlooked")).unwrap();
+        let folder = dir.join("share");
+        fs::create_dir(&folder).unwrap();
+        let bound = folder.join("bound.db");
+        fs::write(&bound, b"SQLite format 3\0").unwrap();
+        let bound_str = bound.to_str().unwrap().to_string();
+        let manager = NativeSidecar::default();
+        let (id, core, rx) =
+            try_fake_entry_pinned(&manager, &bound_str, FileIdentity::of(&bound).unwrap()).expect("register");
+        let reachable = |yes: bool| {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(if yes { 0o700 } else { 0o000 })).unwrap();
+        };
+        let commit = invoke("runQuery", serde_json::json!(["COMMIT"]));
+
+        reachable(false);
+        if fs::metadata(&bound).is_ok() {
+            eprintln!("skipped: this user reads a folder no mode lets it read");
+            reachable(true);
+            fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let read = invoke_with_id("fetchTableData", "p-1", serde_json::json!(["t", {}]));
+        for refused in [
+            rpc_inner(&manager, &id, &commit).unwrap_err(),
+            tauri::async_runtime::block_on(page_awaited(&manager, &id, read)).unwrap_err(),
+        ] {
+            assert!(refused.starts_with("ERR_NATIVE_FILE_UNREACHABLE: ") && refused.contains("\"bound.db\""), "{refused}");
+        }
+        assert!(rx.try_recv().is_err(), "the refused envelopes must never reach the sidecar");
+        assert!(core.pending.lock().unwrap().is_empty());
+        assert!(assert_file_current(&core).unwrap_err().starts_with("ERR_NATIVE_FILE_CHANGED: "), "after an answer");
+
+        reachable(true);
+        let responder = answer_once(Arc::clone(&core), rx);
+        rpc_inner(&manager, &id, &commit).expect("looked at again");
+        let rx = responder.join().expect("responder thread");
+        fs::remove_file(&bound).unwrap();
+        let refused = rpc_inner(&manager, &id, &commit).unwrap_err();
+        assert!(refused.starts_with("ERR_NATIVE_FILE_CHANGED: "), "{refused}");
+        assert!(rx.try_recv().is_err());
+
+        close_all_inner(&manager, "test over");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a failed look before a call is taken for, by the failure alone, the ones only
+    /// Windows can make included: Rust calls a share that does not answer (53, 67)
+    /// `NotFound` there.
+    #[test]
+    fn a_failed_look_before_a_call_is_a_change_only_when_the_file_is_gone() {
+        use std::io::{Error, ErrorKind};
+        let changed = |error: Error| {
+            let refused = unsent_error("/data/x.db", &error);
+            let unreachable = refused.starts_with("ERR_NATIVE_FILE_UNREACHABLE: SQLite Explorer could not look at \"x.db\" (");
+            assert_ne!(refused.starts_with("ERR_NATIVE_FILE_CHANGED: "), unreachable, "{refused}");
+            assert_eq!(refused.contains("Unsaved changes are kept"), unreachable, "{refused}");
+            !unreachable
+        };
+        assert!(changed(ErrorKind::NotFound.into()));
+        assert!(changed(Error::new(ErrorKind::InvalidData, "a folder in its place")));
+        assert!(changed(Error::from_raw_os_error(2)), "no such file, on every system");
+        for error in [Error::from(ErrorKind::PermissionDenied), ErrorKind::TimedOut.into(), Error::other("no identity")] {
+            assert!(!changed(error));
+        }
+        if cfg!(windows) {
+            assert!(changed(Error::from_raw_os_error(3)));
+            // A share or drive that does not answer, and a connection that ended.
+            for code in [15, 32, 53, 59, 64, 67, 121] {
+                assert!(!changed(Error::from_raw_os_error(code)), "{code}");
+            }
+        }
     }
 
     /// Admission: the size bound and the pin come from one stat, before any

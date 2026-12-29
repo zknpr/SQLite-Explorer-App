@@ -24,7 +24,7 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   comes back for the grant, the recents and the open (`hand_over`). Each window opens in the order things came: what
   comes after a look waits for it (`handed_over::Queue`), `LOOK_WAIT` (10 s) at most; a look that
   answers later opens its file then. What came at once is one look, and its files wait for each other. A look keeps its threads until it ends, so at most
-  `MAX_PARKED_OPENS` run for one window, the overdue ones included; past that the user is told. A window closed meanwhile gets nothing (`is_current`). A SQLite database is taken whatever
+  `MAX_LOOKS` run for one window, the overdue ones included; past that the user is told which files were not opened (`past_the_looks`). A window closed meanwhile gets nothing (`is_current`). A SQLite database is taken whatever
   its name, and an empty file, a new database, if its own name has a database's extension.
   Anything else reached by a link is refused in a sentence with the link and the file it leads
   to (a link to nothing, to a folder or a pipe, and one whose file cannot be read as well); one to a share that
@@ -35,7 +35,8 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   `other_files_in_a_drop_or_at_a_start_are_left_alone`), as the `-wal` and `-shm` dropped with a
   database are. A file whose own name has the extension is not read here on any route and opens
   as before: the engine says what is wrong with it. A folder or a pipe at its own name goes on
-  too, and a drop and a start argument leave it out, on stderr. One message names `TOLD_AT_ONCE`
+  too if that name has the extension; if not, the dialog and macOS's delivery refuse it in a sentence. A drop and a
+  start argument leave both out, on stderr. One message names `TOLD_AT_ONCE`
   refused files and counts the rest. A path the
   session holds is delivered as it is, never resolved or judged again (`opened_file`): a link
   there now was put there since, and is refused with its route; only a pick in the Open dialog
@@ -356,7 +357,8 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   tidiness: a compromised page that could write a recent entry would only need one
   innocent user click on the Open Recent menu to launder an arbitrary path (`/etc/…`)
   into the read allowlist. Recent/association opens allowlist only OS- or
-  native-menu-delivered paths. The only webview-reachable commands added for all of this
+  native-menu-delivered paths. A dialog lists what the user picked in it (`list_picked`): the Open
+  dialog, and Save As once it has made the file the database's; an export is not listed. The only webview-reachable commands added for all of this
   are `viewer_ready` — no arguments, its sole effect is flushing a path the OS already
   delivered — and `opens_waiting`, which takes none, changes nothing and answers one bit:
   whether `viewer_ready` will release an open for the calling window.
@@ -528,6 +530,19 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   back to WebAssembly. Refresh From Disk, whose `ROLLBACK` or `initializeDatabase` may be the first to
   meet that refusal, retires the database and opens the new file at once (`refreshFile`), as it does
   when another program has the file locked (`engines.md`, `openNotice`).
+  A look BEFORE a call that fails is that change only when the file is gone from its name or
+  something else is there (`unsent_error`, on `says_gone` as in `save_database`). Any other failure
+  (a folder that cannot be searched for now) says nothing of the file: the call is refused as
+  `ERR_NATIVE_FILE_UNREACHABLE`, the sidecar never sees it, and nothing is retired, so the session
+  keeps its unsaved edits and the next call looks again
+  (`a_file_that_cannot_be_looked_at_refuses_the_call_and_keeps_the_session`). The page takes it as a call
+  that did not run (`fileUnreachable`): it asks the engine nothing about it, and an auto-commit that
+  meets it leaves the change unsaved with a notice. A Refresh From Disk that meets it leaves the
+  database as it was, or, when its `ROLLBACK` went through first, reloads it as a retired one, which it
+  stays beside Reload Database when the file cannot be opened. A look AFTER an answer that fails
+  counts as a change whatever the reason, since the statement ran on a file nobody can name then.
+  A network drive that went away need not fail either look: over SMB on Linux both went on answering
+  while SQLite's reads failed (cifs 3.1.1, soft mount, the server stopped).
   Device + inode ONLY: size and mtime change on every ordinary SQLite write (another
   process's DML, a WAL checkpoint, VACUUM), none of which orphan the handle. The WASM
   lane is the opposite by design: it holds a SNAPSHOT, so `read_database_bytes` records

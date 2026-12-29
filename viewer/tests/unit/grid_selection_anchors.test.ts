@@ -657,7 +657,34 @@ describe('grid selection anchors', () => {
 
             tableInfo.reject(new Error('metadata unavailable'));
             await selection;
-            assert.match(elements.gridContainer.innerHTML, /Unable to load table columns/);
+            assert.match(elements.gridContainer.innerHTML, /Unable to load table columns: metadata unavailable/);
+            assert.strictEqual(elements.statusText.textContent, 'Error loading columns: metadata unavailable');
+        } finally {
+            backendApi.getTableInfo = originalGetTableInfo;
+        }
+    });
+
+    it('shows no error while the second of two clicks on one table still loads', async () => {
+        const elements = installDocumentStub({ withGrid: true });
+        const { state } = await import(stateModulePath);
+        const { backendApi } = await import(apiModulePath);
+        const { selectTableItem } = await import(sidebarModulePath);
+        const originalGetTableInfo = backendApi.getTableInfo;
+        const answers = [createDeferred<any[]>(), createDeferred<any[]>()];
+        let asked = 0;
+        backendApi.getTableInfo = async () => answers[asked++].promise;
+        state.lastGridLoadError = null;
+
+        try {
+            const first = selectTableItem('table_b', 'table');
+            const second = selectTableItem('table_b', 'table');
+            answers[0].resolve([]);
+            await first;
+            assert.match(elements.gridContainer.innerHTML, /Loading/);
+            assert.doesNotMatch(elements.gridContainer.innerHTML, /Unable to load/);
+            answers[1].reject(new Error('metadata unavailable'));
+            await second;
+            assert.match(elements.gridContainer.innerHTML, /Unable to load table columns: metadata unavailable/);
         } finally {
             backendApi.getTableInfo = originalGetTableInfo;
         }
