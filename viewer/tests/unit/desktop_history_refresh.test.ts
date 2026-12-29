@@ -224,12 +224,15 @@ test('a refresh marks its generation refreshed only once its reload has succeede
   // A superseded (undefined) or failed (false) row load, or failed columns,
   // leave the generation unmarked so a post-edit reload still runs. The
   // console's schema refresh happens all the same.
-  for (const [columns, data] of [[true, undefined], [true, false], [false, true]] as const) {
+  // A superseded one says so: the host takes the others for a grid that could
+  // not be read again (desktop-host.js reloadGrid).
+  for (const [columns, data] of [[true, undefined], [undefined, true], [true, false], [false, true]] as const) {
+    const superseded = columns === undefined || data === undefined;
     const page = makePage();
     page.setLoadTableColumns(columns);
     page.setLoadTableData(data);
     assert.deepEqual(await page.refreshContentOnce('qa.db', undefined, { modificationType: 'row_insert' }),
-      { success: false }, JSON.stringify({ columns, data }));
+      superseded ? { success: false, superseded } : { success: false }, JSON.stringify({ columns, data }));
     assert.equal(page.state.refreshedContentGeneration, 0, JSON.stringify({ columns, data }));
     assert.equal(page.state.isRefreshingContent, false);
     assert.equal(page.names().includes('refreshConsoleSchema'), true);

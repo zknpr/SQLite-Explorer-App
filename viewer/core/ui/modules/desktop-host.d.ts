@@ -323,6 +323,9 @@ export interface DesktopHost {
      * - `changeNotSaved({ dbId, name, reason })` — Auto-Commit could not save a
      *   change that is in the database and stays unsaved. The change's own call
      *   answers as made, so this is the only place that says so.
+     * - `changesLost({ dbId, name, reason? })` — SQLite ended the session by itself
+     *   and took back every change since the last Save, though no change and no
+     *   Save failed. `reason` is the error of the read that failed, where known.
      * - `saveProgress({ dbId, name, state, reason? })` — where a Save stands that
      *   another program's lock refused: `waiting` (it is tried again until it goes
      *   through), `saved`, `failed` for `reason`, `changed` (given up because the
@@ -384,9 +387,13 @@ export interface DesktopHost {
      * `success: false` always carries the `reason` the page reports. It waits
      * for the changes asked for before it; `onWaiting` is called when it has to.
      * With `waitForLock`, a Save that another program's lock refuses is finished
-     * by itself and answers `waiting`; without it, that is a failure.
+     * by itself and answers `waiting`; without it, that is a failure. It rejects
+     * when SQLite took unsaved changes back since it was asked for: at this call,
+     * or at the `saveAsked` whose answer is `asked`.
      */
-    saveToDisk(dbId?: string | null, onWaiting?: () => void, options?: { waitForLock?: boolean }): Promise<SaveResult>;
+    saveToDisk(dbId?: string | null, onWaiting?: () => void, options?: { waitForLock?: boolean; asked?: unknown }): Promise<SaveResult>;
+    /** For a Save of `dbId` the user asked for while the page has something to do before it: what `saveToDisk` takes as `asked`. */
+    saveAsked(dbId: string | null): unknown;
     /** Ends the Save of `dbId` that waits for another program, if there is one; its changes stay unsaved. */
     cancelSave(dbId: string): void;
     /** Keeps such a Save from finishing until the returned function is called. */

@@ -812,17 +812,82 @@ export function nameEngineFailure(error) {
 let refusalNamesSession = false;
 /** Whether the frame being served is a change run in the session transaction (dispatchFrame). */
 let servesSessionChange = false;
+
 /**
- * A refusal with that word. A refused change in a transaction that holds nothing
- * leaves none open (worker.js endEmptyTransaction), and `heldNothing` tells the
- * host that SQLite rolled no work back.
+ * The transactions SQLite ended by itself on this process's connection. It
+ * rolls the whole session back when a statement fails with an I/O error (or
+ * runs out of memory or disk), a plain read included, and the page takes its
+ * unsaved changes for pending until it hears of it. The answer of the statement
+ * that failed is not enough: it can come too late to be taken, a key-order read
+ * between frames has none, and an export's goes to the shell. So this only
+ * grows, and every answer after the first loss carries it (`sessionsLost`):
+ * the page compares it with what it knows (desktop-host.js noteLostSessions).
+ */
+let sessionsLost = 0;
+/** Whether a transaction was open when the last frame ended, or since this one began it. */
+let sessionWasOpen = false;
+/**
+ * Whether that transaction is one a cell read session's own savepoint began
+ * (worker.js openCellReadSession), as the last frame left it. Only its reads
+ * run in it, so its end, by the session's close or expiry or by SQLite, loses
+ * no change. Asked anew after every frame: a session that expired between two
+ * must not pass for the one a later change opens.
+ */
+let readBeganSession = false;
+/**
+ * Whether the frame being served may end the transaction itself: 'never',
+ * 'answered' (unless it is refused) or 'always'; 'unserved' between frames,
+ * where a read may hold the connection and an answer given beside it (the
+ * page's word, __sqliteExplorerAnswerKeyOrderIntent) asks it nothing.
+ */
+let frameEndsSession = 'unserved';
+/**
+ * Whether a transaction is open; null where the connection cannot say, closed
+ * by the worker or held by a read that did not stop. It refuses the question
+ * then, and an answer must not be lost over it.
+ */
+function sessionIsOpen() {
+  try {
+    return activeDb?.inTransaction === true;
+  } catch {
+    return null;
+  }
+}
+function noteLostSession() {
+  if (!sessionWasOpen || activeDb === null || sessionIsOpen() !== false) return;
+  if (!readBeganSession) sessionsLost += 1;
+  sessionWasOpen = false;
+}
+/** What every answer says of them; nothing while there is none. */
+const lostSessions = () => (sessionsLost === 0 ? undefined : { sessionsLost });
+/**
+ * Whether only that kept an answer out of its frame. It stays for good, so such
+ * an answer would fail each time it is asked for: it goes without the count,
+ * and the next one says it.
+ */
+const onlyLostSessionsOver = (error) => sessionsLost > 0 && isNativeFrameError(error) && error.code === NATIVE_FRAME_TOO_LARGE
+  && error.actualBytes - error.limitBytes <= `,"sessionsLost":${sessionsLost}`.length;
+
+/**
+ * An answer with what the page has to know of the session: the transactions
+ * lost so far, and on a refusal that names it whether one is open. A refused
+ * change in a transaction that holds nothing leaves none open (worker.js
+ * endEmptyTransaction), and `heldNothing` tells the host that SQLite rolled no
+ * work back.
  */
 const withSessionState = (message) => {
-  if (!refusalNamesSession || message?.channel !== 'rpc'
-    || message.content?.kind !== 'response' || message.content.success !== false) return message;
-  const heldNothing = servesSessionChange && globalThis.__sqliteExplorerEndEmptyTransaction?.() === true;
-  const nativeSession = { open: activeDb?.inTransaction === true, ...(heldNothing ? { heldNothing } : {}) };
-  return { ...message, content: { ...message.content, nativeSession } };
+  const kind = message?.channel === 'rpc' ? message.content?.kind : undefined;
+  if (kind !== 'response' && kind !== 'transfer') return message;
+  const refused = message.content.success === false;
+  if (frameEndsSession === 'never' || (refused && frameEndsSession === 'answered')) noteLostSession();
+  let nativeSession;
+  if (refused && refusalNamesSession) {
+    const heldNothing = servesSessionChange && globalThis.__sqliteExplorerEndEmptyTransaction?.() === true;
+    if (heldNothing) sessionWasOpen = false;
+    nativeSession = { open: sessionIsOpen() ?? sessionWasOpen, ...(heldNothing ? { heldNothing } : {}) };
+  }
+  if (nativeSession === undefined && sessionsLost === 0) return message;
+  return { ...message, content: { ...message.content, ...(nativeSession === undefined ? {} : { nativeSession }), ...lostSessions() } };
 };
 
 /** The key of worker.js's offer to contain a page answer again (offerFrameContainment). */
@@ -855,6 +920,11 @@ const sendGuarded = (message) => {
     } catch (error) {
       failure = error;
     }
+    if (reply?.content?.sessionsLost !== undefined && onlyLostSessionsOver(failure)) {
+      const { sessionsLost: _lost, ...content } = reply.content;
+      reply = { ...reply, content };
+      continue;
+    }
     // A page is contained as the WebAssembly worker contains it, a string at
     // its UTF-8 bytes, while the frame writes a control character as six, so
     // its answer can come out over the cap. Such an answer carries worker.js's
@@ -872,7 +942,8 @@ const sendGuarded = (message) => {
       }
     }
     try {
-      transport.postMessage(frameErrorResponse(nameEngineFailure(failure), messageIdOf(message)));
+      const bounded = frameErrorResponse(nameEngineFailure(failure), messageIdOf(message));
+      transport.postMessage({ ...bounded, content: { ...bounded.content, ...lostSessions() } });
     } catch (secondary) {
       console.error(
         `[native-worker] failed to send bounded error response: ${secondary?.message ?? secondary}`
@@ -917,8 +988,16 @@ const NATIVE_JSON_ANSWER = Symbol.for('sqlite-explorer.native-json-answer');
 
 /** Such an answer, written into its frame as it is; one over the cap is answered as sendGuarded answers it. */
 function sendJsonAnswer(messageId, json) {
+  noteLostSession();
   try {
-    transport.postFrame(encodeResponseFrame(messageId, json));
+    let frame;
+    try {
+      frame = encodeResponseFrame(messageId, json, undefined, lostSessions());
+    } catch (error) {
+      if (!onlyLostSessionsOver(error)) throw error;
+      frame = encodeResponseFrame(messageId, json);
+    }
+    transport.postFrame(frame);
   } catch (error) {
     sendGuarded(frameErrorResponse(nameEngineFailure(error), messageId));
   }
@@ -935,9 +1014,10 @@ const NATIVE_PACKED_PAGE = Symbol.for('sqlite-explorer.native-packed-page');
  * the failure it is, for the same messageId.
  */
 function sendPackedPage(messageId, page) {
+  noteLostSession();
   try {
     transport.postFrame(encodePackedPageFrame(
-      { messageId, ...page.head }, page.rows, page.chunkCount, page.chunkBytes, MAX_FRAME_BYTES
+      { messageId, ...page.head, ...lostSessions() }, page.rows, page.chunkCount, page.chunkBytes, MAX_FRAME_BYTES
     ));
   } catch (error) {
     sendGuarded(frameErrorResponse(nameEngineFailure(error), messageId));
@@ -1365,6 +1445,9 @@ function abandonOpenTransfer() {
   openTransfer = null;
   if (transfer?.kind !== 'reply') return;
   discardParkedWrite(transfer.startedTxn, 'a write whose answer was not taken');
+  // Where the write's savepoint could not be taken back alone, the session went with it.
+  if (transfer.startedTxn) sessionWasOpen = false;
+  else noteLostSession();
   lastAbandonedReplyId = transfer.id;
 }
 
@@ -1575,7 +1658,7 @@ async function runWithReplyTransfer(content) {
     // Characters never outnumber bytes, so a longer text cannot fit a frame.
     if (text.length <= MAX_FRAME_BYTES) {
       try {
-        frame = encodeResponseFrame(messageId, text);
+        frame = encodeResponseFrame(messageId, text, undefined, lostSessions());
       } catch (error) {
         if (!(isNativeFrameError(error) && error.code === NATIVE_FRAME_TOO_LARGE)) {
           parked = false;
@@ -1683,7 +1766,7 @@ async function runConsoleInFrame(content) {
   }
   const sessionState = () => ({ open: activeDb?.inTransaction === true });
 
-  consoleReply = { reserveBytes: session === undefined ? 0 : NATIVE_SESSION_RESERVE_BYTES, measured: null };
+  consoleReply = { reserveBytes: NATIVE_SESSION_RESERVE_BYTES, measured: null };
   let captured;
   let measured;
   // Whether this frame's BEGIN ran: only a transaction it began is its to
@@ -1705,6 +1788,7 @@ async function runConsoleInFrame(content) {
       activeConsoleRun = null;
     }
   } catch (error) {
+    noteLostSession();
     sendGuarded({
       channel: 'rpc',
       content: {
@@ -1718,6 +1802,13 @@ async function runConsoleInFrame(content) {
     consoleReply = null;
   }
 
+  // The end of a transaction that no statement of the run asked for is SQLite's:
+  // of a failed or an explained statement, or of a run refused before its first.
+  // Counted also where the answer names it, which may never arrive.
+  const ran = captured.success === true ? captured.data : undefined;
+  const asked = ran?.committed === true || ran?.rolledBack === null
+    || (ran?.rolledBackTo === 'transaction' && ran.rolledBackBy !== 'error');
+  if (!asked) noteLostSession();
   let nativeSession;
   if (session !== undefined) {
     nativeSession = sessionState();
@@ -1730,7 +1821,7 @@ async function runConsoleInFrame(content) {
       }
     }
   }
-  const more = nativeSession === undefined ? undefined : { nativeSession };
+  const more = nativeSession === undefined ? lostSessions() : { nativeSession, ...lostSessions() };
   if (captured.success === true) {
     let frame = null;
     try {
@@ -1765,6 +1856,7 @@ const isPlainOptions = (value) => value !== null && typeof value === 'object' &&
 async function dispatchFrame(event) {
   const envelope = event?.data;
   refusalNamesSession = servesSessionChange = false;
+  frameEndsSession = 'never';
   try {
     // A sidecar started unbound reads the shell's bind first, and once: any
     // other first frame, or a second bind, is a shell bug and ends the process
@@ -1788,6 +1880,7 @@ async function dispatchFrame(event) {
       : null;
     // An open transfer survives only the frames that continue it. Any other
     // frame, rpc or shell, ends it BEFORE it runs: a parked write goes back.
+    noteLostSession();
     if (openTransfer !== null && !continuesOpenTransfer(openTransfer, content)) abandonOpenTransfer();
     if (envelope?.channel === 'shell') {
       if (envelope.content?.kind === 'export') {
@@ -1827,6 +1920,11 @@ async function dispatchFrame(event) {
     servesSessionChange = activeDb !== null && content?.kind === 'invoke' && content.inSession === true;
     refusalNamesSession = servesSessionChange || (activeDb !== null && content?.kind === 'invoke'
       && content.targetMethod === 'runQuery' && content.payload?.[0] === 'COMMIT');
+    if (content?.kind === 'invoke') {
+      // A console run may end it itself: runConsoleInFrame tells that from a loss.
+      if (content.targetMethod === 'runConsole' || content.targetMethod === 'initializeDatabase') frameEndsSession = 'always';
+      else if (servesSessionChange || content.targetMethod === 'runQuery') frameEndsSession = 'answered';
+    }
     // A change the page runs inside its session transaction (desktop-host.js
     // callMutationGuarded) opens one when none is open, here in its own frame:
     // a console run or a Save the page queued before it may have ended the
@@ -1835,6 +1933,7 @@ async function dispatchFrame(event) {
     if (content?.kind === 'invoke' && content.inSession === true && activeDb !== null
       && !activeDb.isReadOnly && !activeDb.inTransaction) {
       activeDb.run('BEGIN');
+      sessionWasOpen = true;
       globalThis.__sqliteExplorerTransactionBegan?.();
     }
     if (content?.kind === 'invoke' && content.targetMethod === 'exportDatabase') {
@@ -1864,6 +1963,12 @@ async function dispatchFrame(event) {
     await globalThis.onmessage?.(event);
   } catch (error) {
     sendGuarded(frameErrorResponse(nameEngineFailure(error), messageIdOf(envelope)));
+  } finally {
+    // An export's answer goes to the shell: what it lost is told by the next one.
+    if (frameEndsSession === 'never') noteLostSession();
+    sessionWasOpen = sessionIsOpen() ?? sessionWasOpen;
+    readBeganSession = sessionWasOpen && globalThis.__sqliteExplorerReadBeganTransaction?.() === true;
+    frameEndsSession = 'unserved';
   }
 }
 

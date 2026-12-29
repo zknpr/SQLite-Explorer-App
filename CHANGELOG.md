@@ -20,8 +20,13 @@
 - The label of the red buttons, as on "Go on anyway" and "Delete", is readable in every theme.
 - On the native engine, when the app cannot look at the database file for a moment, as when its
   folder cannot be opened, it says so and keeps your unsaved changes. Before, it took the file for a
-  replaced one and dropped them. A network drive that goes away can still cost them: SQLite takes
-  them back when a read or a write fails.
+  replaced one and dropped them.
+- On the native engine, when reading the file fails, as on a network drive that went away, SQLite can
+  take back every unsaved change. The app now says so in a message that stays, and loads the table
+  again. Before, it went on showing them as unsaved, and a later Save could say
+  "Saved" although only the changes made after the error were written.
+- On the native engine, a value that cannot be read from the file no longer leaves the database
+  unusable until it is opened again.
 - When a table's columns cannot be read, the message says why. Two clicks on one table no longer
   show an error for a moment.
 - After an update whose restart you put off, the message now says that the new version starts once

@@ -521,8 +521,8 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   the handle the pin was read from (`SidecarHandle::_pin_hold`), shared read and write but not
   delete as SQLite's own is, for the sidecar's life: the file cannot be renamed or deleted, nor
   a folder above it renamed (measured on NTFS, Windows 11 build 26200), before the sidecar's open has it. Every
-  `native_rpc`/`native_read_page`/export re-`stat`s the bound path BEFORE forwarding and AFTER the answer
-  and refuses with `ERR_NATIVE_FILE_CHANGED` on a mismatch, so a sidecar whose
+  `native_rpc`/`native_read_page` re-`stat`s the bound path BEFORE forwarding and AFTER the answer (an export
+  once, before its dialog) and refuses with `ERR_NATIVE_FILE_CHANGED` on a mismatch, so a sidecar whose
   descriptor points at an orphaned inode (atomic rename over the path, move, delete)
   never executes another statement a request sends — least of all a COMMIT the user
   would see reported as saved. The page retires the database on that refusal and offers Reload Database;
@@ -540,9 +540,11 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   meets it leaves the change unsaved with a notice. A Refresh From Disk that meets it leaves the
   database as it was, or, when its `ROLLBACK` went through first, reloads it as a retired one, which it
   stays beside Reload Database when the file cannot be opened. A look AFTER an answer that fails
-  counts as a change whatever the reason, since the statement ran on a file nobody can name then.
+  so lets the answer stand (`assert_file_current`, `says_changed`): the statement ran, and a refusal would cost every
+  unsaved edit, or call a Save that went through a loss. The next call looks before it is sent.
   A network drive that went away need not fail either look: over SMB on Linux both went on answering
-  while SQLite's reads failed (cifs 3.1.1, soft mount, the server stopped).
+  while SQLite's reads failed (cifs 3.1.1, soft mount, the server stopped); SQLite then ends the session itself
+  (`engines.md`, `sessionsLost`).
   Device + inode ONLY: size and mtime change on every ordinary SQLite write (another
   process's DML, a WAL checkpoint, VACUUM), none of which orphan the handle. The WASM
   lane is the opposite by design: it holds a SNAPSHOT, so `read_database_bytes` records

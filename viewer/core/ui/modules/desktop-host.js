@@ -602,6 +602,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // Native: why a COMMIT failed whose changes the grid still shows
             // although they are not pending any more (failedCommit), or null.
             failedCommit: null,
+            // Native: the error that says so of the last unsaved changes SQLite took
+            // back, or null. A Save asked for before it saves none of them (saveToDisk).
+            loss: null,
+            // Native: the transactions this sidecar said SQLite ended by itself (noteLostSessions).
+            lostSessions: { nativeDbId: null, count: 0 },
             // WASM: the write of the file under way (saveToDisk), or null.
             fileWrite: null,
             // The changes, undo and redo steps and Saves asked for and not ended (takeTurn).
@@ -644,7 +649,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     /** What an engine and its open session give an entry (createEntry, initializeWorkerDatabase); the rest is the tab's own. */
     const ENGINE_SESSION_FIELDS = ['engine', 'worker', 'sharedWords', 'nativeDbId', 'nativeBoundPath', 'canonicalPath',
         'connectionInfo', 'leftNativeForTables', 'copyOfLocked', 'moduleCandidates', 'queryTimeoutMs', 'rowPageTables',
-        'cellReadSessionOpen', 'nativeTxnOpen', 'sessionBegin', 'failedCommit'];
+        'cellReadSessionOpen', 'nativeTxnOpen', 'sessionBegin', 'failedCommit', 'lostSessions'];
 
     const hasNativeBridge = () =>
         typeof bridge.nativeAvailable === 'function'
@@ -1380,7 +1385,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
     }
 
-    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, beforeSend, lockWait } = {}) {
+    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, unsaved, beforeSend, lockWait } = {}) {
         // A retired connection answers every call with the reason it was
         // retired (the VS Code host rethrows its invalidated error the same
         // way) — never "closed", which would read as a host bug.
@@ -1476,6 +1481,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         if (nativeContent && envelope?.channel === 'rpc' && envelope.content?.messageId === messageId) {
                             nativeContent(envelope.content);
                         }
+                        // Before the call settles: what its caller records next belongs to the session after the loss.
+                        noteLostSessions(entry, nativeDbId, envelope?.content, method, unsaved);
                         settleFromEnvelope(envelope, entry.dbId);
                         // The Rust proxy routes by dbId + messageId, so the
                         // response is ours; if it somehow wasn't, fail this call
@@ -1710,7 +1717,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // of these changes was in the file.
         entry.tracker.revertToCheckpoint();
         updateTitle();
-        return failedCommit(entry, cause);
+        return entry.loss = await failedCommit(entry, cause);
     }
 
     /**
@@ -1722,7 +1729,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         let next = 'The table now shows what the file holds: check it before you go on.';
         entry.failedCommit = null;
         try {
-            await refreshUi(entry);
+            await reloadGrid(entry);
         } catch (uiError) {
             entry.failedCommit = cause;
             console.warn('UI refresh after a failed COMMIT failed:', uiError);
@@ -1733,6 +1740,58 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         );
         ended.cause = cause;
         return ended;
+    }
+
+    /**
+     * An answer of `entry`'s sidecar, whatever it answers, says how many session
+     * transactions SQLite has ended by itself (native-host.js sessionsLost).
+     * With one the host has not heard of, the changes since the last Save are
+     * gone although no change and no Save failed: taken for pending, the next
+     * Save committed only what came after them and called everything saved. So
+     * the history goes at once, and the user is told. An answer that names its
+     * own loss is left to its caller, which knows what it was for: a refusal
+     * (reconcileTxnAfterMutationFailure, endSessionTxn) and a console run's
+     * (reconcileConsoleRun). A refused console run has none that does. `unsaved`: whether anything was
+     * unsaved before the call, where the history has moved already (an undo or redo).
+     */
+    function noteLostSessions(entry, nativeDbId, content, method, unsaved = entry.tracker.hasUncommittedChanges()) {
+        const count = content?.sessionsLost;
+        if (!Number.isSafeInteger(count) || entry.engine !== 'native' || entry.nativeDbId !== nativeDbId || entry.invalidatedError) return;
+        const known = entry.lostSessions.nativeDbId === nativeDbId ? entry.lostSessions.count : 0;
+        if (count <= known) return;
+        entry.lostSessions = { nativeDbId, count };
+        const refused = content.success === false;
+        const named = isNativeSessionState(content.nativeSession) && (method === 'runConsole'
+            ? !refused && content.data?.rolledBackBy === 'error'
+            : refused && !content.nativeSession.open && content.nativeSession.heldNothing !== true);
+        if (named && count === known + 1) return;
+        // Only a cell read session's own transaction: it held no change.
+        if (!entry.nativeTxnOpen && !unsaved) return;
+        entry.nativeTxnOpen = false;
+        if (unsaved) noteLoss(entry);
+        replaceTracker(entry, { dropOld: true });
+        updateTitle();
+        void showLostSession(entry, unsaved, refused ? content.errorMessage : undefined);
+    }
+
+    /** Unsaved changes of `entry` are gone that no Save and no user ended: a Save asked for before is refused. */
+    function noteLoss(entry) {
+        entry.loss = new Error(`${entry.currentName} was not saved. ${unsavedDiscarded(entry)}`);
+    }
+
+    /** Tells the user of the changes noteLostSessions found gone, and reloads the grid that still shows them. */
+    async function showLostSession(entry, discarded, reason) {
+        if (discarded) {
+            notifyWebview('changesLost', [{ dbId: entry.dbId, name: entry.currentName, ...(typeof reason === 'string' ? { reason } : {}) }])
+                .catch(notifyError => console.warn('changesLost notification failed:', notifyError));
+        }
+        try {
+            await reloadGrid(entry);
+        } catch (uiError) {
+            // The grid may still show them, so the next Save says it again (saveToDisk).
+            if (discarded) entry.failedCommit ??= new Error(reason ?? 'SQLite ended the transaction');
+            console.warn('UI refresh after a lost session failed:', uiError);
+        }
     }
 
     /**
@@ -1747,7 +1806,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     async function endSessionTxn(entry, statement, { lockWait } = {}) {
         if (entry.engine !== 'native') return;
         const unsaved = () => statement === 'COMMIT' && entry.tracker.hasUncommittedChanges();
-        if (!entry.nativeTxnOpen && !unsaved()) return;
+        const hadUnsaved = unsaved();
+        if (!entry.nativeTxnOpen && !hadUnsaved) return;
+        const { tracker } = entry;
         let session;
         try {
             await callWorker(entry, 'runQuery', [statement], { lockWait, nativeContent: (content) => { session = content.nativeSession; } });
@@ -1786,13 +1847,20 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 keptPending.add(kept);
                 throw kept;
             }
-            if (statement === 'COMMIT' && (!none || unsaved())) {
+            // Two Auto-Commit saves sent together: the first one's COMMIT took both
+            // changes, and the second, which finds none, has nothing left to fail.
+            const lost = hadUnsaved && entry.tracker !== tracker;
+            if (statement === 'COMMIT' && (!none || lost || unsaved())) {
                 // The engine ended the transaction while failing the
                 // save, most often by rolling the pending changes back.
                 // Reporting success here (checkpoint, clean title) could
                 // silently lose them — the save must fail loudly, and
                 // the grid must show what the file holds.
                 entry.nativeTxnOpen = false;   // nothing left to commit against
+                // They went before this COMMIT was sent (noteLostSessions).
+                if (entry.tracker !== tracker) {
+                    throw new Error(`${entry.currentName} was not saved. ${unsavedDiscarded(entry)}`, { cause: error });
+                }
                 throw await commitEndedTransaction(entry, error);
             }
             // ROLLBACK: the discard intent was fulfilled by the engine's
@@ -2305,6 +2373,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         if (session?.heldNothing === true) return error;
         const leavesUnsaved = entry.tracker.hasUncommittedChanges();
         const discarded = unsaved ?? leavesUnsaved;
+        if (discarded) noteLoss(entry);
         replaceTracker(entry, { dropOld: true });
         updateTitle();
         try {
@@ -2366,7 +2435,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         let session;
         try {
             const answer = await callWorker(entry, method, args, inSession
-                ? { ...callOptions, inSession: true, nativeContent: (content) => { session = content.nativeSession; } }
+                ? { ...callOptions, inSession: true, unsaved, nativeContent: (content) => { session = content.nativeSession; } }
                 : callOptions);
             if (inSession) {
                 // An undo or redo that left nothing in the transaction ended it
@@ -2778,7 +2847,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             await notifyWebview('refreshContent', [entry.currentName, undefined, contentChange]);
             return;
         }
-        await notifyWebview('refreshContent', [
+        return notifyWebview('refreshContent', [
             entry.currentName,
             {
                 connected: true,
@@ -2789,6 +2858,14 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 ...(rowsUnmoved ? { rowsUnmoved } : {})
             }
         ]);
+    }
+
+    /** refreshUi that fails where the page could not read the grid again; one a newer refresh or load replaced did not fail. */
+    async function reloadGrid(entry) {
+        const answer = await refreshUi(entry);
+        if (answer?.success === false && !answer.superseded && !answer.reloadRequired) {
+            throw new Error('the page could not read the table again');
+        }
     }
 
     /**
@@ -2964,7 +3041,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * export's save-first) already guards on `entry.currentPath`; the public
      * `host.saveToDisk` routes the path-less case to Save As instead.
      */
-    async function saveToDisk(entry, { lockWait } = {}) {
+    async function saveToDisk(entry, { lockWait, loss = entry.loss } = {}) {
         if (!entry.currentPath) {
             throw new Error(
                 `"${entry.currentName}" has no file on disk yet — use Save As (host.saveToDisk `
@@ -2982,6 +3059,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 const failure = await failedCommit(entry, entry.failedCommit);
                 if (!unsaved) throw failure;
             }
+            // Lost since it was asked for, while it waited its turn or for the
+            // grid: with nothing left unsaved it would be called saved.
+            if (entry.loss !== loss) throw entry.loss;
             await endSessionTxn(entry, 'COMMIT', { lockWait });
             await entry.tracker.createCheckpoint();
             updateTitle();
@@ -4140,6 +4220,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // which cannot run inside the open session transaction —
                     // and silently committing (or exporting a state the user
                     // hasn't saved) would both lie. One modal, honest.
+                    const { loss } = entry;
                     const saveFirst = await confirmAction({
                         title: 'Unsaved changes',
                         message: 'This database has unsaved changes. Exporting requires saving them first.\n\n'
@@ -4147,7 +4228,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         confirmLabel: 'Save and export'
                     });
                     if (saveFirst !== true) return { success: false, cancelled: true };
-                    await inTurn(entry, 'save', 'exportDb', () => saveToDisk(entry));
+                    await inTurn(entry, 'save', 'exportDb', () => saveToDisk(entry, { loss }));
                 }
                 // Out-of-band file route: the sidecar VACUUM INTOs the whole-DB
                 // image to a shell-owned temp and the shell atomically moves it
@@ -4860,10 +4941,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // So does a statement whose failure made SQLite roll back
                     // the session, or may keep it from being saved: its error
                     // names only itself.
+                    const discarded = Boolean(result?.error) && entry.engine === 'native' && run.unsaved
+                        && result.rolledBack === true && result.rolledBackTo === 'transaction';
+                    if (discarded && result.rolledBackBy === 'error') noteLoss(entry);
                     const loss = !result?.error ? null
-                        : entry.engine === 'native' && run.unsaved
-                            && result.rolledBack === true && result.rolledBackTo === 'transaction' ? unsavedDiscarded(entry)
-                            : damageWarning(entry, result.error);
+                        : discarded ? unsavedDiscarded(entry) : damageWarning(entry, result.error);
                     return loss === null ? result : { ...result, notice: [result.notice, loss].filter(Boolean).join(' ') };
                 } catch (error) {
                     throw await retireIfSessionEnded(entry, error, issuedTo);
@@ -5156,9 +5238,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // since then does not change; without it, the active one. `waitForLock`: a
         // Save that another program's lock refuses is finished by itself
         // (waitToSave) and answers `waiting` instead of rejecting.
-        async saveToDisk(dbId = null, onWaiting = undefined, { waitForLock = false } = {}) {
+        async saveToDisk(dbId = null, onWaiting = undefined, { waitForLock = false, asked } = {}) {
             const entry = dbId === null ? activeEntry() : databases.get(dbId) ?? null;
             if (!entry) return { success: false, reason: 'no-database' };
+            const loss = asked === undefined ? entry.loss : asked;
             return inTurn(entry, 'save', 'Save', async () => {
                 // A database with no file on disk yet (the boot placeholder, a
                 // dropped file) goes to the save dialog instead of quietly doing
@@ -5194,7 +5277,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     };
                 }
                 try {
-                    await saveToDisk(entry);
+                    await saveToDisk(entry, { loss });
                 } catch (error) {
                     if (waitForLock && saveLocked(error)) {
                         waitToSave(entry);
@@ -5205,6 +5288,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 }
                 return { success: true, savedAs: entry.currentName };
             }, onWaiting);
+        },
+        /** What saveToDisk takes as `asked`, for a Save the user asked for and the page has something to do before. */
+        saveAsked(dbId) {
+            return databases.get(dbId)?.loss ?? null;
         },
         /** Ends the waiting Save of `dbId`, if it has one: its changes stay unsaved. */
         cancelSave(dbId) {

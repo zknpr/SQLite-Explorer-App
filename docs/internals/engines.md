@@ -39,6 +39,27 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   that could not be reloaded then still shows the lost changes, so the next Save repeats the failure until
   it is (`failedCommit`). A `COMMIT` that finds none open while the history holds unsaved changes is a
   failed Save, never "Saved".
+  A plain read that meets such a failure takes the unsaved changes with it too, and no change and no Save says so: a
+  grid page, a count, an export (its answer goes to the shell), a key-order read between frames, a read whose answer
+  came too late. So the sidecar counts the transactions that ended without a frame that may end one
+  (`native-host.js` `noteLostSession`), and every answer after the first carries the count (`sessionsLost`), a packed
+  page and an answer in pieces included (one that only the count would push over the frame limit goes without it, and
+  the next one says it: `onlyLostSessionsOver`). The host compares it with what it knows before it settles the call
+  (`desktop-host.js` `noteLostSessions`), or a change made next would be recorded beside the lost ones and the Save
+  after it, which commits only that one, would say that all are saved. It clears the history, ends a waiting Save, loads
+  the table again and tells the user in a message that stays (`changesLost`). An answer that names its own loss is left
+  to its caller: a refusal, and a console run's (`rolledBackBy: 'error'`), which is counted all the same, since that
+  answer may never arrive. A console run may end the transaction itself, so its frame counts only an end no statement of
+  it asked for (a failed or an explained statement, a run refused before its first). A statement can lose it as it
+  compiles, before it runs: a virtual table is opened then and reads its own tables (`trackConsoleTransaction`
+  `settle`). The transaction a cell read session's own savepoint began holds no change, so its end is no loss
+  (`readBeganSession`); one that ends while the session only sits inside the unsaved changes' transaction is.
+  A `COMMIT` sent before the host knew fails. One not sent yet is refused too: a Save waits for what was asked for
+  before it, and with the changes lost meanwhile nothing would be unsaved and it would answer "Saved". So a loss leaves
+  its error on the database (`noteLoss`, `commitEndedTransaction`), and a Save, or the Save before an export, compares
+  it with the one it found as it was asked for (`saveToDisk` `loss`, `saveAsked`). The table counts as loaded again only
+  when the page says so (`reloadGrid`). The native lane's `lost-session` cases provoke it: a
+  `-wal` cut short under the sidecar. The WebAssembly engine has no session transaction, and its file is in memory.
   A WebAssembly Save writes the image the worker exports, and marks as saved the history as it stood when
   that image was taken (`exportForSave`): a change made while the file is written, or while the user
   picks one, stays unsaved. One image is written at a time (`fileWrite`), so the newest ends in the file.
@@ -210,7 +231,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   the same four writes, `KEY_ORDER_REFUSAL_KEEPS`, keeps it at once when SQLite kept the transaction through it: the code and the transaction state
   are read where sql.js reports the failure, `recordSqlJsFailures`, since its errors carry neither). Every
   rollback drops it, but a cell read session's, which takes back only its own reads (its close
-  ends the transaction its `SAVEPOINT` began: `cellReadSessionEndedItsTransaction`), and the one that
+  ends the transaction its `SAVEPOINT` began: `cellReadSessionEndedItsTransaction`; where a failed read had SQLite
+  end the transaction, the savepoint is gone with it and the close has nothing to do), and the one that
   ends a refused change's transaction, in which nothing was written (`endEmptyTransaction`); the one that ends an
   undone change's drops it (`endUndoneTransaction`). A sidecar ends on stdin EOF, else on its orphan watchdog
   (`parent-watch.js`). Before it exits it interrupts what runs on the thread pool and takes an unsaved

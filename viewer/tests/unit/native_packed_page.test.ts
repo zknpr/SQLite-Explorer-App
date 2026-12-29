@@ -267,6 +267,7 @@ describe('the page reading a packed page', () => {
       assert.throws(() => nativePageResponse(reframed(changes), head.messageId), (error: Error) => error.message.includes(message), message);
     }
     assert.throws(() => nativePageResponse(payload, 'rpc_2'), /answers another request/);
+    assert.equal(nativePageResponse(reframed({ sessionsLost: 3 }), head.messageId).content.sessionsLost, 3, 'the sidecar\'s word on its sessions');
   });
 
   it('decodes a JSON answer as native_rpc does, and marks a failed or undecodable answer lost', async () => {

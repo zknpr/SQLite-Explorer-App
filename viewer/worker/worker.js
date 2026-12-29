@@ -1289,6 +1289,10 @@ function rememberClosedCellReadSession(sessionId) {
 }
 
 function rollbackAndReleaseCellReadSavepoint(savepointName) {
+  // SQLite ends the whole transaction with some failures (an I/O error in the
+  // session's own read), the savepoint and its snapshot with it. That is no
+  // damaged bracket: the database stays open.
+  if (connectionInTransaction() === false) return;
   runSingleStatement(`ROLLBACK TO ${savepointName}`);
   runSingleStatement(`RELEASE ${savepointName}`);
 }
@@ -1713,6 +1717,8 @@ if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
   // native-host.js runConsoleInFrame meets this guard before the console's
   // session BEGIN, as the host's own BEGIN (a runQuery) met it.
   self.__sqliteExplorerAssertMethodAllowed = assertCellReadSessionAllowsMethod;
+  // native-host.js readBeganSession: whether the open transaction is one the cell read session's savepoint began.
+  self.__sqliteExplorerReadBeganTransaction = () => activeCellReadSession?.beganTransaction === true;
 }
 
 // ============================================================================
@@ -3052,7 +3058,7 @@ function trackConsoleTransaction(countersAtStart) {
   // Before a pragma on the WebAssembly engine: whether Save would write the
   // database in WAL mode. No counter sees a journal mode that changes it.
   let savedWal = null;
-  const state = { known: atStart !== null, ended: null, partial: false };
+  const state = { known: atStart !== null, ended: null, byError: false, partial: false };
   const lastIndexOf = (name) => {
     for (let index = made.length - 1; index >= 0; index--) if (made[index].name === name) return index;
     return -1;
@@ -3119,6 +3125,7 @@ function trackConsoleTransaction(countersAtStart) {
         if (startLive) {
           startLive = false;
           state.ended = committed ? 'commit' : 'rollback';
+          state.byError = !succeeded;
         }
       } else if (rollbackTo) {
         const name = savepointNameAfter(text, /^ROLLBACK(\s+TRANSACTION)?\s+TO(\s+SAVEPOINT)?\s+/i);
@@ -3138,6 +3145,22 @@ function trackConsoleTransaction(countersAtStart) {
         startLive = false;
       }
       inTxn = now;
+    },
+    /**
+     * At the run's end: a transaction no statement above ended is one SQLite
+     * rolled back between them. A statement can fail that way as it compiles
+     * (a virtual table is opened then, and reads its own tables).
+     */
+    settle() {
+      if (inTxn !== true || connectionInTransaction() !== false) return;
+      inTxn = false;
+      pending = false;
+      made.length = 0;
+      if (startLive) {
+        startLive = false;
+        state.ended = 'rollback';
+        state.byError = true;
+      }
     }
   };
 }
@@ -3255,7 +3278,9 @@ function untimedWriteNotice(pastMs) {
 function consoleRollbackAnswer(tracked, markGone) {
   const committed = tracked.known && tracked.ended === 'commit';
   if (tracked.known) {
-    if (tracked.ended === 'rollback') return { rolledBack: true, rolledBackTo: 'transaction', committed: false };
+    if (tracked.ended === 'rollback') {
+      return { rolledBack: true, rolledBackTo: 'transaction', ...(tracked.byError ? { rolledBackBy: 'error' } : {}), committed: false };
+    }
     if (tracked.partial) return { rolledBack: true, rolledBackTo: 'savepoint', committed };
     // Gone with no statement to say how (the script deleted it, say): the worst.
     if (markGone === true && !committed) return { rolledBack: true, rolledBackTo: 'savepoint', committed };
@@ -3388,6 +3413,7 @@ function consoleRunRolledBack(run) {
  *   multiStatement?: boolean,
  *   rolledBack?: boolean | null,
  *   rolledBackTo?: 'transaction' | 'savepoint',
+ *   rolledBackBy?: 'error',
  *   committed?: boolean,
  *   pendingAtEnd?: boolean,
  *   notice?: string
@@ -3396,6 +3422,7 @@ function consoleRunRolledBack(run) {
  *   transaction open after it; `notice` is a line for the user (a write that
  *   ran past the query timeout untimed). `rolledBack` says the run rolled back work done before it started
  *   (trackConsoleTransaction, markConsoleRun), null when it could not tell;
+ *   `rolledBackBy: 'error'` that SQLite ended that transaction over a failure and no statement asked for it;
  *   `rolledBackTo` how far: the whole transaction open at its start, or to a
  *   savepoint; `committed` that the run committed that transaction.
  *   `statementsSkipped` means the statement cap left part of the script
@@ -3548,6 +3575,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     // executes, and `mutated` here is what proves it to the host on every
     // run (the host skips its session-transaction bracket for EXPLAIN on the
     // strength of this contract, and still honours a `mutated: true`).
+    const openBefore = connectionInTransaction() === true;
     try {
       const plan = executeWithProgressHandler(
         () => readQueryPlan(sql, typed.params),
@@ -3563,7 +3591,10 @@ async function runConsole(sql, options = {}, cancellationFlag) {
         explain: true,
         multiStatement: false,
         statementsSkipped: false,
-        ...mutationMetadataAfterFailure()
+        ...mutationMetadataAfterFailure(),
+        // A failure that made SQLite roll the transaction back left nothing in
+        // it, though the counters may not read any more to say so.
+        ...(openBefore && connectionInTransaction() === false ? { mutated: false } : {})
       };
     }
   }
@@ -3972,8 +4003,9 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     const message = error?.name === 'ConsoleStoppedError' && error.before !== undefined
       ? getErrorMessage(error)
       : `statement ${statementIndex}: ${getErrorMessage(error)}`;
-    // A statement that ran and failed; one that failed to prepare changed nothing.
+    // A statement that ran and failed; one that failed to prepare changed no row.
     if (currentStatementText !== null) consoleTransaction.after(currentStatementText, false);
+    consoleTransaction.settle();
     // A failed statement may have rolled the transaction back with it.
     keyOrderConsoleDrops += 1;
     const metadata = { ...mutationMetadataAfterFailure(), ...consoleMutation(consoleTransaction) };
@@ -4001,6 +4033,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   // pragma is left alone), so they are still the database's. Where they could
   // not be read, they are read again, and a run they still cannot be read
   // after answers as the failure path does: its statements ran.
+  consoleTransaction.settle();
   const metadata = { ...mutationMetadataAfterFailure(consoleTransaction.lastCounters), ...consoleMutation(consoleTransaction) };
   const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
   settleHistoryDrops('runConsole');
@@ -5632,7 +5665,8 @@ async function readTablePage(table, options, snapshot, uncollated) {
         : {})
     };
     // The messageId the frame adds is at most 256 units, six bytes each as JSON;
-    // the version fetchTableData adds is under 64 bytes.
+    // the version fetchTableData adds is under 64 bytes, and the count of lost
+    // sessions (native-host.js lostSessions) under 40.
     const headBytes = utf8ByteLength(JSON.stringify(head)) + 1700;
     if (headBytes <= MAX_PACKED_PAGE_HEAD_BYTES
       && PACKED_PAGE_PREFIX_BYTES + headBytes + packedPageBodyBytes(read.rows.length, chunkCount, read.chunkBytes)
@@ -11966,6 +12000,8 @@ self.onmessage = async (event) => {
       && !(handler === closeCellReadSession && cellReadSessionEndedItsTransaction)) {
       keyOrderEpoch += 1;
     }
+    // Its snapshot went with that transaction: a chunk read now could be of a later version of the value.
+    if (openAtEnd === false && activeCellReadSession) closeActiveCellReadSession();
     if (openAtEnd !== true) forgetTransactionState();
     keyOrderOwed.clear();
     if (!import.meta.env.DESKTOP_NATIVE_ENGINE) releaseKeyOrderBackground();
