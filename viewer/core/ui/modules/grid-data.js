@@ -24,6 +24,10 @@ import {
 // and loaded a different table.
 let activeColumnLoadToken = 0;
 
+/**
+ * Load the selected table's columns. Resolves true once they are committed, false when they
+ * could not be read (`state.lastGridLoadError` says why), undefined when a newer load took over.
+ */
 export async function loadTableColumns() {
     if (!state.selectedTable) return false;
 
@@ -48,7 +52,7 @@ export async function loadTableColumns() {
 
     try {
         const columns = await backendApi.getTableInfo(requestedTable);
-        if (isSuperseded()) return false;
+        if (isSuperseded()) return;
         state.tableColumns = columns.map(r => ({
             cid: r.ordinal,
             name: r.identifier,
@@ -93,7 +97,9 @@ export async function loadTableColumns() {
         return true;
     } catch (err) {
         console.error('Error loading columns:', err);
-        if (!isSuperseded()) updateStatus('Error loading columns');
+        if (isSuperseded()) return;
+        state.lastGridLoadError = getErrorMessage(err);
+        updateStatus(`Error loading columns: ${state.lastGridLoadError}`);
         return false;
     } finally {
         if (!isSuperseded()) {

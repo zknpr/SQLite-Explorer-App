@@ -22,6 +22,8 @@
   drive that does not answer, it says so and keeps your unsaved changes. Before, it took the file
   for a replaced one and dropped them. A drive that the system has disconnected, or that goes away
   while the engine is reading or writing, still ends in "Reload Database".
+- When a table's columns cannot be read, the message says why. Two clicks on one table no longer
+  show an error for a moment.
 - After an update whose restart you put off, the message now says that the new version starts once
   you quit the app and open it again.
 - On the WebAssembly engine, a Save that cannot look at the file says why, or names the hold of

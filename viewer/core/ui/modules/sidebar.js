@@ -937,9 +937,10 @@ export async function selectTableItem(name, type) {
     // Every answer below is this selection's only: the user may have chosen
     // another table, or put another database with a table of this name in front.
     const isStillSelected = () => state.dbId === dbId && state.selectedTable === name && state.selectedTableType === type;
-    if (!await loadTableColumns()) {
-        if (isStillSelected()) {
-            showErrorState('Unable to load table columns');
+    const columnsLoaded = await loadTableColumns();
+    if (!columnsLoaded) {
+        if (columnsLoaded === false && isStillSelected()) {
+            showErrorState(`Unable to load table columns: ${state.lastGridLoadError}`);
             updateToolbarButtons();
         }
         return;
