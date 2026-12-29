@@ -95,7 +95,7 @@ Which paths may be read or written, how a save is made, how a replaced file is n
     right after it has opened a start's files: where it stopped meanwhile (an update hides the windows from another
     thread), the start opens them too. A full window is sent none: they go together
     to another with room, or to a new one (`window_with_room`), counted by what `OpenFiles` holds for it, what
-    it was sent and has not opened yet, and what `handed_over::Queue` holds, looked into or waiting for a look (`databases_in`;
+    its page was sent and has not opened yet, what waits for that page to load, and what `handed_over::Queue` holds, looked into or waiting for a look (`databases_in`;
     a look that is overdue is not counted, and what comes of it the page refuses where it has no room). A database that was never saved has no path and is not
     counted: past it, the page says itself that it takes no more. Of more than 16 in one start (or one drop) the
     first 16 open, and a message names the first of the others (`regular_files`).

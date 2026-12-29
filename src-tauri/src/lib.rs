@@ -5054,6 +5054,8 @@ fn deliver_opens(app: &AppHandle, target: &str, paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    count_as_opening(app, target, paths);
     {
         let allowlist = app.state::<SessionAllowlist>();
         for path in paths {
@@ -5102,8 +5104,6 @@ fn deliver_opens(app: &AppHandle, target: &str, paths: &[PathBuf]) {
 /// (`recent_link_refusal`).
 fn open_into_window(app: &AppHandle, target: &str, path: PathBuf) {
     let state = window_state(&app.state::<Windows>(), target);
-    #[cfg(any(windows, target_os = "linux"))]
-    state.opening.lock().unwrap().insert(path.clone(), std::time::Instant::now());
     let admitted = admit_open(&mut state.pending_open.lock().unwrap(), path);
     if !matches!(admitted, OpenAdmission::Refused(_)) {
         expect_open(app, Arc::clone(&state));
@@ -5265,8 +5265,15 @@ pub(crate) fn take_later_starts(app: &AppHandle, take: bool) {
 #[cfg(any(test, windows, target_os = "linux"))]
 const OPENING: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How many databases window `label` has open or is about to, those included that are looked into or wait
-/// for one that is (`handed_over`). A new one that was never saved has no path and is not counted: the
+/// `paths` are sent to window `label`'s page now: they count for it until it has opened them.
+#[cfg(any(windows, target_os = "linux"))]
+fn count_as_opening(app: &AppHandle, label: &str, paths: &[PathBuf]) {
+    let now = std::time::Instant::now();
+    window_state(&app.state::<Windows>(), label).opening.lock().unwrap().extend(paths.iter().map(|path| (path.clone(), now)));
+}
+
+/// How many databases window `label` has open or is about to, those included that wait for its page to
+/// load (`pending_open`), are looked into or wait for one that is (`handed_over`). A new one that was never saved has no path and is not counted: the
 /// page then has to say itself that it takes no more.
 #[cfg(any(test, windows, target_os = "linux"))]
 fn databases_in(windows: &Windows, open_files: &OpenFiles, label: &str, now: std::time::Instant) -> usize {
@@ -5274,8 +5281,8 @@ fn databases_in(windows: &Windows, open_files: &OpenFiles, label: &str, now: std
     let state = window_state(windows, label);
     let mut opening = state.opening.lock().unwrap();
     opening.retain(|path, sent| now.duration_since(*sent) < OPENING && !open.contains(path));
-    let handed_over = state.handed_over.lock().unwrap();
-    let waiting = handed_over.waiting().flat_map(|handed| &handed.files).filter(|path| !open.contains(*path));
+    let (parked, handed_over) = (state.pending_open.lock().unwrap(), state.handed_over.lock().unwrap());
+    let waiting = handed_over.waiting().flat_map(|handed| &handed.files).chain(parked.parked()).filter(|path| !open.contains(*path));
     open.len() + opening.keys().chain(waiting).collect::<HashSet<_>>().len() + handed_over.looked_into()
 }
 
@@ -5285,7 +5292,9 @@ fn window_with(windows: &Windows, open_files: &OpenFiles, live: &[String], file:
     let about_to = |label: &&String| {
         let state = window_state(windows, label);
         let sent = state.opening.lock().unwrap().get(file).is_some_and(|sent| sent.elapsed() < OPENING);
-        sent || state.handed_over.lock().unwrap().waiting().any(|handed| handed.files.iter().any(|waiting| waiting == file))
+        sent
+            || state.pending_open.lock().unwrap().parked().any(|parked| parked == file)
+            || state.handed_over.lock().unwrap().waiting().any(|handed| handed.files.iter().any(|waiting| waiting == file))
     };
     native::window_with(open_files, file).filter(|label| live.contains(label)).or_else(|| live.iter().find(about_to).cloned())
 }
@@ -5583,6 +5592,8 @@ fn deliver_drop(app: &AppHandle, target: &str, paths: Vec<PathBuf>) {
     if paths.is_empty() {
         return;
     }
+    #[cfg(any(windows, target_os = "linux"))]
+    count_as_opening(app, target, &paths);
     {
         let allowlist = app.state::<SessionAllowlist>();
         for path in &paths {
@@ -5681,6 +5692,14 @@ struct PendingOpenState {
     /// (`on_page_load`'s `Started` drops the latch), where the drop would otherwise
     /// be emitted at a torn-down listener and lost.
     dropped: Option<Vec<PathBuf>>,
+}
+
+#[cfg(any(test, windows, target_os = "linux"))]
+impl PendingOpenState {
+    /// The files in both slots.
+    fn parked(&self) -> impl Iterator<Item = &PathBuf> {
+        self.open.iter().chain(self.dropped.iter().flatten())
+    }
 }
 
 /// What one `viewer_ready` releases. Both slots are drained under the same lock, so
@@ -8640,6 +8659,19 @@ mod tests {
         assert_eq!(window_with(&windows, &files, &live, &paths[12]).as_deref(), Some("main"));
         assert_eq!(main.handed_over.lock().unwrap().looked(look, handed_over::Look::Failed).len(), 1);
         assert_eq!(databases_in(&windows, &files, "main", now), 10);
+
+        // What waits for its page to load counts, a drop too, until the page has it.
+        admit_open(&mut main.pending_open.lock().unwrap(), paths[10].clone());
+        admit_drop(&mut main.pending_open.lock().unwrap(), paths[9..13].to_vec());
+        assert_eq!(databases_in(&windows, &files, "main", now), 13, "9 is open, and 10 waits twice");
+        assert_eq!(room(4), None);
+        assert_eq!(window_with(&windows, &files, &live, &paths[12]).as_deref(), Some("main"));
+        mark_ready(&mut main.pending_open.lock().unwrap());
+        assert_eq!(databases_in(&windows, &files, "main", now), 10);
+        for sent in ["fn deliver_opens(", "fn deliver_drop("] {
+            let sends = include_str!("lib.rs").split(sent).nth(1).expect(sent);
+            assert!(sends[..sends.find("\n}\n").expect("its end")].contains("count_as_opening(app, target, "), "{sent}");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
