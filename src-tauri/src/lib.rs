@@ -5208,11 +5208,16 @@ fn opens_for_later_starts(app: &AppHandle) -> impl Fn(running_app::Request, Box<
     move |running_app::Request { activation, files }, line| {
         let (files, refused) = startup_database_paths(files);
         let shell = app.clone();
-        let queued = app.run_on_main_thread(move || {
+        let open = move || {
             let takes = || shell.try_state::<running_app::RunningApp>().is_some_and(|running| running.takes());
             running_app::take(line, || takes() && open_for_a_later_start(&shell, &activation, files, refused));
-        });
-        if let Err(e) = queued {
+        };
+        // By GTK's loop, not Tauri's, which stands still while GTK has a box open over its file dialog
+        // (to replace a file): the start would give up and open a file here a second time.
+        #[cfg(target_os = "linux")]
+        gtk::glib::timeout_add_once(std::time::Duration::ZERO, open);
+        #[cfg(windows)]
+        if let Err(e) = app.run_on_main_thread(open) {
             eprintln!("could not open what another start asked for: {e}");
         }
     }
