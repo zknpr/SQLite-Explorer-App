@@ -18,10 +18,10 @@
   listed in Open Recent.
 - The export dialog says that every row is exported when a filter is on and no row is selected.
 - The label of the red buttons, as on "Go on anyway" and "Delete", is readable in every theme.
-- On the native engine, when the app cannot look at the database file for a moment, as on a network
-  drive that does not answer, it says so and keeps your unsaved changes. Before, it took the file
-  for a replaced one and dropped them. A drive that the system has disconnected, or that goes away
-  while the engine is reading or writing, still ends in "Reload Database".
+- On the native engine, when the app cannot look at the database file for a moment, as when its
+  folder cannot be opened, it says so and keeps your unsaved changes. Before, it took the file for a
+  replaced one and dropped them. A network drive that goes away can still cost them: SQLite takes
+  them back when a read or a write fails.
 - When a table's columns cannot be read, the message says why. Two clicks on one table no longer
   show an error for a moment.
 - After an update whose restart you put off, the message now says that the new version starts once
