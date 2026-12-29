@@ -530,6 +530,17 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   back to WebAssembly. Refresh From Disk, whose `ROLLBACK` or `initializeDatabase` may be the first to
   meet that refusal, retires the database and opens the new file at once (`refreshFile`), as it does
   when another program has the file locked (`engines.md`, `openNotice`).
+  A look BEFORE a call that fails is that change only when the file is gone from its name or
+  something else is there (`unsent_error`, on `says_gone` as in `save_database`). Any other failure
+  (a network drive that does not answer, a folder that cannot be searched for now) says nothing of
+  the file: the call is refused as `ERR_NATIVE_FILE_UNREACHABLE`, the sidecar never sees it, and
+  nothing is retired, so the session keeps its unsaved edits and the next call looks again
+  (`a_file_that_cannot_be_looked_at_refuses_the_call_and_keeps_the_session`). The page takes it as a call
+  that did not run (`fileUnreachable`): it asks the engine nothing about it, and an auto-commit that
+  meets it leaves the change unsaved with a notice. A Refresh From Disk that meets it leaves the
+  database as it was, or, when its `ROLLBACK` went through first, reloads it as a retired one, which it
+  stays beside Reload Database when the file cannot be opened. A look AFTER an answer that fails
+  counts as a change whatever the reason, since the statement ran on a file nobody can name then.
   Device + inode ONLY: size and mtime change on every ordinary SQLite write (another
   process's DML, a WAL checkpoint, VACUUM), none of which orphan the handle. The WASM
   lane is the opposite by design: it holds a SNAPSHOT, so `read_database_bytes` records

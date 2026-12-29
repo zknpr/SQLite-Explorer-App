@@ -322,6 +322,21 @@ test('a commit whose answer is lost is asked again; lost twice, the outcome is r
   twice.hooks.fail = (_method, op) => (op === 'commit' ? 'lose' : undefined);
   await assert.rejects(call(twice, 'deleteRows', ['t', [1]]), (error: any) => error.code === 'ERR_NATIVE_TRANSFER_UNCONFIRMED');
 
+  // Nor is one neither try sent, the file out of the shell's reach: the write is rolled back.
+  const unreachable = 'ERR_NATIVE_FILE_UNREACHABLE: could not look at "x.db"';
+  for (const [first, code] of [[unreachable, undefined], ['injected loss', 'ERR_NATIVE_TRANSFER_UNCONFIRMED']] as const) {
+    const parked = fakeSidecar(() => ['x'.repeat(20 * MiB)]);
+    const refusals = [first, unreachable];
+    const send = parked.send;
+    parked.send = async (json: string) => {
+      if (JSON.parse(json).content.payload?.[0] === 'commit') throw new Error(refusals.shift());
+      return send(json);
+    };
+    await assert.rejects(call(parked, 'deleteRows', ['t', [1]]), (error: any) => error.code === code
+      && error.message.includes(unreachable));
+    assert.equal(refusals.length, 0, 'asked twice');
+  }
+
   // A commit the sidecar refuses as rolled back is a known outcome, not a loss.
   // One it refuses as unknown, or without saying, leaves the write's fate open.
   const commitAnswered = async (error: Record<string, unknown> | undefined) => {

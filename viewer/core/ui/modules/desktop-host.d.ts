@@ -183,7 +183,9 @@ export interface DesktopHostBridge {
      * once the file at the bound path is no longer that file (replaced by an
      * atomic rename, moved, deleted). Ordinary writes by another process keep
      * the inode and never trigger it. The host retires the database on that
-     * refusal; `refreshFile` reopens it.
+     * refusal; `refreshFile` reopens it. A call whose file cannot be looked at
+     * is refused with `ERR_NATIVE_FILE_UNREACHABLE` before it is sent, which
+     * retires nothing.
      */
     nativeOpen?(path: string, readOnly: boolean, maxBytes?: number): Promise<{ dbId: string; boundPath: string }>;
     /**

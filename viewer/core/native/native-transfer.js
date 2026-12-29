@@ -320,6 +320,9 @@ export const endsTheSession = (error) => {
  */
 const lostAnswers = new WeakSet();
 
+/** The shell could not look at the file, so it sent nothing: a call refused so never ran. */
+const neverSent = (error) => String(error?.message ?? error).startsWith('ERR_NATIVE_FILE_UNREACHABLE:');
+
 /** `error` as an Error marked as a lost answer (see lostAnswers). */
 export function noteLostAnswer(error) {
     const lost = error instanceof Error ? error : new Error(String(error));
@@ -461,7 +464,8 @@ export async function exchangeNativeCall({ method, messageId, args, envelopeJson
     // the outcome; a lost one is retried once — a commit is idempotent by id,
     // so the retry tells "the first one landed" from "it never arrived" (and
     // then commits). Two lost answers with the database still open leave the
-    // write's fate unknown: NativeTransferUnconfirmedError.
+    // write's fate unknown: NativeTransferUnconfirmedError. A commit neither try
+    // sent did not happen: the sidecar rolls the write back at its next frame.
     const commitId = `${messageId}_commit`;
     const commitEnvelope = {
         channel: 'rpc',
@@ -475,7 +479,7 @@ export async function exchangeNativeCall({ method, messageId, args, envelopeJson
         try {
             answer = await roundTrip(commitEnvelope, 'commit');
         } catch (lostAgain) {
-            if (!alive() || endsTheSession(lostAgain)) throw lostAgain;
+            if (!alive() || endsTheSession(lostAgain) || (neverSent(lost) && neverSent(lostAgain))) throw lostAgain;
             throw new NativeTransferUnconfirmedError(method, lostAgain);
         }
     }

@@ -1776,7 +1776,7 @@ fn unlooked_error(path: &Path, error: &std::io::Error) -> String {
 }
 
 /// Whether a failed look at a name says that nothing is there (`gone`).
-fn says_gone(error: &std::io::Error) -> bool {
+pub(crate) fn says_gone(error: &std::io::Error) -> bool {
     gone(error.kind(), error.raw_os_error(), cfg!(windows))
 }
 

@@ -325,6 +325,13 @@ const FILE_READ_ONLY_REASON = 'This database file cannot be written by this proc
  * page. That program may have written changes it has not finished into the file already, which the copy then shows.
  */
 const LOCKED_COPY_NOTICE = 'Another program has this database locked. This copy may hold its unfinished changes. Close that program, then use File > Refresh From Disk.';
+/**
+ * Whether the shell sent a call nowhere because it could not look at the file (runNativeTurn): nobody knows of a
+ * change, the engine never saw the call and its session is as it was.
+ */
+const fileUnreachable = (error) => error?.code === 'ERR_NATIVE_FILE_UNREACHABLE';
+/** Why a database is without an engine when the file could not be looked at after a Refresh From Disk had discarded its changes. */
+const UNREACHABLE_RELOAD_REASON = 'SQLite Explorer could not look at the file, so it could not be read again. Use Reload Database when it can be reached.';
 /** Why a live database is without an engine after a Refresh From Disk that such a lock refused, when its copy cannot be read either. */
 const LOCKED_RELOAD_REASON = 'Another program has this database locked, so it could not be read again. Close that program, then use Reload Database.';
 /** An open or a reload the shell refused, as its sentence alone, which the page shows, with its code on the error for callers; any other error as it came. */
@@ -1224,7 +1231,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * other than the one it was issued against. The chain advances when the
      * call's own promise settles (an answer, a transport refusal, or the
      * close/retire fanout), so a failed call never holds up the ones behind it.
-     * A row count in flight gives way to the call (countGivesWay).
+     * A row count in flight gives way to the call (countGivesWay). A call the
+     * shell did not send because it could not look at the file fails with the
+     * shell's sentence alone (fileUnreachable), as an error of its own: the one
+     * it came as is marked a lost answer, which may have run.
      */
     function runNativeTurn(entry, method, send, args = []) {
         countGivesWay(entry, method, args);
@@ -1235,6 +1245,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 throw closedEntryError(entry, method);
             }
             return send(issuedTo);
+        }).catch((error) => {
+            throw isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE') ? shellRefusal(error) : error;
         });
         entry.nativeQueue = turn.then(() => undefined, () => undefined);
         return turn;
@@ -1740,6 +1752,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         try {
             await callWorker(entry, 'runQuery', [statement], { lockWait, nativeContent: (content) => { session = content.nativeSession; } });
         } catch (error) {
+            // Never sent: the transaction and its changes are as they were.
+            if (fileUnreachable(error)) {
+                keptPending.add(error);
+                throw error;
+            }
             // Three failure families share this catch and MUST diverge: "no
             // transaction is active" (nothing left to end: tolerated when
             // nothing is unsaved either); a genuine failure with the
@@ -3436,7 +3453,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             await initializeWorkerDatabase(entry, entry.currentName, config);
         } catch (error) {
             // The file was replaced, or another program has it locked: refreshFile opens it again.
-            if (error instanceof DatabaseFileChangedError || lockedByAnotherProgram(error)) throw error;
+            // Or nothing was sent, and the engine still holds what it held.
+            if (error instanceof DatabaseFileChangedError || lockedByAnotherProgram(error) || fileUnreachable(error)) throw error;
             const name = entry.currentName;
             try {
                 await closeDatabaseById(entry.dbId);
@@ -4270,6 +4288,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // replaces the in-memory image): roll the session transaction
                     // back, then reopen the SAME bound path on this database's
                     // sidecar — the file is live, so no bytes ride the bridge.
+                    const wasOpen = entry.nativeTxnOpen;
                     try {
                         await endSessionTxn(entry, 'ROLLBACK');
                         await reinitializeOrClose(entry, { path: entry.nativeBoundPath, readOnlyMode: false });
@@ -4278,9 +4297,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         // opens, or another program has this one locked: reloaded as
                         // a retired database is, which it stays when the file cannot
                         // be opened. Under the lock that reload opens a copy.
+                        // So is one whose file could not be looked at once its
+                        // changes were rolled back; before that it stays as it is.
                         const locked = lockedByAnotherProgram(error);
-                        if (!locked && !(error instanceof DatabaseFileChangedError)) throw error;
-                        await retireEntry(entry, locked ? new Error(LOCKED_RELOAD_REASON, { cause: error }) : error);
+                        const discarded = fileUnreachable(error) && entry.nativeTxnOpen !== wasOpen;
+                        if (!locked && !discarded && !(error instanceof DatabaseFileChangedError)) throw error;
+                        const reason = locked ? LOCKED_RELOAD_REASON : discarded ? UNREACHABLE_RELOAD_REASON : null;
+                        await retireEntry(entry, reason ? new Error(reason, { cause: error }) : error);
                         await reopenRetiredEntry(entry);
                         return connectionResult();
                     }

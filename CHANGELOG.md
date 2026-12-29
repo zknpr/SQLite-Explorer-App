@@ -18,6 +18,10 @@
   listed in Open Recent.
 - The export dialog says that every row is exported when a filter is on and no row is selected.
 - The label of the red buttons, as on "Go on anyway" and "Delete", is readable in every theme.
+- On the native engine, when the app cannot look at the database file for a moment, as on a network
+  drive that does not answer, it says so and keeps your unsaved changes. Before, it took the file
+  for a replaced one and dropped them. A drive that the system has disconnected, or that goes away
+  while the engine is reading or writing, still ends in "Reload Database".
 - After an update whose restart you put off, the message now says that the new version starts once
   you quit the app and open it again.
 - On the WebAssembly engine, a Save that cannot look at the file says why, or names the hold of
