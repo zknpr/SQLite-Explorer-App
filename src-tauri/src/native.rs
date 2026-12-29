@@ -3901,9 +3901,17 @@ pub(crate) fn forget_window_holds(files: &OpenFiles, window: &str) {
 }
 
 /// Which window, if any, has the file at `canonical` open. Asks nothing of the disk.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(test, windows, target_os = "linux"))]
 pub(crate) fn window_with(files: &OpenFiles, canonical: &Path) -> Option<String> {
     files.0.lock().unwrap().owner(canonical, Instant::now()).map(str::to_string)
+}
+
+/// The files window `window` has open, by canonical path. Asks nothing of the disk.
+#[cfg(any(test, windows, target_os = "linux"))]
+pub(crate) fn open_in(files: &OpenFiles, window: &str) -> HashSet<PathBuf> {
+    let now = Instant::now();
+    let inner = files.0.lock().unwrap();
+    inner.holders.iter().filter(|(_, holder)| holder.window == window && holder.live_at(now)).map(|(path, _)| path.clone()).collect()
 }
 
 /// Which window, if any, currently has the file `requested` names open.

@@ -128,11 +128,18 @@ impl TokenSid {
     }
 }
 
-/// Whether process `id` is this process's user's, at the same integrity level (Windows gives what it
-/// confines a lower one), and runs without an administrator's rights beside their own: not started with "Run as administrator" or a prompt for them. Where Windows gives an
-/// account no second, lesser token (its built-in administrator, or no such prompts at all), every
-/// process of it has the same rights and is a plain one.
-pub(crate) fn is_plain_copy_of_this_user(id: u32) -> io::Result<bool> {
+/// Whether this process has an administrator's rights beside the user's own: started with "Run as
+/// administrator" or a prompt for them. Not where Windows gives an account no second, lesser token (its
+/// built-in administrator, or no such prompts at all): every process of it has the same rights.
+pub(crate) fn runs_as_administrator() -> io::Result<bool> {
+    // SAFETY: a buffer of that class holds a TOKEN_ELEVATION_TYPE.
+    Ok(unsafe { *(token_information(TokenElevationType)?.as_ptr() as *const i32) } == TokenElevationTypeFull)
+}
+
+/// Whether process `id` is this process's user's and has the rights this one has: the same kind of
+/// token (`runs_as_administrator`) at the same integrity level (Windows gives what it confines a lower
+/// one).
+pub(crate) fn is_a_process_like_this(id: u32) -> io::Result<bool> {
     // SAFETY: takes a process id; the handle is checked, and owned from here.
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
     if process.is_null() {
@@ -140,16 +147,17 @@ pub(crate) fn is_plain_copy_of_this_user(id: u32) -> io::Result<bool> {
     }
     // SAFETY: a new handle that nothing else owns.
     let process = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(process) };
-    let theirs = TokenSid { buffer: token_information_of(process.as_raw_handle(), TokenUser)?, owner: false };
-    let elevation = token_information_of(process.as_raw_handle(), TokenElevationType)?;
-    let (their_level, level) = (token_information_of(process.as_raw_handle(), TokenIntegrityLevel)?, token_information(TokenIntegrityLevel)?);
-    // SAFETY: a buffer of that class holds a TOKEN_MANDATORY_LABEL.
-    let level_in = |buffer: &[u64]| unsafe { (*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid };
-    // SAFETY: the SIDs are live in their buffers. The elevation's holds a TOKEN_ELEVATION_TYPE.
+    let both = |class| Ok::<_, io::Error>((token_information_of(process.as_raw_handle(), class)?, token_information(class)?));
+    let (user, kind, level) = (both(TokenUser)?, both(TokenElevationType)?, both(TokenIntegrityLevel)?);
+    // SAFETY: a buffer holds the structure of its class: a TOKEN_USER, a TOKEN_ELEVATION_TYPE, a
+    // TOKEN_MANDATORY_LABEL. The SIDs are live in their buffers.
     Ok(unsafe {
-        EqualSid(theirs.sid(), TokenSid::user()?.sid()) != 0
-            && EqualSid(level_in(&their_level), level_in(&level)) != 0
-            && *(elevation.as_ptr() as *const i32) != TokenElevationTypeFull
+        let user_in = |buffer: &[u64]| (*(buffer.as_ptr() as *const TOKEN_USER)).User.Sid;
+        let kind_in = |buffer: &[u64]| *(buffer.as_ptr() as *const i32);
+        let level_in = |buffer: &[u64]| (*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid;
+        EqualSid(user_in(&user.0), user_in(&user.1)) != 0
+            && kind_in(&kind.0) == kind_in(&kind.1)
+            && EqualSid(level_in(&level.0), level_in(&level.1)) != 0
     })
 }
 

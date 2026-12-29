@@ -28,7 +28,7 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::running_app::{Line, MAX_REQUEST};
-use crate::windows_security::{is_plain_copy_of_this_user, this_user_and_session, OwnerOnly};
+use crate::windows_security::{is_a_process_like_this, runs_as_administrator, this_user_and_session, OwnerOnly};
 
 /// One end of a pipe. Its calls are overlapped, so that each can be given up at its deadline.
 pub(crate) struct PipeLine {
@@ -136,7 +136,7 @@ pub(crate) struct Address {
 impl Address {
     /// `None` for a copy started as administrator.
     pub(crate) fn of_this_session() -> io::Result<Option<Address>> {
-        if !is_plain_copy_of_this_user(std::process::id())? {
+        if runs_as_administrator()? {
             return Ok(None);
         }
         Ok(Some(Address::named(&this_user_and_session()?)))
@@ -181,8 +181,8 @@ impl Address {
         if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut app) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        if !is_plain_copy_of_this_user(app)? {
-            return Err(io::Error::other("the process there is another user's or runs as administrator"));
+        if !is_a_process_like_this(app)? {
+            return Err(io::Error::other("the process there is another user's or has other rights"));
         }
         // SAFETY: takes a process id. Refused, the app's button flashes in the taskbar instead.
         unsafe { AllowSetForegroundWindow(app) };
@@ -262,13 +262,13 @@ impl Listener {
                     if unsafe { GetNamedPipeClientProcessId(pipe, &mut start) } == 0 {
                         Err(io::Error::last_os_error())
                     } else {
-                        is_plain_copy_of_this_user(start)
+                        is_a_process_like_this(start)
                     }
                 }
             };
             match checked {
                 Ok(true) => return Some(line),
-                Ok(false) => eprintln!("another user, or a copy that runs as administrator, asked for a file to be opened: not opened"),
+                Ok(false) => eprintln!("another user, or a process with other rights, asked for a file to be opened: not opened"),
                 Err(e) => eprintln!("could not take a file from another start: {e}"),
             }
         }
@@ -303,7 +303,7 @@ mod tests {
     /// A process of this user at a lower integrity level is not this user's app.
     #[test]
     fn a_confined_process_takes_no_part() {
-        assert!(is_plain_copy_of_this_user(std::process::id()).unwrap());
+        assert!(is_a_process_like_this(std::process::id()).unwrap());
         let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_DEFAULT | TOKEN_ASSIGN_PRIMARY;
         let (mut own, mut confined) = (std::ptr::null_mut(), std::ptr::null_mut());
         let mut low = [0u64; 9];
@@ -339,7 +339,7 @@ mod tests {
             drop(owned(started.hThread));
             (owned(started.hProcess).unwrap(), started.dwProcessId)
         };
-        let taken = is_plain_copy_of_this_user(id);
+        let taken = is_a_process_like_this(id);
         // SAFETY: the process this test started.
         done(unsafe { TerminateProcess(process.as_raw_handle(), 1) });
         assert!(!taken.unwrap());

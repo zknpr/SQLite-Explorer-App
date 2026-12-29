@@ -86,21 +86,27 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   (`open_for_a_later_start`). A start with nothing to open gets a new window. What must hold:
   - **No file is lost.** Whatever goes wrong, the start goes on as a copy of its own. The app answers from the
     main thread, once it has the files; it takes none where no window is left, where a page still loading has no
-    room for them (`has_room_for`), and from `take_later_starts(app, false)` on: at the very start of the exit
-    (its own restart must find nobody), and while an update has hidden the windows. A request on its way to the main
-    thread by then is turned down there (`RunningApp::takes`).
+    room for them (`has_room_for`), where they are more than one window takes, and from
+    `take_later_starts(app, false)` on: at the very start of the exit (its own restart must find nobody), and
+    while an update has hidden the windows. A request on its way to the main thread by then is turned down there
+    (`RunningApp::takes`). A full window is sent none: they go together to another with room, or to a new one
+    (`window_with_room`), counted by what `OpenFiles` holds for it and what it was sent and has not opened yet
+    (`databases_in`). A database that was never saved has no path and is not counted: past it, the page says
+    itself that it takes no more.
   - **No file is opened twice.** A start that has waited long enough (`WAITS`: 3 s for a running app, 30 s for
     one still starting) says so and waits for the answer once more; the app looks for that right before it takes
     anything (`take`). Only a process stopped between that look and its answer for over a second would do it.
   - **Nothing waits on the main thread**: each start is served on a thread of its own, where its files are looked at
-    too. A file on a volume that does not answer is given back to its start that way.
+    too. A file on a volume that does not answer is given back to its start that way. On Linux the work reaches the
+    main thread through GTK's loop (`glib::timeout_add_once`), not `run_on_main_thread`: Tauri's stands still while
+    GTK has a box open over its file dialog, and the start would give up.
   - **Only this user reaches it, from the same place.** Linux (`running_app_socket.rs`): a socket in
     `XDG_RUNTIME_DIR`, in a folder checked to be private, one for each screen (`DISPLAY`, `WAYLAND_DISPLAY`;
     `:0.0` is `:0`), held with a lock so that a crash leaves nothing in the way; `SO_PEERCRED` on both ends.
     Windows (`running_app_pipe.rs`): a named pipe for the session and the user, with an access list of this user
-    alone, from this computer only; each end looks up the other's process, which has to be this user's at the same
-    integrity level. A copy run as administrator takes no part on either side: files opened normally do not get its
-    rights.
+    alone, from this computer only; each end looks up the other's process, which has to be this user's with the
+    rights this one has, the same kind of token at the same integrity level (`is_a_process_like_this`). A copy run
+    as administrator takes no part on either side: files opened normally do not get its rights.
   - One byte is all that comes back. No command and no capability belongs to this: the page has no part in it.
   A development or QA build takes no part (`takes_part`), or it would hand its files to the installed app;
   `SQLITE_EXPLORER_QA_RUNNING_APP=1` lets a debug build. The tests of `running_app` run on the system's real

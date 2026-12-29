@@ -3755,6 +3755,9 @@ fn set_unsaved_state(
         // A file the page has open that the shell cannot key is not guarded: said once.
         Ok(synced) => {
             let state = window_state(&windows, window.label());
+            // What it has opened is no longer on its way there.
+            #[cfg(any(windows, target_os = "linux"))]
+            databases_in(&windows, &app.state::<OpenFiles>(), window.label(), std::time::Instant::now());
             for (path, sentence) in synced.unresolvable {
                 if state.unguarded_told.lock().unwrap().insert(path) {
                     tell_user(&app, Some(window.label()), "Database Not Guarded", &[sentence]);
@@ -4101,6 +4104,9 @@ pub(crate) struct WindowState {
     /// The paths this window's page reported open that could not be resolved, and so
     /// are not guarded, which the user has been told about (once per path).
     unguarded_told: Mutex<HashSet<PathBuf>>,
+    /// The files sent to this window's page that it has not opened yet, by when (`databases_in`).
+    #[cfg(any(test, windows, target_os = "linux"))]
+    opening: Mutex<HashMap<PathBuf, std::time::Instant>>,
 }
 
 /// How many of a window's open databases have unsaved changes, as last pushed by
@@ -4236,6 +4242,8 @@ impl Default for WindowState {
             unsaved_reports: AtomicU64::new(0),
             generations: Mutex::new(HashMap::new()),
             unguarded_told: Mutex::new(HashSet::new()),
+            #[cfg(any(test, windows, target_os = "linux"))]
+            opening: Mutex::default(),
         }
     }
 }
@@ -5094,6 +5102,8 @@ fn deliver_opens(app: &AppHandle, target: &str, paths: &[PathBuf]) {
 /// (`recent_link_refusal`).
 fn open_into_window(app: &AppHandle, target: &str, path: PathBuf) {
     let state = window_state(&app.state::<Windows>(), target);
+    #[cfg(any(windows, target_os = "linux"))]
+    state.opening.lock().unwrap().insert(path.clone(), std::time::Instant::now());
     let admitted = admit_open(&mut state.pending_open.lock().unwrap(), path);
     if !matches!(admitted, OpenAdmission::Refused(_)) {
         expect_open(app, Arc::clone(&state));
@@ -5249,6 +5259,39 @@ pub(crate) fn take_later_starts(app: &AppHandle, take: bool) {
     let _ = (app, take);
 }
 
+/// How long a file sent to a window's page counts as being opened there. One the page has opened is
+/// known sooner, by its report; this is for one it could not open.
+#[cfg(any(test, windows, target_os = "linux"))]
+const OPENING: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How many databases window `label` has open or is about to. A new one that was never saved has no
+/// path and is not counted: the page then has to say itself that it takes no more.
+#[cfg(any(test, windows, target_os = "linux"))]
+fn databases_in(windows: &Windows, open_files: &OpenFiles, label: &str, now: std::time::Instant) -> usize {
+    let open = native::open_in(open_files, label);
+    let state = window_state(windows, label);
+    let mut opening = state.opening.lock().unwrap();
+    opening.retain(|path, sent| now.duration_since(*sent) < OPENING && !open.contains(path));
+    open.len() + opening.len()
+}
+
+/// The one of the `live` windows that has `file` open, or is about to.
+#[cfg(any(test, windows, target_os = "linux"))]
+fn window_with(windows: &Windows, open_files: &OpenFiles, live: &[String], file: &Path) -> Option<String> {
+    let about_to = |label: &&String| window_state(windows, label).opening.lock().unwrap().get(file).is_some_and(|sent| sent.elapsed() < OPENING);
+    native::window_with(open_files, file).filter(|label| live.contains(label)).or_else(|| live.iter().find(about_to).cloned())
+}
+
+/// The window that opens `more` databases: `target`, or where it has no room for all of them, another
+/// that has. `None` where none does. A window opens `MAX_NATIVE_SIDECARS` at most, and says of the next
+/// one only that it cannot.
+#[cfg(any(test, windows, target_os = "linux"))]
+fn window_with_room(windows: &Windows, open_files: &OpenFiles, live: &[String], target: &str, more: usize) -> Option<String> {
+    let has_room = |label: &&str| databases_in(windows, open_files, label, std::time::Instant::now()) + more <= native::MAX_NATIVE_SIDECARS;
+    let others = live.iter().map(String::as_str).filter(|label| *label != target);
+    std::iter::once(target).chain(others).find(has_room).map(str::to_string)
+}
+
 /// Each window with those of `files` it is to open, in order: the one that has a file open already
 /// (`window_with`) shows it, and `target` opens the others.
 #[cfg(any(test, windows, target_os = "linux"))]
@@ -5264,22 +5307,34 @@ fn windows_to_open_in(files: Vec<PathBuf>, target: &str, window_with: impl Fn(&P
     opens
 }
 
-/// Opens a later start's files as tabs in the window used last, or, where it has none to open and
-/// none to tell about, a new window, as that start by itself would have shown one. That window comes
-/// to the front. Whether they are this app's now: not where no window is left or a page still
-/// loading has no room for them, which would lose them.
+/// Opens a later start's files as tabs in the window used last, or where that one is full, in another
+/// or a new one. Where it has none to open and none to tell about, it gets a new window, as that start
+/// by itself would have shown one. The window comes to the front. Whether they are this app's now: not
+/// where no window is left, a page still loading has no room for them, or they are more than a window
+/// takes, which would lose them.
 #[cfg(any(windows, target_os = "linux"))]
 fn open_for_a_later_start(app: &AppHandle, activation: &str, files: Vec<PathBuf>, refused: Vec<String>) -> bool {
-    let live = app.webview_windows();
+    let mut live: Vec<String> = app.webview_windows().into_keys().collect();
+    live.sort();
     let Some(target) = target_window(app) else { return false };
     if files.is_empty() && refused.is_empty() {
         let Some(label) = open_new_window(app) else { return false };
         bring_to_front(app, &label, activation);
         return true;
     }
-    let open_files = app.state::<OpenFiles>();
-    let opens = windows_to_open_in(files, &target, |file| native::window_with(&open_files, file).filter(|label| live.contains_key(label)));
-    let windows = app.state::<Windows>();
+    let (windows, open_files) = (app.state::<Windows>(), app.state::<OpenFiles>());
+    let with = |file: &Path| window_with(&windows, &open_files, &live, file);
+    // Together in one window, as they were selected.
+    let more = files.iter().filter(|file| with(file).is_none()).count();
+    let target = match window_with_room(&windows, &open_files, &live, &target, more) {
+        Some(label) => label,
+        None if more > native::MAX_NATIVE_SIDECARS => return false,
+        None => match open_new_window(app) {
+            Some(label) => label,
+            None => return false,
+        },
+    };
+    let opens = windows_to_open_in(files, &target, with);
     if !opens.iter().all(|(label, files)| has_room_for(&window_state(&windows, label).pending_open.lock().unwrap(), files.len())) {
         return false;
     }
@@ -5297,9 +5352,9 @@ fn open_for_a_later_start(app: &AppHandle, activation: &str, files: Vec<PathBuf>
 }
 
 /// Shows window `label`, or the one Quit's question is on (`quit_asked_on`), in front of the other
-/// programs' windows, as the user's own click that started the other process allows: with what the desktop gave that process (Linux,
-/// `running_app::activation`), or by its leave (Windows, `running_app_pipe`). A system that refuses
-/// marks the window as wanting attention instead.
+/// programs' windows, as the user's own click that started the other process allows: with what the
+/// desktop gave that process (Linux, `running_app::activation`), or by its leave (Windows,
+/// `running_app_pipe`). A system that refuses marks the window as wanting attention instead.
 #[cfg(any(windows, target_os = "linux"))]
 fn bring_to_front(app: &AppHandle, label: &str, activation: &str) {
     let asked_on = quit_asked_on();
@@ -8531,6 +8586,36 @@ mod tests {
         assert!(has_room_for(&state, MAX_PARKED_OPENS));
     }
 
+    /// A full window is sent no more files: the next go together to a window with room, or to a new one.
+    /// What a window has just been sent counts, and it gets the same file again.
+    #[test]
+    fn a_later_starts_files_go_to_a_window_with_room() {
+        let (windows, files) = (Windows::default(), native::OpenFiles::default());
+        let live = ["db-1".to_string(), "main".to_string()];
+        let dir = fs::canonicalize(scratch_dir("window-with-room")).unwrap();
+        let paths: Vec<PathBuf> = (0..native::MAX_NATIVE_SIDECARS).map(|at| dir.join(format!("{at}.db"))).collect();
+        paths.iter().for_each(|path| fs::write(path, b"").unwrap());
+        let room = |more| window_with_room(&windows, &files, &live, "main", more);
+        let now = std::time::Instant::now();
+
+        native::sync_reported(&files, "main", &paths[..10]).unwrap();
+        assert_eq!(room(6).as_deref(), Some("main"));
+        assert_eq!(room(7).as_deref(), Some("db-1"), "all of them together");
+        let main = window_state(&windows, "main");
+        main.opening.lock().unwrap().extend(paths[8..].iter().map(|path| (path.clone(), now)));
+        assert_eq!(databases_in(&windows, &files, "main", now), 16, "8 and 9 are open by now and count once");
+        assert_eq!(room(1).as_deref(), Some("db-1"));
+        assert_eq!(room(0).as_deref(), Some("main"), "a file it has already");
+        assert_eq!(window_with(&windows, &files, &live, &paths[15]).as_deref(), Some("main"), "on its way there");
+        assert_eq!(window_with(&windows, &files, &live, &dir.join("other.db")), None);
+        window_state(&windows, "db-1").opening.lock().unwrap().extend((0..16).map(|at| (dir.join(format!("other-{at}")), now)));
+        assert_eq!(room(1), None, "a new window");
+
+        // Ten open, and six it could not open.
+        assert_eq!(databases_in(&windows, &files, "main", now + OPENING), 10);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A later start is asked for before anything of this one is built, taken only once this one's own
     /// files are on their way, and no more from the moment the app ends or hides for an update. Read
     /// from the code: it takes two processes to see.
@@ -8542,6 +8627,11 @@ mod tests {
         let at = |step: &str| run.find(step).unwrap_or_else(|| panic!("{step}"));
         assert!(at("share_memory_with_web_workers();") < at("running_app::start(") && at("running_app::start(") < at("tauri::Builder::default()"));
         assert!(at("startup_database_paths(arguments));") < at("running.opens("));
+        let opens = live.split("fn opens_for_later_starts(").nth(1).expect("opens_for_later_starts");
+        let opens = &opens[..opens.find("\n}\n").expect("its end")];
+        assert!(opens.contains("running.takes());") && opens.contains("running_app::take(line, || takes() && open_for_a_later_start("), "not once it has stopped");
+        assert!(opens.contains("#[cfg(target_os = \"linux\")]\n        gtk::glib::timeout_add_once(std::time::Duration::ZERO, open);"), "GTK's loop");
+        assert!(opens.contains("#[cfg(windows)]\n        if let Err(e) = app.run_on_main_thread(open)"));
         let exit = live.split("fn finish_app_exit(app: &AppHandle) {").nth(1).expect("finish_app_exit");
         assert!(exit.find("take_later_starts(app, false);").expect("the end") < exit.find("close_all_sidecars(app);").expect("the engines"));
         let updater = include_str!("updater.rs");

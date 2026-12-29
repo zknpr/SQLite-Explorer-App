@@ -81,7 +81,7 @@ fn as_bytes(text: &OsStr) -> Vec<u8> {
 #[cfg(windows)]
 fn from_bytes(bytes: &[u8]) -> Option<OsString> {
     let units: Vec<u16> = bytes.chunks_exact(2).map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
-    (bytes.len() % 2 == 0).then(|| std::os::windows::ffi::OsStringExt::from_wide(&units))
+    bytes.len().is_multiple_of(2).then(|| std::os::windows::ffi::OsStringExt::from_wide(&units))
 }
 
 impl Request {
