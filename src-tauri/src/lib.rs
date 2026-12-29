@@ -3905,6 +3905,16 @@ impl Drop for QuitPrompt {
     }
 }
 
+/// The window that question is on, or was last.
+static QUIT_ASKED_ON: Mutex<Option<String>> = Mutex::new(None);
+
+/// The window the open question about every window's unsaved work is on, if it is open. It stays in
+/// front: behind another window of the app it would be out of sight, and Quit seem to do nothing.
+#[cfg(any(windows, target_os = "linux"))]
+fn quit_asked_on() -> Option<String> {
+    QUIT_PROMPT.load(Ordering::Acquire).then(|| QUIT_ASKED_ON.lock().unwrap().clone()).flatten()
+}
+
 /// The quit counterpart. Same discipline: ask, and exit only on confirm.
 fn confirm_then_quit(app: &AppHandle, databases: u32) {
     // At most ONE question on screen, app-wide — see `QuitPrompt`. A quit
@@ -3923,6 +3933,7 @@ fn confirm_then_quit(app: &AppHandle, databases: u32) {
     // `confirm_then_close`. With no window left there is nothing to attach to,
     // and rfd's unattached alert is the fallback.
     let parent = target_window(app).and_then(|label| app.get_webview_window(&label));
+    *QUIT_ASKED_ON.lock().unwrap() = parent.as_ref().map(|window| window.label().to_string());
     let app = app.clone();
     // Same shape, and the same reason, as `confirm_then_close`: the non-blocking
     // form presented nothing from this menu-event handler, so Quit with unsaved
@@ -5285,13 +5296,14 @@ fn open_for_a_later_start(app: &AppHandle, activation: &str, files: Vec<PathBuf>
     true
 }
 
-/// Shows window `label` in front of the other programs' windows, as the user's own click that
-/// started the other process allows: with what the desktop gave that process (Linux,
+/// Shows window `label`, or the one Quit's question is on (`quit_asked_on`), in front of the other
+/// programs' windows, as the user's own click that started the other process allows: with what the desktop gave that process (Linux,
 /// `running_app::activation`), or by its leave (Windows, `running_app_pipe`). A system that refuses
 /// marks the window as wanting attention instead.
 #[cfg(any(windows, target_os = "linux"))]
 fn bring_to_front(app: &AppHandle, label: &str, activation: &str) {
-    let Some(window) = app.get_webview_window(label) else { return };
+    let asked_on = quit_asked_on();
+    let Some(window) = app.get_webview_window(asked_on.as_deref().unwrap_or(label)) else { return };
     #[cfg(target_os = "linux")]
     let shown = window.gtk_window().map(|window| {
         use gtk::prelude::GtkWindowExt;
@@ -5318,16 +5330,19 @@ fn show_window_or_its_question(window: &tauri::WebviewWindow) -> tauri::Result<(
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows_sys::Win32::UI::WindowsAndMessaging::{EndMenu, GetLastActivePopup, SetForegroundWindow};
     let hwnd = window.hwnd()?.0 as windows_sys::Win32::Foundation::HWND;
-    // SAFETY: takes nothing; ends the menu of this, the windows' own thread, if it has one open.
-    unsafe { EndMenu() };
-    window.unminimize()?;
-    // SAFETY: a live window of this app, on its own thread; the popup may end meanwhile, which the calls
-    // that take it answer with 0. A window is disabled while a message box is open over it.
-    let question_shown = unsafe {
-        let popup = GetLastActivePopup(hwnd);
-        IsWindowEnabled(hwnd) == 0 && popup != hwnd && SetForegroundWindow(popup) != 0
+    // Looked up before the window is restored, which makes it the last active one itself. A window is
+    // disabled while a message box is open over it. SAFETY: a live window of this app, on its own thread,
+    // whose menu, if one is open, `EndMenu` ends.
+    let question = unsafe {
+        EndMenu();
+        (IsWindowEnabled(hwnd) == 0).then(|| GetLastActivePopup(hwnd)).filter(|&popup| popup != hwnd)
     };
-    if question_shown { Ok(()) } else { window.set_focus() }
+    window.unminimize()?;
+    match question {
+        // SAFETY: takes a window, which may be gone by now: 0 then.
+        Some(question) if unsafe { SetForegroundWindow(question) } != 0 => Ok(()),
+        _ => window.set_focus(),
+    }
 }
 
 /// Upper bound on how many files one drop may open. `MAX_NATIVE_SIDECARS` is the
@@ -10217,6 +10232,19 @@ mod tests {
             QuitPrompt::begin(&IN_FLIGHT).is_some(),
             "the claim must clear every time, not once"
         );
+    }
+
+    /// Both askers name the window the question is on before they ask, and a file handed over by another
+    /// start brings that window to the front, not the file's, which would cover the question.
+    #[test]
+    fn a_file_handed_over_does_not_cover_the_question_about_every_window() {
+        for (source, asker) in [(include_str!("lib.rs"), "fn confirm_then_quit("), (include_str!("updater.rs"), "fn agreed_to_close(")] {
+            let body = source.split(asker).nth(1).unwrap();
+            let body = &body[..body.find("\n}\n").unwrap()];
+            assert!(body.find("*QUIT_ASKED_ON").unwrap() < body.find("agrees_to_discard(").unwrap(), "{asker}");
+        }
+        let front = include_str!("lib.rs").split("fn bring_to_front(").nth(1).unwrap();
+        assert!(front.find("quit_asked_on()").unwrap() < front.find("get_webview_window(").unwrap());
     }
 
     /// …and the shipping path has to take that claim in the one order that

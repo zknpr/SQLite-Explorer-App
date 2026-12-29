@@ -49,7 +49,7 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 
 use crate::{
     agrees_to_discard, answer_on, inform, reports_decision, target_window, unsaved_prompt, unsaved_reports_for, write_atomically,
-    CloseDecision, QuitPrompt, UnsavedReport, Windows, QUIT_PROMPT,
+    CloseDecision, QuitPrompt, UnsavedReport, Windows, QUIT_ASKED_ON, QUIT_PROMPT,
 };
 
 pub(crate) const MENU_CHECK_NOW: &str = "check-for-updates";
@@ -1148,6 +1148,7 @@ fn agreed_to_close(app: &AppHandle, question: &str, confirm: &str) -> Option<Vec
         return Some(reports);
     }
     let parent = target_window(app).and_then(|label| app.get_webview_window(&label));
+    *QUIT_ASKED_ON.lock().unwrap() = parent.as_ref().map(|window| window.label().to_string());
     let attached = parent.as_ref().map(|window| window.as_ref().window());
     agrees_to_discard(app, attached.as_ref(), &text, confirm).then_some(reports)
 }
