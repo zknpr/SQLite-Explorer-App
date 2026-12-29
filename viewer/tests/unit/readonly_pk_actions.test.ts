@@ -391,10 +391,15 @@ describe('read-only primary-key action eligibility', () => {
                 await submitExport();
                 assert.deepStrictEqual(sent.at(-1)[4].rowIds, [1, 3]);
             }
-            // A view has no selected rows to export, so no choice.
+            // A view has no selected rows to export, so no choice; a filter on it is said to be left out.
             state.selectedTableType = 'view';
-            openExportModal();
-            assert.strictEqual(elements.exportRowsField.hidden, true);
+            for (const filter of ['', 'item']) {
+                state.columnFilters.value = filter;
+                openExportModal();
+                assert.strictEqual(elements.exportRowsField.hidden, filter === '');
+                assert.strictEqual(elements.exportRows.hidden, true);
+                assert.deepStrictEqual(exportNotices(elements), filter ? ['Every row will be exported, also those the filter hides.'] : []);
+            }
         } finally {
             backendApi.exportTable = originalExportTable;
             delete state.columnFilters.value;

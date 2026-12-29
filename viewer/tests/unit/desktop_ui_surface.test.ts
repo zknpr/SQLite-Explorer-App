@@ -1082,12 +1082,14 @@ test('FIXED F-B: OS-delivered opens run one at a time, in delivery order, and ev
     settledCount = 0;
     drop!(['/x.db', '/y-bad.db']);
     deliver!('C:\\data\\z-bad.db');
+    deliver!('/data/folder-bad.db/');
     deliver!('/e.db');
-    for (let i = 0; i < 500 && settledCount < 4; i++) await new Promise(resolve => setTimeout(resolve, 0));
+    for (let i = 0; i < 500 && settledCount < 5; i++) await new Promise(resolve => setTimeout(resolve, 0));
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.deepEqual(overlaps, []);
     assert.equal(reported.at(-1),
-        'Could not open y-bad.db: file is not a database Could not open z-bad.db: file is not a database');
+        'Could not open y-bad.db: file is not a database Could not open z-bad.db: file is not a database '
+        + 'Could not open folder-bad.db: file is not a database');
 });
 
 test('the files a full window refuses are named in one message once the last one is through', async () => {

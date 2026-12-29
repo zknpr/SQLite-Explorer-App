@@ -273,8 +273,8 @@ fn contents_of(path: &Path) -> std::io::Result<Contents> {
 /// file (a new database) if its own name has a database's extension. Of the others only one
 /// picked by its own name, with that extension, is taken, unread: the engine says what is
 /// wrong with it. The rest, and a link to nothing or to what is no file, are refused in a
-/// sentence that names the path and the file it leads to. A folder, a pipe or nothing at the path
-/// itself is left to whatever takes the path.
+/// sentence that names the path and the file it leads to; so is a folder or a pipe at the path
+/// itself. Nothing at the path is left to whatever takes the path.
 ///
 /// Off the main thread wherever it looks into a file, since a volume can take seconds to answer:
 /// the Open dialog is on the blocking pool, and every other route comes through `hand_over`.
@@ -307,8 +307,7 @@ fn real_file(path: &Path) -> Result<PathBuf, String> {
         Ok(Contents::Database) => Ok(file),
         Ok(Contents::Empty) if has_database_extension(&file) => Ok(file),
         Ok(Contents::Empty | Contents::Other) => refused("is not a SQLite database"),
-        Ok(Contents::NoFile) if link => refused("is not a file"),
-        Ok(Contents::NoFile) => Ok(file),
+        Ok(Contents::NoFile) => refused("is not a file"),
         Err(e) if !link && e.kind() == std::io::ErrorKind::NotFound => Ok(file),
         Err(e) => refused(&format!("could not be looked at ({e})")),
     }
@@ -2489,19 +2488,23 @@ async fn pick_database(app: AppHandle, window: tauri::Window) -> Result<Option<P
             return Ok(None);
         };
         let (path, picked) = keep_picked(&app.state::<SessionAllowlist>(), &path)?;
-        if add_recents(&app, std::slice::from_ref(&path)) {
-            // set_menu is main-thread-only on macOS, and this body runs on the blocking
-            // pool — hop over rather than call it here. `add_recents` itself is just a
-            // mutex update and a hand-over to the writer, neither of which needs the
-            // main thread, so only the rebuild is deferred.
-            let app_for_menu = app.clone();
-            if let Err(e) = app.run_on_main_thread(move || rebuild_menu(&app_for_menu)) {
-                eprintln!("could not schedule an Open Recent menu rebuild: {e}");
-            }
-        }
+        list_picked(&app, &path);
         Ok(Some(picked))
     })
     .await
+}
+
+/// Puts the database file the user picked in a dialog into Open Recent, from the blocking pool.
+/// set_menu is main-thread-only on macOS, so the menu is made again there; `add_recents` itself is
+/// just a mutex update and a hand-over to the writer.
+fn list_picked(app: &AppHandle, path: &PathBuf) {
+    if !add_recents(app, std::slice::from_ref(path)) {
+        return;
+    }
+    let app_for_menu = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || rebuild_menu(&app_for_menu)) {
+        eprintln!("could not schedule an Open Recent menu rebuild: {e}");
+    }
 }
 
 /// What the Open dialog handed over, kept: the file (`real_file`) granted to the session, and
@@ -3265,6 +3268,7 @@ async fn save_file_as(
             // The adopted file is now this database's home: every later ⌘S is an in-place
             // `save_database`, whose stale-image guard needs the generation just written.
             record_written(&state, &path, &bytes, published);
+            list_picked(&app, &path);
         }
         Ok(Some(path.to_string_lossy().into_owned()))
     })
@@ -5169,9 +5173,9 @@ fn hand_over(
         let due = state.handed_over.lock().unwrap().known(handed);
         return open_due(app, target, due);
     };
-    let Some(id) = state.handed_over.lock().unwrap().ask(MAX_PARKED_OPENS, files.min(MAX_DROPPED_PATHS)) else {
+    let Some(id) = state.handed_over.lock().unwrap().ask(MAX_LOOKS, files.min(MAX_DROPPED_PATHS)) else {
         let waiting = format!(
-            "SQLite Explorer is still waiting for {MAX_PARKED_OPENS} files opened before, as on a network drive that does \
+            "SQLite Explorer is still waiting for {MAX_LOOKS} files opened before, as on a network drive that does \
              not answer. Open this one again later."
         );
         return tell_user(app, Some(target), "Could Not Open", &[waiting]);
@@ -5651,11 +5655,13 @@ fn expect_open(app: &AppHandle, state: Arc<WindowState>) {
 }
 
 /// How many OS opens may sit parked at once, across however many `Opened` events they
-/// arrived on. The same bound as `MAX_DROPPED_PATHS`, for the same reason — no engine
-/// takes more than `MAX_NATIVE_SIDECARS` databases in one window, so a longer queue could
-/// only buy refusals from the page — and the same treatment for the overflow: refused
-/// out loud, never dropped on the floor.
-const MAX_PARKED_OPENS: usize = MAX_DROPPED_PATHS;
+/// arrived on. More than the `MAX_NATIVE_SIDECARS` databases a window opens: the page refuses
+/// the rest and names them all in one message (db-tabs.js `tellWindowFull`), as it does once
+/// it is ready. The bound only keeps the queue finite; what is past it is named on stderr.
+const MAX_PARKED_OPENS: usize = 256;
+
+/// How many looks into files handed over may run for one window at once (`hand_over`).
+const MAX_LOOKS: usize = MAX_DROPPED_PATHS;
 
 /// Cold-start/reopen race this whole module exists to close: macOS can deliver
 /// `RunEvent::Opened` (Finder double-click, "Open With", drag-onto-dock/icon) before the
@@ -8605,7 +8611,7 @@ mod tests {
         );
         assert!(windows_to_open_in(Vec::new(), "main", open).is_empty());
 
-        // Until its page is ready a window holds sixteen; one it holds is taken again, and opened last.
+        // Until its page is ready a window holds so many; one it holds is taken again, and opened last.
         let all: Vec<PathBuf> = (0..=MAX_PARKED_OPENS).map(|at| PathBuf::from(format!("/{at}.db"))).collect();
         let (held, more) = all.split_at(MAX_PARKED_OPENS);
         let mut state = PendingOpenState::default();
@@ -8909,11 +8915,9 @@ mod tests {
         assert_eq!(mark_ready(&mut s).open, vec![PathBuf::from("/m4")]);
     }
 
-    /// The park is bounded, and what it will not take it REFUSES rather than dropping:
-    /// `MAX_PARKED_OPENS` is the page's own per-window database cap, so a longer queue
-    /// could only buy refusals from the viewer — but the user still has to be told which
-    /// files did not make it, which is what the `Refused` arm carries back to
-    /// `open_into_window`'s stderr line.
+    /// The park is bounded, and what it will not take it REFUSES rather than dropping, which
+    /// `open_into_window` names on stderr. It takes more than a window opens: the page refuses
+    /// those, and tells the user which they were.
     #[test]
     fn the_open_park_is_bounded_and_hands_back_what_it_refuses() {
         let mut s = PendingOpenState::default();
@@ -8923,6 +8927,8 @@ mod tests {
                 OpenAdmission::Parked
             );
         }
+
+        const { assert!(MAX_PARKED_OPENS > 2 * native::MAX_NATIVE_SIDECARS) };
 
         let overflow = PathBuf::from("/one-too-many");
         assert_eq!(
@@ -12368,7 +12374,9 @@ mod tests {
                 let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
                 assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
             }
-            assert_eq!(real_file(&path), Ok(path.clone()));
+            // What the Open dialog and macOS hand over; a database's own name is not looked into.
+            let own = if name.ends_with(".db") { Ok(path.clone()) } else { Err(format!("\"{name}\" is not a file.")) };
+            assert_eq!(real_file(&path), own);
             assert_eq!(droppable_paths(std::slice::from_ref(&path), real_file), (vec![], vec![]), "{name}");
             assert_eq!(startup_database_paths([path.clone().into_os_string()]), (vec![], vec![]), "{name}");
             let link = dir.join(format!("{name}.link.db"));
@@ -12859,7 +12867,9 @@ mod tests {
             let first = body.find(first).unwrap_or_else(|| panic!("{start}: {first}"));
             assert!(first < body.find(then).unwrap_or_else(|| panic!("{start}: {then}")), "{start}");
         };
-        before("async fn pick_database(", "keep_picked(&app.state::<SessionAllowlist>(), &path)?;", "add_recents(");
+        before("async fn pick_database(", "keep_picked(&app.state::<SessionAllowlist>(), &path)?;", "list_picked(&app, &path);");
+        // Save As lists the file it made the database's, once it is written; an export is not listed.
+        before("async fn save_file_as(", "let published = write_published(&path, &bytes)?;\n        if adopt {", "list_picked(&app, &path);\n        }");
         for kept in ["fs::metadata(&path)", ".file_name()", "add_picked(path.clone())"] {
             before("fn keep_picked(", "let path = real_file(picked)?;", kept);
         }

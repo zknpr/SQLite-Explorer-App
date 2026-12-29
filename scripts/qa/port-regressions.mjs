@@ -266,7 +266,11 @@ try {
         await page.waitForFunction(() => document.querySelectorAll('.data-row').length === 1);
         const names = async (format, rows) => {
             await page.locator('#btnExport').click();
-            assert.equal(await page.locator('#exportRowsField').isVisible(), rows !== null);
+            assert.equal(await page.locator('#exportRows').isVisible(), rows !== null);
+            if (rows === null) {
+                assert.equal(await page.locator('#exportRowsNotice').innerText(), 'Every row will be exported, also those the filter hides.');
+                await page.screenshot({ path: join(evidence, '02-export-filtered.png') });
+            }
             await page.locator('#exportFormat').selectOption(format);
             if (rows !== null) {
                 assert.equal(await page.locator('#exportRows').inputValue(), 'selected');

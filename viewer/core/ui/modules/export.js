@@ -152,13 +152,14 @@ export function onExportFormatChange() {
 /**
  * The choice between the selected rows and the whole table, shown while rows
  * are selected. The whole table is what an export without a selection takes:
- * every row, whatever page or filter is on screen.
+ * every row, whatever page or filter is on screen; under a filter that is said.
  */
 function renderRowsChoice(session) {
     const field = document.getElementById('exportRowsField');
-    if (field) field.hidden = !session.hadSelectedRows;
+    if (field) field.hidden = !session.hadSelectedRows && !session.filtered;
     const select = document.getElementById('exportRows');
     if (select) {
+        select.hidden = !session.hadSelectedRows;
         const option = (value, text) => Object.assign(document.createElement('option'), { value, textContent: text });
         select.replaceChildren(
             option('selected', selectedRowsLabel(session.rowIds.length + session.readOnlyCount)),
@@ -191,6 +192,9 @@ function renderRowsNotices(session) {
         notice.textContent = text;
         container?.appendChild(notice);
     };
+    if (!session.hadSelectedRows && session.filtered) {
+        addNotice('Every row will be exported, also those the filter hides.');
+    }
     // The selection outlives scrolling and filtering, so its rows may be out of sight.
     if (takesSelection && !selectedExportBlocked) {
         addNotice(`Only the ${selectedRowsLabel(session.rowIds.length)} will be exported.`);

@@ -948,7 +948,7 @@ if (!bridge) {
                 .then(() => host.openFromShellPath(path))
                 .catch((error) => {
                     console.error(error);
-                    shellOpenFailures.push(`Could not open ${path.split(/[\\/]/).pop()}: ${error?.message ?? error}`);
+                    shellOpenFailures.push(`Could not open ${path.split(/[\\/]/).filter(Boolean).pop() ?? path}: ${error?.message ?? error}`);
                     if (error?.windowFull) shellOpensRefused.push(error.windowFull);
                     updateStatus(shellOpenFailures.join(' '));
                 })

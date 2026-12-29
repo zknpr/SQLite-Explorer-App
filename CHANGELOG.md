@@ -11,6 +11,13 @@
   says from which one on they were not. Before, the rest was left out without a word.
 - When a window already has 16 databases open and a file cannot open in it, a message names the
   file and says what to do. Before, only the status line said so.
+- On macOS, when you open more than 16 databases with the app closed, the same message names those
+  that did not open. Before, they were left out without a word.
+- A new database that you save for the first time is now listed in Open Recent.
+- A folder opened with the app on macOS is refused with a message that names it, and no longer
+  listed in Open Recent.
+- The export dialog says that every row is exported when a filter is on and no row is selected.
+- The label of the red buttons, as on "Go on anyway" and "Delete", is readable in every theme.
 - After an update whose restart you put off, the message now says that the new version starts once
   you quit the app and open it again.
 - On the WebAssembly engine, a Save that cannot look at the file says why, or names the hold of
