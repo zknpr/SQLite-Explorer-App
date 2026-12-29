@@ -1717,6 +1717,8 @@ if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
   // native-host.js runConsoleInFrame meets this guard before the console's
   // session BEGIN, as the host's own BEGIN (a runQuery) met it.
   self.__sqliteExplorerAssertMethodAllowed = assertCellReadSessionAllowsMethod;
+  // native-host.js readBeganSession: whether the open transaction is one the cell read session's savepoint began.
+  self.__sqliteExplorerReadBeganTransaction = () => activeCellReadSession?.beganTransaction === true;
 }
 
 // ============================================================================
@@ -3056,7 +3058,7 @@ function trackConsoleTransaction(countersAtStart) {
   // Before a pragma on the WebAssembly engine: whether Save would write the
   // database in WAL mode. No counter sees a journal mode that changes it.
   let savedWal = null;
-  const state = { known: atStart !== null, ended: null, partial: false };
+  const state = { known: atStart !== null, ended: null, byError: false, partial: false };
   const lastIndexOf = (name) => {
     for (let index = made.length - 1; index >= 0; index--) if (made[index].name === name) return index;
     return -1;
@@ -3123,6 +3125,7 @@ function trackConsoleTransaction(countersAtStart) {
         if (startLive) {
           startLive = false;
           state.ended = committed ? 'commit' : 'rollback';
+          state.byError = !succeeded;
         }
       } else if (rollbackTo) {
         const name = savepointNameAfter(text, /^ROLLBACK(\s+TRANSACTION)?\s+TO(\s+SAVEPOINT)?\s+/i);
@@ -3156,6 +3159,7 @@ function trackConsoleTransaction(countersAtStart) {
       if (startLive) {
         startLive = false;
         state.ended = 'rollback';
+        state.byError = true;
       }
     }
   };
@@ -3274,7 +3278,9 @@ function untimedWriteNotice(pastMs) {
 function consoleRollbackAnswer(tracked, markGone) {
   const committed = tracked.known && tracked.ended === 'commit';
   if (tracked.known) {
-    if (tracked.ended === 'rollback') return { rolledBack: true, rolledBackTo: 'transaction', committed: false };
+    if (tracked.ended === 'rollback') {
+      return { rolledBack: true, rolledBackTo: 'transaction', ...(tracked.byError ? { rolledBackBy: 'error' } : {}), committed: false };
+    }
     if (tracked.partial) return { rolledBack: true, rolledBackTo: 'savepoint', committed };
     // Gone with no statement to say how (the script deleted it, say): the worst.
     if (markGone === true && !committed) return { rolledBack: true, rolledBackTo: 'savepoint', committed };
@@ -3407,6 +3413,7 @@ function consoleRunRolledBack(run) {
  *   multiStatement?: boolean,
  *   rolledBack?: boolean | null,
  *   rolledBackTo?: 'transaction' | 'savepoint',
+ *   rolledBackBy?: 'error',
  *   committed?: boolean,
  *   pendingAtEnd?: boolean,
  *   notice?: string
@@ -3415,6 +3422,7 @@ function consoleRunRolledBack(run) {
  *   transaction open after it; `notice` is a line for the user (a write that
  *   ran past the query timeout untimed). `rolledBack` says the run rolled back work done before it started
  *   (trackConsoleTransaction, markConsoleRun), null when it could not tell;
+ *   `rolledBackBy: 'error'` that SQLite ended that transaction over a failure and no statement asked for it;
  *   `rolledBackTo` how far: the whole transaction open at its start, or to a
  *   savepoint; `committed` that the run committed that transaction.
  *   `statementsSkipped` means the statement cap left part of the script

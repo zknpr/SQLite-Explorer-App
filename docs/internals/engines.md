@@ -46,10 +46,18 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   page and an answer in pieces included. The host compares it with what it knows before it settles the call
   (`desktop-host.js` `noteLostSessions`), or a change made next would be recorded beside the lost ones and the Save
   after it, which commits only that one, would say that all are saved. It clears the history, ends a waiting Save, loads
-  the table again and tells the user in a message that stays (`changesLost`). A refusal that names its own loss is left
-  to its caller. A console run may end the transaction itself, so its frame counts only an end its answer does not name
-  (an explained statement, a run refused before its first). A statement can lose it as it compiles, before it runs: a
-  virtual table is opened then and reads its own tables (`trackConsoleTransaction` `settle`). A `COMMIT` sent before the host knew fails. The native lane's `lost-session` cases provoke it: a
+  the table again and tells the user in a message that stays (`changesLost`). An answer that names its own loss is left
+  to its caller: a refusal, and a console run's (`rolledBackBy: 'error'`), which is counted all the same, since that
+  answer may never arrive. A console run may end the transaction itself, so its frame counts only an end no statement of
+  it asked for (a failed or an explained statement, a run refused before its first). A statement can lose it as it
+  compiles, before it runs: a virtual table is opened then and reads its own tables (`trackConsoleTransaction`
+  `settle`). The transaction a cell read session's own savepoint began holds no change, so its end is no loss
+  (`readBeganSession`); one that ends while the session only sits inside the unsaved changes' transaction is.
+  A `COMMIT` sent before the host knew fails. One not sent yet is refused too: a Save waits for what was asked for
+  before it, and with the changes lost meanwhile nothing would be unsaved and it would answer "Saved". So a loss leaves
+  its error on the database (`noteLoss`, `commitEndedTransaction`), and a Save, or the Save before an export, compares
+  it with the one it found as it was asked for (`saveToDisk` `loss`, `saveAsked`). The table counts as loaded again only
+  when the page says so (`reloadGrid`). The native lane's `lost-session` cases provoke it: a
   `-wal` cut short under the sidecar. The WebAssembly engine has no session transaction, and its file is in memory.
   A WebAssembly Save writes the image the worker exports, and marks as saved the history as it stood when
   that image was taken (`exportForSave`): a change made while the file is written, or while the user

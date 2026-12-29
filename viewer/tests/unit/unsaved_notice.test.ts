@@ -136,6 +136,7 @@ test('the page hands the host\'s notice and its databases to the line, which the
   assert.match(viewer, /changesLost\(notice\) \{ void showChangesLost\(notice\); \}/);
   assert.match(viewer, /saveProgress\(progress\) \{ showSaveProgress\(progress\); \}/);
   assert.match(viewer, /onCancelSave\(host\.cancelSave\);/);
-  assert.match(viewer, /host\.saveToDisk\(database,[^;]*\{ waitForLock: true \}\)\);/);
+  // Asked before an open cell is stored: what is lost while that runs refuses the Save.
+  assert.match(viewer, /const asked = host\.saveAsked\(database\);\s*try \{\s*if \(await finishCellEdit\(\)\) reportSave\(await host\.saveToDisk\(database,[^;]*\{ waitForLock: true, asked \}\)\);/);
   assert.match(viewer, /async databasesChanged\(list\) \{\s*renderDatabaseTabs\(list\);\s*syncChangeNotSaved\(list\);/);
 });

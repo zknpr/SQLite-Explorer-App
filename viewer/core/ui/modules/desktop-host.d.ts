@@ -387,9 +387,13 @@ export interface DesktopHost {
      * `success: false` always carries the `reason` the page reports. It waits
      * for the changes asked for before it; `onWaiting` is called when it has to.
      * With `waitForLock`, a Save that another program's lock refuses is finished
-     * by itself and answers `waiting`; without it, that is a failure.
+     * by itself and answers `waiting`; without it, that is a failure. It rejects
+     * when SQLite took unsaved changes back since it was asked for: at this call,
+     * or at the `saveAsked` whose answer is `asked`.
      */
-    saveToDisk(dbId?: string | null, onWaiting?: () => void, options?: { waitForLock?: boolean }): Promise<SaveResult>;
+    saveToDisk(dbId?: string | null, onWaiting?: () => void, options?: { waitForLock?: boolean; asked?: unknown }): Promise<SaveResult>;
+    /** For a Save of `dbId` the user asked for while the page has something to do before it: what `saveToDisk` takes as `asked`. */
+    saveAsked(dbId: string | null): unknown;
     /** Ends the Save of `dbId` that waits for another program, if there is one; its changes stay unsaved. */
     cancelSave(dbId: string): void;
     /** Keeps such a Save from finishing until the returned function is called. */

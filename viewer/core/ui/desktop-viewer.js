@@ -474,8 +474,10 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
     releaseCellEdit(gone);
     updateToolbarButtons();
     // False when the selected table's reload did not complete (superseded or
-    // failed): this refresh then must not mark its generation refreshed.
+    // failed): this refresh then must not mark its generation refreshed. A
+    // superseded one answers so, as a newer load shows what this one would have.
     let reloaded = true;
+    let superseded = false;
     try {
         if (state.reloadRequiredReason) {
             // The host retired this connection (rpc.js twin): its file was
@@ -520,13 +522,17 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
                 persistState();
                 updateToolbarButtons();
             } else if (state.selectedTable) {
-                if (await loadTableColumns()) {
-                    reloaded = await loadTableData(false) === true;
+                const columns = await loadTableColumns();
+                if (columns) {
+                    const rows = await loadTableData(false);
+                    reloaded = rows === true;
+                    superseded = rows === undefined;
                 } else {
                     if (connectionReplaced) {
                         showErrorState('Could not load table columns after reloading the database.');
                     }
                     reloaded = false;
+                    superseded = columns === undefined;
                 }
             } else {
                 // No table is selected (a fresh open, or the selected one was
@@ -548,7 +554,7 @@ async function refreshContentOnce(filename, connectionResult, contentChange) {
         // columns are the new ones too.
         refreshConsoleSchema();
         if (isConsoleOpen()) applyConsoleAvailability();
-        if (!reloaded) return { success: false };
+        if (!reloaded) return { success: false, ...(superseded ? { superseded } : {}) };
         // reloadAfterOwnMutation and the Tab-advance (grid-data.js, edit.js)
         // skip their own row load when the newest refresh has reloaded.
         if (state.contentGeneration === contentGeneration) {
@@ -863,9 +869,10 @@ if (!bridge) {
         // stays. A switch meanwhile does not change which database is saved.
         const saveActiveDatabase = async () => {
             const database = host.activeDatabaseId();
+            const asked = host.saveAsked(database);
             try {
                 if (await finishCellEdit()) reportSave(await host.saveToDisk(database,
-                    () => updateStatus('Saving when the running change or query ends'), { waitForLock: true }));
+                    () => updateStatus('Saving when the running change or query ends'), { waitForLock: true, asked }));
             } catch (error) {
                 surface('Save failed')(error);
             }

@@ -137,14 +137,28 @@ const CASES = [
     },
     {
         name: 'a console query that fails',
-        async run({ host, edit, failing, page, codes }) {
+        async run({ host, edit, failing, page, codes, told }) {
             same(await edit(1, 'first'), 'ok', 'the edit');
             const run = await failing(() => host.invoke('runConsole', ['SELECT v FROM big WHERE id > 300', { maxRows: 50 }]));
             refusedFor(JSON.stringify(run), /disk I\/O error.*were discarded/, 'the query');
-            same([host.hasUnsavedChanges(), await page()], [false, 'a b c'], 'after it');
+            same([host.hasUnsavedChanges(), told.length, await page()], [false, 0, 'a b c'], 'after it: the console has said so');
             await edit(2, 'second');
             await host.saveToDisk();
-            same(codes(), 'a second c', 'the file');
+            same([codes(), told.length], ['a second c', 0], 'the file');
+        }
+    },
+    {
+        name: 'a Save asked for behind that query is no Save',
+        async run({ host, edit, failing, codes }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            const [run, save] = await failing(() => Promise.all([
+                host.invoke('runConsole', ['SELECT v FROM big WHERE id > 300', { maxRows: 50 }]),
+                host.saveToDisk().then(() => 'ok', error => String(error?.message ?? error))
+            ]));
+            refusedFor(JSON.stringify(run), /disk I\/O error.*were discarded/, 'the query');
+            refusedFor(save, /was not saved.*were discarded/, 'the Save');
+            await host.saveToDisk();
+            same([codes(), host.hasUnsavedChanges()], ['a b c', false], 'after it');
         }
     },
     // editThenForgetSchema: the statement below fails as it compiles.
@@ -160,6 +174,31 @@ const CASES = [
             same(codes(), 'a second c', 'the file');
         }
     })),
+    {
+        name: 'a console query that fails and whose answer never came',
+        async run({ host, edit, failing, losing, page, codes, told }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            const run = await failing(() => losing('runConsole', () => host.invoke('runConsole', ['SELECT v FROM big WHERE id > 300', { maxRows: 50 }])
+                .then(() => 'ok', error => String(error?.message ?? error))));
+            if (run === 'ok') throw new Error('the run was answered');
+            same([told.length, host.hasUnsavedChanges(), await page()], [1, false, 'a b c'], 'after it');
+            same(await edit(2, 'second'), 'ok', 'an edit after it');
+            await host.saveToDisk();
+            same([codes(), told.length], ['a second c', 1], 'the file');
+        }
+    },
+    {
+        name: 'closing a value beside an unsaved edit while the file cannot be read loses nothing',
+        async run({ host, edit, call, failing, page, codes, told }) {
+            await host.invoke('runConsole', ['PRAGMA cache_size = 10', {}]);
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            const { sessionId } = await host.invoke('openCellReadSession', [{ table: 'big', rowId: 350, column: 'v' }]);
+            same(await failing(() => call('closeCellReadSession', sessionId)), 'ok', 'its close');
+            same([host.hasUnsavedChanges(), told.length, await page()], [true, 0, 'first b c'], 'after it');
+            await host.saveToDisk();
+            same(codes(), 'first b c', 'the file');
+        }
+    },
     {
         name: 'an explained statement that fails',
         async run({ host, edit, failing, page, codes, told }) {
@@ -303,12 +342,35 @@ async function answerBesideReadCase(binary, scratch) {
     }
 }
 
+/** A read session ends the transaction it began as its time runs out, between two frames: the next one is a change's, and its loss counts. */
+async function expiredReadSessionCase(binary, scratch) {
+    const dbPath = path.join(scratch, 'lost-session-expired.db');
+    const other = new DatabaseSync(dbPath, { timeout: 0 });
+    const session = startSidecar(binary, dbPath, 'rw');
+    try {
+        other.exec(TABLES);
+        const ask = async (method, payload) => (await session.invoke(method, payload, 10000)).content;
+        await ask('initializeDatabase', ['x.db', { path: dbPath, readOnlyMode: false, cellReadSessionIdleTimeoutMs: 1 }]);
+        same((await ask('openCellReadSession', [{ table: 't', rowId: 1, column: 'code' }])).success, true, 'the read session');
+        await new Promise(resolve => setTimeout(resolve, 60));
+        const run = await ask('runConsole', ["BEGIN; UPDATE t SET code = 'first' WHERE id = 1", {}]);
+        same([run.data?.mutated, run.sessionsLost], [true, undefined], 'the change after it');
+        const read = await withoutLog(dbPath, () => ask('fetchTableData', BIG_PAGE));
+        same([read.success, read.sessionsLost], [false, 1], 'the read that fails');
+    } finally {
+        other.close();
+        session.endStdin();
+        await session.untilExit();
+    }
+}
+
 /** Answers the number of checks. */
 export async function runLostSessionCases({ binary, scratch, note, only }) {
     let checks = 0;
     for (const [name, run] of [
         ['an export that fails is told by the answers after it', exportCase],
-        ['an answer given while a read between frames holds the connection', answerBesideReadCase]
+        ['an answer given while a read between frames holds the connection', answerBesideReadCase],
+        ['a change made after a read session expired', expiredReadSessionCase]
     ]) {
         const label = 'lost-session/' + name;
         if (only && !only.test(label)) continue;

@@ -9,8 +9,8 @@ import assert from 'node:assert/strict';
 import { openSession } from './helpers/native-session-fake';
 
 /** openSession whose sidecar counts lost sessions: `lose()` ends the open one, and every answer from then on says so. */
-async function losingSession() {
-  const session = await openSession();
+async function losingSession(options: Record<string, unknown> = {}) {
+  const session = await openSession(options);
   const { engine, bridge } = session;
   let lost = 0;
   let failing: string | null = null;
@@ -18,12 +18,14 @@ async function losingSession() {
   bridge.nativeRpc = async (dbId: string, json: string) => {
     const { content } = JSON.parse(json);
     const answer = JSON.parse(await nativeRpc(dbId, json));
+    // SQLite ended the transaction with this refusal, which the sidecar counts too (native-host.js withSessionState).
+    if (answer.content.success === false && answer.content.nativeSession?.open === false && engine.pending.length > 0) lose();
     if (content.targetMethod === failing) {
       failing = null;
       lose();
       delete answer.content.data;
       Object.assign(answer.content, { success: false, errorMessage: 'disk I/O error' });
-      if (answer.content.nativeSession) answer.content.nativeSession = { open: false };
+      if (answer.content.nativeSession || content.payload[0] === 'COMMIT') answer.content.nativeSession = { open: false };
     }
     if (lost > 0) answer.content.sessionsLost = lost;
     return JSON.stringify(answer);
@@ -103,15 +105,119 @@ test('a Save that waits for another program ends, and is not called saved', asyn
   assert.deepEqual(engine.saved, []);
 });
 
-test('where the grid could not be read again, the next Save says it once more', async () => {
+// What the page answers a refresh with (desktop-viewer.js refreshContent), and a call that fails.
+for (const [name, answer] of [['answers that it could not', async () => ({ success: false })], ['fails', async () => { throw new Error('gone'); }]] as const) {
+  test(`where the grid could not be read again (the page ${name}), the next Save says it once more`, async () => {
+    const { host, edit, failNext } = await losingSession();
+    await edit('one');
+    let broken = true;
+    host.setWebviewMethods({ refreshContent: async () => (broken ? answer() : { success: true }) });
+    failNext('getTableInfo');
+    await assert.rejects(read(host), /disk I\/O error/);
+    await settled();
+    await assert.rejects(host.saveToDisk(), /failed \(disk I\/O error\)/, 'while it cannot be read');
+    broken = false;
+    await assert.rejects(host.saveToDisk(), /failed \(disk I\/O error\)/);
+    await host.saveToDisk();
+  });
+}
+
+test('a refresh that a newer one replaced is no failed one', async () => {
   const { host, edit, failNext } = await losingSession();
   await edit('one');
-  let broken = true;
-  host.setWebviewMethods({ refreshContent: async () => { if (broken) throw new Error('disk I/O error'); return { success: true }; } });
+  host.setWebviewMethods({ refreshContent: async () => ({ success: false, superseded: true }) });
   failNext('getTableInfo');
   await assert.rejects(read(host), /disk I\/O error/);
   await settled();
-  broken = false;
-  await assert.rejects(host.saveToDisk(), /failed \(disk I\/O error\)/);
   await host.saveToDisk();
+});
+
+test('a Save is refused when the changes it was asked for are lost while it waits', async () => {
+  const { host, edit, failNext, engine } = await losingSession();
+  await edit('one');
+  const asked = host.changeComing();
+  const save = host.saveToDisk();
+  failNext('getTableInfo');
+  await assert.rejects(read(host), /disk I\/O error/);
+  asked();
+  await assert.rejects(save, /a\.db was not saved.*were discarded/);
+  assert.deepEqual(engine.saved, []);
+  await edit('two');
+  await host.saveToDisk();
+  assert.deepEqual(engine.saved, [1], 'one asked for after it saves');
+});
+
+test('also when a change it waits for came after the loss: that one stays unsaved', async () => {
+  const { host, edit, failNext, engine } = await losingSession();
+  await edit('one');
+  const asked = host.changeComing();
+  const save = host.saveToDisk();
+  failNext('getTableInfo');
+  await assert.rejects(read(host), /disk I\/O error/);
+  const second = edit('two');
+  asked();
+  await second;
+  await assert.rejects(save, /was not saved/);
+  assert.deepEqual([engine.saved, host.hasUnsavedChanges()], [[], true]);
+});
+
+test('also when the change it waits for took them with it', async () => {
+  const { host, edit, engine } = await losingSession();
+  await edit('one');
+  engine.endOnEdit = true;
+  const second = edit('two');
+  const save = host.saveToDisk();
+  await assert.rejects(second, /database or disk is full/);
+  await assert.rejects(save, /was not saved/);
+  assert.deepEqual(engine.saved, []);
+});
+
+test('also one asked for behind a Save that took them with it, or before the page stored an open cell', async () => {
+  const { host, edit, failNext, engine } = await losingSession();
+  await edit('one');
+  failNext('runQuery');
+  const saves = await Promise.allSettled([host.saveToDisk(), host.saveToDisk()]);
+  assert.deepEqual(saves.map(({ status, reason }: any) => [status, /^Committing the changes failed \(disk I\/O error\)/.test(reason?.message)]),
+    [['rejected', true], ['rejected', true]]);
+  await host.saveToDisk();
+
+  await edit('two');
+  const dbId = host.activeDatabaseId();
+  const asked = host.saveAsked(dbId);
+  failNext('getTableInfo');
+  await assert.rejects(read(host), /disk I\/O error/);
+  engine.saved.length = 0;
+  await assert.rejects(host.saveToDisk(dbId, undefined, { asked }), /was not saved/);
+  assert.deepEqual(engine.saved, []);
+  await host.saveToDisk(dbId, undefined, { asked: host.saveAsked(dbId) });
+});
+
+test('a reload between the word that a Save is coming and the Save leaves that Save to the changes made since', async () => {
+  const { host, edit, failNext, engine } = await losingSession();
+  await edit('one');
+  failNext('getTableInfo');
+  await assert.rejects(read(host), /disk I\/O error/);
+  await settled();
+  const dbId = host.activeDatabaseId();
+  const asked = host.saveAsked(dbId);
+  await host.refreshFromDisk();
+  await edit('two');
+  engine.saved.length = 0;
+  assert.equal((await host.saveToDisk(dbId, undefined, { asked })).success, true);
+  assert.equal(engine.saved.length, 1);
+});
+
+test('Save and export exports nothing when they are lost while it asks', async () => {
+  const exported: string[] = [];
+  let answerQuestion = (_yes: boolean) => {};
+  const { host, edit, failNext, bridge } = await losingSession({ confirmAction: () => new Promise(resolve => { answerQuestion = resolve; }) });
+  bridge.nativeExportDatabase = async (dbId: string) => { exported.push(dbId); return { success: true, savedAs: 'copy.db' }; };
+  await edit('one');
+  const done = host.invoke('exportDb', ['a.db']);
+  await settled();
+  failNext('getTableInfo');
+  await assert.rejects(read(host), /disk I\/O error/);
+  answerQuestion(true);
+  await assert.rejects(done, /was not saved/);
+  assert.deepEqual(exported, []);
 });

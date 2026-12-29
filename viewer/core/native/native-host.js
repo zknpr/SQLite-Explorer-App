@@ -827,6 +827,14 @@ let sessionsLost = 0;
 /** Whether a transaction was open when the last frame ended, or since this one began it. */
 let sessionWasOpen = false;
 /**
+ * Whether that transaction is one a cell read session's own savepoint began
+ * (worker.js openCellReadSession), as the last frame left it. Only its reads
+ * run in it, so its end, by the session's close or expiry or by SQLite, loses
+ * no change. Asked anew after every frame: a session that expired between two
+ * must not pass for the one a later change opens.
+ */
+let readBeganSession = false;
+/**
  * Whether the frame being served may end the transaction itself: 'never',
  * 'answered' (unless it is refused) or 'always'; 'unserved' between frames,
  * where a read may hold the connection and an answer given beside it (the
@@ -847,7 +855,7 @@ function sessionIsOpen() {
 }
 function noteLostSession() {
   if (!sessionWasOpen || activeDb === null || sessionIsOpen() !== false) return;
-  sessionsLost += 1;
+  if (!readBeganSession) sessionsLost += 1;
   sessionWasOpen = false;
 }
 /** What every answer says of them; nothing while there is none. */
@@ -1775,10 +1783,13 @@ async function runConsoleInFrame(content) {
     consoleReply = null;
   }
 
-  // The end of a transaction that the run does not name as its own is SQLite's:
-  // of an explained statement, or of a run refused before its first one.
+  // The end of a transaction that no statement of the run asked for is SQLite's:
+  // of a failed or an explained statement, or of a run refused before its first.
+  // Counted also where the answer names it, which may never arrive.
   const ran = captured.success === true ? captured.data : undefined;
-  if (ran?.committed !== true && ran?.rolledBackTo !== 'transaction' && ran?.rolledBack !== null) noteLostSession();
+  const asked = ran?.committed === true || ran?.rolledBack === null
+    || (ran?.rolledBackTo === 'transaction' && ran.rolledBackBy !== 'error');
+  if (!asked) noteLostSession();
   let nativeSession;
   if (session !== undefined) {
     nativeSession = sessionState();
@@ -1892,8 +1903,7 @@ async function dispatchFrame(event) {
       && content.targetMethod === 'runQuery' && content.payload?.[0] === 'COMMIT');
     if (content?.kind === 'invoke') {
       // A console run may end it itself: runConsoleInFrame tells that from a loss.
-      if (content.targetMethod === 'runConsole' || content.targetMethod === 'closeCellReadSession'
-        || content.targetMethod === 'initializeDatabase') frameEndsSession = 'always';
+      if (content.targetMethod === 'runConsole' || content.targetMethod === 'initializeDatabase') frameEndsSession = 'always';
       else if (servesSessionChange || content.targetMethod === 'runQuery') frameEndsSession = 'answered';
     }
     // A change the page runs inside its session transaction (desktop-host.js
@@ -1938,6 +1948,7 @@ async function dispatchFrame(event) {
     // An export's answer goes to the shell: what it lost is told by the next one.
     if (frameEndsSession === 'never') noteLostSession();
     sessionWasOpen = sessionIsOpen() ?? sessionWasOpen;
+    readBeganSession = sessionWasOpen && globalThis.__sqliteExplorerReadBeganTransaction?.() === true;
     frameEndsSession = 'unserved';
   }
 }
