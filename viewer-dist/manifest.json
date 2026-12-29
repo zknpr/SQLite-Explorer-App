@@ -2,16 +2,16 @@
   "source": "viewer/ in this repository (npm run build:viewer)",
   "target": "aarch64-macos",
   "files": {
-    "web/viewer.html": "0756535f4a8bc01b95765f14a844fb7a955d828b243248fb06bf0eeee3d7a945",
-    "web/worker.js": "6ed4924483f5510b702aee30ec0cc6785c9802bf18538464688618060265d66b",
+    "web/viewer.html": "0b2c9133491ffbaf96e2f945c78826b6f1f587e09676b00d18f09736e64f393b",
+    "web/worker.js": "57ad18fb4591ed2093f1676402b96cabb4be4f2af8a7bb2cbfc548fa6fb03389",
     "web/sql-wasm.js": "fe4ff00858f49f7da210df3eac10ec6da601ab5a57cb5ebd95f0f818fbc73ba3",
     "web/sql-wasm.wasm": "7547a5a6add4bad61bbcaa542bb0b0fc37bbe3b32adcdce953f8afd2c90dcd3c",
     "web/codicons/codicon.css": "04fca10892d8f2be5104c920b640d9a58ddcf87f4902ea300fcf08de6634f3f6",
     "web/codicons/codicon.ttf": "2bb558cb693451e73c28c33fe64aa89bc19b1a4b70f95948322c243f93476920",
-    "native/native-worker-desktop.js": "67c586a705e63b75cf0fb41d32eb758cc94d4f3996d4ac9a5002e319e680b15d",
+    "native/native-worker-desktop.js": "264038c1955bef77ca6bbc9b0a26347eab9cd05dc93afdeeadda6c89fc38ceab",
     "native/query-plan.dylib": "6ddbb8fdf992610d4359e78d74e6268cdcd0fcc495e33fa1f5c64419a0364a2f",
     "native/tjs": "573af264b322157b39b703b56133660f92a2b397e8281b53dc62ca050401d742",
-    "native/native-worker-desktop.bytecode": "387ea075bd769e2948e3a5f7f51fe6c9c0e9d399af0477abf1f8d4dc47cd8b5f",
-    "native/native-worker-loader.js": "9f0532805dbc09cff349878a365b42a9a99238af36ff8f2bfa329bece03bb7d9"
+    "native/native-worker-desktop.bytecode": "8fe6b2cfdadbff5ad28dab5ab0d07e8c915e88614761bfb23e60707529ab9403",
+    "native/native-worker-loader.js": "1bc4d9e49b7064a89c51f4f987f46278eabb590e8a693aa46e95a68a4ebedbd5"
   }
 }

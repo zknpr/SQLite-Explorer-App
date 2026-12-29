@@ -10,6 +10,7 @@ import { installFakeDom, uninstallFakeDom } from './helpers/fake-dom';
 
 const modulePath = '../../core/ui/modules/unsaved-notice.js';
 const uiModulePath = '../../core/ui/modules/ui.js';
+const modalsModulePath = '../../core/ui/modules/modals.js';
 const dom = installFakeDom();
 let notice: any;
 let updateStatus: (message: string) => void;
@@ -94,11 +95,45 @@ test('a Save that waits for another program has a line that can cancel it, and s
   assert.deepEqual([status(), element.hidden], ['a.db could not be saved: disk I/O error', true]);
 });
 
+test('unsaved changes SQLite took back are named in a message that stays', async () => {
+  (await import(modalsModulePath)).initModals();
+  const dialog = dom.createElement('div');
+  dialog.id = 'noticeModal';
+  dialog.className = 'modal-overlay hidden';
+  for (const [tag, id, className] of [['span', 'noticeModalTitle', 'modal-title'], ['div', 'noticeModalBody', 'modal-body'],
+    ['button', '', 'btn-secondary modal-cancel']]) {
+    const part = dom.createElement(tag);
+    part.id = id;
+    part.className = className;
+    if (tag === 'button') part.dataset.modal = 'noticeModal';
+    dialog.appendChild(part);
+  }
+  dom.body.appendChild(dialog);
+  const text = (node: any): string => node.textContent + node.children.map(text).join('');
+  const told = async (loss: object) => {
+    void notice.showChangesLost(loss);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(dialog.classList.contains('hidden'), false);
+    const said = [text(dialog.children[0]), ...dialog.children[1].children.map(text)];
+    dom.dispatchClick(dialog.children[2]);
+    return said;
+  };
+  assert.deepEqual(await told({ dbId: 'a', name: 'a.db', reason: 'disk I/O error' }), [
+    'Unsaved changes lost',
+    'The unsaved changes to "a.db" are lost. After an error, SQLite took back everything since the last Save:',
+    'disk I/O error',
+    'The file holds what was last saved. The undo history was cleared.'
+  ]);
+  assert.equal((await told({ dbId: 'a', name: 'a.db' }))[1],
+    'The unsaved changes to "a.db" are lost. After an error, SQLite took back everything since the last Save.');
+});
+
 test('the page hands the host\'s notice and its databases to the line, which the template holds hidden', () => {
   const read = (name: string) => readFileSync(path.resolve(process.cwd(), 'core/ui', name), 'utf8');
   assert.match(read('viewer.template.html'), /<div id="unsavedNotice" class="unsaved-notice" role="alert" hidden><\/div>/);
   const viewer = read('desktop-viewer.js');
   assert.match(viewer, /changeNotSaved\(notice\) \{ showChangeNotSaved\(notice\); \}/);
+  assert.match(viewer, /changesLost\(notice\) \{ void showChangesLost\(notice\); \}/);
   assert.match(viewer, /saveProgress\(progress\) \{ showSaveProgress\(progress\); \}/);
   assert.match(viewer, /onCancelSave\(host\.cancelSave\);/);
   assert.match(viewer, /host\.saveToDisk\(database,[^;]*\{ waitForLock: true \}\)\);/);

@@ -148,9 +148,11 @@ export function nativePageResponse(bytes, messageId) {
     const parsed = parsePackedPagePayload(bytes);
     if (parsed.head.messageId !== messageId) throw new Error('the packed page answers another request');
     const answer = readPackedPage(bytes, parsed);
+    // What every answer carries once SQLite ended a session itself (native-host.js sessionsLost).
+    const { sessionsLost } = parsed.head;
     return {
         channel: 'rpc',
-        content: { kind: 'response', messageId, success: true, data: answer ?? NATIVE_PAGE_DECLINED }
+        content: { kind: 'response', messageId, success: true, data: answer ?? NATIVE_PAGE_DECLINED, ...(sessionsLost === undefined ? {} : { sessionsLost }) }
     };
 }
 

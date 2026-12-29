@@ -323,6 +323,9 @@ export interface DesktopHost {
      * - `changeNotSaved({ dbId, name, reason })` — Auto-Commit could not save a
      *   change that is in the database and stays unsaved. The change's own call
      *   answers as made, so this is the only place that says so.
+     * - `changesLost({ dbId, name, reason? })` — SQLite ended the session by itself
+     *   and took back every change since the last Save, though no change and no
+     *   Save failed. `reason` is the error of the read that failed, where known.
      * - `saveProgress({ dbId, name, state, reason? })` — where a Save stands that
      *   another program's lock refused: `waiting` (it is tried again until it goes
      *   through), `saved`, `failed` for `reason`, `changed` (given up because the

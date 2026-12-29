@@ -14,7 +14,7 @@ export function readPackedPage(payload: Uint8Array, parsed?: ParsedPackedPage): 
 /** The response envelope a native_read_page answer stands for. */
 export function nativePageResponse(bytes: Uint8Array, messageId: string): {
     channel: string;
-    content: { kind: string; messageId: string; success: boolean; data?: unknown; errorMessage?: string };
+    content: { kind: string; messageId: string; success: boolean; data?: unknown; errorMessage?: string; sessionsLost?: number };
 };
 
 export function exchangeNativePage(call: {

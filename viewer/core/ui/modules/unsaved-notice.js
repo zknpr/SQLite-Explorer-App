@@ -6,6 +6,7 @@
  * until nothing in it is unsaved.
  */
 import { updateStatus } from './ui.js';
+import { nameParts, showNotice } from './modals.js';
 
 /** dbId -> { dbId, text, waiting }; `waiting`: the line offers to cancel the Save. */
 const notices = new Map();
@@ -23,6 +24,24 @@ export function onCancelSave(cancel) {
 /** The change is in the database and unsaved; only its Save was refused, for `reason`. */
 export function showChangeNotSaved({ dbId, name, reason }) {
     setNotice(dbId, `Auto-Commit could not save to ${name}: ${reason.replace(/[.\s]+$/, '')}. The change is kept as unsaved.`);
+}
+
+/**
+ * SQLite took back what was not saved, in a read that failed or behind it
+ * (desktop-host.js noteLostSessions). A message that stays: nothing the user
+ * did failed, and the grid already shows the file again. `reason`: the error of
+ * the statement that failed, where it is known.
+ */
+export function showChangesLost({ name, reason }) {
+    return showNotice({
+        title: 'Unsaved changes lost',
+        message: [
+            ['The unsaved changes to "', ...nameParts([name]), '" are lost. After an error, SQLite took back everything since the last Save'
+                + (reason ? ':' : '.')],
+            ...(reason ? [[{ name: reason }]] : []),
+            'The file holds what was last saved. The undo history was cleared.'
+        ]
+    }).catch(err => console.error('The lost changes could not be named:', err));
 }
 
 /** Where a Save stands that another program's lock refused (saveProgress in desktop-host.d.ts). */

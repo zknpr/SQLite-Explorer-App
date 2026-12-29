@@ -292,6 +292,18 @@ test('an answer over one frame is pulled piece by piece, decoded, then committed
   assert.equal(ops.at(-1), 'commit');
 });
 
+test('an answer in pieces keeps what its announcement says of the sessions SQLite ended', async () => {
+  const sidecar = fakeSidecar(() => ['x'.repeat(20 * MiB)]);
+  const { send } = sidecar;
+  sidecar.send = async (json) => {
+    const answer = JSON.parse(await send(json));
+    if (answer.content.kind === 'transfer') answer.content.sessionsLost = 2;
+    return JSON.stringify(answer);
+  };
+  const { content } = await call(sidecar, 'deleteRows', ['t', [1]]) as any;
+  assert.deepEqual([content.success, content.sessionsLost], [true, 2]);
+});
+
 test('a lost or refused pull ends the call without a commit', async () => {
   for (const fate of ['refuse', 'lose'] as const) {
     const sidecar = fakeSidecar(() => ['x'.repeat(20 * MiB)]);

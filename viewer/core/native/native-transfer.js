@@ -496,5 +496,7 @@ export async function exchangeNativeCall({ method, messageId, args, envelopeJson
         throw new NativeTransferUnconfirmedError(method,
             new Error(outcome?.errorMessage || 'the sidecar answered the commit with something else'));
     }
-    return { channel: 'rpc', content: { kind: 'response', messageId, success: true, data } };
+    // The announcement is this answer's own word on the session (native-host.js withSessionState).
+    const { sessionsLost } = content;
+    return { channel: 'rpc', content: { kind: 'response', messageId, success: true, data, ...(sessionsLost === undefined ? {} : { sessionsLost }) } };
 }

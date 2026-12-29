@@ -102,7 +102,7 @@ import {
 // Desktop-only: CSV/JSON import needs the shell's file dialog and bounded file
 // read, which only this build has. Pinned by tests/unit/import_data.test.ts.
 import { initImportData, openImportDialog } from './modules/import-data.js';
-import { onCancelSave, showChangeNotSaved, showSaveProgress, syncChangeNotSaved } from './modules/unsaved-notice.js';
+import { onCancelSave, showChangeNotSaved, showChangesLost, showSaveProgress, syncChangeNotSaved } from './modules/unsaved-notice.js';
 
 // Like the demo, ordinary edits get no host-echoed refreshContent, so
 // optimistic count reuse stays off, and a refresh that began while an edit was
@@ -600,6 +600,9 @@ const webviewMethods = {
 
     /** Auto-Commit could not save a change; the change itself is answered as made. */
     changeNotSaved(notice) { showChangeNotSaved(notice); },
+
+    /** SQLite took back the unsaved changes of a database; its history is cleared already. */
+    changesLost(notice) { void showChangesLost(notice); },
 
     /** Where a Save that waits for another program stands. */
     saveProgress(progress) { showSaveProgress(progress); },

@@ -1289,6 +1289,10 @@ function rememberClosedCellReadSession(sessionId) {
 }
 
 function rollbackAndReleaseCellReadSavepoint(savepointName) {
+  // SQLite ends the whole transaction with some failures (an I/O error in the
+  // session's own read), the savepoint and its snapshot with it. That is no
+  // damaged bracket: the database stays open.
+  if (connectionInTransaction() === false) return;
   runSingleStatement(`ROLLBACK TO ${savepointName}`);
   runSingleStatement(`RELEASE ${savepointName}`);
 }
@@ -11966,6 +11970,8 @@ self.onmessage = async (event) => {
       && !(handler === closeCellReadSession && cellReadSessionEndedItsTransaction)) {
       keyOrderEpoch += 1;
     }
+    // Its snapshot went with that transaction: a chunk read now could be of a later version of the value.
+    if (openAtEnd === false && activeCellReadSession) closeActiveCellReadSession();
     if (openAtEnd !== true) forgetTransactionState();
     keyOrderOwed.clear();
     if (!import.meta.env.DESKTOP_NATIVE_ENGINE) releaseKeyOrderBackground();

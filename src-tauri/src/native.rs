@@ -2687,19 +2687,31 @@ fn assert_file_current_before_sending(core: &SidecarCore) -> Result<(), String> 
 
 /// The post-check of every answer, so a replacement that landed DURING the
 /// statement is reported instead of a stale success (dev's `withCurrentFile`
-/// checks both sides for the same reason). Here a look that failed counts as a
-/// change: the statement ran, on a file nobody can name now.
+/// checks both sides for the same reason). A look that failed without saying so
+/// (`says_changed`) lets the answer stand: the statement ran, and refused as a
+/// change it would retire the database with every unsaved edit, or call a Save
+/// that went through a loss. The next call looks before it is sent, as the next
+/// WebAssembly save does (`crate::record_written`).
 fn assert_file_current(core: &SidecarCore) -> Result<(), String> {
-    look_at_file(core).map_err(|e| file_changed_error(&core.bound_path, &e.to_string()))
+    match look_at_file(core) {
+        Err(e) if says_changed(&e) => Err(file_changed_error(&core.bound_path, &e.to_string())),
+        _ => Ok(()),
+    }
 }
 
-/// Why an envelope is not sent when the look at its file failed with `error`. Only a file
-/// gone from its name, or something else in its place, has changed, and the page retires the
-/// database on that, its unsaved edits with it. Any other failure (a network drive that does
-/// not answer) says nothing of the file: the session stays as it is, and the next call looks
-/// again. The WebAssembly save makes the same difference (`crate::unlooked_error`).
+/// Whether a failed look says that the file is gone from its name, or that something else
+/// is in its place. Any other failure says nothing of the file.
+fn says_changed(error: &io::Error) -> bool {
+    crate::says_gone(error) || error.kind() == io::ErrorKind::InvalidData
+}
+
+/// Why an envelope is not sent when the look at its file failed with `error`. Only on a
+/// file that has changed (`says_changed`) does the page retire the database, its unsaved
+/// edits with it. After any other failure (a folder whose permissions were taken away)
+/// the session stays as it is, and the next call looks again. The WebAssembly save makes
+/// the same difference (`crate::unlooked_error`).
 fn unsent_error(bound: &str, error: &io::Error) -> String {
-    if crate::says_gone(error) || error.kind() == io::ErrorKind::InvalidData {
+    if says_changed(error) {
         return file_changed_error(bound, &error.to_string());
     }
     let name = Path::new(bound).file_name().map_or_else(|| bound.into(), |n| n.to_string_lossy());
@@ -9621,8 +9633,8 @@ mod tests {
 
     /// A file nobody can look at has not changed: the call is refused before the sidecar
     /// sees it, in words that do not make the page retire the database, and the next one
-    /// is answered once the file can be looked at. A look that fails after the statement
-    /// ran still counts as a change.
+    /// is answered once the file can be looked at. Where the look fails after the statement
+    /// ran, its answer stands, and the call after it is the one refused.
     #[cfg(unix)]
     #[test]
     fn a_file_that_cannot_be_looked_at_refuses_the_call_and_keeps_the_session() {
@@ -9657,12 +9669,33 @@ mod tests {
         }
         assert!(rx.try_recv().is_err(), "the refused envelopes must never reach the sidecar");
         assert!(core.pending.lock().unwrap().is_empty());
-        assert!(assert_file_current(&core).unwrap_err().starts_with("ERR_NATIVE_FILE_CHANGED: "), "after an answer");
 
         reachable(true);
         let responder = answer_once(Arc::clone(&core), rx);
         rpc_inner(&manager, &id, &commit).expect("looked at again");
         let rx = responder.join().expect("responder thread");
+
+        // The folder goes while the COMMIT runs: it was made, and is not called a loss.
+        let (taken_away, frames) = std::sync::mpsc::channel();
+        let answering = {
+            let (core, folder) = (Arc::clone(&core), folder.clone());
+            std::thread::spawn(move || {
+                let frame = rx.recv().expect("a frame must be enqueued");
+                fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+                taken_away.send(frame).unwrap();
+                let responder = answer_once(core, frames);
+                responder.join().expect("responder thread");
+                rx
+            })
+        };
+        let answer = rpc_inner(&manager, &id, &commit).expect("the answer stands");
+        assert!(answer.contains("\"success\":true"), "{answer}");
+        let rx = answering.join().expect("answering thread");
+        let refused = rpc_inner(&manager, &id, &commit).unwrap_err();
+        assert!(refused.starts_with("ERR_NATIVE_FILE_UNREACHABLE: "), "{refused}");
+        assert!(rx.try_recv().is_err(), "nothing was sent");
+        reachable(true);
+
         fs::remove_file(&bound).unwrap();
         let refused = rpc_inner(&manager, &id, &commit).unwrap_err();
         assert!(refused.starts_with("ERR_NATIVE_FILE_CHANGED: "), "{refused}");
