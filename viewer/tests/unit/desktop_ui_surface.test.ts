@@ -1090,6 +1090,43 @@ test('FIXED F-B: OS-delivered opens run one at a time, in delivery order, and ev
         'Could not open y-bad.db: file is not a database Could not open z-bad.db: file is not a database');
 });
 
+test('the files a full window refuses are named in one message once the last one is through', async () => {
+    let deliver: (p: string) => void = () => {};
+    const told: Array<[string[], number]> = [];
+    const said: string[] = [];
+    const waits: Array<() => void> = [];
+    new Function('bridge', 'host', 'updateStatus', 'console', 'tellOpenNotice', 'heldOpen', 'tellWindowFull', 'MAX_OPEN_DATABASES',
+        shellOpenLaneSource())(
+        { onOpenFile: (handler: (p: string) => void) => { deliver = handler; } },
+        { openFromShellPath: async (p: string) => {
+            await new Promise<void>(resolve => { waits.push(resolve); });
+            if (p.includes('full')) throw Object.assign(new Error('no room'), { windowFull: p.slice(1) });
+            if (p.includes('bad')) throw new Error('not a database');
+        } },
+        (message: string) => { said.push(message); }, { error() {} }, () => false, null,
+        (names: string[], limit: number) => { told.push([names, limit]); }, 16);
+    const through = async (count: number) => {
+        for (let i = 0; i < count; i++) {
+            while (waits.length === 0) await new Promise(resolve => setTimeout(resolve, 0));
+            waits.shift()!();
+        }
+        await new Promise(resolve => setTimeout(resolve, 0));
+    };
+    for (const p of ['/full-a.db', '/bad.db', '/full-b.db', '/open.db']) deliver(p);
+    await through(3);
+    assert.deepEqual(told, [], 'a file still waits');
+    await through(1);
+    assert.deepEqual(told, [[['full-a.db', 'full-b.db'], 16]]);
+    assert.equal(said.at(-1), 'Could not open full-a.db: no room Could not open bad.db: not a database Could not open full-b.db: no room');
+    // Said once, and any other failure keeps to the status line.
+    deliver('/bad.db');
+    await through(1);
+    assert.equal(told.length, 1);
+    deliver('/full-c.db');
+    await through(1);
+    assert.deepEqual(told[1], [['full-c.db'], 16]);
+});
+
 test('a notice held back for the files still opening is not said about a database switched to meanwhile', async () => {
     const source = readFileSync(path.resolve(process.cwd(), 'core/ui/desktop-viewer.js'), 'utf8');
     const start = source.indexOf('async databaseSwitched() {');

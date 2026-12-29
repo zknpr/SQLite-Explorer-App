@@ -9,7 +9,7 @@
  */
 import { state, persistState, resolveStartupPageSize } from './modules/state.js';
 import { backendApi, initDesktopApi } from './modules/desktop-api.js';
-import { createDesktopHost } from './modules/desktop-host.js';
+import { createDesktopHost, MAX_OPEN_DATABASES } from './modules/desktop-host.js';
 import { applyTheme } from './modules/desktop-theme.js';
 import { isMenuKey } from './modules/platform.js';
 import {
@@ -96,7 +96,8 @@ import { resultCsv } from '../../src/core/sql-workspace.ts';
 import {
     handleDatabaseShortcut,
     initDatabaseTabs,
-    renderDatabaseTabs
+    renderDatabaseTabs,
+    tellWindowFull
 } from './modules/db-tabs.js';
 // Desktop-only: CSV/JSON import needs the shell's file dialog and bounded file
 // read, which only this build has. Pinned by tests/unit/import_data.test.ts.
@@ -896,8 +897,13 @@ if (!bridge) {
                 : 'Database export cancelled');
         };
 
+        const openFromDialog = () => host.openDatabaseViaDialog().catch((error) => {
+            surface('Open failed')(error);
+            if (error?.windowFull) tellWindowFull([error.windowFull], MAX_OPEN_DATABASES);
+        });
+
         bridge.onMenu(async (id) => {
-            if (id === 'open-db') await host.openDatabaseViaDialog().catch(surface('Open failed'));
+            if (id === 'open-db') await openFromDialog();
             else if (id === 'save-db') await saveActiveDatabase();
             else if (id === 'export-db') await exportDatabaseCopy().catch(surface('Database export failed'));
             else if (id === 'refresh-db') {
@@ -930,10 +936,12 @@ if (!bridge) {
         // Every link ends in a `.catch`, so the chain can never settle
         // rejected: a file that fails to open is reported and the next one is
         // still attempted. An open that succeeds ends in "Ready" on the same
-        // line, so what failed is said again once the last one is through.
+        // line, so what failed is said again once the last one is through. The
+        // files the window had no room for are also named in one message then.
         let shellOpenChain = Promise.resolve();
         let shellOpensLeft = 0;
         let shellOpenFailures = [];
+        let shellOpensRefused = [];
         const openShellPath = (path) => {
             shellOpensLeft++;
             shellOpenChain = shellOpenChain
@@ -941,6 +949,7 @@ if (!bridge) {
                 .catch((error) => {
                     console.error(error);
                     shellOpenFailures.push(`Could not open ${path.split(/[\\/]/).pop()}: ${error?.message ?? error}`);
+                    if (error?.windowFull) shellOpensRefused.push(error.windowFull);
                     updateStatus(shellOpenFailures.join(' '));
                 })
                 .then(() => {
@@ -948,6 +957,7 @@ if (!bridge) {
                     const failures = shellOpenFailures.join(' ');
                     shellOpenFailures = [];
                     if (!tellOpenNotice(heldOpen, failures)) updateStatus(failures);
+                    if (shellOpensRefused.length > 0) tellWindowFull(shellOpensRefused.splice(0), MAX_OPEN_DATABASES);
                 });
         };
         bridge.onOpenFile?.(openShellPath);
@@ -1026,7 +1036,7 @@ if (!bridge) {
                 await backendApi.triggerRedo().then(reportHistoryStep('Redo'), surface('Redo failed'));
             }
             else if (key === 's') { event.preventDefault(); await saveActiveDatabase(); }
-            else if (key === 'o') { event.preventDefault(); await host.openDatabaseViaDialog().catch(surface('Open failed')); }
+            else if (key === 'o') { event.preventDefault(); await openFromDialog(); }
         });
 
         // Independent of worker boot: never blocks initializeApp() on the

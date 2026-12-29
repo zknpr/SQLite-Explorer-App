@@ -5135,7 +5135,8 @@ test('opening past the cap is refused with a message naming it, and the registry
 
   await assert.rejects(
     () => host.openFromShellPath('/tmp/one-too-many.db'),
-    new RegExp(`${MAX_OPEN_DATABASES} databases are already open`)
+    { message: `Cannot open "one-too-many.db": ${MAX_OPEN_DATABASES} databases are already open. Close one first.`,
+      windowFull: 'one-too-many.db' }
   );
   // Refused BEFORE anything was built: no worker booted, no entry added, and
   // the database the user was looking at is still the active one.

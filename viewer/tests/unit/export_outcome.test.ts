@@ -16,6 +16,7 @@ const stateModulePath = '../../core/ui/modules/state.js';
 const apiModulePath = '../../core/ui/modules/api.js';
 const exportModulePath = '../../core/ui/modules/export.js';
 const modalsModulePath = '../../core/ui/modules/modals.js';
+const dbTabsModulePath = '../../core/ui/modules/db-tabs.js';
 
 describe('the outcome of a table export', () => {
     // One document for the file: modals.js keeps the dialog it built.
@@ -194,6 +195,24 @@ describe('the outcome of a table export', () => {
         closeAllModals();
         assert.equal(dom.getElementById('exportModal')!.classList.contains('hidden'), true);
         assert.deepEqual(shown(), failure);
+    });
+
+    it('shares its message dialog with the files a full window refused', async () => {
+        const { tellWindowFull } = await import(dbTabsModulePath);
+        await tellWindowFull(['new.db'], 16);
+        assert.deepEqual(shown(), {
+            title: 'Could not open',
+            message: ['"new.db" was not opened: 16 databases are already open in this window.',
+                'Close one first, or choose File > Open in New Window and open it there.'],
+            buttons: ['Close']
+        });
+        const second = tellWindowFull(['a.db', 'b.db'], 16);
+        dom.dispatchClick(dialog()!.close);
+        await second;
+        assert.deepEqual(shown()!.message, [
+            'These files were not opened, because 16 databases are already open in this window: a.db, b.db',
+            'Close one first, or choose File > Open in New Window and open them there.'
+        ]);
     });
 
     it('is a word in the status line when the user cancelled it', async () => {

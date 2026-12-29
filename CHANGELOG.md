@@ -9,6 +9,8 @@
   new window. On Windows, a copy started as administrator stays separate.
 - When you open or drop more than 16 databases at once, the first 16 open and a message
   says from which one on they were not. Before, the rest was left out without a word.
+- When a window already has 16 databases open and a file cannot open in it, a message names the
+  file and says what to do. Before, only the status line said so.
 - After an update whose restart you put off, the message now says that the new version starts once
   you quit the app and open it again.
 - On the WebAssembly engine, a Save that cannot look at the file says why, or names the hold of
