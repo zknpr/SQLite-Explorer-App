@@ -5297,11 +5297,31 @@ fn bring_to_front(app: &AppHandle, label: &str, activation: &str) {
     #[cfg(windows)]
     let shown = {
         let _ = activation;
-        window.unminimize().and_then(|()| window.set_focus())
+        show_window_or_its_question(&window)
     };
     if let Err(e) = shown {
         eprintln!("could not bring window {label} to the front: {e}");
     }
+}
+
+/// Shows `window` in front (Windows), or the message box open over it: a window behind its own
+/// question has the keyboard and can do nothing with it. A menu left open in it is closed first,
+/// which would hold the opening of a file until it is.
+#[cfg(windows)]
+fn show_window_or_its_question(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EndMenu, GetLastActivePopup, SetForegroundWindow};
+    let hwnd = window.hwnd()?.0 as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: takes nothing; ends the menu of this, the windows' own thread, if it has one open.
+    unsafe { EndMenu() };
+    window.unminimize()?;
+    // SAFETY: a live window of this app, on its own thread; the popup may end meanwhile, which the calls
+    // that take it answer with 0. A window is disabled while a message box is open over it.
+    let question_shown = unsafe {
+        let popup = GetLastActivePopup(hwnd);
+        IsWindowEnabled(hwnd) == 0 && popup != hwnd && SetForegroundWindow(popup) != 0
+    };
+    if question_shown { Ok(()) } else { window.set_focus() }
 }
 
 /// Upper bound on how many files one drop may open. `MAX_NATIVE_SIDECARS` is the
