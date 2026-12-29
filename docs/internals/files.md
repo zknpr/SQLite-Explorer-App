@@ -92,8 +92,8 @@ Which paths may be read or written, how a save is made, how a replaced file is n
     did not start, `RunningApp::go_on`), it asks for the address for up to 30 s: on Windows a start that is still
     served keeps the pipe's name taken. A full window is sent none: they go together
     to another with room, or to a new one (`window_with_room`), counted by what `OpenFiles` holds for it, what
-    it was sent and has not opened yet, and what waits in `handed_over::Queue` for a file before it to be looked
-    into (`databases_in`). A database that was never saved has no path and is not
+    it was sent and has not opened yet, and what `handed_over::Queue` holds, looked into or waiting for a look (`databases_in`;
+    a look that is overdue is not counted, and what comes of it the page refuses where it has no room). A database that was never saved has no path and is not
     counted: past it, the page says itself that it takes no more. Of more than 16 in one start (or one drop) the
     first 16 open, and a message names the first of the others (`regular_files`).
   - **No file is opened twice.** A start that has waited long enough (`WAITS`: 3 s for a running app, 30 s for

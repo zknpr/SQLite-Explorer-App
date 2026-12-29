@@ -5146,15 +5146,16 @@ fn names_a_link(paths: &[PathBuf]) -> bool {
 
 /// Opens in `target`'s window what was handed over to it at once: a drop (`dropped`), what macOS
 /// delivers or the start arguments. `files_of` answers the files and what the user is told about
-/// the others. Where it looks into a file (`apart`) it runs off the main thread, which this is, and
-/// its answer comes back here for the grant, the recents and the open. Everything keeps the order
-/// it came in (`handed_over::Queue`), here and then before the page is ready (`open_into_window`,
-/// `drop_into_window`). A window closed meanwhile gets nothing: no grant, no recent and no message.
+/// the others. Where it looks into a file (`apart`: how many files it can come to) it runs off the main
+/// thread, which this is, and its answer comes back here for the grant, the recents and the open.
+/// Everything keeps the order it came in (`handed_over::Queue`), here and then before the page is ready
+/// (`open_into_window`, `drop_into_window`). A window closed meanwhile gets nothing: no grant, no recent
+/// and no message.
 fn hand_over(
     app: &AppHandle,
     target: &str,
     dropped: bool,
-    apart: bool,
+    apart: Option<usize>,
     files_of: impl FnOnce(&SessionAllowlist) -> (Vec<PathBuf>, Vec<String>) + Send + 'static,
 ) {
     let state = window_state(&app.state::<Windows>(), target);
@@ -5163,12 +5164,12 @@ fn hand_over(
         let (files, refused) = files_of(&shell.state::<SessionAllowlist>());
         HandedOver { files, refused, dropped }
     };
-    if !apart {
+    let Some(files) = apart else {
         let handed = look();
         let due = state.handed_over.lock().unwrap().known(handed);
         return open_due(app, target, due);
-    }
-    let Some(id) = state.handed_over.lock().unwrap().ask(MAX_PARKED_OPENS) else {
+    };
+    let Some(id) = state.handed_over.lock().unwrap().ask(MAX_PARKED_OPENS, files.min(MAX_DROPPED_PATHS)) else {
         let waiting = format!(
             "SQLite Explorer is still waiting for {MAX_PARKED_OPENS} files opened before, as on a network drive that does \
              not answer. Open this one again later."
@@ -5264,8 +5265,8 @@ pub(crate) fn take_later_starts(app: &AppHandle, take: bool) {
 #[cfg(any(test, windows, target_os = "linux"))]
 const OPENING: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// How many databases window `label` has open or is about to, those included that wait for a file handed
-/// over before them to be looked into. A new one that was never saved has no path and is not counted: the
+/// How many databases window `label` has open or is about to, those included that are looked into or wait
+/// for one that is (`handed_over`). A new one that was never saved has no path and is not counted: the
 /// page then has to say itself that it takes no more.
 #[cfg(any(test, windows, target_os = "linux"))]
 fn databases_in(windows: &Windows, open_files: &OpenFiles, label: &str, now: std::time::Instant) -> usize {
@@ -5275,7 +5276,7 @@ fn databases_in(windows: &Windows, open_files: &OpenFiles, label: &str, now: std
     opening.retain(|path, sent| now.duration_since(*sent) < OPENING && !open.contains(path));
     let handed_over = state.handed_over.lock().unwrap();
     let waiting = handed_over.waiting().flat_map(|handed| &handed.files).filter(|path| !open.contains(*path));
-    open.len() + opening.keys().chain(waiting).collect::<HashSet<_>>().len()
+    open.len() + opening.keys().chain(waiting).collect::<HashSet<_>>().len() + handed_over.looked_into()
 }
 
 /// The one of the `live` windows that has `file` open, or is about to.
@@ -5986,7 +5987,7 @@ pub fn run() {
             // event to `on_webview_event` instead —
             // `drag_drop_rides_the_window_event` is the lockstep.
             tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
-                let apart = names_a_link(paths);
+                let apart = names_a_link(paths).then_some(paths.len());
                 let paths = paths.clone();
                 hand_over(window.app_handle(), window.label(), true, apart, move |allowlist| {
                     droppable_paths(&paths, |path| opened_file(allowlist, path))
@@ -6293,7 +6294,7 @@ pub fn run() {
             #[cfg(any(windows, target_os = "linux"))]
             {
                 let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-                let apart = starts_by_a_link(&arguments);
+                let apart = starts_by_a_link(&arguments).then_some(arguments.len());
                 hand_over(app.handle(), MAIN_WINDOW_LABEL, false, apart, move |_| startup_database_paths(arguments));
                 // After this start's own files: the later ones have waited for it.
                 if let Some(running) = running {
@@ -6338,7 +6339,7 @@ pub fn run() {
                 // windows are built before `run`, so every `Opened` — cold
                 // start included — already has one.)
                 let label = target_window(app).unwrap_or_else(|| MAIN_WINDOW_LABEL.to_string());
-                let apart = paths.iter().any(|path| is_looked_into(&app.state::<SessionAllowlist>(), path));
+                let apart = paths.iter().any(|path| is_looked_into(&app.state::<SessionAllowlist>(), path)).then_some(paths.len());
                 hand_over(app, &label, false, apart, move |allowlist| delivered_files(allowlist, &paths));
             }
             tauri::RunEvent::Exit => finish_app_exit(app),
@@ -8619,15 +8620,15 @@ mod tests {
         // Ten open, and six it could not open.
         assert_eq!(databases_in(&windows, &files, "main", now + OPENING), 10);
 
-        // What waits for a file before it to be looked into counts too, and is on its way there.
+        // Two that are looked into count, and what waits for them, which is on its way there.
         main.opening.lock().unwrap().clear();
-        let handed = HandedOver { files: paths[8..15].to_vec(), ..HandedOver::default() };
-        let look = main.handed_over.lock().unwrap().ask(16).unwrap();
+        let handed = HandedOver { files: paths[8..13].to_vec(), ..HandedOver::default() };
+        let look = main.handed_over.lock().unwrap().ask(16, 2).unwrap();
         assert_eq!(main.handed_over.lock().unwrap().known(handed), []);
-        assert_eq!(databases_in(&windows, &files, "main", now), 15);
+        assert_eq!(databases_in(&windows, &files, "main", now), 15, "ten open, three that wait and two looked into");
         assert_eq!(room(1).as_deref(), Some("main"));
         assert_eq!(room(2), None);
-        assert_eq!(window_with(&windows, &files, &live, &paths[14]).as_deref(), Some("main"));
+        assert_eq!(window_with(&windows, &files, &live, &paths[12]).as_deref(), Some("main"));
         assert_eq!(main.handed_over.lock().unwrap().looked(look, handed_over::Look::Failed).len(), 1);
         assert_eq!(databases_in(&windows, &files, "main", now), 10);
         fs::remove_dir_all(&dir).unwrap();
