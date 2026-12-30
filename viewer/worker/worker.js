@@ -208,7 +208,7 @@ import {
 import { buildFilteredSortSelect, readFilteredSort } from '../src/core/filtered-sort.ts';
 import { buildFilterConditions } from '../src/core/query-builder.ts';
 import { isReadStatement } from '../src/core/read-statement.ts';
-import { belongsInSession, endUnusedTransaction, writesUncounted } from '../src/core/console-session.ts';
+import { belongsInSession, endUnusedTransaction, headerMeasure, writesUncounted } from '../src/core/console-session.ts';
 import { foreignKeysAsked } from '../src/core/foreign-keys-pragma.ts';
 import { normalizeTablePageOptions } from '../src/core/table-pagination.ts';
 import {
@@ -2257,10 +2257,19 @@ let transactionMayHoldMore = false;
  * more. Cleared as transactionHoldsWork is.
  */
 let transactionHistory = { applied: new Map(), made: new Set(), unknown: false };
+/**
+ * Whether a console PRAGMA auto_vacuum changed what SQLite holds for it in the
+ * open transaction. SQLite takes the value as it compiles the statement and
+ * the file's only with the next transaction, so behind a ROLLBACK TO or a
+ * failure it goes on by a value the file does not have: it answers that one,
+ * and its COMMIT can take free pages off the file. Cleared as
+ * transactionHoldsWork is, and where a console run ends the transaction.
+ */
+let autoVacuumInDoubt = false;
 
 /** A transaction begins, or none is open. */
 function forgetTransactionState() {
-  transactionHoldsWork = transactionMayHoldMore = false;
+  transactionHoldsWork = transactionMayHoldMore = autoVacuumInDoubt = false;
   transactionHistory = { applied: new Map(), made: new Set(), unknown: false };
 }
 
@@ -3060,6 +3069,8 @@ function trackConsoleTransaction(countersAtStart) {
   // Before a pragma on the WebAssembly engine: whether Save would write the
   // database in WAL mode. No counter sees a journal mode that changes it.
   let savedWal = null;
+  // Before a pragma that sets a value in the file's header (compiling).
+  let measured = null;
   // later: a failure took back what the run changed after it had ended that transaction itself.
   const state = { known: atStart !== null, ended: null, byError: false, partial: false, later: false };
   const lastIndexOf = (name) => {
@@ -3074,6 +3085,16 @@ function trackConsoleTransaction(countersAtStart) {
     /** The counters after the run's own write between two statements (its mark), which is no statement's change. */
     rebase(now) { counters = now; },
     get pendingAtEnd() { return pending && connectionInTransaction() === true; },
+    /**
+     * Before the PRAGMA at `from` compiles, which is where some act: the value
+     * that shows a change of the file's header (headerMeasure). A semicolon in
+     * a comment of its own hides it here; after() then counts a change.
+     */
+    compiling(script, from) {
+      const start = statementStart(script, from);
+      const end = script.indexOf(';', start);
+      measured = readHeaderMeasure(headerMeasure(stripSqlComments(script.slice(start, end < 0 ? script.length : end))));
+    },
     /** Before a statement (its text) runs: its counters, unless the last statement's are still current. */
     before(rawText) {
       if (counters === null) counters = readConsoleCounters();
@@ -3103,9 +3124,15 @@ function trackConsoleTransaction(countersAtStart) {
       // indexes) count as changes when they succeed.
       const uncounted = succeeded && writesUncounted(text);
       const crossedWal = succeeded && savedWal !== null && savesInWalMode() !== savedWal;
+      // Behind the counters' read: outside a transaction SQLite takes the file's auto_vacuum with it.
+      const measure = readHeaderMeasure(headerMeasure(text));
+      const moved = measure !== null && (measured?.name !== measure.name || measured.value !== measure.value);
+      const setsAutoVacuum = measure?.name === 'auto_vacuum';
+      const setHeader = succeeded && (moved || (setsAutoVacuum && autoVacuumInDoubt));
+      if (setsAutoVacuum && moved && now === true) autoVacuumInDoubt = true;
       const changed = counters === COUNTERS_NOT_READ ? false : counters === null || after === null
         ? !undoing
-        : !undoing && (uncounted || crossedWal || after.changes > counters.changes || after.schema !== counters.schema || after.header !== counters.header);
+        : !undoing && (uncounted || crossedWal || setHeader || after.changes > counters.changes || after.schema !== counters.schema || after.header !== counters.header);
       counters = after;
       if (changed) {
         if (now === true) pending = true;
@@ -3124,7 +3151,7 @@ function trackConsoleTransaction(countersAtStart) {
         const committed = succeeded && (keyword === 'COMMIT' || keyword === 'END' || keyword === 'RELEASE');
         if (committed) kept = kept || pending;
         else if (!succeeded && pending && !startLive) state.later = true;
-        pending = false;
+        pending = autoVacuumInDoubt = false;
         made.length = 0;
         if (startLive) {
           startLive = false;
@@ -3140,7 +3167,7 @@ function trackConsoleTransaction(countersAtStart) {
           if (startLive) state.partial = true;
           made.length = 0;
         } else {
-          pending = made[at].pending;
+          pending = made[at].pending || autoVacuumInDoubt;
           made.length = at + 1;
         }
       }
@@ -3159,7 +3186,7 @@ function trackConsoleTransaction(countersAtStart) {
       if (inTxn !== true || connectionInTransaction() !== false) return;
       inTxn = false;
       if (pending && !startLive) state.later = true;
-      pending = false;
+      pending = autoVacuumInDoubt = false;
       made.length = 0;
       if (startLive) {
         startLive = false;
@@ -3179,6 +3206,16 @@ function readConsoleCounters() {
     return readCounters();
   } catch {
     return null;
+  }
+}
+
+/** What headerMeasure names, as main has it now; NaN, which equals nothing, where it cannot be read. */
+function readHeaderMeasure(name) {
+  if (name === null) return null;
+  try {
+    return { name, value: db.exec('PRAGMA main.' + name)[0]?.values?.[0]?.[0] };
+  } catch {
+    return { name, value: NaN };
   }
 }
 
@@ -3777,6 +3814,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           consoleTransaction.rebase(countersBefore);
         }
         if (mayWrite && markDue) markRun();
+        if (nextKeyword?.toUpperCase() === 'PRAGMA') consoleTransaction.compiling(script, scriptAt);
         // A statement that may change a key b-tree's order or take back what
         // a key-order read saw, counted before it compiles (a pragma acts while
         // it is prepared) and again below from its compiled text: a run that

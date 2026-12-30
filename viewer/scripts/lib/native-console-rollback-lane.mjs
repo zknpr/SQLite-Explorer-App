@@ -554,7 +554,49 @@ const CASES = [
             if (!same([...waiting, diskSql('PRAGMA page_count') < pages, after.unsaved, after.others], [null, true, true, true, false, 'free'])) wrong.push([script, ...waiting, pages, diskSql('PRAGMA page_count'), after]);
         }
         return [wrong.length === 0, JSON.stringify(wrong)];
-    }]
+    }],
+    // By the file, whatever value SQLite still holds for it after a rollback; a value the file has is no change.
+    ['a-change-of-auto-vacuum-waits-for-save', async ({ host, consoleRun, now, diskSql, reading }) => {
+        const wrong = [];
+        const mode = () => diskSql('PRAGMA auto_vacuum');
+        // Without auto-vacuum it, and page_size, set nothing until the VACUUM behind them.
+        const made = await consoleRun('COMMIT; PRAGMA auto_vacuum = FULL; PRAGMA page_size = 1024; VACUUM');
+        if (!same([made.error ?? null, mode(), diskSql('PRAGMA page_size'), (await now()).unsaved], [null, 1, 1024, false])) wrong.push(['made', made.error, mode()]);
+        for (const [script, before, after] of [
+            ['PRAGMA auto_vacuum = INCREMENTAL', 1, 2],
+            ['COMMIT; PRAGMA auto_vacuum = INCREMENTAL', 1, 2],
+            ['ROLLBACK; PRAGMA "auto_vacuum"(1)', 2, 1],
+            ['PRAGMA auto_vacuum = 2; ROLLBACK; PRAGMA auto_vacuum = 2', 1, 2],
+            ['COMMIT; PRAGMA auto_vacuum = 2; ROLLBACK; PRAGMA main.auto_vacuum = 2', 1, 2],
+            ['SAVEPOINT s; PRAGMA auto_vacuum = 1; ROLLBACK TO s; PRAGMA auto_vacuum = 1', 2, 1],
+            ['PRAGMA auto_vacuum = 1', 1, 1],
+            ['COMMIT; PRAGMA auto_vacuum = NONE', 1, 1],
+            ['PRAGMA auto_vacuum = 2; ROLLBACK', 1, 1]
+        ]) {
+            await reading(`PRAGMA auto_vacuum = ${before}`, () => {});
+            const run = await consoleRun(script);
+            const waiting = await now();
+            const kept = mode();
+            await host.saveToDisk();
+            const saved = await now();
+            const changes = before !== after;
+            if (!same([run.error ?? null, waiting.unsaved, waiting.others, kept, mode(), saved.unsaved, saved.others],
+                [null, changes, changes ? 'locked out' : 'free', before, after, false, 'free'])) wrong.push([script, run.error ?? null, waiting, kept, mode(), saved]);
+        }
+        // SQLite would take the free pages off the file at the COMMIT, as FULL does, though the ROLLBACK TO took FULL back.
+        await reading('PRAGMA auto_vacuum = 2; CREATE TABLE f (b); INSERT INTO f VALUES (zeroblob(50000)); DROP TABLE f', () => {});
+        const pages = diskSql('PRAGMA page_count');
+        await consoleRun('SAVEPOINT s; PRAGMA auto_vacuum = 1; ROLLBACK TO s');
+        if (!same([host.hasUnsavedChanges(), diskSql('PRAGMA page_count')], [true, pages])) wrong.push(['free pages', pages, diskSql('PRAGMA page_count')]);
+        return [wrong.length === 0, JSON.stringify(wrong)];
+    }],
+    ['the-first-page-of-an-empty-file-waits-for-save', async ({ host, consoleRun, size }) => {
+        const run = await consoleRun('PRAGMA user_version = 0');
+        const waiting = [run.error ?? null, host.hasUnsavedChanges(), size()];
+        await host.saveToDisk();
+        const outcome = [...waiting, host.hasUnsavedChanges(), size() > 0, (await consoleRun('PRAGMA user_version = 0')).mutated];
+        return [same(outcome, [null, true, 0, false, true, false]), JSON.stringify(outcome)];
+    }, { empty: true }]
 ];
 
 /**
@@ -569,7 +611,7 @@ export async function runConsoleRollbackCase(binary, scratch, note) {
         const dbPath = path.join(scratch, 'console-rollback-' + name + '.sqlite');
         for (const suffix of ['', '-journal', '-wal', '-shm']) fs.rmSync(dbPath + suffix, { force: true });
         const seed = new DatabaseSync(dbPath);
-        seed.exec(SEED);
+        if (!caseOptions?.empty) seed.exec(SEED);
         seed.close();
         const { bridge, sidecars } = makeLaneBridge(binary, { maxUndoMemory: 50 * 1024 * 1024, queryTimeout: caseOptions?.queryTimeout });
         if (caseOptions?.instantCommit) {
@@ -596,6 +638,7 @@ export async function runConsoleRollbackCase(binary, scratch, note) {
                     seen = refreshes;
                     return host.invoke('runConsole', [sql, {}]);
                 },
+                size: () => fs.statSync(dbPath).size,
                 // What the page was told SQLite took back by itself.
                 lost,
                 // The grid was asked to refresh since the last console run began.

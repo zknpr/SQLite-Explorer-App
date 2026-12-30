@@ -14,7 +14,12 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   session itself (its `COMMIT`, `END` or `ROLLBACK`) has it opened again before its next change (`worker.js`
   `openSessionAgain`), which waits for Save like any console change; what counts as one is a list
   (`src/core/console-session.ts`, which reads a pragma's name, in quotes too, for this and for what counts as unsaved).
-  Everything else right behind that `COMMIT` or `ROLLBACK` runs in autocommit, as it is
+  Where no counter sees what a pragma sets in the file's header (`auto_vacuum` between FULL and INCREMENTAL,
+  `default_cache_size`, which only the WebAssembly engine has, and the first page any of them gives an empty file), its
+  value is read before the statement compiles and after it ran (`headerMeasure`, `trackConsoleTransaction`): a value the
+  file has already is no change. SQLite holds a new `auto_vacuum` value past a `ROLLBACK TO` and a failure, and its `COMMIT` goes
+  by it, so until that transaction ends each such pragma counts as a change, and a `ROLLBACK TO` behind one leaves the run
+  unsaved (`autoVacuumInDoubt`). Everything else right behind that `COMMIT` or `ROLLBACK` runs in autocommit, as it is
   written, and a change that left nothing in the session ends it at once (`endUnusedSession`). So no run leaves a
   transaction that it opened, or that a script opened behind its own end of the session, open with nothing unsaved in it,
   and with it a lock: a `BEGIN` or `SAVEPOINT` left there is gone for the next run. A program that reads a rollback-journal file refuses
@@ -22,7 +27,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   error of the statement, or of the run where the frame ends it (`commitError`, `desktop-host.js` `withCommitRefused`),
   beside the results so far. A run refused before its first statement leaves nothing open either. After a
   write in the same run, statements that cannot run in an open transaction (`VACUUM`, `BEGIN`, some pragmas) are refused
-  or have no effect, as in a run that starts with that write: they belong right behind a `COMMIT`. SQLite ignores
+  or have no effect, as in a run that starts with that write: they belong right behind a `COMMIT`. A `page_size`, or an
+  `auto_vacuum` that only a `VACUUM` brings about, is no such write, and the `VACUUM` behind it runs. SQLite ignores
   `PRAGMA foreign_keys` without a word in any open transaction, the session's or, on WebAssembly, the user's own
   `BEGIN`: the run then says so in its `notice` (`worker.js` `ignoredForeignKeysNotice`), judged by the value after the
   statement against the one asked for (`src/core/foreign-keys-pragma.ts`). Natively it names Configuration as the way,

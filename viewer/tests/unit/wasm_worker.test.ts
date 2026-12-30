@@ -12507,6 +12507,53 @@ describe('console runs count what they change, whatever reads come first', () =>
         }
     });
 
+    const headerField = async (worker: WorkerHarness, offset: number) =>
+        Buffer.from((await worker.invoke('exportDatabase', 'test.db')).slice(0, 100)).readUInt32BE(offset);
+    const changed = [true, 0, true, false];
+    const same = [false, 0, true, false];
+
+    it('counts a change of auto_vacuum, which no counter sees, by what the file holds', async () => {
+        const worker = await createWorkerHarness();
+        const incremental = () => headerField(worker, 64);
+        // Without auto-vacuum the pragma changes nothing until a VACUUM.
+        await worker.invoke('runConsole', 'CREATE TABLE t (x)');
+        assert.deepStrictEqual(await outcome(worker, 'PRAGMA auto_vacuum = FULL'), same);
+        assert.deepStrictEqual(await outcome(worker, 'VACUUM'), changed);
+        for (const [sql, expected, flag] of [
+            ['PRAGMA auto_vacuum = FULL', same, 0],
+            ['PRAGMA auto_vacuum = NONE', same, 0],
+            ['PRAGMA auto_vacuum = INCREMENTAL', changed, 1],
+            ['PRAGMA "auto_vacuum"(2)', same, 1],
+            ['SELECT 1; pragma main . [auto_vacuum] = 1', changed, 0],
+            ['BEGIN; PRAGMA auto_vacuum = 2; COMMIT', changed, 1],
+            // SQLite goes on with the value a ROLLBACK took back until it reads the file again.
+            ['BEGIN; PRAGMA auto_vacuum = 1; ROLLBACK', same, 1],
+            ['PRAGMA auto_vacuum = 1', changed, 0],
+            ['BEGIN; PRAGMA auto_vacuum = 2; ROLLBACK; PRAGMA auto_vacuum = 2', changed, 1],
+            ['BEGIN; SAVEPOINT s; PRAGMA auto_vacuum = 1; ROLLBACK TO s; PRAGMA auto_vacuum = 1; COMMIT', changed, 0],
+            ['PRAGMA auto_vacuum = 1', same, 0]
+        ] as const) {
+            assert.deepStrictEqual([await outcome(worker, sql), await incremental()], [expected, flag], sql);
+        }
+        // Behind a ROLLBACK TO, and behind a pragma that failed, the value SQLite holds is not the file's.
+        assert.deepStrictEqual(await outcome(worker, 'BEGIN; SAVEPOINT s; PRAGMA auto_vacuum = 2; ROLLBACK TO s'), [true, 0, true, true]);
+        assert.deepStrictEqual(await outcome(worker, 'ROLLBACK; BEGIN; PRAGMA query_only = 1; PRAGMA auto_vacuum = 2'), [false, 0, false, false]);
+        assert.deepStrictEqual(await outcome(worker, 'PRAGMA query_only = 0; PRAGMA auto_vacuum = 2'), [true, 0, true, true]);
+        await worker.invoke('runConsole', 'COMMIT');
+        assert.equal(await incremental(), 1);
+    });
+
+    it('counts a change of default_cache_size, and the first page a pragma gives an empty file', async () => {
+        const worker = await createWorkerHarness();
+        assert.deepStrictEqual(await outcome(worker, 'PRAGMA default_cache_size = 100'), changed);
+        assert.equal(await headerField(worker, 48), 100);
+        assert.deepStrictEqual(await outcome(worker, 'PRAGMA default_cache_size = 100'), same);
+        const empty = await createWorkerHarness();
+        assert.deepStrictEqual(await outcome(empty, 'PRAGMA auto_vacuum = FULL'), same, 'SQLite does not take it there');
+        assert.deepStrictEqual(await outcome(empty, 'PRAGMA user_version = 0'), changed);
+        assert.deepStrictEqual(await outcome(empty, 'PRAGMA user_version = 0; PRAGMA application_id(0)'), same);
+    });
+
     it('stops at the statement whose counters cannot be read, before it runs', async () => {
         const worker = await seeded();
         await worker.invoke('runConsole', "ATTACH ':memory:' AS pragma");

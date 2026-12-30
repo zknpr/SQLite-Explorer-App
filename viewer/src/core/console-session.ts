@@ -21,7 +21,7 @@ const pragma = (text: string) => (firstWord(text) !== 'PRAGMA' ? ''
 /** A pragma that writes pages: statistics, free pages. */
 const PAGES_PRAGMA = /^(?:optimize|incremental_vacuum)\b/i;
 /** One that sets a value in the file's header. */
-const HEADER_PRAGMA = /^(?:user_version|application_id|schema_version)\s*[=(]/i;
+const HEADER_PRAGMA = /^(user_version|application_id|schema_version|auto_vacuum|default_cache_size)\s*[=(]/i;
 
 /** `text`: one statement that is no read (read-statement.ts), from its first word and without comments. */
 export function belongsInSession(text: string): boolean {
@@ -31,6 +31,19 @@ export function belongsInSession(text: string): boolean {
 /** Whether a statement, given as belongsInSession takes it, writes pages that no change counter sees (worker.js trackConsoleTransaction). */
 export function writesUncounted(text: string): boolean {
     return ['ANALYZE', 'REINDEX'].includes(firstWord(text)) || PAGES_PRAGMA.test(pragma(text));
+}
+
+/**
+ * The pragma whose value, read before and after a statement given as
+ * belongsInSession takes it, tells that it changed the file's header where the
+ * change counters do not: its own for auto_vacuum and default_cache_size, the
+ * page count for the others, whose values the counters see, but not the first
+ * page that setting one gives an empty file. Null for any other statement.
+ */
+export function headerMeasure(text: string): string | null {
+    const name = HEADER_PRAGMA.exec(pragma(text))?.[1].toLowerCase();
+    if (name === undefined) return null;
+    return ['auto_vacuum', 'default_cache_size'].includes(name) ? name : 'page_count';
 }
 
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));

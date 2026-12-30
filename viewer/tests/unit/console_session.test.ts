@@ -6,22 +6,22 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { belongsInSession, endUnusedTransaction, writesUncounted } from '../../src/core/console-session';
+import { belongsInSession, endUnusedTransaction, headerMeasure, writesUncounted } from '../../src/core/console-session';
 
 const inSession = [
   'INSERT INTO t VALUES (1)', 'REPLACE INTO t VALUES (1)', 'UPDATE t SET v = 1', 'update t set v = 1', 'DELETE FROM t',
   'WITH c AS (SELECT 1) DELETE FROM t', 'CREATE TABLE t (i)', 'CREATE TEMP TABLE t (i)', 'DROP TABLE t', 'ALTER TABLE t ADD COLUMN w',
   'REINDEX', 'ANALYZE;', 'PRAGMA user_version = 5', 'PRAGMA main.user_version=5', 'pragma "main" . "user_version" (5)', 'PRAGMA[application_id]=1',
-  'PRAGMA schema_version = 9', 'PRAGMA optimize', 'PRAGMA main.optimize(0x10002);', 'PRAGMA incremental_vacuum(3)'
+  'PRAGMA schema_version = 9', 'PRAGMA auto_vacuum = 1', 'PRAGMA main."auto_vacuum"(FULL)', 'PRAGMA default_cache_size = 100', 'PRAGMA optimize', 'PRAGMA main.optimize(0x10002);', 'PRAGMA incremental_vacuum(3)'
 ];
 const asWritten = [
   // SQLite refuses or ignores these inside a transaction.
   'VACUUM', "VACUUM INTO 'x'", "ATTACH 'x' AS y", 'DETACH y', 'PRAGMA journal_mode = WAL', 'PRAGMA foreign_keys = ON', 'PRAGMA synchronous = OFF',
-  'PRAGMA wal_checkpoint', 'PRAGMA locking_mode = EXCLUSIVE', 'PRAGMA auto_vacuum = 1', 'PRAGMA page_size = 4096', 'PRAGMA query_only = 1',
+  'PRAGMA wal_checkpoint', 'PRAGMA locking_mode = EXCLUSIVE', 'PRAGMA page_size = 4096', 'PRAGMA query_only = 1',
   // The user's own transaction.
   'BEGIN', 'BEGIN IMMEDIATE', 'COMMIT', 'END', 'ROLLBACK', 'ROLLBACK TO s', 'SAVEPOINT s', 'RELEASE s',
   // These read.
-  'SELECT 1', 'VALUES (1)', 'EXPLAIN UPDATE t SET v = 1', 'PRAGMA user_version', 'PRAGMA user_version;', 'PRAGMA table_info(user_version)',
+  'SELECT 1', 'VALUES (1)', 'EXPLAIN UPDATE t SET v = 1', 'PRAGMA user_version', 'PRAGMA user_version;', 'PRAGMA auto_vacuum', 'PRAGMA table_info(user_version)',
   // Not a statement SQLite knows, or a word that only starts like one.
   '', 'UPDATED t', 'INSERTS', 'PRAGMA user_versions = 5', '"UPDATE" t'
 ];
@@ -37,6 +37,14 @@ test('a statement that writes pages no counter sees is one with its pragma\'s na
   assert.deepEqual(uncounted.filter(sql => !writesUncounted(sql)), []);
   assert.deepEqual(['UPDATE t SET v = 1', 'PRAGMA user_version = 5', 'PRAGMA "incremental_vacuums"', 'PRAGMA optimizer', 'PRAGMA table_info("incremental_vacuum")',
     'PRAGMA auto_vacuum', 'SELECT 1', ''].filter(writesUncounted), []);
+});
+
+test('a pragma that sets a value in the header is measured by what shows its change', () => {
+  const measured = { "PRAGMA auto_vacuum = 'FULL'": 'auto_vacuum', 'pragma"main".[Auto_Vacuum](2);': 'auto_vacuum', 'PRAGMA default_cache_size=9': 'default_cache_size',
+    'PRAGMA user_version = 0': 'page_count', 'PRAGMA main.application_id(1)': 'page_count', 'PRAGMA `schema_version` = 3': 'page_count' };
+  assert.deepEqual(Object.keys(measured).map(headerMeasure), Object.values(measured));
+  assert.deepEqual(['PRAGMA auto_vacuum', 'PRAGMA user_version;', 'PRAGMA auto_vacuums = 1', 'PRAGMA page_size = 1024', 'PRAGMA table_info("auto_vacuum")', 'PRAGMA incremental_vacuum(1)',
+    'UPDATE auto_vacuum SET a = 1', ''].filter(sql => headerMeasure(sql) !== null), []);
 });
 
 test('an unused transaction ends by COMMIT, by ROLLBACK where that is refused, and what still holds it open is said', () => {

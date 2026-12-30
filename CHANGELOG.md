@@ -21,8 +21,10 @@
   then, and now also shows what the run had read; temporary tables the run made are gone. A `BEGIN` or
   `SAVEPOINT` left open behind the script's own `COMMIT` or `ROLLBACK`, with nothing changed in it, ends
   with the run too.
-- `PRAGMA "incremental_vacuum"`, with the name in quotes, now counts as an unsaved change, as it does
-  without them. Before, it did not, and on the native engine it changed the file at once.
+- In the SQL console, `PRAGMA auto_vacuum` between FULL and INCREMENTAL, `PRAGMA default_cache_size`
+  (WebAssembly engine), `PRAGMA "incremental_vacuum"` with the name in quotes, and a pragma that gives an
+  empty file its first page, such as `user_version = 0`, now count as unsaved changes. Before, they did
+  not, and on the native engine they changed the file at once.
 
 ## 0.5.3
 
