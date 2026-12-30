@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- When Add Row, Add Column, Create Table, a delete or saving a view fails and its dialog is closed by
+  then, a message that stays now gives the reason and what was typed. On the native engine, SQLite can
+  take back every unsaved change with such a failure, as on a disk error. The app then loads the table
+  again, which closes the dialog. Before, it did not say that the changes were gone.
+
 ## 0.5.3
 
 ### Unsaved changes and Save

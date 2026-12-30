@@ -17,6 +17,7 @@ import { keepEnterSingleLine, pasteWithoutTrailingLineBreak } from './text-edito
 import { noteEditIntent } from './edit-intent.js';
 import { operationDatabase } from './operation-database.js';
 import { changeShownRows, reloadChangedTable, shownRowsOf } from './shown-rows.js';
+import { showChangeFailed } from './unsaved-notice.js';
 
 let isSubmittingAddRow = false;
 let isSubmittingDelete = false;
@@ -64,14 +65,6 @@ function mayBeIncompleteInputValue(value) {
     const probe = document.createElement('input');
     probe.value = 'x'.repeat(INPUT_VALUE_LIMIT + 1);
     return probe.value.length <= INPUT_VALUE_LIMIT;
-}
-
-/**
- * A switch to another database closes the dialogs, so a refusal that comes
- * after it has none to stand in: the status line names the database it is about.
- */
-function reportFailureElsewhere(database, operation, err) {
-    if (!database.isCurrent()) updateStatus(`${operation} failed in ${database.name}: ${getErrorMessage(err)}`);
 }
 
 function snapshotAddRowSession() {
@@ -334,6 +327,7 @@ async function submitAddRowOnce() {
     // table the user switched to while the insert RPC was in flight.
     const targetTable = session.table;
     const database = operationDatabase();
+    const typed = Array.from(inputs, input => [input.dataset.column, input.value]);
 
     try {
         updateStatus('Inserting row...');
@@ -362,7 +356,7 @@ async function submitAddRowOnce() {
     } catch (err) {
         console.error('Insert failed:', err);
         if (isCurrentSession()) reportInDialog('addRowModal', `Error: ${getErrorMessage(err)}`);
-        reportFailureElsewhere(database, `Add Row to ${targetTable}`, err);
+        if (!isCurrentSession() || !database.isCurrent()) showChangeFailed(database, ['Add Row to ', targetTable], err, typed);
     }
 }
 
@@ -486,6 +480,14 @@ async function submitDeleteOnce() {
     }
 }
 
+/**
+ * Whether nothing on screen says why a delete failed: its confirmation is gone
+ * (showChangeFailed), or it had none (⌘⌫) and the page was loaded again under it.
+ */
+function isDeleteUnseen(session, isCurrentSession, database) {
+    return !isCurrentSession() || !database.isCurrent() || session.contentGeneration !== state.contentGeneration;
+}
+
 async function submitDeleteRows(session, isCurrentSession) {
     const rowIds = session.rowIds;
     if (rowIds.length === 0) {
@@ -557,7 +559,7 @@ async function submitDeleteRows(session, isCurrentSession) {
         if (isCurrentSession() && state.selectedTable === targetTable) {
             updateStatus(message);
         }
-        reportFailureElsewhere(database, `Delete from ${targetTable}`, err);
+        if (isDeleteUnseen(session, isCurrentSession, database)) showChangeFailed(database, ['Delete from ', targetTable], err);
     }
 }
 
@@ -572,9 +574,12 @@ async function submitDeleteColumns(session, isCurrentSession) {
         return;
     }
 
+    // As `created` of submitCreateTableOnce.
+    let dropped = false;
     try {
         updateStatus('Deleting columns...');
         const result = await backendApi.deleteColumns(table, columnNames);
+        dropped = true;
 
         // If user cancelled the operation (e.g., declined to drop dependent indexes), don't reload
         if (result && result.cancelled) {
@@ -626,7 +631,7 @@ async function submitDeleteColumns(session, isCurrentSession) {
         if (isCurrentSession() && state.selectedTable === table) {
             updateStatus(message);
         }
-        reportFailureElsewhere(database, `Drop column from ${table}`, err);
+        if (!dropped && isDeleteUnseen(session, isCurrentSession, database)) showChangeFailed(database, ['Drop column from ', table], err);
     }
 }
 
@@ -779,6 +784,9 @@ export function removeColumnDefinition(colId) {
     focusTarget?.focus();
 }
 
+/** A column as it was typed, for showChangeFailed. */
+const typedColumn = (name, type, defaultValue = '') => [name, type, defaultValue].filter(Boolean).join(' ');
+
 export async function submitCreateTable() {
     if (isSubmittingCreateTable) return;
     isSubmittingCreateTable = true;
@@ -860,10 +868,13 @@ async function submitCreateTableOnce() {
         return;
     }
 
+    // What fails behind it is the reading of the tables, which says so itself (refreshSchema).
+    let created = false;
     try {
         updateStatus(operationStatus);
         if (withoutRowid) await backendApi.createTable(tableName, colDefs, { withoutRowid: true });
         else await backendApi.createTable(tableName, colDefs);
+        created = true;
 
         await refreshSchema();
         if (isCurrentSession()) {
@@ -880,7 +891,11 @@ async function submitCreateTableOnce() {
     } catch (err) {
         console.error('Create table failed:', err);
         if (isCurrentSession()) reportInDialog('createTableModal', `Error: ${getErrorMessage(err)}`);
-        reportFailureElsewhere(database, `Create Table ${tableName}`, err);
+        if (!created && (!isCurrentSession() || !database.isCurrent())) {
+            showChangeFailed(database, ['Create Table ', tableName], err, [
+                ['columns', colDefs.map(column => typedColumn(column.name, column.type, column.defaultValue)).join(', ')]
+            ]);
+        }
     }
 }
 
@@ -964,6 +979,8 @@ async function submitAddColumnOnce() {
     } catch (err) {
         console.error('Add column failed:', err);
         if (isCurrentSession()) reportInDialog('addColumnModal', `Error: ${getErrorMessage(err)}`);
-        reportFailureElsewhere(database, `Add Column to ${table}`, err);
+        if (!isCurrentSession() || !database.isCurrent()) {
+            showChangeFailed(database, ['Add Column to ', table], err, [['column', typedColumn(columnName, columnType, defaultValue)]]);
+        }
     }
 }

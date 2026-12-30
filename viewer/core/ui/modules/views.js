@@ -12,6 +12,7 @@ import { handleTextareaTab, resetTextareaTabFocusEscape } from './text-editor.js
 import { invalidateAllCounts } from './count-cache.js';
 import { saveHint } from './platform.js';
 import { operationDatabase } from './operation-database.js';
+import { showChangeFailed } from './unsaved-notice.js';
 import {
     isViewDefinitionConflictError,
     isViewSourceChangedError,
@@ -358,6 +359,8 @@ async function saveDraft() {
     }
     if (reloadLatest) reloadLatest.disabled = true;
     hideReloadDefinitionOffer();
+    // What fails behind it is the reading of the tables, which says so itself (refreshSchema).
+    let saved = false;
     try {
         if (!await validateDraft(draft, modalSession)) return;
         if (!isCurrentModalSession(modalSession)) return;
@@ -387,6 +390,7 @@ async function saveDraft() {
                 targetDefinitionTriggers
             )
             : await backendApi.createView(draft.name, draft.selectSql);
+        saved = true;
         if (result?.cancelled) {
             if (isCurrentModalSession(modalSession)) setFeedback('Edit cancelled.');
             if (result.message) updateStatus(result.message);
@@ -434,7 +438,10 @@ async function saveDraft() {
             else setFeedback(getErrorMessage(err), true);
         }
         if (modalSession === activeViewModalSession) updateStatus(`Error: ${getErrorMessage(err)}`);
-        if (!database.isCurrent()) updateStatus(`Saving view ${targetView ?? draft.name} failed in ${database.name}: ${getErrorMessage(err)}`);
+        else if (!saved) {
+            showChangeFailed(database, ['Saving view ', targetView ?? draft.name], err, [['query', draft.selectSql]],
+                { status: !isCurrentModalSession(activeViewModalSession) });
+        }
     } finally {
         savingViewSessions.delete(modalSession);
         if (modalSession === activeViewModalSession) {

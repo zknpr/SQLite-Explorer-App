@@ -54,7 +54,7 @@ const largeEditor = {
 };
 // How long another database waits for the answer to a value typed in this one.
 const LEAVE_DATABASE_WAIT_MS = 1000;
-// How much of a typed text the status line repeats when no editor shows it any more.
+// How much of a typed text a message repeats when no editor or dialog shows it any more.
 const TOLD_TEXT_CODE_UNITS = 200;
 // The last message that did so (tellText).
 let toldText = '';
@@ -443,8 +443,10 @@ function tellNotChanged({ table, columnName }, why, text, reload) {
     void tellText(`${table}.${columnName} was not changed: ${why}. ${typedText(text)}`, reload);
 }
 
-const typedText = (text) =>
-    `Typed text: "${text.length > TOLD_TEXT_CODE_UNITS ? `${text.slice(0, TOLD_TEXT_CODE_UNITS)}…` : text}"`;
+/** As much of a typed text as a message repeats. */
+export const toldPart = (text) => (text.length > TOLD_TEXT_CODE_UNITS ? `${text.slice(0, TOLD_TEXT_CODE_UNITS)}…` : text);
+
+const typedText = (text) => `Typed text: "${toldPart(text)}"`;
 
 /** A reason with a sentence behind it. */
 const asSentence = (reason) => (reason.endsWith('.') ? reason : `${reason}.`);

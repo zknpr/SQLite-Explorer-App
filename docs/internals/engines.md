@@ -30,8 +30,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   leaves the transaction open and other programs locked out, as an unsaved change does. A history that cannot
   be written again is lost whole, and the answer says so (`historyLost`), on which the host forgets what could
   be redone. The answer's `nativeSession` tells the host that no transaction is open. A change whose failure ended the
-  transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). A
-  statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
+  transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). The host has
+  the page loaded again before it answers, which closes the dialogs, so the page says it in a message that stays,
+  with what was typed in the dialog (`unsaved-notice.js` `showChangeFailed`). A statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
   refuses its writes and rolls it back at the `COMMIT`: with unsaved changes, that statement's error
   says so (`damageWarning`). A console SELECT still reads the changes, which is why the native column
   probe goes on answering "no columns" there. A Save whose transaction ended
