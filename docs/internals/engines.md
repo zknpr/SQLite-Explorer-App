@@ -58,7 +58,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   before it, and with the changes lost meanwhile nothing would be unsaved and it would answer "Saved". So a loss leaves
   its error on the database (`noteLoss`, `commitEndedTransaction`), and a Save, or the Save before an export, compares
   it with the one it found as it was asked for (`saveToDisk` `loss`, `saveAsked`). The table counts as loaded again only
-  when the page says so (`reloadGrid`). The native lane's `lost-session` cases provoke it: a
+  when the page says so (`reloadGrid`). Until then, the wait for that answer included, a Save says that the changes are
+  gone, whether a read, a change that failed, a console run or its `ROLLBACK` took them (`reloadWithout`,
+  `entry.failedCommit`); a tab behind another is read, and the mark taken off, when it comes forward (`activateEntry`). The native lane's `lost-session` cases provoke it: a
   `-wal` cut short under the sidecar. The WebAssembly engine has no session transaction, and its file is in memory.
   A WebAssembly Save writes the image the worker exports, and marks as saved the history as it stood when
   that image was taken (`exportForSave`): a change made while the file is written, or while the user

@@ -7,7 +7,8 @@
 - On the native engine, when reading the file fails, as on a network drive that went away, SQLite can
   take back every unsaved change. The app now says so in a message that stays, and loads the table
   again. Before, it went on showing them as unsaved, and a later Save could say
-  "Saved" although only the changes made after the error were written.
+  "Saved" although only the changes made after the error were written. Until the table is loaded
+  again it may still show the lost changes: a Save then says that they were lost instead of "Saved".
 - On the native engine, a value that cannot be read from the file no longer leaves the database
   unusable until it is opened again.
 - On the native engine, when the app cannot look at the database file for a moment, as when its

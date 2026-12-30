@@ -14,6 +14,7 @@ async function losingSession(options: Record<string, unknown> = {}) {
   const { engine, bridge } = session;
   let lost = 0;
   let failing: string | null = null;
+  let failingRun: Record<string, unknown> | null = null;
   const { nativeRpc } = bridge;
   bridge.nativeRpc = async (dbId: string, json: string) => {
     const { content } = JSON.parse(json);
@@ -27,6 +28,15 @@ async function losingSession(options: Record<string, unknown> = {}) {
       Object.assign(answer.content, { success: false, errorMessage: 'disk I/O error' });
       if (answer.content.nativeSession || content.payload[0] === 'COMMIT') answer.content.nativeSession = { open: false };
     }
+    // A console run that ends the transaction answers, and says how.
+    if (failingRun && content.targetMethod === 'runConsole') {
+      const outcome = failingRun;
+      failingRun = null;
+      if (outcome.error) lose();
+      else { engine.open = false; engine.pending.length = 0; }
+      Object.assign(answer.content.data, outcome);
+      answer.content.nativeSession = { open: false };
+    }
     if (lost > 0) answer.content.sessionsLost = lost;
     return JSON.stringify(answer);
   };
@@ -34,6 +44,7 @@ async function losingSession(options: Record<string, unknown> = {}) {
   return {
     ...session, lose,
     failNext: (method: string) => { failing = method; },
+    failNextRun: (outcome = { error: 'disk I/O error', rolledBack: true, rolledBackTo: 'transaction', rolledBackBy: 'error' } as Record<string, unknown>) => { failingRun = outcome; },
     losses: () => session.told.filter(([name]) => name === 'changesLost').map(([, notice]) => notice)
   };
 }
@@ -106,21 +117,87 @@ test('a Save that waits for another program ends, and is not called saved', asyn
 });
 
 // What the page answers a refresh with (desktop-viewer.js refreshContent), and a call that fails.
-for (const [name, answer] of [['answers that it could not', async () => ({ success: false })], ['fails', async () => { throw new Error('gone'); }]] as const) {
-  test(`where the grid could not be read again (the page ${name}), the next Save says it once more`, async () => {
-    const { host, edit, failNext } = await losingSession();
-    await edit('one');
-    let broken = true;
-    host.setWebviewMethods({ refreshContent: async () => (broken ? answer() : { success: true }) });
+const UNREAD = [['answers that it could not', async () => ({ success: false })], ['fails', async () => { throw new Error('gone'); }]] as const;
+// Each way the changes can go: only the first is told in a message of its own.
+const LOSSES = {
+  'a read': async ({ host, failNext }: any) => {
     failNext('getTableInfo');
     await assert.rejects(read(host), /disk I\/O error/);
+  },
+  'an edit': async ({ edit, engine }: any) => {
+    engine.endOnEdit = true;
+    await assert.rejects(edit('two'), /were discarded/);
+    engine.endOnEdit = false;
+  },
+  'a console run': async ({ host, failNextRun }: any) => {
+    failNextRun();
+    assert.match((await host.invoke('runConsole', ['SELECT 1', {}])).notice, /were discarded/);
+  },
+  'a ROLLBACK in the console': async ({ host, failNextRun }: any) => {
+    failNextRun({ rolledBack: true, rolledBackTo: 'transaction' });
+    await host.invoke('runConsole', ['ROLLBACK', {}]);
+  }
+};
+for (const [name, answer] of UNREAD) {
+  for (const [what, lose] of Object.entries(LOSSES)) {
+    test(`where ${what} lost them and the grid could not be read again (the page ${name}), the next Save says it once more`, async () => {
+      const session = await losingSession();
+      const { host, edit } = session;
+      await edit('one');
+      let broken = true;
+      host.setWebviewMethods({ refreshContent: async () => (broken ? answer() : { success: true }) });
+      await lose(session);
+      await settled();
+      assert.equal(host.hasUnsavedChanges(), false);
+      await assert.rejects(host.saveToDisk(), /lost before this Save \((disk I\/O error|database or disk is full|rolled back in the SQL console)\)/, 'while it cannot be read');
+      broken = false;
+      await assert.rejects(host.saveToDisk(), /lost before this Save \((disk I\/O error|database or disk is full|rolled back in the SQL console)\)/);
+      await host.saveToDisk();
+    });
+  }
+}
+
+for (const [what, lose] of Object.entries(LOSSES)) {
+  test(`a Save asked for while the table is still being read again after ${what} lost them is not called saved`, async () => {
+    const session = await losingSession();
+    const { host, edit } = session;
+    await edit('one');
+    let answer: (value: unknown) => void = () => {};
+    const reading = new Promise<void>(started => {
+      host.setWebviewMethods({ refreshContent: () => { started(); return new Promise(resolve => { answer = resolve; }); } });
+    });
+    const losing = lose(session);
+    await reading;
+    const save = host.saveToDisk().then(() => 'saved', (error: Error) => error.message);
     await settled();
-    await assert.rejects(host.saveToDisk(), /failed \(disk I\/O error\)/, 'while it cannot be read');
-    broken = false;
-    await assert.rejects(host.saveToDisk(), /failed \(disk I\/O error\)/);
-    await host.saveToDisk();
+    host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+    answer({ success: false });
+    await losing;
+    assert.notEqual(await save, 'saved');
   });
 }
+
+test('lost behind another tab, they are said again only where the tab could not be read as it came forward', async () => {
+  for (const readable of [true, false]) {
+    const { host, edit, lose, engine } = await losingSession();
+    await edit('one');
+    const first = host.activeDatabaseId();
+    engine.before = async (content: any) => {
+      if (content.targetMethod !== 'getTableInfo') return;
+      engine.before = undefined;
+      await host.openFromShellPath('/tmp/b.db');
+      lose();
+    };
+    await read(host);
+    await settled();
+    assert.notEqual(host.activeDatabaseId(), first);
+    host.setWebviewMethods({ refreshContent: async () => ({ success: readable }) });
+    await host.openFromShellPath('/tmp/a.db');
+    assert.equal(host.activeDatabaseId(), first);
+    if (!readable) await assert.rejects(host.saveToDisk(), /lost before this Save/);
+    else await host.saveToDisk();
+  }
+});
 
 test('a refresh that a newer one replaced is no failed one', async () => {
   const { host, edit, failNext } = await losingSession();

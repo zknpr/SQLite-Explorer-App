@@ -147,6 +147,24 @@ const CASES = [
             same([codes(), told.length], ['a second c', 0], 'the file');
         }
     },
+    // The table cannot be read again either, so it still shows the lost edit.
+    ...Object.entries({
+        'a console query': ({ host }) => host.invoke('runConsole', ['SELECT v FROM big WHERE id > 300', { maxRows: 50 }]).then(JSON.stringify),
+        'an edit': ({ call }) => call('updateCellBatch', 'big', [{ rowId: 350, column: 'v', value: 'x' }], 'Edit', EDIT_LIMIT)
+    }).map(([what, lose]) => ({
+        name: `${what} that fails beside a table that stays unread: the next Save is none, until the table is read`,
+        async run({ host, edit, call, failing, codes }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            let unread = true;
+            host.setWebviewMethods({ refreshContent: async () => ({ success: !unread }) });
+            refusedFor(await failing(() => lose({ host, call })), /disk I\/O error.*were discarded/, what);
+            const save = () => host.saveToDisk().then(() => 'ok', error => String(error?.message ?? error));
+            refusedFor(await save(), /disk I\/O error/, 'a Save while the table is unread');
+            unread = false;
+            refusedFor(await save(), /disk I\/O error/, 'the Save that reads it');
+            same([await save(), codes()], ['ok', 'a b c'], 'after it');
+        }
+    })),
     {
         name: 'a Save asked for behind that query is no Save',
         async run({ host, edit, failing, codes }) {
