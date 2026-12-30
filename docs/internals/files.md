@@ -34,9 +34,9 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   named on stderr, not looked into and not told (`droppable_paths`, `startup_database_paths`,
   `other_files_in_a_drop_or_at_a_start_are_left_alone`), as the `-wal` and `-shm` dropped with a
   database are. A file whose own name has the extension is not read here on any route and opens
-  as before: the engine says what is wrong with it. A folder or a pipe at its own name goes on
-  too if that name has the extension; if not, the dialog and macOS's delivery refuse it in a sentence. A drop and a
-  start argument leave both out, on stderr. One message names `TOLD_AT_ONCE`
+  as before: the engine says what is wrong with it. A folder or a pipe at its own name is refused
+  in a sentence by macOS's delivery, whatever that name (`delivered_files`, from its entry alone), and by the dialog if
+  the name lacks the extension. A drop and a start argument leave both out, on stderr. One message names `TOLD_AT_ONCE`
   refused files and counts the rest. A path the
   session holds is delivered as it is, never resolved or judged again (`opened_file`): a link
   there now was put there since, and is refused with its route; only a pick in the Open dialog

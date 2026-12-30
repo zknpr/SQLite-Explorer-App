@@ -5132,8 +5132,21 @@ fn open_into_window(app: &AppHandle, target: &str, path: PathBuf) {
 #[cfg(any(test, target_os = "macos"))]
 fn delivered_files(allowlist: &SessionAllowlist, paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
     let mut refused = Vec::new();
-    let files = paths.iter().filter_map(|path| opened_file(allowlist, path).map_err(|refusal| refused.push(refusal)).ok());
+    let files = paths.iter().filter_map(|path| {
+        // A folder or a pipe with a database's name, which `real_file` takes as it is: here a click asked
+        // for it, so it is told, from its entry alone. Not for a path the session holds.
+        let no_file = is_looked_into(allowlist, path) && fs::symlink_metadata(path).is_ok_and(|entry| !entry.is_file() && !entry.is_symlink());
+        let file = if no_file { Err(not_a_file(path)) } else { opened_file(allowlist, path) };
+        file.map_err(|refusal| refused.push(refusal)).ok()
+    });
     (files.collect(), refused)
+}
+
+/// What the user is told of a folder or a pipe handed over by its own name.
+#[cfg(any(test, target_os = "macos"))]
+fn not_a_file(path: &Path) -> String {
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    format!("\"{name}\" is not a file.")
 }
 
 /// Whether `opened_file` would ask the volume about `path`: about any path the session does not
@@ -12392,6 +12405,9 @@ mod tests {
             // What the Open dialog and macOS hand over; a database's own name is not looked into.
             let own = if name.ends_with(".db") { Ok(path.clone()) } else { Err(format!("\"{name}\" is not a file.")) };
             assert_eq!(real_file(&path), own);
+            // macOS hands a folder over with a slash at its end.
+            let handed = if name.starts_with("folder") { dir.join(format!("{name}/")) } else { path.clone() };
+            assert_eq!(delivered_files(&SessionAllowlist::default(), &[handed]), (vec![], vec![format!("\"{name}\" is not a file.")]));
             assert_eq!(droppable_paths(std::slice::from_ref(&path), real_file), (vec![], vec![]), "{name}");
             assert_eq!(startup_database_paths([path.clone().into_os_string()]), (vec![], vec![]), "{name}");
             let link = dir.join(format!("{name}.link.db"));

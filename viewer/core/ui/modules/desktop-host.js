@@ -599,8 +599,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             nativeTxnOpen: false,
             // The session BEGIN on its way (ensureSessionTxn), or null.
             sessionBegin: null,
-            // Native: why a COMMIT failed whose changes the grid still shows
-            // although they are not pending any more (failedCommit), or null.
+            // Native: why changes that the grid may still show are gone, and whether
+            // before any COMMIT, until the page has read it again (reloadWithout), or null.
             failedCommit: null,
             // Native: the error that says so of the last unsaved changes SQLite took
             // back, or null. A Save asked for before it saves none of them (saveToDisk).
@@ -1725,21 +1725,36 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * the grid could not be reloaded it still shows the changes as if they
      * were there, so the next Save says it again (saveToDisk).
      */
-    async function failedCommit(entry, cause) {
-        let next = 'The table now shows what the file holds: check it before you go on.';
-        entry.failedCommit = null;
-        try {
-            await reloadGrid(entry);
-        } catch (uiError) {
-            entry.failedCommit = cause;
-            console.warn('UI refresh after a failed COMMIT failed:', uiError);
-            next = 'Use Refresh From Disk to see what the file holds.';
-        }
-        const ended = new Error(
-            `Committing the changes failed (${cause?.message ?? cause}). They may or may not be in the database file. ${next}`
-        );
+    async function failedCommit(entry, cause, lost = false) {
+        const next = await reloadWithout(entry, cause, lost)
+            ? 'The table now shows what the file holds: check it before you go on.'
+            : 'Use Refresh From Disk to see what the file holds.';
+        const reason = cause?.message ?? cause;
+        const ended = new Error(lost ? `The unsaved changes were lost before this Save (${reason}). ${next}`
+            : `Committing the changes failed (${reason}). They may or may not be in the database file. ${next}`);
         ended.cause = cause;
         return ended;
+    }
+
+    /**
+     * Reloads a grid that still shows changes that are gone, and answers whether
+     * it did. Until the page has read the table, which can take as long as a
+     * drive that went away, `entry.failedCommit` says so to a Save. `lost`: they
+     * went before any COMMIT. A tab behind another is read when it comes forward
+     * (activateEntry).
+     */
+    async function reloadWithout(entry, cause, lost) {
+        const mark = { cause, lost };
+        entry.failedCommit = mark;
+        try {
+            if (entry.dbId !== activeId) return false;
+            await reloadGrid(entry);
+        } catch (uiError) {
+            console.warn('UI refresh after lost changes failed:', uiError);
+            return false;
+        }
+        if (entry.failedCommit === mark) entry.failedCommit = null;
+        return true;
     }
 
     /**
@@ -1785,11 +1800,18 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             notifyWebview('changesLost', [{ dbId: entry.dbId, name: entry.currentName, ...(typeof reason === 'string' ? { reason } : {}) }])
                 .catch(notifyError => console.warn('changesLost notification failed:', notifyError));
         }
+        await reloadAfterLoss(entry, discarded, reason);
+    }
+
+    /** The grid after a transaction that ended without a Save, and took unsaved changes with it (`discarded`) or none. */
+    async function reloadAfterLoss(entry, discarded, reason) {
+        if (discarded) {
+            await reloadWithout(entry, reason ?? 'SQLite ended the transaction', true);
+            return;
+        }
         try {
-            await reloadGrid(entry);
+            await refreshUi(entry);
         } catch (uiError) {
-            // The grid may still show them, so the next Save says it again (saveToDisk).
-            if (discarded) entry.failedCommit ??= new Error(reason ?? 'SQLite ended the transaction');
             console.warn('UI refresh after a lost session failed:', uiError);
         }
     }
@@ -2376,11 +2398,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         if (discarded) noteLoss(entry);
         replaceTracker(entry, { dropOld: true });
         updateTitle();
-        try {
-            await refreshUi(entry);
-        } catch (uiError) {
-            console.warn('Post-auto-rollback UI refresh failed:', uiError);
-        }
+        await reloadAfterLoss(entry, discarded, error?.message);
         if (!discarded) return error;
         // The lost answer of an undo or redo that was to leave nothing unsaved:
         // it ended the transaction itself (worker.js endUndoneTransaction), or
@@ -2862,11 +2880,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
 
     /** refreshUi that fails where the page could not read the grid again; one a newer refresh or load replaced did not fail. */
     async function reloadGrid(entry) {
-        const answer = await refreshUi(entry);
-        if (answer?.success === false && !answer.superseded && !answer.reloadRequired) {
-            throw new Error('the page could not read the table again');
-        }
+        if (unread(await refreshUi(entry))) throw new Error('the page could not read the table again');
     }
+
+    /** Whether the page's answer to a refresh says that it could not read the grid. */
+    const unread = (answer) => answer?.success === false && !answer.superseded && !answer.reloadRequired;
 
     /**
      * Retires ONE database's connection: the shell refused an envelope with
@@ -3053,10 +3071,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // transaction — Save IS the COMMIT. No byte export, no file
             // rewrite; SQLite's journal makes the commit atomic.
             if (entry.failedCommit) {
-                // The grid still shows what an earlier COMMIT lost: reload it,
+                // The grid may still show changes that are gone: reload it,
                 // and with nothing else to save, this Save saves nothing.
                 const unsaved = entry.tracker.hasUncommittedChanges();
-                const failure = await failedCommit(entry, entry.failedCommit);
+                const failure = await failedCommit(entry, entry.failedCommit.cause, entry.failedCommit.lost);
                 if (!unsaved) throw failure;
             }
             // Lost since it was asked for, while it waited its turn or for the
@@ -3419,8 +3437,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // deep in a table is read many times faster from its own first row.
         const [parked, now] = [entry.parkedRows, rowsMark(entry)];
         entry.parkedRows = null;
-        await refreshUi(entry, undefined, parked !== null && now !== null
+        const gone = entry.failedCommit;
+        const answer = await refreshUi(entry, undefined, parked !== null && now !== null
             && parked.tracker === now.tracker && parked.revision === now.revision && parked.connection === now.connection);
+        if (entry.failedCommit === gone && !unread(answer)) entry.failedCommit = null;
     }
 
     /** Boots the empty in-memory database the app starts (and ends) with. */
@@ -4902,6 +4922,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         if (bracketed) await reconcileConsoleTxnState(entry, rolledBack);
                     }
                     const outcome = bracketed ? await reconcileConsoleRun(entry, result) : { barrier: false, settle: false };
+                    // The run took the unsaved changes back: by a statement whose failure made SQLite
+                    // roll back the session (`discarded`), or by its own ROLLBACK.
+                    const tookBack = entry.engine === 'native' && run.unsaved
+                        && result?.rolledBack === true && result.rolledBackTo === 'transaction';
+                    const discarded = tookBack && Boolean(result.error);
+                    const followRun = () => (discarded || (tookBack && result.committed !== true)
+                        ? reloadAfterLoss(entry, true, result.error || 'rolled back in the SQL console') : refreshUi(entry));
                     // Arbitrary SQL cannot be replayed by the undo engine; a mutating run
                     // barriers the history exactly like DDL does. A pure SELECT must not
                     // dirty the file or wall off the user's undo stack.
@@ -4917,14 +4944,14 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         if (outcome.settle) await entry.tracker.createCheckpoint();
                         await saveOnChange(entry);
                         updateTitle();
-                        await refreshUi(entry);
+                        await followRun();
                     } else {
                         if (outcome.settle) await entry.tracker.createCheckpoint();
                         if (rolledBack === true) {
                             // The history went back to the last Save
                             // (reconcileConsoleRun): title and grid follow it.
                             updateTitle();
-                            await refreshUi(entry);
+                            await followRun();
                         } else if (bracketed && result?.committed === true) {
                             updateTitle();
                         }
@@ -4941,8 +4968,6 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // So does a statement whose failure made SQLite roll back
                     // the session, or may keep it from being saved: its error
                     // names only itself.
-                    const discarded = Boolean(result?.error) && entry.engine === 'native' && run.unsaved
-                        && result.rolledBack === true && result.rolledBackTo === 'transaction';
                     if (discarded && result.rolledBackBy === 'error') noteLoss(entry);
                     const loss = !result?.error ? null
                         : discarded ? unsavedDiscarded(entry) : damageWarning(entry, result.error);
