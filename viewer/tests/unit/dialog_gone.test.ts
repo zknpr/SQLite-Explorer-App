@@ -96,7 +96,7 @@ describe('a change that fails when its dialog is gone', () => {
         add('newTableName', { tag: 'input', parent: byId('createTableModal') });
         add('columnDefinitions', { parent: byId('createTableModal') });
         for (const id of ['newColumnName', 'newColumnType', 'newColumnDefault']) add(id, { tag: 'input', parent: byId('addColumnModal') });
-        for (const id of ['viewModalTitle', 'viewNameInput', 'viewSelectSql', 'viewValidationStatus', 'viewTriggerOptions', 'viewPreserveTriggers',
+        for (const id of ['viewModalTitle', 'viewNameInput', 'viewSelectSql', 'viewValidationStatus', 'viewTriggerOptions', 'viewTriggerSummary', 'viewPreserveTriggers',
             'btnOpenViewInVsCode', 'btnReloadViewDefinition', 'btnSaveView']) add(id, { parent: byId('viewModal') });
 
         ({ state } = await import(modules + 'state.js'));
@@ -125,7 +125,7 @@ describe('a change that fails when its dialog is gone', () => {
         byId('toolbarButton').focus();
     });
     afterEach(() => {
-        for (const undo of restore.splice(0)) undo();
+        for (const undo of restore.splice(0).reverse()) undo();
         modals.closeAllModals();
         Object.assign(state, {
             dbId: null, isDbConnected: false, selectedTable: null, tableColumns: [], gridData: [], selectedRowIds: new Set(),
@@ -259,6 +259,63 @@ describe('a change that fails when its dialog is gone', () => {
         modals.closeModal('viewModal');
         await new Promise(resolve => setTimeout(resolve, 250));
         assert.deepEqual(notice(), ['Change failed', 'Saving view recent in a.db failed.', LOSS, ...change.typed]);
+    });
+
+    describe('a view whose Save ends before the write', () => {
+        const change = () => changes['Create view'];
+        const CLOSED = 'Its editor was closed before the view was saved.';
+
+        it('its query could not be checked, and the page was loaded again', async () => {
+            change().open();
+            failing('validateViewDefinition', 'disk I/O error', pageLoadedAgain);
+            await change().submit();
+            await settle();
+            assert.equal(status(), 'Saving view recent failed: disk I/O error');
+            assert.deepEqual(notice(), ['Change failed', 'Saving view recent in a.db failed.', 'disk I/O error', ...change().typed]);
+            await settle();
+            assert.equal(notice(), null, 'told once');
+        });
+
+        it('its query was checked, and the editor closed by something else than the user', async () => {
+            for (const [meanwhile, where] of [[pageLoadedAgain, ''], [otherDatabaseInFront, ' in a.db']] as const) {
+                change().open();
+                stub('validateViewDefinition', async () => { meanwhile(); return {}; });
+                stub('createView', async () => assert.fail('the view is not written'));
+                await change().submit();
+                await settle();
+                assert.equal(status(), `Saving view recent failed${where}: ${CLOSED}`);
+                assert.deepEqual(notice(), ['Change failed', 'Saving view recent in a.db failed.', CLOSED, ...change().typed]);
+            }
+        });
+
+        it('an existing view, whose editor closed while its definition was read again', async () => {
+            const definition = { sql: 'CREATE VIEW recent AS SELECT 1', selectSql: 'SELECT 1', triggers: [] };
+            for (const [answer, reason] of [[async () => definition, CLOSED], [async () => { throw new Error(LOSS); }, LOSS]] as const) {
+                stub('getViewDefinition', async () => definition);
+                await views.openEditViewModal('recent');
+                assert.equal(isOpen('viewModal'), true);
+                stub('validateViewDefinition', async () => ({}));
+                type('viewSelectSql', 'SELECT code FROM items');
+                stub('getViewDefinition', async () => { pageLoadedAgain(); return answer(); });
+                stub('editView', async () => assert.fail('the view is not written'));
+                await change().submit();
+                await settle();
+                assert.deepEqual(notice(), ['Change failed', 'Saving view recent in a.db failed.', reason, ...change().typed]);
+            }
+        });
+
+        it('the user closed the editor, or it is still open: no message', async () => {
+            change().open();
+            failing('validateViewDefinition', 'no such table: items', () => modals.closeModal('viewModal'));
+            await change().submit();
+            await settle();
+            assert.deepEqual([status(), notice()], ['', null]);
+            change().open();
+            failing('validateViewDefinition', 'no such table: items', () => {});
+            await change().submit();
+            await settle();
+            assert.deepEqual([isOpen('viewModal'), byId('viewValidationStatus').textContent, notice()], [true, 'no such table: items', null]);
+        });
     });
 
     it('a name out of the file cannot reorder the message', async () => {

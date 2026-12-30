@@ -267,7 +267,7 @@ function isCurrentModalSession(modalSession) {
     return modalSession === activeViewModalSession && modal && !modal.classList.contains('hidden');
 }
 
-async function validateDraft(draft = getDraft(), modalSession = activeViewModalSession) {
+async function validateDraft(draft = getDraft(), modalSession = activeViewModalSession, onFailure = () => {}) {
     const intent = editingViewName ? 'edit' : 'create';
     const canUpdateFeedback = () => isCurrentModalSession(modalSession)
         && draftsMatch(draft, getDraft());
@@ -284,6 +284,7 @@ async function validateDraft(draft = getDraft(), modalSession = activeViewModalS
         return true;
     } catch (err) {
         if (canUpdateFeedback()) setFeedback(getErrorMessage(err), true);
+        onFailure(err);
         return false;
     }
 }
@@ -343,7 +344,15 @@ async function saveDraft() {
     const targetDefinitionSql = editingViewDefinitionSql;
     const targetDefinitionTriggers = editingViewDefinitionTriggers;
     const targetConnectionGeneration = activeViewConnectionGeneration;
+    const targetContentGeneration = activeViewContentGeneration;
     const database = operationDatabase();
+    const tellNotSaved = (err) => showChangeFailed(database, ['Saving view ', targetView ?? draft.name], err, [['query', draft.selectSql]],
+        { status: !isCurrentModalSession(activeViewModalSession) });
+    // A Save that ends before its write says so when the editor was closed by
+    // the page being loaded again or by another database, not by the user.
+    const tellNotWritten = (err = new Error('Its editor was closed before the view was saved.')) => {
+        if (!database.isCurrent() || targetContentGeneration !== state.contentGeneration) tellNotSaved(err);
+    };
     savingViewSessions.add(modalSession);
     const saveElements = getElements();
     const saveButton = saveElements.save;
@@ -362,14 +371,20 @@ async function saveDraft() {
     // What fails behind it is the reading of the tables, which says so itself (refreshSchema).
     let saved = false;
     try {
-        if (!await validateDraft(draft, modalSession)) return;
-        if (!isCurrentModalSession(modalSession)) return;
-        if (activeViewConnectionGeneration !== state.connectionGeneration
-            || activeViewContentGeneration !== state.contentGeneration) return;
+        if (!await validateDraft(draft, modalSession, tellNotWritten)) return;
+        if (!isCurrentModalSession(modalSession)
+            || activeViewConnectionGeneration !== state.connectionGeneration
+            || activeViewContentGeneration !== state.contentGeneration) {
+            tellNotWritten();
+            return;
+        }
 
         if (targetView) {
             const currentDefinition = await backendApi.getViewDefinition(targetView);
-            if (!isCurrentModalSession(modalSession)) return;
+            if (!isCurrentModalSession(modalSession)) {
+                tellNotWritten();
+                return;
+            }
             if (!isViewDefinitionSnapshotCurrent(targetDefinitionSql, currentDefinition.sql)
                 || !isViewTriggerSnapshotCurrent(
                     targetDefinitionTriggers,
@@ -438,10 +453,7 @@ async function saveDraft() {
             else setFeedback(getErrorMessage(err), true);
         }
         if (modalSession === activeViewModalSession) updateStatus(`Error: ${getErrorMessage(err)}`);
-        else if (!saved) {
-            showChangeFailed(database, ['Saving view ', targetView ?? draft.name], err, [['query', draft.selectSql]],
-                { status: !isCurrentModalSession(activeViewModalSession) });
-        }
+        else if (!saved) tellNotSaved(err);
     } finally {
         savingViewSessions.delete(modalSession);
         if (modalSession === activeViewModalSession) {

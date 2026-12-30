@@ -3,9 +3,10 @@
 ## Unreleased
 
 - When Add Row, Add Column, Create Table, a delete or saving a view fails and its dialog is closed by
-  then, a message that stays now gives the reason and what was typed. On the native engine, SQLite can
-  take back every unsaved change with such a failure, as on a disk error. The app then loads the table
-  again, which closes the dialog. Before, it did not say that the changes were gone.
+  then, a message that stays now gives the reason and what was typed, up to 200 characters of each
+  value. On the native engine, SQLite can take back every unsaved change with such a failure, as on a
+  disk error. The app then loads the table again, which closes the dialog. Before, it did not say that
+  the changes were gone.
 - On the native engine, a change in the SQL console behind a `COMMIT` or `ROLLBACK` in the same run now
   waits for Save like any other change. Before, it was written to the file at once and not shown as
   unsaved. After such a change, statements that cannot run in an open transaction (`VACUUM`, `BEGIN`,
