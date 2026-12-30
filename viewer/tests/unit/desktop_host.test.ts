@@ -1922,8 +1922,9 @@ class WithContent {
 /**
  * The sidecar's runConsoleInFrame (core/native/native-host.js) over the txn
  * fake: a run that carries `nativeSession: { begin }` gets the BEGIN when none
- * is open before it, the COMMIT of that transaction after a run that changed
- * nothing, and the engine's state after the frame in the response
+ * is open before it, the COMMIT of a transaction the run leaves open with
+ * nothing in it, or its ROLLBACK where that is refused or the run was, and the
+ * engine's state after the frame in the response
  * content, refusal or not. The handler sees the options without nativeSession,
  * as the worker does.
  */
@@ -1937,18 +1938,31 @@ function inFrameConsole(
     const session = options?.nativeSession as { begin: boolean } | undefined;
     if (session === undefined) return run(args, dbId);
     const { nativeSession: _session, ...runOptions } = options!;
-    const refuse = (error: unknown): never => {
-      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { more: { nativeSession: { open: txn.open } } });
-    };
     let began = false;
+    const refuse = (error: unknown): never => {
+      let state: Record<string, unknown> = {};
+      try {
+        if (began && txn.open) exec('ROLLBACK');
+      } catch (rollbackError) {
+        state = { commitError: { name: 'Error', message: (rollbackError as Error).message } };
+      }
+      throw Object.assign(error instanceof Error ? error : new Error(String(error)), { more: { nativeSession: { open: txn.open, ...state } } });
+    };
     const finish = (data: unknown) => {
       let state: Record<string, unknown> = { open: txn.open };
-      if (began && !(data as { mutated?: boolean } | undefined)?.mutated && txn.open) {
+      const ran = data as { mutated?: boolean; pendingAtEnd?: boolean; committed?: boolean; rolledBackTo?: string } | undefined;
+      if (txn.open && !(ran?.pendingAtEnd ?? ran?.mutated) && (began || ran?.committed === true || ran?.rolledBackTo === 'transaction')) {
         try {
           exec('COMMIT');
           state = { open: txn.open };
         } catch (error) {
-          state = { open: txn.open, commitError: { name: 'Error', message: (error as Error).message } };
+          let { message } = error as Error;
+          try {
+            if (txn.open) exec('ROLLBACK');
+          } catch (rollbackError) {
+            message += '. ' + (rollbackError as Error).message;
+          }
+          state = { open: txn.open, commitError: { name: 'Error', message } };
         }
       }
       return new WithContent(data, { nativeSession: state });
@@ -2971,7 +2985,7 @@ test('a native console write asked for while a Save is on its way stays pending 
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
-test('a refused native console run keeps the transaction its frame opened, as the host-sent BEGIN was kept', async () => {
+test('a refused native console run leaves no transaction open, and the next edit begins its own', async () => {
   const { host, txn, nativeLog } = makeNativeHost({
     runConsole: () => { throw new Error('SQL contains a NUL byte; SQLite stops compiling at the first NUL, so the rest of the script would be silently skipped'); },
     updateCell: () => 1
@@ -2980,11 +2994,11 @@ test('a refused native console run keeps the transaction its frame opened, as th
   host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
   await host.openFromShellPath('/tmp/y.db');
   await assert.rejects(() => host.invoke('runConsole', ['SELECT 1\u0000', {}]), /NUL byte/);
-  assert.equal(txn.open, true);
-  // The flag says so: the next edit adopts the open transaction, no second BEGIN.
+  assert.equal(txn.open, false);
+  // The flag says so too: the edit has the session opened for it.
   await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
-  assert.deepEqual(nativeSql(nativeLog), []);
-  assert.deepEqual(txn.applied, ['BEGIN']);
+  assert.deepEqual(nativeSql(nativeLog), ['BEGIN']);
+  assert.deepEqual([txn.applied, host.hasUnsavedChanges()], [['BEGIN', 'ROLLBACK', 'BEGIN'], true]);
 });
 
 // SQLite ends the transaction with one result code whether it rolled the changes
@@ -2997,38 +3011,70 @@ const COMMIT_ENDED = (error: Error) => {
   return true;
 };
 
-test("a native console run's failed COMMIT is the host's: kept open it is retryable, ended it sends the user to the refreshed table", async () => {
-  let failCommit = false;
+test('a native console run whose empty transaction could not be committed says so beside what it read, and nothing is lost or kept open', async () => {
+  let failing: string[] = [];
+  let run: Record<string, unknown> = {};
   let refreshed = 0;
   const { host, txn, execTxnSql } = makeNativeHost({
     runQuery: (args) => {
-      if (failCommit && String(args[0]).trim().toUpperCase() === 'COMMIT') {
-        failCommit = false;
-        throw new Error('database is locked');
-      }
+      if (failing.includes(String(args[0]).trim().toUpperCase())) throw new Error(args[0] === 'COMMIT' ? 'database is locked' : 'ROLLBACK refused');
       return execTxnSql(args[0]);
     },
-    runConsole: () => ({ results: [{ headers: ['1'], rows: [[1]], truncated: false }], mutated: false, changes: 0, durationMs: 1 })
+    runConsole: () => {
+      if (run.refusedAtFirst) throw new Error('SQL contains a NUL byte');
+      return { results: [{ headers: ['1'], rows: [[1]], truncated: false }], mutated: false, changes: 0, durationMs: 1, ...run };
+    },
+    updateCell: () => 1
   });
+  const read = [[[1]]];
+  const said = async () => {
+    const answer = await host.invoke('runConsole', ['SELECT 1', {}]) as Record<string, any>;
+    return [answer.results.map((set: { rows: unknown }) => set.rows), answer.error, answer.multiStatement, answer.notice];
+  };
   await host.start();
   host.setWebviewMethods({ refreshContent: async () => { refreshed++; return { success: true }; } });
   await host.openFromShellPath('/tmp/y.db');
 
-  failCommit = true;
-  await assert.rejects(() => host.invoke('runConsole', ['SELECT 1', {}]), { message: 'database is locked' });
-  assert.equal(txn.open, true);                                   // kept: the flag says open
-  await host.invoke('runConsole', ['SELECT 1', {}]);              // begin false: nothing to close
-  assert.equal(txn.open, true);
-  assert.equal((await host.saveToDisk()).success, true);          // the retry is the save's COMMIT
-  assert.equal(txn.open, false);
-
-  txn.autoRollbackNextCommit = true;
   refreshed = 0;
-  await assert.rejects(() => host.invoke('runConsole', ['SELECT 1', {}]), COMMIT_ENDED);
+  failing = ['COMMIT'];
+  assert.deepEqual(await said(), [read, 'database is locked', false, undefined]);
+  // Behind the run's own error, which stays; no statement is said to be applied, since TEMP went back.
+  run = { results: [], error: 'statement 2: no such table: nope', multiStatement: true };
+  assert.deepEqual(await said(), [[], 'statement 2: no such table: nope. database is locked', false, undefined]);
+  assert.deepEqual([txn.open, host.hasUnsavedChanges(), refreshed, txn.applied], [false, false, 0, ['BEGIN', 'ROLLBACK', 'BEGIN', 'ROLLBACK']]);
+  // Unless the script committed a change before that.
+  run = { mutated: true, committed: true, pendingAtEnd: false };
+  assert.deepEqual(await said(), [read, 'database is locked', true, undefined]);
+  assert.deepEqual([txn.open, host.hasUnsavedChanges()], [false, false]);
+
+  // Refused before it began: no transaction stays, or the refusal says so.
+  run = { refusedAtFirst: true };
+  await assert.rejects(said, { message: 'SQL contains a NUL byte' });
   assert.equal(txn.open, false);
-  assert.equal(refreshed, 1);
-  await host.invoke('runConsole', ['SELECT 1', {}]);              // flag false: the next run begins again
-  assert.deepEqual(txn.applied.slice(-3), ['AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  failing = ['ROLLBACK'];
+  await assert.rejects(said, { message: 'SQL contains a NUL byte. ROLLBACK refused' });
+  assert.equal(txn.open, true);
+  failing = [];
+  await host.saveToDisk();
+  assert.equal(txn.open, false);
+  run = {};
+
+  // SQLite ended it with the failure: it held nothing, so nothing is said to be lost.
+  refreshed = 0;
+  txn.autoRollbackNextCommit = true;
+  const [rows, error] = await said();
+  assert.deepEqual([rows, txn.open, host.hasUnsavedChanges(), refreshed], [read, false, false, 0]);
+  assert.doesNotMatch(String(error), /may or may not|unsaved|lost/);
+
+  // Neither COMMIT nor ROLLBACK: said, and the next Save ends it.
+  failing = ['COMMIT', 'ROLLBACK'];
+  assert.deepEqual(await said(), [read, 'database is locked. ROLLBACK refused', false, undefined]);
+  assert.equal(txn.open, true);
+  failing = [];
+  assert.equal((await host.saveToDisk()).success, true);
+  assert.deepEqual([txn.open, txn.applied.at(-1)], [false, 'COMMIT']);
+  await host.invoke('updateCell', EDIT_CELL);
+  assert.deepEqual([txn.applied.at(-1), host.hasUnsavedChanges()], ['BEGIN', true], 'the next change is in a transaction of its own');
 });
 
 test('a native console answer with no session state falls back to the probe', async () => {
@@ -6791,7 +6837,9 @@ for (const [label, answer, causeMessage] of [
     assert.ok(failure, 'the run must still fail');
     assert.equal((failure as { code?: string }).code, 'ERR_CONSOLE_OUTCOME_UNKNOWN');
     assert.equal((failure as { cause?: Error }).cause?.message, causeMessage);
-    assert.match(failure!.message, /may have changed the database/);
+    // True as well for a script that ended the session itself and wrote on.
+    assert.equal(failure!.message, `The console run got no usable answer (${causeMessage}), so its statements may have changed the database. `
+      + 'What the run did not commit or roll back itself is kept as unsaved: Save keeps it, File > Refresh discards it.');
     // The write the fake sidecar made sits in the session transaction: the
     // probe found it open, the history is walled off and the file is marked
     // unsaved, as after a mutating run, and the page was refreshed.
@@ -6948,6 +6996,23 @@ for (const [label, method, run, answer, causeMessage] of [
     assert.equal(txn.applied.at(-1), 'COMMIT');
   });
 }
+
+// What the page goes by when the dialog is gone (unsaved-notice.js showChangeFailed).
+test('every change the page asks for in a dialog says by its code that its answer was lost', async () => {
+  const lost: Record<string, unknown> = {};
+  for (const [method, args] of [
+    ['insertRow', ['t', { c: 1 }]], ['deleteRows', ['t', [1]]], ['deleteColumns', ['t', ['c']]], ['createTable', ['u', [{ name: 'a', type: 'TEXT' }], {}]],
+    ['addColumn', ['t', 'd', 'TEXT', null]], ['createView', ['w', 'SELECT 1']], ['editView', ['w', 'SELECT 2', {}]]
+  ] as Array<[string, unknown[]]>) {
+    const { host, shell } = makeMutationOutcomeHost();
+    await host.start();
+    await host.openFromShellPath('/tmp/a.db');
+    shell.next = { method: method === 'insertRow' ? 'insertRowWithHistory' : method, ran: false, answer: rejectedWith(RPC_TIMEOUT_REFUSAL) };
+    const failure = await host.invoke(method, args).then(() => null, (error: Error) => error);
+    lost[method] = [(failure as { code?: string } | null)?.code, host.hasUnsavedChanges()];
+  }
+  assert.deepEqual(lost, Object.fromEntries(Object.keys(lost).map(method => [method, ['ERR_MUTATION_OUTCOME_UNKNOWN', true]])));
+});
 
 test('an undo whose answer was lost leaves its entry on neither side of the history', async () => {
   const { host, nativeLog, shell } = makeMutationOutcomeHost();

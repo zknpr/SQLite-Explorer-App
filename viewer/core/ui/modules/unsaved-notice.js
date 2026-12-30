@@ -46,12 +46,16 @@ export function showChangesLost({ name, reason }) {
     }).catch(err => console.error('The lost changes could not be named:', err));
 }
 
+/** The host's error for a change whose answer was lost: it may have been made, and is kept as unsaved (desktop-host.js MutationOutcomeUnknownError). */
+const OUTCOME_UNKNOWN = 'ERR_MUTATION_OUTCOME_UNKNOWN';
+
 /**
  * A change that failed with its dialog gone, so nothing on screen says it. A
  * failure that took the unsaved changes with it has the page loaded again
  * before its answer comes (desktop-host.js reconcileTxnAfterMutationFailure),
  * and that closes the dialogs, as a switch to another database does, and the
  * user. In the status line and in a message that stays, as a failed export is.
+ * One that may have been made is not called failed: it would be made again.
  *
  * @param {ReturnType<typeof import('./operation-database.js').operationDatabase>} database
  * @param {[words: string, target: string]} change what was asked for: 'Add Row to ' and the table
@@ -61,14 +65,18 @@ export function showChangesLost({ name, reason }) {
  */
 export function showChangeFailed(database, [words, target], err, typed = [], { status = true } = {}) {
     const reason = getErrorMessage(err);
-    if (status) updateStatus(`${words}${target} failed${database.isCurrent() ? '' : ` in ${database.name}`}: ${reason}`);
+    const unknown = err?.code === OUTCOME_UNKNOWN;
+    if (status) {
+        updateStatus(`${words}${target} ${unknown ? 'may have worked' : 'failed'}${database.isCurrent() ? '' : ` in ${database.name}`}`
+            + `${unknown ? '. Look before doing it again.' : ':'} ${reason}`);
+    }
     showNotice({
-        title: 'Change failed',
+        title: unknown ? 'Change may have been made' : 'Change failed',
         message: [
-            [words, { name: target }, ' in ', { name: database.name }, ' failed.'],
+            [words, { name: target }, ' in ', { name: database.name }, unknown ? ' may have worked. Look before doing it again.' : ' failed.'],
             [{ name: reason }],
             ...typed.filter(([, text]) => text !== '')
-                .map(([what, text]) => ['Typed for ', { name: what }, ': "', { name: toldPart(text) }, '"'])
+                .map(([what, text]) => ['Typed for ', { name: what }, ': "', { typed: toldPart(text) }, '"'])
         ]
     }).catch(error => console.error('The failed change could not be named:', error));
 }

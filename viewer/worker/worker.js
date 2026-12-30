@@ -208,7 +208,7 @@ import {
 import { buildFilteredSortSelect, readFilteredSort } from '../src/core/filtered-sort.ts';
 import { buildFilterConditions } from '../src/core/query-builder.ts';
 import { isReadStatement } from '../src/core/read-statement.ts';
-import { belongsInSession } from '../src/core/console-session.ts';
+import { belongsInSession, endUnusedTransaction, writesUncounted } from '../src/core/console-session.ts';
 import { foreignKeysAsked } from '../src/core/foreign-keys-pragma.ts';
 import { normalizeTablePageOptions } from '../src/core/table-pagination.ts';
 import {
@@ -3101,12 +3101,11 @@ function trackConsoleTransaction(countersAtStart) {
       // The statement's own change, unless it took changes back.
       // Statements that write pages no counter sees (statistics, rebuilt
       // indexes) count as changes when they succeed.
-      const writesUncounted = succeeded && (keyword === 'ANALYZE' || keyword === 'REINDEX'
-        || (keyword === 'PRAGMA' && /^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?(?:optimize|incremental_vacuum)\b/i.test(text)));
+      const uncounted = succeeded && writesUncounted(text);
       const crossedWal = succeeded && savedWal !== null && savesInWalMode() !== savedWal;
       const changed = counters === COUNTERS_NOT_READ ? false : counters === null || after === null
         ? !undoing
-        : !undoing && (writesUncounted || crossedWal || after.changes > counters.changes || after.schema !== counters.schema || after.header !== counters.header);
+        : !undoing && (uncounted || crossedWal || after.changes > counters.changes || after.schema !== counters.schema || after.header !== counters.header);
       counters = after;
       if (changed) {
         if (now === true) pending = true;
@@ -3467,6 +3466,8 @@ function consoleRunRolledBack(run) {
  *   (trackConsoleTransaction, markConsoleRun), null when it could not tell;
  *   `rolledBackBy: 'error'` that SQLite ended that transaction over a failure and no statement asked for it;
  *   `rolledBackLater` (native) that the run ended it itself and a failure took back what it changed since;
+ *   `results` beside an `error` holds what the run read when only the end of a
+ *   session transaction was refused (endUnusedSession), and nothing otherwise;
  *   `rolledBackTo` how far: the whole transaction open at its start, or to a
  *   savepoint; `committed` that the run committed that transaction.
  *   `statementsSkipped` means the statement cap left part of the script
@@ -3688,15 +3689,18 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   };
   // Ends it again after a statement that left nothing in it, so that what
   // follows finds the connection as the script left it, and no lock stays:
-  // by COMMIT, which keeps what it did in TEMP, or by ROLLBACK when it failed.
-  const endUnusedSession = (end) => {
+  // by COMMIT, or by ROLLBACK when the statement failed. A refused COMMIT is
+  // the statement's failure, though it ran: what the run read stays in the answer.
+  let endRefused = false;
+  const endUnusedSession = (by) => {
     const opened = openedForStatement;
     openedForStatement = false;
     if (!opened || consoleTransaction.pendingAtEnd || connectionInTransaction() !== true) return;
     try {
-      runForSession(end);
+      endUnusedTransaction(runForSession, () => connectionInTransaction() !== false, by);
     } catch (error) {
-      console.warn('[Worker] ending a session transaction that holds nothing failed:', getErrorMessage(error));
+      endRefused = by === 'COMMIT';
+      throw error;
     }
   };
   // writable_schema, read once a run, before its first write of rows
@@ -3725,9 +3729,9 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   const settle = (statement) => stop?.signal !== undefined && typeof statement.materializeAsync === 'function'
     ? statement.materializeAsync(stop.signal)
     : undefined;
+  const collected = [];
   try {
     results = await executeWithProgressHandlerAsync(async () => {
-      const collected = [];
       const iterator = db.iterateStatements(typed.sql);
       let capped = false;
       // The script from where SQLite compiles next (scriptAt), for the checks before
@@ -3981,8 +3985,8 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           // rolled back (a ROLLBACK, an OR ROLLBACK conflict, a trigger's
           // RAISE(ROLLBACK)), which can bring back rows a key-order read never saw.
           if (openBefore && connectionInTransaction() === false && !commitsWhatItEnds) keyOrderConsoleDrops += 1;
-          endUnusedSession('COMMIT');
           currentStatementText = null;
+          endUnusedSession('COMMIT');
         } finally {
           // iterateStatements()'s own next() frees the previous statement
           // lazily, right before preparing the next one -- but only on the
@@ -4081,21 +4085,25 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     // harness is not this worker's own realm, so a strict instanceof check
     // silently misses and double-wraps via String(error). Built BEFORE the
     // metadata read so a second failure there cannot lose the real one.
-    const message = error?.name === 'ConsoleStoppedError' && error.before !== undefined
+    let message = error?.name === 'ConsoleStoppedError' && error.before !== undefined
       ? getErrorMessage(error)
       : `statement ${statementIndex}: ${getErrorMessage(error)}`;
     // A statement that ran and failed; one that failed to prepare changed no row.
     if (currentStatementText !== null) consoleTransaction.after(currentStatementText, false);
     consoleTransaction.settle();
-    endUnusedSession('ROLLBACK');
+    try {
+      endUnusedSession('ROLLBACK');
+    } catch (stillOpen) {
+      message += '. ' + getErrorMessage(stillOpen);
+    }
     // A failed statement may have rolled the transaction back with it.
     keyOrderConsoleDrops += 1;
     const metadata = { ...mutationMetadataAfterFailure(), ...consoleMutation(consoleTransaction) };
     const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
     const rolledBackLater = import.meta.env.DESKTOP_NATIVE_ENGINE && consoleTransaction.state.later;
     settleHistoryDrops('runConsole');
-    return {
-      results: [],
+    return fitConsoleAnswer({
+      results: endRefused ? collected : [],
       error: message,
       // The user stopped the run (consoleStopControl).
       ...(stop?.stopped === true ? { stopped: true } : {}),
@@ -4110,7 +4118,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
       multiStatement: statementIndex > 1 && !rolledBackLater,
       statementsSkipped,
       ...metadata
-    };
+    });
   }
 
   // The counters the tracker read after the last statement: the drain of a
@@ -11308,6 +11316,17 @@ function endEmptyTransaction() {
 
 if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
   self.__sqliteExplorerEndEmptyTransaction = endEmptyTransaction;
+  // Behind a console run, which core/native/native-host.js runConsoleInFrame knows to have left nothing in it.
+  self.__sqliteExplorerEndConsoleTransaction = (by) => {
+    try {
+      endUnusedTransaction((sql) => db.run(sql), () => connectionInTransaction() !== false, by);
+    } catch (error) {
+      // Rolled back, with what the run did in TEMP.
+      keyOrderEpoch += 1;
+      settleHistoryDrops('a console run');
+      throw error;
+    }
+  };
 }
 
 /**

@@ -1287,7 +1287,8 @@ button.section-title:focus-visible,
    keepNamesInView): a box of its own that scrolls, with the border showing
    where it ends, so the app's words around it stay in view. At most 40vh
    high, less where keepNamesInView sets its height. */
-.confirm-names {
+.confirm-names,
+.typed-lines {
     display: inline-block;
     vertical-align: top;
     box-sizing: border-box;
@@ -1298,6 +1299,11 @@ button.section-title:focus-visible,
     padding: 0 4px;
     border: 1px solid var(--border-color);
     border-radius: 3px;
+}
+
+/* A typed text of several lines in a message (modals.js showMessageParagraph): always such a box. */
+.typed-lines {
+    white-space: pre-wrap;
 }
 
 /* keepNamesInView's last step: a box one line high, in the line of the app's

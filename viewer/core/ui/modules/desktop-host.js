@@ -104,7 +104,7 @@ class ConsoleOutcomeUnknownError extends Error {
         super(
             `The console run got no usable answer (${cause?.message ?? cause}), so its statements may have changed the database. `
             + (keptOpen
-                ? 'Any change is kept as unsaved: Save keeps it, File > Refresh discards it.'
+                ? 'What the run did not commit or roll back itself is kept as unsaved: Save keeps it, File > Refresh discards it.'
                 : 'No transaction is open any more: its changes, and any made before it and not saved, are in the file or were '
                     + 'rolled back. The table now shows what the file holds.'),
             { cause }
@@ -2329,18 +2329,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     const isNativeSessionState = (value) => value !== null && typeof value === 'object' && typeof value.open === 'boolean';
 
     /**
-     * The COMMIT that closes a read-only console run's transaction failed in
-     * its frame: endSessionTxn's two outcomes, judged from the state the
-     * sidecar read right after the COMMIT instead of a probe of its own. Kept
-     * open (`session.open`, the flag already says so) is the retryable
-     * failure; closed is commitEndedTransaction's. Returns the error to throw.
+     * The answer of a console run whose frame was refused the COMMIT of a
+     * transaction that held nothing unsaved (native-host.js runConsoleInFrame):
+     * the run's failure, behind its own if it had one, beside what it read.
+     * TEMP went back with the transaction, so statements are called applied
+     * only where the script committed a change itself.
      */
-    async function consoleCommitFailure(entry, session) {
-        const failure = new Error(typeof session.commitError?.message === 'string' ? session.commitError.message : 'COMMIT failed');
-        if (typeof session.commitError?.code === 'string') failure.code = session.commitError.code;
-        if (Number.isSafeInteger(session.commitError?.errno)) failure.errno = session.commitError.errno;
-        if (session.open) return failure;
-        return commitEndedTransaction(entry, failure);
+    function withCommitRefused(result, commitError) {
+        const refusal = typeof commitError.message === 'string' ? commitError.message : 'COMMIT failed';
+        return {
+            ...result,
+            error: result?.error ? `${String(result.error).replace(/\.$/, '')}. ${refusal}` : refusal,
+            multiStatement: result?.mutated === true
+        };
     }
 
     /**
@@ -4897,10 +4898,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                             return stoppedBeforeSent;
                         }
                     } catch (error) {
-                        // A refusal from the frame still says what it left open
-                        // (a BEGIN before a pre-execution refusal is kept, as
-                        // ensureSessionTxn kept it).
-                        if (inFrame && isNativeSessionState(session)) entry.nativeTxnOpen = session.open;
+                        // A refusal from the frame still says what it left open,
+                        // and why where it could not end its own BEGIN.
+                        if (inFrame && isNativeSessionState(session)) {
+                            entry.nativeTxnOpen = session.open;
+                            if (session.commitError) error.message += `. ${session.commitError.message}`;
+                        }
                         // Lost with the sidecar still there (the shell gave up
                         // waiting, or the answer was too large to send): the
                         // statements may have written, so the run is recorded
@@ -4920,7 +4923,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     const answeredInFrame = inFrame && isNativeSessionState(session);
                     if (answeredInFrame) {
                         entry.nativeTxnOpen = session.open;
-                        if (session.commitError) throw await consoleCommitFailure(entry, session);
+                        if (session.commitError) result = withCommitRefused(result, session.commitError);
                         // A run that could not say whether it rolled anything
                         // back: the session's end, as the probe would have
                         // seen it (reconcileConsoleTxnState).

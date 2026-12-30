@@ -12497,6 +12497,16 @@ describe('console runs count what they change, whatever reads come first', () =>
         assert.deepStrictEqual([back.rolledBack, back.rolledBackTo, back.mutated], [true, 'transaction', false]);
     });
 
+    it('counts a pragma that writes pages, whose change no counter sees, with its name in quotes too', async () => {
+        const worker = await createWorkerHarness();
+        const pages = async () => (await worker.invoke('runQuery', 'PRAGMA page_count'))[0].rows[0][0];
+        await worker.invoke('runConsole', 'PRAGMA auto_vacuum = INCREMENTAL; VACUUM; CREATE TABLE f (b); INSERT INTO f VALUES (zeroblob(50000)); DROP TABLE f', {});
+        for (const sql of ['PRAGMA incremental_vacuum(1)', 'PRAGMA "incremental_vacuum"(1)', "PRAGMA 'main'.[incremental_vacuum](1)"]) {
+            const before = await pages();
+            assert.deepStrictEqual([await outcome(worker, sql), await pages() < before], [[true, 0, true, false], true], sql);
+        }
+    });
+
     it('stops at the statement whose counters cannot be read, before it runs', async () => {
         const worker = await seeded();
         await worker.invoke('runConsole', "ATTACH ':memory:' AS pragma");

@@ -50,6 +50,8 @@ export interface ConsoleRunError {
     error: string;
     /** True when the failed run had more than one statement, so earlier statements may have applied. Absent reads as false. */
     multiStatement?: boolean;
+    /** What the run read, where every statement so far ran and only the end of its transaction was refused. Shown when it holds a set. */
+    results?: ConsoleResultSet[];
 }
 
 export type ConsoleRenderPayload = ConsoleRunResult | ConsoleRunError;
@@ -82,7 +84,8 @@ export function formatStatus(result: ConsoleRunResult): string;
  * payloads render a status line, a tab strip when (and only when) there is
  * more than one result set, and one pane per set, whose table is built when the
  * pane is first shown; error payloads render the message plus, when
- * `multiStatement`, the fixed note `Statements before the error were applied.`
+ * `multiStatement`, the fixed note `Statements before the error were applied.`,
+ * and behind them, as a success does, the result sets they carry
  *
  * Total: a payload matching neither shape (nullish, a blank/whitespace-only
  * `error`, a non-array or sparse `results`, a set without array

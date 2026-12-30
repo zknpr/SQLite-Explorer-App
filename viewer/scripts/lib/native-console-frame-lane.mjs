@@ -52,7 +52,7 @@ function startSession(binary, dbPath) {
     };
 }
 
-/** The old host sequence around one run (desktop-host.js before runConsoleInFrame). */
+/** What the frame saves the host, sent one by one: the BEGIN, the probe, and the end of a transaction that holds nothing. */
 async function bracketedAsBefore(session, sql, options, flag) {
     const began = !flag;
     if (began) {
@@ -61,11 +61,15 @@ async function bracketedAsBefore(session, sql, options, flag) {
         flag = true;
     }
     const run = (await session.invoke('runConsole', [sql, options])).message.content;
-    if (run.success !== true) return { run, flag };
+    if (run.success !== true) {
+        if (began && (await session.invoke('runQuery', ['ROLLBACK'])).message.content.success === true) flag = false;
+        return { run, flag };
+    }
     const probe = (await session.invoke('runQuery', ['BEGIN'])).message.content;
     if (probe.success === true) await session.invoke('runQuery', ['COMMIT']);
     flag = probe.success !== true;
-    if (!run.data?.mutated && began && flag) {
+    const itsOwn = began || run.data?.committed === true || run.data?.rolledBackTo === 'transaction';
+    if (!(run.data?.pendingAtEnd ?? run.data?.mutated) && itsOwn && flag) {
         const commit = (await session.invoke('runQuery', ['COMMIT'])).message.content;
         if (commit.success === true) flag = false;
     }

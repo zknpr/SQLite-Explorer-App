@@ -15,6 +15,9 @@ import { installFakeDom, uninstallFakeDom } from './helpers/fake-dom';
 const modules = '../../core/ui/modules/';
 const LOSS = 'disk I/O error (SQLITE_IOERR). SQLite rolled back the open transaction: the unsaved changes to a.db were '
     + 'discarded, back to the last Save. The undo history was cleared.';
+/** desktop-host.js MutationOutcomeUnknownError: the change may stand, and is shown as unsaved. */
+const UNKNOWN = 'The change got no usable answer (ERR_NATIVE_RPC_TIMEOUT: the request was abandoned), so it may have been applied. '
+    + 'Whatever happened is kept as unsaved: Save keeps it, File > Refresh discards it.';
 const settle = () => new Promise(resolve => setTimeout(resolve, 5));
 
 describe('a change that fails when its dialog is gone', () => {
@@ -55,9 +58,9 @@ describe('a change that fails when its dialog is gone', () => {
         modals.closeAllModals();
         state.dbId = 'db-b';
     }
-    /** `method` fails with `message` after `meanwhile`. */
-    function failing(method: string, message: string, meanwhile: () => void) {
-        stub(method, async () => { meanwhile(); throw new Error(message); });
+    /** `method` fails with `message`, and the host's `code` for it, after `meanwhile`. */
+    function failing(method: string, message: string, meanwhile: () => void, code?: string) {
+        stub(method, async () => { meanwhile(); throw Object.assign(new Error(message), code === undefined ? {} : { code }); });
     }
     function stub(method: string, answer: (...args: any[]) => unknown) {
         const original = backendApi[method];
@@ -205,6 +208,25 @@ describe('a change that fails when its dialog is gone', () => {
             assert.equal(notice(), null, 'told once');
         });
 
+        it(name + ': its answer was lost, so it may have been made', async () => {
+            for (const [meanwhile, where] of [[pageLoadedAgain, ''], [otherDatabaseInFront, ' in a.db']] as const) {
+                change.open();
+                failing(change.method, UNKNOWN, meanwhile, 'ERR_MUTATION_OUTCOME_UNKNOWN');
+                await change.submit();
+                await settle();
+                assert.equal(status(), `${change.what} may have worked${where}. Look before doing it again. ${UNKNOWN}`);
+                assert.deepEqual(notice(), ['Change may have been made', `${change.what} in a.db may have worked. Look before doing it again.`, UNKNOWN, ...change.typed]);
+                state.dbId = 'db-a';
+                // The host's error says so, not its words.
+                change.open();
+                failing(change.method, UNKNOWN, meanwhile);
+                await change.submit();
+                await settle();
+                assert.deepEqual([notice()![0], status().startsWith(`${change.what} failed`)], ['Change failed', true]);
+                state.dbId = 'db-a';
+            }
+        });
+
         it(name + ': another database was put in front', async () => {
             change.open();
             failing(change.method, LOSS, otherDatabaseInFront);
@@ -316,6 +338,35 @@ describe('a change that fails when its dialog is gone', () => {
             await settle();
             assert.deepEqual([isOpen('viewModal'), byId('viewValidationStatus').textContent, notice()], [true, 'no such table: items', null]);
         });
+    });
+
+    it('a typed text comes back with its line breaks, in a box that shows where it ends', async () => {
+        const change = changes['Create view'];
+        const told = async (query: string) => {
+            change.open();
+            type('viewSelectSql', query);
+            failing(change.method, LOSS, pageLoadedAgain);
+            await change.submit();
+            await settle();
+            const paragraph = byId('noticeModalBody').children.at(-1);
+            const boxes = paragraph.children.filter((node: any) => String(node.className).split(' ').includes('typed-lines'));
+            return [notice()!.at(-1), boxes.map(text)];
+        };
+        assert.deepEqual(await told('SELECT code -- the code\nFROM items\r\n\tWHERE 1'),
+            ['Typed for query: "SELECT code -- the code\nFROM items\n\tWHERE 1"', ['SELECT code -- the code\nFROM items\n\tWHERE 1']]);
+        // A view's query comes out of the file at first: what could pose as the message or reorder it stays escaped.
+        assert.deepEqual(await told('SELECT 1\n\u202Eesaelp\n\u2028\u0007x'),
+            ['Typed for query: "SELECT 1\n\\u{202E}esaelp\n\\u{2028}\\u{7}x"', ['SELECT 1\n\\u{202E}esaelp\n\\u{2028}\\u{7}x']]);
+        assert.deepEqual(await told('SELECT 1\n' + '\n'.repeat(300)), ['Typed for query: "SELECT 1"', []]);
+        const long = 'SELECT 1,\n' + 'x'.repeat(300);
+        assert.deepEqual(await told(long), [`Typed for query: "${long.slice(0, 200)}…"`, [long.slice(0, 200) + '…']]);
+        // A line break in a name stays an escape.
+        state.selectedTable = 'it\nems';
+        crud.openAddRowModal();
+        failing('insertRow', 'no', pageLoadedAgain);
+        await crud.submitAddRow();
+        await settle();
+        assert.equal(notice()![1], 'Add Row to it\\nems in a.db failed.');
     });
 
     it('a name out of the file cannot reorder the message', async () => {

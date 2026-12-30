@@ -9,11 +9,17 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   asks the sidecar to open when none is open (`inSession`, `native-host.js` `dispatchFrame`), so a
   console ROLLBACK, Stop and discard or a Save's COMMIT queued ahead of it cannot put it on the file
   before Save, and a console frame opens one the same way (`runConsoleInFrame`; the page always asks, since it takes the
-  session for open until a Save's COMMIT is answered) and commits only a transaction it began. A script that ends the
+  session for open until a Save's COMMIT is answered) and commits only a transaction that holds nothing unsaved: the one it
+  began, or one a script left open after it had ended the session itself. A script that ends the
   session itself (its `COMMIT`, `END` or `ROLLBACK`) has it opened again before its next change (`worker.js`
   `openSessionAgain`), which waits for Save like any console change; what counts as one is a list
-  (`src/core/console-session.ts`). Everything else right behind that `COMMIT` or `ROLLBACK` runs in autocommit, as it is
-  written, and a change that left nothing in the session ends it at once (`endUnusedSession`), so no lock stays. After a
+  (`src/core/console-session.ts`, which reads a pragma's name, in quotes too, for this and for what counts as unsaved).
+  Everything else right behind that `COMMIT` or `ROLLBACK` runs in autocommit, as it is
+  written, and a change that left nothing in the session ends it at once (`endUnusedSession`). So no run leaves a
+  transaction open, and with it a lock, that holds nothing unsaved. A program that reads a rollback-journal file refuses
+  the `COMMIT` that ends one: it is rolled back then, TEMP with it (`endUnusedTransaction`), and the refusal is the
+  error of the statement, or of the run where the frame ends it (`commitError`, `desktop-host.js` `withCommitRefused`),
+  beside the results so far. A run refused before its first statement leaves nothing open either. After a
   write in the same run, statements that cannot run in an open transaction (`VACUUM`, `BEGIN`, some pragmas) are refused
   or have no effect, as in a run that starts with that write: they belong right behind a `COMMIT`. SQLite ignores
   `PRAGMA foreign_keys` without a word in any open transaction, the session's or, on WebAssembly, the user's own
@@ -44,7 +50,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   be redone. The answer's `nativeSession` tells the host that no transaction is open. A change whose failure ended the
   transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). The host has
   the page loaded again before it answers, which closes the dialogs, so the page says it in a message that stays,
-  with what was typed in the dialog (`unsaved-notice.js` `showChangeFailed`). A statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
+  with what was typed in the dialog (`unsaved-notice.js` `showChangeFailed`). A change whose answer was lost
+  (`ERR_MUTATION_OUTCOME_UNKNOWN`) may have been made, so that message does not call it failed. A statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
   refuses its writes and rolls it back at the `COMMIT`: with unsaved changes, that statement's error
   says so (`damageWarning`). A console SELECT still reads the changes, which is why the native column
   probe goes on answering "no columns" there. A Save whose transaction ended

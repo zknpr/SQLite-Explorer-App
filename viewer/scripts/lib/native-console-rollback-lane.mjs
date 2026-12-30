@@ -437,6 +437,109 @@ const CASES = [
             }
         }
         return [wrong.length === 0, JSON.stringify(wrong)];
+    }],
+
+    // No run leaves a transaction open that holds nothing unsaved. A program
+    // that reads the file (a rollback journal's) refuses the COMMIT that ends
+    // one: it is rolled back, and the run says so beside what it had read.
+    ['a-transaction-that-holds-nothing-is-ended-when-its-commit-is-refused', async ({ host, edit, consoleRun, now, unread, reading, lost }) => {
+        const none = "UPDATE t SET v = 'z' WHERE id = 99";
+        const locked = 'database is locked (SQLITE_BUSY: another connection holds a write lock on this file)';
+        await reading('CREATE TABLE keyed (id INTEGER PRIMARY KEY AUTOINCREMENT, u UNIQUE); INSERT INTO keyed (u) VALUES (1)', () => {});
+        const wrong = [];
+        for (const [edited, script, error, results, applied] of [
+            [true, 'SELECT 7; ROLLBACK; ' + none, 'statement 3: ' + locked, [[[7]]], true],
+            [false, 'COMMIT; SELECT 7; ' + none + '; SELECT 8', 'statement 3: ' + locked, [[[7]]], true],
+            [false, 'COMMIT; INSERT OR IGNORE INTO keyed (u) VALUES (1)', 'statement 2: ' + locked, [], true],
+            [false, 'COMMIT; PRAGMA user_version = 0', 'statement 2: ' + locked, [], true],
+            // The run's own transaction: no statement of it asked for the COMMIT.
+            [false, none, locked, [], false],
+            [false, 'SELECT 7; ' + none, locked, [[[7]]], false],
+            [false, 'CREATE TEMP TABLE gone (x); ' + none, locked, [], false],
+            [false, none + '; SELECT * FROM nope', 'statement 2: no such table: nope. ' + locked, [], false],
+            [true, 'ROLLBACK; BEGIN; ' + none, locked, [], false]
+        ]) {
+            if (edited) await edit('x', 'y');
+            const run = await reading('', () => settled(consoleRun(script)));
+            const after = await now();
+            if (!same([run.refused ?? run.error, run.results?.map((result) => result.rows), Boolean(run.multiStatement), after, unread()],
+                [error, results, applied, { db: 'a,b', file: 'a,b', unsaved: false, others: 'free' }, true])) wrong.push([script, run, after]);
+            // What is changed next waits for Save, undoes, and is saved.
+            await edit('p', 'q');
+            const undo = await settled(host.invoke('triggerUndo', []));
+            const undone = await now();
+            await edit('p', 'q');
+            await host.saveToDisk();
+            const saved = await now();
+            if (!same([undo, undone, saved], [{ performed: true }, { db: 'a,b', file: 'a,b', unsaved: false, others: 'free' },
+                { db: 'p,q', file: 'p,q', unsaved: false, others: 'free' }])) wrong.push([script, undo, undone, saved]);
+            await edit('a', 'b');
+            await host.saveToDisk();
+        }
+        const temp = await consoleRun('SELECT * FROM gone');
+        if (temp.error !== 'statement 1: no such table: gone') wrong.push(temp);
+        if (lost.length > 0) wrong.push(lost);
+        return [wrong.length === 0, JSON.stringify(wrong)];
+    }],
+    ['a-change-queued-behind-a-refused-commit-waits-for-save', async ({ host, edit, consoleRun, now, reading }) => {
+        await edit('x', 'y');
+        const [run] = await reading('', () => Promise.all([consoleRun("ROLLBACK; UPDATE t SET v = 'z' WHERE id = 99"), edit('p', 'q')]));
+        const after = await now();
+        const undo = await settled(host.invoke('triggerUndo', []));
+        const undone = await now();
+        await settled(host.invoke('triggerRedo', []));
+        await host.saveToDisk();
+        const outcome = { error: String(run.error).slice(0, 31), after, undo, undone, saved: await now() };
+        return [same(outcome, {
+            error: 'statement 2: database is locked', after: { db: 'p,q', file: 'a,b', unsaved: true, others: 'locked out' }, undo: { performed: true },
+            undone: { db: 'a,b', file: 'a,b', unsaved: false, others: 'free' }, saved: { db: 'p,q', file: 'p,q', unsaved: false, others: 'free' }
+        }), JSON.stringify(outcome)];
+    }],
+    ['a-transaction-a-script-leaves-open-with-nothing-in-it-is-ended', async ({ host, edit, consoleRun, now, unread, lost }) => {
+        const none = "UPDATE t SET v = 'z' WHERE id = 99";
+        const wrong = [];
+        for (const [edited, script, stands, error] of [
+            [false, 'COMMIT; BEGIN; ' + none, 'a,b'], [true, 'COMMIT; BEGIN; ' + none, 'x,y'], [true, 'ROLLBACK; BEGIN; SELECT * FROM t', 'a,b'],
+            [true, 'COMMIT; SAVEPOINT s; ' + none, 'x,y'], [false, "UPDATE t SET v = 'y' WHERE id = 2; COMMIT; BEGIN; " + none, 'a,y'],
+            [true, 'COMMIT; BEGIN; ' + none + '; SELECT * FROM nope', 'x,y', 'statement 4: no such table: nope'],
+            // Refused before its first statement.
+            [false, 'SELECT 1 \0', 'a,b', 'refused']
+        ]) {
+            if (edited) await edit('x', 'y');
+            const run = await settled(consoleRun(script));
+            const after = await now();
+            if (!same([run.refused ? 'refused' : run.error, after, unread()], [error, { db: stands, file: stands, unsaved: false, others: 'free' }, true])) wrong.push([script, run, after]);
+            await edit('a', 'b');
+            await host.saveToDisk();
+        }
+        // By a COMMIT, which keeps what was done in TEMP.
+        await consoleRun('COMMIT; BEGIN; CREATE TEMP TABLE mine (x)');
+        const temp = await consoleRun('SELECT count(*) FROM mine');
+        if (temp.error || !same(await now(), { db: 'a,b', file: 'a,b', unsaved: false, others: 'free' })) wrong.push(temp);
+        // One that holds an unsaved change stays, whoever refuses or ends what.
+        for (const script of ['SELECT 1 \0', none, 'SELECT * FROM nope', 'SAVEPOINT s; ' + none]) {
+            await edit('x', 'y');
+            await settled(consoleRun(script));
+            const after = await now();
+            if (!same(after, { db: 'x,y', file: 'a,b', unsaved: true, others: 'locked out' })) wrong.push(['kept', script, after]);
+            await edit('a', 'b');
+            await host.saveToDisk();
+        }
+        if (lost.length > 0) wrong.push(lost);
+        return [wrong.length === 0, JSON.stringify(wrong)];
+    }],
+    ['a-pragma-with-its-name-in-quotes-waits-for-save', async ({ host, consoleRun, now, diskSql, reading }) => {
+        const wrong = [];
+        for (const script of ['PRAGMA "incremental_vacuum"', 'COMMIT; PRAGMA main.[incremental_vacuum](2)', "PRAGMA 'main' . `incremental_vacuum`"]) {
+            await reading('PRAGMA auto_vacuum = INCREMENTAL; VACUUM; CREATE TABLE f (b); INSERT INTO f VALUES (zeroblob(50000)); DROP TABLE f', () => {});
+            const pages = diskSql('PRAGMA page_count');
+            const run = await consoleRun(script);
+            const waiting = [run.error ?? null, host.hasUnsavedChanges(), diskSql('PRAGMA page_count') === pages];
+            await host.saveToDisk();
+            const after = await now();
+            if (!same([...waiting, diskSql('PRAGMA page_count') < pages, after.unsaved, after.others], [null, true, true, true, false, 'free'])) wrong.push([script, ...waiting, pages, diskSql('PRAGMA page_count'), after]);
+        }
+        return [wrong.length === 0, JSON.stringify(wrong)];
     }]
 ];
 
@@ -462,10 +565,11 @@ export async function runConsoleRollbackCase(binary, scratch, note) {
         const host = createDesktopHost({ bridge, createWorker: scratchWorker });
         let refreshes = 0;
         let seen = 0;
+        const lost = [];
         let outcome;
         try {
             await host.start();
-            host.setWebviewMethods({ refreshContent: async () => { refreshes++; return { success: true }; } });
+            host.setWebviewMethods({ refreshContent: async () => { refreshes++; return { success: true }; }, changesLost: async (told) => { lost.push(told); } });
             await host.openFromShellPath(dbPath);
             const values = async () => (await host.invoke('runQuery', ['SELECT group_concat(v) FROM (SELECT v FROM t ORDER BY id)']))[0].rows[0][0];
             const helpers = {
@@ -478,6 +582,8 @@ export async function runConsoleRollbackCase(binary, scratch, note) {
                     seen = refreshes;
                     return host.invoke('runConsole', [sql, {}]);
                 },
+                // What the page was told SQLite took back by itself.
+                lost,
                 // The grid was asked to refresh since the last console run began.
                 refreshed: () => refreshes > seen,
                 // One value the file holds, as another connection reads it.
@@ -487,6 +593,30 @@ export async function runConsoleRollbackCase(binary, scratch, note) {
                         return Object.values(file.prepare(sql).get())[0];
                     } finally {
                         file.close();
+                    }
+                },
+                // `body` while another program, after `setup`, holds a read of the file.
+                reading: async (setup, body) => {
+                    const other = new DatabaseSync(dbPath);
+                    try {
+                        other.exec(setup);
+                        other.exec('BEGIN');
+                        other.prepare('SELECT count(*) FROM t').all();
+                        return await body();
+                    } finally {
+                        other.close();
+                    }
+                },
+                // Whether nothing here still reads the file: another program could commit to it. A read under way ends by itself.
+                unread: () => {
+                    const other = new DatabaseSync(dbPath);
+                    try {
+                        other.exec('PRAGMA busy_timeout = 2000; BEGIN EXCLUSIVE; ROLLBACK');
+                        return true;
+                    } catch {
+                        return false;
+                    } finally {
+                        other.close();
                     }
                 },
                 // The database, the file, the unsaved mark, and whether another program can write to the file.
