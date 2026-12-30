@@ -1,6 +1,52 @@
 # Changelog
 
-## Unreleased
+## 0.5.2
+
+### Unsaved changes and Save
+
+- On the native engine, when reading the file fails, as on a network drive that went away, SQLite can
+  take back every unsaved change. The app now says so in a message that stays, and loads the table
+  again. Before, it went on showing them as unsaved, and a later Save could say
+  "Saved" although only the changes made after the error were written.
+- On the native engine, a value that cannot be read from the file no longer leaves the database
+  unusable until it is opened again.
+- On the native engine, when the app cannot look at the database file for a moment, as when its
+  folder cannot be opened, it says so and keeps your unsaved changes. Before, it took the file for a
+  replaced one and dropped them.
+- When another program is using the database, Save waits and finishes by itself as soon as that
+  program is done. The footer says so and can cancel it. A change made meanwhile ends the wait: save
+  again to write everything.
+- After an undo that leaves nothing unsaved, other programs can write to the database again without a
+  Save. After an undo of a very large change (about 1,600 cells or 1 MB) they still cannot.
+- On the WebAssembly engine, Save checks right before writing that the file is still the one the
+  database was read from. When a linked folder on its path leads to another file by then, Save
+  says that the file changed, and the unsaved changes stay.
+- On the WebAssembly engine, a Save that cannot look at the file says why, or names the hold of
+  another program (Windows), instead of saying that the file changed on disk.
+- When Save finds that the file changed on disk, the message names File > Refresh From Disk
+  instead of a Reload Database button that is not there.
+- On the WebAssembly engine, `PRAGMA journal_mode` run in the SQL console counts
+  as an unsaved change when it puts the database in WAL mode or takes it out:
+  the title and the tab show it, and closing asks before it is lost.
+
+### When another program uses the database
+
+- When another program has changed a row since the table was read, deleting or editing it now asks
+  first, on the native engine. The question shows the first difference and offers to load the table
+  again or to go on anyway. A delete asks when any value shown has changed; an edit when its own cell
+  has, or most of the row's other values. Of a value too large for the grid to show in full, it notices
+  a change of the size or of the part shown.
+- Undo and redo of a saved cell edit no longer write into another row when another program has
+  deleted the edited row and its id was used again, or has run `VACUUM`. They are refused, as for a
+  cell that has changed.
+- When another program has a database locked and the app opens a copy of it, the
+  status line now says so, and what to do: close that program, then use
+  File > Refresh From Disk, which opens the file itself again.
+- Refresh From Disk no longer closes the tab when another program has the
+  database locked. The tab shows a copy and says so, or, if the file cannot be
+  read, the reason and a Reload Database button.
+
+### Opening files
 
 - On Windows and Linux, a file opened from the file manager or a terminal while the app runs now
   opens as a tab in the running app, in the window used last, instead of starting a second copy. If a
@@ -16,63 +62,31 @@
 - A new database that you save for the first time is now listed in Open Recent.
 - A folder opened with the app on macOS is refused with a message that names it, and no longer
   listed in Open Recent.
-- The export dialog says that every row is exported when a filter is on and no row is selected.
-- The label of the red buttons, as on "Go on anyway" and "Delete", is readable in every theme.
-- On the native engine, when the app cannot look at the database file for a moment, as when its
-  folder cannot be opened, it says so and keeps your unsaved changes. Before, it took the file for a
-  replaced one and dropped them.
-- On the native engine, when reading the file fails, as on a network drive that went away, SQLite can
-  take back every unsaved change. The app now says so in a message that stays, and loads the table
-  again. Before, it went on showing them as unsaved, and a later Save could say
-  "Saved" although only the changes made after the error were written.
-- On the native engine, a value that cannot be read from the file no longer leaves the database
-  unusable until it is opened again.
-- When a table's columns cannot be read, the message says why. Two clicks on one table no longer
-  show an error for a moment.
-- After an update whose restart you put off, the message now says that the new version starts once
-  you quit the app and open it again.
-- On the WebAssembly engine, a Save that cannot look at the file says why, or names the hold of
-  another program (Windows), instead of saying that the file changed on disk.
+- A file without a database extension that you pick in the Open dialog or open from Finder has
+  to be a SQLite database. If not, a message says so. An empty one no longer opens as a new
+  database.
+
+### Links
+
 - A database opened by a symbolic link opens as the real file on every system and can be
   edited. The tab, Open Recent and Save use that file, and the link stays as it is.
 - Open Recent does not open an entry that is a link now, also one that 0.5.1 made for a link: a
   message names the file it leads to. Open that file once with File > Open Database.
 - Through a link, only a SQLite database opens, or an empty file with a database extension.
   Anything else is refused with a message.
-- A file without a database extension that you pick in the Open dialog or open from Finder has
-  to be a SQLite database. If not, a message says so. An empty one no longer opens as a new
-  database.
-- On the WebAssembly engine, Save checks right before writing that the file is still the one the
-  database was read from. When a linked folder on its path leads to another file by then, Save
-  says that the file changed, and the unsaved changes stay.
-- When Save finds that the file changed on disk, the message names File > Refresh From Disk
-  instead of a Reload Database button that is not there.
+
+### Messages and export
+
 - With rows selected, the export dialog also offers the whole table: every row,
   the ones a filter hides included. The selected rows stay the default.
-- On the WebAssembly engine, `PRAGMA journal_mode` run in the SQL console counts
-  as an unsaved change when it puts the database in WAL mode or takes it out:
-  the title and the tab show it, and closing asks before it is lost.
-- When another program has a database locked and the app opens a copy of it, the
-  status line now says so, and what to do: close that program, then use
-  File > Refresh From Disk, which opens the file itself again.
-- When another program has changed a row since the table was read, deleting or editing it now asks
-  first, on the native engine. The question shows the first difference and offers to load the table
-  again or to go on anyway. A delete asks when any value shown has changed; an edit when its own cell
-  has, or most of the row's other values. Of a value too large for the grid to show in full, it notices
-  a change of the size or of the part shown.
-- Undo and redo of a saved cell edit no longer write into another row when another program has
-  deleted the edited row and its id was used again, or has run `VACUUM`. They are refused, as for a
-  cell that has changed.
-- When another program is using the database, Save waits and finishes by itself as soon as that
-  program is done. The footer says so and can cancel it. A change made meanwhile ends the wait: save
-  again to write everything.
-- After an undo that leaves nothing unsaved, other programs can write to the database again without a
-  Save. After an undo of a very large change (about 1,600 cells or 1 MB) they still cannot.
+- The export dialog says that every row is exported when a filter is on and no row is selected.
+- When a table's columns cannot be read, the message says why. Two clicks on one table no longer
+  show an error for a moment.
 - The message for a database that cannot be opened or read again no longer starts with an
   internal error code.
-- Refresh From Disk no longer closes the tab when another program has the
-  database locked. The tab shows a copy and says so, or, if the file cannot be
-  read, the reason and a Reload Database button.
+- After an update whose restart you put off, the message now says that the new version starts once
+  you quit the app and open it again.
+- The label of the red buttons, as on "Go on anyway" and "Delete", is readable in every theme.
 
 ## 0.5.1
 
