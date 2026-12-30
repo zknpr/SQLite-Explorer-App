@@ -12550,6 +12550,13 @@ describe('engine history under its second review', () => {
         const own = await worker.invoke('runConsole', 'SAVEPOINT s2; INSERT INTO t VALUES (2); ROLLBACK /* back */ TO s2; RELEASE s2', {});
         assert.equal(own.mutated, false);
         assert.equal(own.rolledBack, false);
+        await worker.invoke('runConsole', 'ROLLBACK', {});
+        // SQLite takes a quoted name with no space before it: the ROLLBACK TO goes back to the second one.
+        for (const again of ['SAVEPOINT s', 'SAVEPOINT "s"', 'SAVEPOINT"s"', 'SAVEPOINT[S]', 'SAVEPOINT`s`', "SAVEPOINT's'"]) {
+            const kept = await worker.invoke('runConsole', `BEGIN; SAVEPOINT s; INSERT INTO t VALUES (3); ${again}; INSERT INTO t VALUES (4); ROLLBACK TO s`, {});
+            assert.deepEqual([kept.error, kept.mutated, kept.pendingAtEnd, await workerScalar(worker, 'SELECT group_concat(x) FROM t')], [undefined, true, true, '3'], again);
+            await worker.invoke('runConsole', 'ROLLBACK', {});
+        }
     });
 
     it('refuses an import whose preview a rollback inside a console run made stale at the same schema_version', async () => {

@@ -3,15 +3,15 @@
   "target": "aarch64-macos",
   "files": {
     "web/viewer.html": "f810eba843462d656ed2f3a5f73cc860d4073a33c35ff9524d53fe615e616202",
-    "web/worker.js": "827f321511757c76c00d7162e7aff8db12fe0656a6a5d58045c859edfc1a3dbd",
+    "web/worker.js": "a6b9554a5e5df6fead5563d44c65a1644227c4c5b1058e0a1ae0bc2a273efbf5",
     "web/sql-wasm.js": "fe4ff00858f49f7da210df3eac10ec6da601ab5a57cb5ebd95f0f818fbc73ba3",
     "web/sql-wasm.wasm": "7547a5a6add4bad61bbcaa542bb0b0fc37bbe3b32adcdce953f8afd2c90dcd3c",
     "web/codicons/codicon.css": "04fca10892d8f2be5104c920b640d9a58ddcf87f4902ea300fcf08de6634f3f6",
     "web/codicons/codicon.ttf": "2bb558cb693451e73c28c33fe64aa89bc19b1a4b70f95948322c243f93476920",
-    "native/native-worker-desktop.js": "9fbfab78af61c088caac351cee2b46c3cecdc25435d091e1de6eb2ba9e0fac14",
+    "native/native-worker-desktop.js": "65232f0509a9552957c4087b8002c4d6cf4d4d0571e9d1e6f37002fbf870bc8e",
     "native/query-plan.dylib": "6ddbb8fdf992610d4359e78d74e6268cdcd0fcc495e33fa1f5c64419a0364a2f",
     "native/tjs": "573af264b322157b39b703b56133660f92a2b397e8281b53dc62ca050401d742",
-    "native/native-worker-desktop.bytecode": "d9a45c1689b22842bd9def388276cb8acdc89d6a94fe8b0e93aedd33f17bf181",
-    "native/native-worker-loader.js": "af0617df4480644e977cdc55ac415944261ea8e9a8e03367c8479172ef78ea71"
+    "native/native-worker-desktop.bytecode": "90504ad3f08022439eab0941854696d1a6d868dd45ba7f41b06ca9727cee2ebd",
+    "native/native-worker-loader.js": "91106c2b2a90ca38adbea9506ff05174325f8b59408ad716e20a8e437425951f"
   }
 }

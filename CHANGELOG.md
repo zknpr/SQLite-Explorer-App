@@ -18,7 +18,9 @@
 - On the native engine, a run in the SQL console that leaves nothing unsaved no longer keeps the file
   locked for other programs. Before, it could until the next Save, as after an `UPDATE` that matched no
   row while another program was reading the file. The console still says that the database is locked
-  then, and now also shows what the run had read.
+  then, and now also shows what the run had read; temporary tables the run made are gone. A `BEGIN` or
+  `SAVEPOINT` left open behind the script's own `COMMIT` or `ROLLBACK`, with nothing changed in it, ends
+  with the run too.
 - `PRAGMA "incremental_vacuum"`, with the name in quotes, now counts as an unsaved change, as it does
   without them. Before, it did not, and on the native engine it changed the file at once.
 

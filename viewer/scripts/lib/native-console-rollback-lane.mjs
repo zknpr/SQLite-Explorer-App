@@ -296,6 +296,20 @@ const CASES = [
         return [wrong.length === 0, JSON.stringify(wrong)];
     }],
 
+    // The last savepoint has its quoted name behind it with no space: the first change stands and waits for Save.
+    ['after-its-own-end-a-change-behind-any-savepoint-waits-for-save', async ({ host, edit, consoleRun, now }) => {
+        const wrong = [];
+        for (const again of ['SAVEPOINT "s"', 'SAVEPOINT"s"', 'SAVEPOINT[s]']) {
+            await edit('x', 'y');
+            const run = await consoleRun(`COMMIT; BEGIN; SAVEPOINT s; UPDATE t SET v = 'W' WHERE id = 1; ${again}; UPDATE t SET v = 'Z' WHERE id = 2; ROLLBACK TO s`);
+            const after = await now();
+            await host.saveToDisk();
+            const saved = await now();
+            if (run.error || after.db !== 'W,y' || after.file !== 'x,y' || after.unsaved !== true || saved.file !== 'W,y') wrong.push([again, run.error ?? null, after, saved]);
+        }
+        return [wrong.length === 0, JSON.stringify(wrong)];
+    }],
+
     ['after-its-own-commit-an-attach-is-refused-as-before', async ({ host, edit, consoleRun, now }) => {
         const wrong = [];
         for (const sql of ["ATTACH ':memory:' AS other", 'DETACH other']) {

@@ -3112,7 +3112,8 @@ function trackConsoleTransaction(countersAtStart) {
         else kept = true;
       }
       if (succeeded && keyword === 'SAVEPOINT') {
-        const name = savepointNameAfter(text, /^SAVEPOINT\s+/i);
+        // \s*: a quoted name needs no space before it.
+        const name = savepointNameAfter(text, /^SAVEPOINT\s*/i);
         if (name !== null) made.push({ name, pending });
       } else if (succeeded && keyword === 'RELEASE') {
         const name = savepointNameAfter(text, /^RELEASE(\s+SAVEPOINT)?\s+/i);

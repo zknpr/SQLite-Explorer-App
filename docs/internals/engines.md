@@ -16,7 +16,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   (`src/core/console-session.ts`, which reads a pragma's name, in quotes too, for this and for what counts as unsaved).
   Everything else right behind that `COMMIT` or `ROLLBACK` runs in autocommit, as it is
   written, and a change that left nothing in the session ends it at once (`endUnusedSession`). So no run leaves a
-  transaction open, and with it a lock, that holds nothing unsaved. A program that reads a rollback-journal file refuses
+  transaction that it opened, or that a script opened behind its own end of the session, open with nothing unsaved in it,
+  and with it a lock: a `BEGIN` or `SAVEPOINT` left there is gone for the next run. A program that reads a rollback-journal file refuses
   the `COMMIT` that ends one: it is rolled back then, TEMP with it (`endUnusedTransaction`), and the refusal is the
   error of the statement, or of the run where the frame ends it (`commitError`, `desktop-host.js` `withCommitRefused`),
   beside the results so far. A run refused before its first statement leaves nothing open either. After a
