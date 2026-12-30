@@ -11289,6 +11289,41 @@ describe('desktop host over the WebAssembly worker: history the undo budget boun
         assert.equal(await imageValues(saved.at(-1)!), 'x,ROLLBACK');
     });
 
+    // SQLite says nothing about it, so the run does (worker.js ignoredForeignKeysNotice).
+    it('a console run says that SQLite ignored a PRAGMA foreign_keys in an open transaction', async () => {
+        const { host, scalar } = await twoRows();
+        const ignored = (value: string) => `SQLite ignored PRAGMA foreign_keys = ${value} because a transaction was open. Run it again when no transaction is open.`;
+        const enforced = () => scalar('SELECT foreign_keys FROM pragma_foreign_keys');
+        const refused = async () => (await host.invoke('setPragma', ['foreign_keys', false]) as any).value;
+        for (const [script, notice, after] of [
+            // Outside a transaction it takes effect.
+            ['PRAGMA foreign_keys = OFF', undefined, 0],
+            ['PRAGMA foreign_keys = ON', undefined, 1],
+            ['PRAGMA foreign_keys = OFF; BEGIN; UPDATE t SET v = v; COMMIT; PRAGMA foreign_keys = ON', undefined, 1],
+            // In one: read, or already as asked.
+            ['BEGIN; PRAGMA foreign_keys; PRAGMA foreign_keys = 1; PRAGMA main.foreign_keys(yes); ROLLBACK', undefined, 1],
+            ['BEGIN; PRAGMA defer_foreign_keys = 1; ROLLBACK', undefined, 1],
+            // Ignored: by the user's BEGIN of this run, or of an earlier one, or by a SAVEPOINT.
+            ['BEGIN; /* off */ PRAGMA main.foreign_keys(0); COMMIT', ignored('OFF'), 1],
+            ['SAVEPOINT s; PRAGMA foreign_keys = no; RELEASE s', ignored('OFF'), 1],
+            ['PRAGMA foreign_keys = OFF; BEGIN; PRAGMA foreign_keys = ON; ROLLBACK', ignored('ON'), 0],
+            // One that a later statement of the run made good was still ignored where it stood.
+            ['BEGIN; PRAGMA foreign_keys = ON; COMMIT; PRAGMA foreign_keys = ON', ignored('ON'), 1],
+            ['PRAGMA foreign_keys = ON; BEGIN', undefined, 1],
+            ['PRAGMA foreign_keys = OFF', ignored('OFF'), 1],
+            // Once a run, and with a failure too.
+            ['PRAGMA foreign_keys = OFF; UPDATE t SET v = v; PRAGMA foreign_keys = OFF; PRAGMA foreign_keys = ON', ignored('OFF'), 1],
+            ['PRAGMA foreign_keys = OFF; SELECT * FROM nope', ignored('OFF'), 1]
+        ] as const) {
+            const run = await host.invoke('runConsole', [script, {}]) as any;
+            assert.deepEqual([run.notice, await enforced(), run.error ?? null], [notice, after, /nope/.test(script) ? 'statement 2: no such table: nope' : null], script);
+        }
+        // Configuration meets the same transaction; what the hint names works.
+        assert.equal(await refused(), 1);
+        const ended = await host.invoke('runConsole', ['COMMIT; PRAGMA foreign_keys = OFF', {}]) as any;
+        assert.deepEqual([ended.notice, await enforced()], [undefined, 0]);
+    });
+
     it('a console ROLLBACK; BEGIN that takes back a batch edit is a barrier: the grid, undo, redo and Save follow the database', async () => {
         const { host, scalar, saved, refreshes } = await twoRows();
         await host.invoke('runConsole', ['BEGIN', {}]);

@@ -4479,6 +4479,24 @@ test('a console run that failed after its own COMMIT or ROLLBACK says what becam
   }
 });
 
+test('what a console run says of itself is told with what a failure or a Stop did', async () => {
+  const hint = 'SQLite ignored PRAGMA foreign_keys = OFF because a transaction was open.';
+  const answer = { results: [], notice: hint, changes: 0, mutated: false, pendingAtEnd: false, rolledBack: true, rolledBackTo: 'transaction', committed: false };
+  const discarded = 'SQLite rolled back the open transaction: the unsaved changes to y.db were discarded, back to the last Save.';
+  for (const [run, notice] of [
+    [{ error: 'statement 2: Stopped', stopped: true }, `Stopped. ${discarded} ${hint}`],
+    [{ error: 'statement 2: Stopped', stopped: true, notice: undefined }, `Stopped. ${discarded}`],
+    [{ error: 'statement 2: no such table: nope' }, `${hint} ${discarded}`]
+  ] as const) {
+    const { host, txn } = makeNativeHost({ updateCell: () => 1, runConsole: () => { txn.open = false; return { ...answer, ...run }; } });
+    await host.start();
+    host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+    await host.openFromShellPath('/tmp/y.db');
+    await host.invoke('updateCell', ['t', 1, 'c', 'v1', 'o', 1048576]);
+    assert.equal((await host.invoke('runConsole', ['the script', {}]) as { notice?: string }).notice, notice);
+  }
+});
+
 test('a statement that meets damage while changes are unsaved says that a Save may be refused', async () => {
   const damage = 'database disk image is malformed (SQLITE_CORRUPT)';
   const { host } = makeNativeHost({

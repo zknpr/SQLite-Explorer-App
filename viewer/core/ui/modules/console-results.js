@@ -253,7 +253,7 @@ function renderError(container, message, withNote) {
 
 /**
  * The run's `notice` (worker.js runConsole: a write that ran past the query
- * timeout untimed), as a note line. Only a non-blank string is shown.
+ * timeout untimed, a PRAGMA foreign_keys that SQLite ignored), as a note line. Only a non-blank string is shown.
  *
  * @param {HTMLElement} container
  * @param {unknown} payload

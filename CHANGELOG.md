@@ -11,6 +11,9 @@
   unsaved. After such a change, statements that cannot run in an open transaction (`VACUUM`, `BEGIN`,
   some `PRAGMA`s) no longer run or have no effect: put them right behind a `COMMIT`. When such a run
   fails or is stopped, the console says whether its changes were kept.
+- The SQL console now says when SQLite ignored a `PRAGMA foreign_keys` because a transaction was open,
+  and how to change the setting. On the native engine that is so for every run that does not end the
+  transaction first. Before, the run looked as if it had worked.
 
 ## 0.5.3
 

@@ -209,6 +209,7 @@ import { buildFilteredSortSelect, readFilteredSort } from '../src/core/filtered-
 import { buildFilterConditions } from '../src/core/query-builder.ts';
 import { isReadStatement } from '../src/core/read-statement.ts';
 import { belongsInSession } from '../src/core/console-session.ts';
+import { foreignKeysAsked } from '../src/core/foreign-keys-pragma.ts';
 import { normalizeTablePageOptions } from '../src/core/table-pagination.ts';
 import {
   decodeCellMetadata,
@@ -3271,11 +3272,46 @@ function consoleMutation(tracked) {
 
 /** The console's note for a write that ran past the query timeout untimed. */
 function untimedWriteNotice(pastMs) {
-  if (!(pastMs > 0)) return {};
-  return {
-    notice: 'A statement that writes ran past the ' + queryTimeout + ' ms query timeout without being stopped: ' +
-      'inside the open transaction, stopping a write would also discard every unsaved change.'
-  };
+  if (!(pastMs > 0)) return null;
+  return 'A statement that writes ran past the ' + queryTimeout + ' ms query timeout without being stopped: ' +
+    'inside the open transaction, stopping a write would also discard every unsaved change.';
+}
+
+/**
+ * The console's note for a PRAGMA foreign_keys that SQLite ignored, which it
+ * does without an error in an open transaction. `asked`: the value it was to
+ * have, null when none was ignored. Natively every run starts in a
+ * transaction, and the user's own COMMIT would save what is unsaved: the note
+ * names the Configuration dialog, which asks about that itself (desktop-host.js).
+ */
+function ignoredForeignKeysNotice(asked) {
+  if (asked === null) return null;
+  return `SQLite ignored PRAGMA foreign_keys = ${asked ? 'ON' : 'OFF'} because a transaction was open. ` +
+    (import.meta.env.DESKTOP_NATIVE_ENGINE
+      ? 'Change Foreign Keys in Configuration instead, while nothing is unsaved.'
+      : 'Run it again when no transaction is open.');
+}
+
+/**
+ * The value a statement that just ran in an open transaction was to give
+ * foreign_keys, when SQLite kept another; null for any other statement. The
+ * statement has run, so a value that cannot be read is no failure of it.
+ */
+function ignoredForeignKeysValue(text) {
+  const asked = foreignKeysAsked(stripSqlComments(text));
+  if (asked === null) return null;
+  try {
+    return (db.exec('PRAGMA foreign_keys')[0].values[0][0] === 1) === asked ? null : asked;
+  } catch (error) {
+    console.warn('[Worker] PRAGMA foreign_keys could not be read after it was set:', getErrorMessage(error));
+    return null;
+  }
+}
+
+/** What a run says of itself, as its answer carries it. */
+function consoleNotice(...notes) {
+  const notice = notes.filter(Boolean).join(' ');
+  return notice === '' ? {} : { notice };
 }
 
 /** The run's rollback and commit, from its transaction's statements first and its mark second. */
@@ -3427,7 +3463,7 @@ function consoleRunRolledBack(run) {
  * }>} `mutated` is judged statement by statement (trackConsoleTransaction);
  *   `pendingAtEnd` says the run's changes still wait uncommitted in the
  *   transaction open after it; `notice` is a line for the user (a write that
- *   ran past the query timeout untimed). `rolledBack` says the run rolled back work done before it started
+ *   ran past the query timeout untimed, a PRAGMA foreign_keys that SQLite ignored). `rolledBack` says the run rolled back work done before it started
  *   (trackConsoleTransaction, markConsoleRun), null when it could not tell;
  *   `rolledBackBy: 'error'` that SQLite ended that transaction over a failure and no statement asked for it;
  *   `rolledBackLater` (native) that the run ended it itself and a failure took back what it changed since;
@@ -3681,6 +3717,8 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   // (executeWithProgressHandler): the time the longest of them took past it.
   const deadline = {};
   let untimedPastDeadlineMs = 0;
+  // What the last PRAGMA foreign_keys that SQLite ignored was to set (ignoredForeignKeysNotice).
+  let ignoredForeignKeys = null;
   // Natively a statement runs on the runtime's thread pool, where the stop can
   // interrupt it and the sidecar can read the stop meanwhile; sql.js steps it
   // right here, under the progress handler.
@@ -3936,6 +3974,9 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           }
           // A read ran under query_only (readRefusingWritesAsync): it changed nothing.
           consoleTransaction.after(currentStatementText, true, read);
+          if (String(nextKeyword ?? '').toUpperCase() === 'PRAGMA' && connectionInTransaction() === true) {
+            ignoredForeignKeys = ignoredForeignKeysValue(boundedReadText) ?? ignoredForeignKeys;
+          }
           // A transaction this statement ended other than by a commit was
           // rolled back (a ROLLBACK, an OR ROLLBACK conflict, a trigger's
           // RAISE(ROLLBACK)), which can bring back rows a key-order read never saw.
@@ -4058,7 +4099,8 @@ async function runConsole(sql, options = {}, cancellationFlag) {
       error: message,
       // The user stopped the run (consoleStopControl).
       ...(stop?.stopped === true ? { stopped: true } : {}),
-      ...untimedWriteNotice(untimedPastDeadlineMs),
+      // The host's words for a stop take the timeout's place (desktop-host.js consoleStopNotice).
+      ...consoleNotice(stop?.stopped === true ? null : untimedWriteNotice(untimedPastDeadlineMs), ignoredForeignKeysNotice(ignoredForeignKeys)),
       ...rollback,
       ...(rolledBackLater ? { rolledBackLater } : {}),
       // Computed here rather than guessed by the caller from a `;` scan: the
@@ -4080,7 +4122,8 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   const metadata = { ...mutationMetadataAfterFailure(consoleTransaction.lastCounters), ...consoleMutation(consoleTransaction) };
   const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
   settleHistoryDrops('runConsole');
-  return fitConsoleAnswer({ results, statementsSkipped, ...metadata, ...untimedWriteNotice(untimedPastDeadlineMs), ...rollback });
+  const notice = consoleNotice(untimedWriteNotice(untimedPastDeadlineMs), ignoredForeignKeysNotice(ignoredForeignKeys));
+  return fitConsoleAnswer({ results, statementsSkipped, ...metadata, ...notice, ...rollback });
 }
 
 /**

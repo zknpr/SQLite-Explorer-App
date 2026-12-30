@@ -15,7 +15,11 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   (`src/core/console-session.ts`). Everything else right behind that `COMMIT` or `ROLLBACK` runs in autocommit, as it is
   written, and a change that left nothing in the session ends it at once (`endUnusedSession`), so no lock stays. After a
   write in the same run, statements that cannot run in an open transaction (`VACUUM`, `BEGIN`, some pragmas) are refused
-  or have no effect, as in a run that starts with that write: they belong right behind a `COMMIT`. When such a script fails or is stopped,
+  or have no effect, as in a run that starts with that write: they belong right behind a `COMMIT`. SQLite ignores
+  `PRAGMA foreign_keys` without a word in any open transaction, the session's or, on WebAssembly, the user's own
+  `BEGIN`: the run then says so in its `notice` (`worker.js` `ignoredForeignKeysNotice`), judged by the value after the
+  statement against the one asked for (`src/core/foreign-keys-pragma.ts`). Natively it names Configuration as the way,
+  which refuses while something is unsaved, never a `COMMIT`, which would save that. When such a script fails or is stopped,
   its answer says whether what it changed since was taken back (`rolledBackLater`), and the host says what was kept
   (`desktop-host.js` `changedAfterOwnEnd`). The WebAssembly engine has no session, and opens none. SQLite ends the whole
   transaction with some failures (`SQLITE_FULL`, `SQLITE_IOERR`), so a refused change and a refused

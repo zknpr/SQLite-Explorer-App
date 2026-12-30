@@ -343,6 +343,53 @@ const CASES = [
         return [wrong.length === 0, JSON.stringify(wrong)];
     }],
 
+    // SQLite ignores it in the session transaction without a word, so the run
+    // says so, and what it names works (worker.js ignoredForeignKeysNotice).
+    ['an-ignored-foreign-keys-pragma-is-said', async ({ host, edit, consoleRun, now }) => {
+        const ignored = (value) => `SQLite ignored PRAGMA foreign_keys = ${value} because a transaction was open. Change Foreign Keys in Configuration instead, while nothing is unsaved.`;
+        const discarded = 'SQLite rolled back the open transaction: the unsaved changes to console-rollback-an-ignored-foreign-keys-pragma-is-said.sqlite were discarded, back to the last Save.';
+        const enforced = async () => (await host.invoke('getPragmas', [])).foreign_keys;
+        const configuration = async (on) => {
+            const answer = await settled(host.invoke('setPragma', ['foreign_keys', on]));
+            return [answer.refused ?? null, await enforced()];
+        };
+        const wrong = [];
+        for (const [script, notice, after, error] of [
+            ['PRAGMA foreign_keys = OFF', ignored('OFF'), 1],
+            ['PRAGMA foreign_keys = ON', undefined, 1],
+            ['PRAGMA foreign_keys; PRAGMA main.foreign_keys', undefined, 1],
+            ["PRAGMA foreign_keys = off; UPDATE t SET v = 'z' WHERE id = 2; PRAGMA foreign_keys = 0", ignored('OFF'), 1],
+            ['PRAGMA foreign_keys = OFF; BEGIN', ignored('OFF'), 1, 'statement 2: cannot start a transaction within a transaction'],
+            ['PRAGMA foreign_keys = OFF; ROLLBACK; SELECT * FROM nope', `${ignored('OFF')} ${discarded}`, 1, 'statement 3: no such table: nope'],
+            ['COMMIT; PRAGMA foreign_keys = OFF', undefined, 0],
+            ['COMMIT; BEGIN; PRAGMA foreign_keys = ON; COMMIT', ignored('ON'), 0],
+            ["COMMIT; UPDATE t SET v = 'z' WHERE id = 2; PRAGMA foreign_keys = ON", ignored('ON'), 0],
+            // One that a later statement of the run made good was still ignored where it stood.
+            ['PRAGMA foreign_keys = ON; COMMIT; PRAGMA foreign_keys = ON', ignored('ON'), 1],
+            // This engine's own reading of a number.
+            ['COMMIT; PRAGMA foreign_keys = 2147483648; BEGIN; PRAGMA foreign_keys = 256; COMMIT', ignored('ON'), 0],
+            ['COMMIT; PRAGMA foreign_keys = 256; BEGIN; PRAGMA foreign_keys = 2147483648; COMMIT', ignored('OFF'), 1],
+            ['COMMIT; PRAGMA foreign_keys = ON; BEGIN; UPDATE t SET v = v; COMMIT; PRAGMA foreign_keys(true)', undefined, 1]
+        ]) {
+            await edit('x', 'y');
+            const run = await consoleRun(script);
+            const outcome = [run.notice, await enforced(), run.error];
+            await host.saveToDisk();
+            if (!same(outcome, [notice, after, error])) wrong.push([script, ...outcome]);
+        }
+        // Alone, with nothing unsaved: no transaction is left open for it, and Configuration changes it.
+        const alone = await consoleRun('PRAGMA foreign_keys = OFF');
+        const left = await now();
+        if (!same([alone.notice, left.unsaved, left.others], [ignored('OFF'), false, 'free'])) wrong.push(['alone', alone, left]);
+        if (!same(await configuration(false), [null, 0])) wrong.push('Configuration, nothing unsaved');
+        // With something unsaved it asks for a Save or a discard first, and saves nothing itself.
+        await edit('p', 'q');
+        const [refusal, still] = await configuration(true);
+        const waiting = await now();
+        if (!/^Save or discard the pending changes/.test(String(refusal)) || still !== 0 || !waiting.unsaved || waiting.file === 'p,q') wrong.push([refusal, still, waiting]);
+        return [wrong.length === 0, JSON.stringify(wrong)];
+    }],
+
     // The usual way to rebuild a table: its own transaction between the pragmas.
     ['after-its-own-commit-a-table-is-rebuilt-with-foreign-keys-off', async ({ edit, consoleRun, now, diskSql }) => {
         await consoleRun("CREATE TABLE child (t INTEGER REFERENCES t); INSERT INTO child VALUES (1), (2)");

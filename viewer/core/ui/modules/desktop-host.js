@@ -4980,7 +4980,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     }
                     // What the stop did, said once the history and the grid
                     // follow it (the reconciliation above).
-                    if (result?.stopped === true) return { ...result, notice: consoleStopNotice(entry, result, run) };
+                    if (result?.stopped === true) {
+                        return { ...result, notice: [consoleStopNotice(entry, result, run), result.notice].filter(Boolean).join(' ') };
+                    }
                     // So does a statement whose failure made SQLite roll back
                     // the session, or may keep it from being saved: its error
                     // names only itself.
