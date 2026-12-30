@@ -333,12 +333,24 @@ function fileValues(dbPath, sql) {
     }
 }
 
+/** How many first edits the calibration times. */
+const CALIBRATIONS = 3;
+
 /**
  * How long the first edit takes on a fresh connection with nothing writing:
  * the key-order read and the write. The arms below are conclusive only when
- * that read spans several of the writer's commits.
+ * that read spans several of the writer's commits. The middle one of three
+ * counts, because every arm is judged against it: on a shared machine a single
+ * one took 913 ms where the same read took 300 to 420 ms in the arms, and each
+ * arm that read the key order again was then told it had not.
  */
 async function calibrate(binary, template, dbPath) {
+    const times = [];
+    for (let i = 0; i < CALIBRATIONS; i++) times.push(await timeFirstEdit(binary, template, dbPath));
+    return times.sort((a, b) => a - b)[(CALIBRATIONS - 1) / 2];
+}
+
+async function timeFirstEdit(binary, template, dbPath) {
     copyOf(template, dbPath);
     try {
         return await withHost(binary, dbPath, async (host) => {
@@ -1011,6 +1023,24 @@ async function wholeReadCpuMs(host, cpu) {
     await tellAhead(host, 't2');
     await untilCpu(cpu, start, (used, quietMs) => used >= READ_CPU_MS && quietMs >= READ_ENDED_QUIET_MS);
     return cpu() - start;
+}
+
+/** How often an arm runs before a time between "kept" and "read again" counts as its answer (onlyBetween). */
+const TIMED_TRIES = 3;
+
+/**
+ * Whether an outcome differs from the expected one only where an edit's time
+ * fell between "kept" and "read again". Such a time says neither (a shared
+ * machine that stalls once does it: 159 ms for an edit that takes 5 to 24 ms,
+ * where a read takes 290 or more), so the arm runs again. A time that says the
+ * opposite of what is expected fails at once.
+ */
+function onlyBetween(checked, expected) {
+    const times = [checked.kept].flat();
+    if (!times.includes('between')) return false;
+    const wanted = [expected.kept].flat();
+    const read = times.map((kept, i) => (kept === 'between' ? wanted[i] : kept));
+    return JSON.stringify({ ...checked, kept: Array.isArray(checked.kept) ? read : read[0] }) === JSON.stringify(expected);
 }
 
 /** Whether an edit found the key order kept, from its CPU time against a whole read's: kept takes at most READ_CPU_MS, a read of the table half a whole read or more. */
@@ -2234,74 +2264,86 @@ export async function runSessionLockCase(binary, scratch, note) {
         }
 
         for (const { name, journal = 'WAL', setup, afterSave, before, fail, refusal, between, steps: expectedSteps, also, kept } of KEY_ORDER_ARMS) {
-            copyOf(templates[journal], armPath);
-            setup?.(armPath);
-            const keptFor = (ms) => (ms < scanMs / 4 ? true : ms > scanMs / 2 ? false : 'between');
-            let outcome;
-            try {
-                outcome = await withHost(binary, armPath, async (host) => {
-                    const first = await outcomeOf(editKey(host, 30, 'a'));
-                    if (afterSave) await host.saveToDisk();
-                    const steps = {};
-                    if (before) steps.before = await before(host, armPath);
-                    const failed = await outcomeOf(fail(host, armPath));
-                    if (between) steps.between = await between(host, armPath);
-                    const next = [await timedEdit(host, 't', 32, 'b')];
-                    if (also) next.push(await also(host));
-                    const save = await outcomeOf(host.saveToDisk());
-                    return {
-                        first, ...steps, refused: refusal.test(failed) || failed, next: next.map((n) => n.outcome), save,
-                        kept: next.map((n) => keptFor(n.ms)),
-                        file: fileValues(armPath, "SELECT v FROM t WHERE k IN ('k00000030', 'k00000032') ORDER BY k"),
-                        nextMs: next.map((n) => Math.round(n.ms))
-                    };
-                });
-            } catch (error) {
-                outcome = { error: String(error?.message ?? error).slice(0, 300) };
-            } finally {
-                removeArm(armPath);
-            }
             const expected = {
                 first: 'ok', ...expectedSteps, refused: true, next: kept.map(() => 'ok'), save: 'ok', kept, file: ['a', 'b']
             };
-            const { nextMs, ...checked } = outcome;
+            const outcomes = [];
+            let checked;
+            do {
+                copyOf(templates[journal], armPath);
+                setup?.(armPath);
+                const keptFor = (ms) => (ms < scanMs / 4 ? true : ms > scanMs / 2 ? false : 'between');
+                let outcome;
+                try {
+                    outcome = await withHost(binary, armPath, async (host) => {
+                        const first = await outcomeOf(editKey(host, 30, 'a'));
+                        if (afterSave) await host.saveToDisk();
+                        const steps = {};
+                        if (before) steps.before = await before(host, armPath);
+                        const failed = await outcomeOf(fail(host, armPath));
+                        if (between) steps.between = await between(host, armPath);
+                        const next = [await timedEdit(host, 't', 32, 'b')];
+                        if (also) next.push(await also(host));
+                        const save = await outcomeOf(host.saveToDisk());
+                        return {
+                            first, ...steps, refused: refusal.test(failed) || failed, next: next.map((n) => n.outcome), save,
+                            kept: next.map((n) => keptFor(n.ms)),
+                            file: fileValues(armPath, "SELECT v FROM t WHERE k IN ('k00000030', 'k00000032') ORDER BY k"),
+                            nextMs: next.map((n) => Math.round(n.ms))
+                        };
+                    });
+                } catch (error) {
+                    outcome = { error: String(error?.message ?? error).slice(0, 300) };
+                } finally {
+                    removeArm(armPath);
+                }
+                outcomes.push(outcome);
+                const { nextMs, ...compared } = outcome;
+                checked = compared;
+            } while (outcomes.length < TIMED_TRIES && onlyBetween(checked, expected));
             note(JSON.stringify(checked) === JSON.stringify(expected), 'sidecar/session-lock/' + name,
-                JSON.stringify(outcome) + ` against a first edit of ${scanMs.toFixed(0)} ms`);
+                outcomes.map((outcome) => JSON.stringify(outcome)).join(' then ') + ` against a first edit of ${scanMs.toFixed(0)} ms`);
             checks++;
         }
 
         for (const { name, afterSave, read, kept } of KEY_ORDER_READ_ARMS) {
-            copyOf(templates.WAL, armPath);
-            const session = startSidecar(binary, armPath, 'rw');
-            const send = frames(session);
-            let outcome;
-            try {
-                const init = await send('initializeDatabase', [path.basename(armPath), { path: armPath, readOnlyMode: false, queryTimeout: 60000 }]);
-                if (!init.success) throw new Error('initializeDatabase: ' + init.errorMessage);
-                const first = answerOf(await send('updateCellBatch', cellEditArgs('t', [{ rowId: keyOf(30), column: 'v', value: 'a' }]), { inSession: true }));
-                if (afterSave) await send('runQuery', ['COMMIT']);
-                const between = await read(send);
-                const t0 = performance.now();
-                const next = answerOf(await send('updateCellBatch', cellEditArgs('t', [{ rowId: keyOf(32), column: 'v', value: 'b' }]), { inSession: true }));
-                const ms = performance.now() - t0;
-                const save = answerOf(await send('runQuery', ['COMMIT']));
-                outcome = {
-                    first, between, next, save,
-                    kept: ms < scanMs / 4 ? true : ms > scanMs / 2 ? false : 'between',
-                    file: fileValues(armPath, "SELECT v FROM t WHERE k IN ('k00000030', 'k00000032') ORDER BY k"),
-                    nextMs: Math.round(ms)
-                };
-            } catch (error) {
-                outcome = { error: String(error?.message ?? error).slice(0, 300) };
-            } finally {
-                session.endStdin();
-                if (await session.untilExit() === 'TIMEOUT') session.child.kill('SIGKILL');
-                removeArm(armPath);
-            }
             const expected = { first: 'ok', between: 'ok', next: 'ok', save: 'ok', kept, file: ['a', 'b'] };
-            const { nextMs, ...checked } = outcome;
+            const outcomes = [];
+            let checked;
+            do {
+                copyOf(templates.WAL, armPath);
+                const session = startSidecar(binary, armPath, 'rw');
+                const send = frames(session);
+                let outcome;
+                try {
+                    const init = await send('initializeDatabase', [path.basename(armPath), { path: armPath, readOnlyMode: false, queryTimeout: 60000 }]);
+                    if (!init.success) throw new Error('initializeDatabase: ' + init.errorMessage);
+                    const first = answerOf(await send('updateCellBatch', cellEditArgs('t', [{ rowId: keyOf(30), column: 'v', value: 'a' }]), { inSession: true }));
+                    if (afterSave) await send('runQuery', ['COMMIT']);
+                    const between = await read(send);
+                    const t0 = performance.now();
+                    const next = answerOf(await send('updateCellBatch', cellEditArgs('t', [{ rowId: keyOf(32), column: 'v', value: 'b' }]), { inSession: true }));
+                    const ms = performance.now() - t0;
+                    const save = answerOf(await send('runQuery', ['COMMIT']));
+                    outcome = {
+                        first, between, next, save,
+                        kept: ms < scanMs / 4 ? true : ms > scanMs / 2 ? false : 'between',
+                        file: fileValues(armPath, "SELECT v FROM t WHERE k IN ('k00000030', 'k00000032') ORDER BY k"),
+                        nextMs: Math.round(ms)
+                    };
+                } catch (error) {
+                    outcome = { error: String(error?.message ?? error).slice(0, 300) };
+                } finally {
+                    session.endStdin();
+                    if (await session.untilExit() === 'TIMEOUT') session.child.kill('SIGKILL');
+                    removeArm(armPath);
+                }
+                outcomes.push(outcome);
+                const { nextMs, ...compared } = outcome;
+                checked = compared;
+            } while (outcomes.length < TIMED_TRIES && onlyBetween(checked, expected));
             note(JSON.stringify(checked) === JSON.stringify(expected), 'sidecar/session-lock/' + name,
-                JSON.stringify(outcome) + ` against a first edit of ${scanMs.toFixed(0)} ms`);
+                outcomes.map((outcome) => JSON.stringify(outcome)).join(' then ') + ` against a first edit of ${scanMs.toFixed(0)} ms`);
             checks++;
         }
 
@@ -2322,8 +2364,9 @@ export async function runSessionLockCase(binary, scratch, note) {
                 }
                 outcomes.push(outcome);
                 checked = Object.fromEntries(Object.entries(outcome).filter(([key]) => !key.endsWith('Ms') && key !== 'commitCount'));
-            } while (share !== undefined && outcomes.length < SHARE_TRIES && checked[share] === false
-                && JSON.stringify({ ...checked, [share]: true }) === JSON.stringify(expected));
+            } while ((outcomes.length < TIMED_TRIES && onlyBetween(checked, expected))
+                || (share !== undefined && outcomes.length < SHARE_TRIES && checked[share] === false
+                    && JSON.stringify({ ...checked, [share]: true }) === JSON.stringify(expected)));
             note(JSON.stringify(checked) === JSON.stringify(expected), 'sidecar/session-lock/' + name,
                 outcomes.map((outcome) => JSON.stringify(outcome)).join(' then ') + ` against a first edit of ${scanMs.toFixed(0)} ms`);
             checks++;
