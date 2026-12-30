@@ -223,6 +223,12 @@ export async function runConsoleInFrameCase(binary, scratch, note) {
         const refused = (await readOnly.invoke('runConsole', ['SELECT 1', { nativeSession: { begin: true } }])).message.content;
         check(refused.success === false && /read-only/.test(refused.errorMessage ?? '') && refused.nativeSession === undefined,
             'sidecar/console-in-frame/read-only-refused-before-running', JSON.stringify(refused));
+        // Nor does a script reach a write behind its own COMMIT or ROLLBACK there.
+        for (const end of ['COMMIT', 'ROLLBACK']) {
+            const { data } = (await readOnly.invoke('runConsole', [`${end}; UPDATE t SET v = 'x'`, {}])).message.content;
+            check(new RegExp(`^statement 1: ${end} is unavailable because the database is read-only`).test(data?.error ?? '') && data.pendingAtEnd === false,
+                `sidecar/console-in-frame/read-only-${end.toLowerCase()}-refused`, JSON.stringify(data));
+        }
     } finally {
         await readOnly.close();
     }

@@ -10,7 +10,8 @@
  * (desktop-host.js reconcileConsoleRollback). Each case then holds undo, redo
  * and Save to what the database and the file say. The unit suite drives the
  * WebAssembly engine through the same host (wasm_worker.test.ts, "console
- * ROLLBACK").
+ * ROLLBACK"). A script that goes on writing after its own COMMIT or ROLLBACK
+ * writes in the session again (worker.js runConsole openSessionAgain).
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -205,7 +206,191 @@ const CASES = [
         const outcome = { error: run.error ?? null, notice: run.durationMs > 200 ? /ran past the 200 ms query timeout/.test(String(run.notice)) : 'fast', db, rows,
             readError: /timed out/.test(String(read.error)), after, file: disk() };
         return [same(outcome, { error: null, notice: true, db: 'x,y', rows: 3000000, readError: true, after: 'x,y', file: 'x,y' }), JSON.stringify(outcome)];
-    }, { queryTimeout: 200 }]
+    }, { queryTimeout: 200 }],
+
+    // A script that ends the session transaction itself (COMMIT, END, ROLLBACK)
+    // and then writes: the write opens the session again and waits for Save,
+    // with everything that goes with it. An edit made after it undoes alone.
+    ...['ROLLBACK', 'COMMIT', 'END'].map((end) => ['after-its-own-' + end.toLowerCase() + '-a-write-waits-for-save', async (lane) => {
+        const { host, edit, consoleRun, disk, now } = lane;
+        await edit('x', 'y');
+        const saved = end === 'ROLLBACK' ? 'a,b' : 'x,y';
+        const pending = saved.split(',')[0] + ',later';
+        const run = await consoleRun(end + "; UPDATE t SET v = 'later' WHERE id = 2");
+        const after = await now();
+        await edit('p', 'q');
+        const undo = await settled(host.invoke('triggerUndo', []));
+        const undone = await now();
+        const barrier = await settled(host.invoke('triggerUndo', []));
+        const refused = await now();
+        await host.saveToDisk();
+        const outcome = { run: [run.error ?? null, run.mutated, run.pendingAtEnd], after, undo, undone, barrier: barrier.reason, refused, last: await now(), file: disk() };
+        const waiting = { db: pending, file: saved, unsaved: true, others: 'locked out' };
+        return [same(outcome, {
+            run: [null, true, true], after: waiting, undo: { performed: true }, undone: waiting, barrier: 'barrier', refused: waiting,
+            last: { db: pending, file: pending, unsaved: false, others: 'free' }, file: pending
+        }), JSON.stringify(outcome)];
+    }]),
+
+    ['after-its-own-end-only-what-the-script-commits-is-on-the-file', async ({ host, edit, consoleRun, now }) => {
+        await edit('x', 'y');
+        const run = await consoleRun("ROLLBACK; UPDATE t SET v = 'first' WHERE id = 1; COMMIT; UPDATE t SET v = 'second' WHERE id = 2");
+        const after = await now();
+        await host.saveToDisk();
+        const outcome = { error: run.error ?? null, after, saved: await now() };
+        return [same(outcome, {
+            error: null, after: { db: 'first,second', file: 'first,b', unsaved: true, others: 'locked out' },
+            saved: { db: 'first,second', file: 'first,second', unsaved: false, others: 'free' }
+        }), JSON.stringify(outcome)];
+    }],
+    ['after-its-own-commit-a-later-rollback-takes-back-what-came-between', async ({ edit, consoleRun, now }) => {
+        await edit('x', 'y');
+        const run = await consoleRun("COMMIT; UPDATE t SET v = 'later' WHERE id = 2; ROLLBACK");
+        const outcome = { error: run.error ?? null, mutated: run.mutated, after: await now() };
+        return [same(outcome, { error: null, mutated: false, after: { db: 'x,y', file: 'x,y', unsaved: false, others: 'free' } }), JSON.stringify(outcome)];
+    }],
+
+    // Every kind of statement that writes: not on the file before Save, and on it after.
+    ['after-its-own-commit-every-kind-of-write-waits-for-save', async ({ host, consoleRun, diskSql }) => {
+        const schema = 'SELECT group_concat(sql) FROM (SELECT sql FROM sqlite_schema ORDER BY name)';
+        const rows = "SELECT group_concat(id || v) FROM (SELECT * FROM t ORDER BY id)";
+        const wrong = [];
+        for (const [sql, read] of [
+            ["INSERT INTO t VALUES (3, 'c')", rows], ["INSERT INTO t VALUES (4, 'd') RETURNING id", rows], ["REPLACE INTO t VALUES (3, 'cc')", rows],
+            ["WITH n(i) AS (SELECT 4) DELETE FROM t WHERE id IN (SELECT i FROM n)", rows], ["/* why */ update t set v = 'e' where id = 1", rows],
+            ['CREATE TABLE k (i, j)', schema], ['ALTER TABLE k ADD COLUMN l', schema], ['CREATE INDEX kj ON k (j)', schema], ['DROP TABLE k', schema],
+            ['CREATE VIRTUAL TABLE f USING fts5(w)', schema], ['ANALYZE', 'SELECT count(*) FROM sqlite_schema WHERE name = \'sqlite_stat1\''],
+            ['PRAGMA user_version = 7', 'PRAGMA user_version'], ['PRAGMA main.application_id = 9', 'PRAGMA application_id']
+        ]) {
+            const before = diskSql(read);
+            const run = await consoleRun('COMMIT; ' + sql);
+            const waiting = [run.error ?? null, diskSql(read) === before, host.hasUnsavedChanges()];
+            await host.saveToDisk();
+            if (!same([...waiting, diskSql(read) !== before, host.hasUnsavedChanges()], [null, true, true, true, false])) wrong.push([sql, ...waiting, before, diskSql(read)]);
+        }
+        return [wrong.length === 0, JSON.stringify(wrong)];
+    }],
+
+    // What runs in autocommit after a COMMIT or ROLLBACK as it is written: no
+    // session is opened for it, and none stays open for a write that changes nothing.
+    ['after-its-own-end-the-rest-runs-as-written', async ({ host, edit, consoleRun, now, diskSql }) => {
+        const wrong = [];
+        for (const [script, file, results] of [
+            ['COMMIT; VACUUM', 'x,y', []], ['COMMIT; SELECT 1', 'x,y', [[[1]]]], ['ROLLBACK; SELECT 1', null, [[[1]]]],
+            ['COMMIT; PRAGMA journal_mode = TRUNCATE', 'x,y', [[['truncate']]]], ['COMMIT; PRAGMA synchronous = NORMAL', 'x,y', []],
+            ['COMMIT; PRAGMA foreign_keys = OFF; PRAGMA foreign_keys', 'x,y', [[[0]]]],
+            ["COMMIT; BEGIN; UPDATE t SET v = 'z' WHERE id = 2; COMMIT", 'x,z', []],
+            ["COMMIT; SAVEPOINT s; UPDATE t SET v = 'z' WHERE id = 2; RELEASE s", 'x,z', []],
+            ["COMMIT; UPDATE t SET v = 'z' WHERE id = 99; VACUUM", 'x,y', []], ["UPDATE t SET v = 'z' WHERE id = 2; COMMIT; DELETE FROM t WHERE id = 99", 'x,z', []],
+            ['COMMIT; CREATE TEMP TABLE IF NOT EXISTS mine (i); VACUUM; SELECT count(*) FROM mine', 'x,y', [[[0]]]]
+        ]) {
+            const stood = diskSql('SELECT group_concat(v) FROM (SELECT v FROM t ORDER BY id)');
+            await edit('x', 'y');
+            const run = await consoleRun(script);
+            const after = await now();
+            if (!same([run.error ?? null, run.results.map((result) => result.rows), after], [null, results, { db: file ?? stood, file: file ?? stood, unsaved: false, others: 'free' }])) {
+                wrong.push([script, run.error ?? null, run.results.map((result) => result.rows), after]);
+            }
+            await host.saveToDisk();
+        }
+        return [wrong.length === 0, JSON.stringify(wrong)];
+    }],
+
+    ['after-its-own-commit-an-attach-is-refused-as-before', async ({ host, edit, consoleRun, now }) => {
+        const wrong = [];
+        for (const sql of ["ATTACH ':memory:' AS other", 'DETACH other']) {
+            await edit('x', 'y');
+            const alone = await consoleRun(sql);
+            const run = await consoleRun('COMMIT; ' + sql);
+            const after = await now();
+            if (!run.error || run.error.replace('statement 2: ', '') !== alone.error.replace('statement 1: ', '')
+                || !same(after, { db: 'x,y', file: 'x,y', unsaved: false, others: 'free' })) wrong.push([sql, alone.error, run.error, after]);
+            await edit('a', 'b');
+            await host.saveToDisk();
+        }
+        return [wrong.length === 0, JSON.stringify(wrong)];
+    }],
+    ['after-its-own-commit-a-write-is-saved-with-the-run-under-auto-commit', async ({ consoleRun, now }) => {
+        const run = await consoleRun("COMMIT; UPDATE t SET v = 'later' WHERE id = 2");
+        const outcome = [run.error ?? null, await now()];
+        return [same(outcome, [null, { db: 'a,later', file: 'a,later', unsaved: false, others: 'free' }]), JSON.stringify(outcome)];
+    }, { instantCommit: 'always' }],
+
+    // Behind a write in the same run they meet the open session, as in a run
+    // that starts with that write: refused or ignored, and the write is kept.
+    ['after-its-own-commit-a-write-holds-back-what-needs-no-transaction', async ({ host, consoleRun, values, now }) => {
+        const wrong = [];
+        const foreignKeys = async () => (await consoleRun('PRAGMA foreign_keys')).results[0].rows[0][0];
+        await consoleRun('COMMIT; PRAGMA foreign_keys = OFF');
+        for (const [then, error, results] of [
+            ['VACUUM', 'cannot VACUUM from within a transaction', []], ['BEGIN', 'cannot start a transaction within a transaction', []],
+            ['PRAGMA synchronous = OFF', 'Safety level may not be changed inside a transaction', []],
+            ['PRAGMA journal_mode = WAL', null, [[['delete']]]], ['PRAGMA foreign_keys = ON', null, []]
+        ]) {
+            for (const [first, at] of [['COMMIT; ', 3], ['', 2]]) {
+                const stood = await values();
+                const next = stood === 'a,b' ? 'later' : 'b';
+                const run = await consoleRun(`${first}UPDATE t SET v = '${next}' WHERE id = 2; ${then}`);
+                const waiting = await now();
+                await host.saveToDisk();
+                const saved = await now();
+                if (!same([run.error ?? null, run.results.map((result) => result.rows), waiting, saved, await foreignKeys()], [
+                    error === null ? null : `statement ${at}: ${error}`, results, { db: 'a,' + next, file: stood, unsaved: true, others: 'locked out' },
+                    { db: 'a,' + next, file: 'a,' + next, unsaved: false, others: 'free' }, 0
+                ])) wrong.push([first + then, run.error ?? null, run.results.map((result) => result.rows), waiting, saved]);
+            }
+        }
+        return [wrong.length === 0, JSON.stringify(wrong)];
+    }],
+
+    // The usual way to rebuild a table: its own transaction between the pragmas.
+    ['after-its-own-commit-a-table-is-rebuilt-with-foreign-keys-off', async ({ edit, consoleRun, now, diskSql }) => {
+        await consoleRun("CREATE TABLE child (t INTEGER REFERENCES t); INSERT INTO child VALUES (1), (2)");
+        await edit('x', 'y');
+        const run = await consoleRun(`COMMIT; PRAGMA foreign_keys = OFF; BEGIN;
+            CREATE TABLE next (id INTEGER PRIMARY KEY, v TEXT NOT NULL); INSERT INTO next SELECT id, v || '!' FROM t;
+            DROP TABLE t; ALTER TABLE next RENAME TO t; COMMIT; PRAGMA foreign_keys = ON`);
+        const after = await now();
+        const enforced = (await consoleRun('PRAGMA foreign_keys')).results[0].rows[0][0];
+        const outcome = { error: run.error ?? null, after, enforced, children: diskSql('SELECT count(*) FROM child'), schema: diskSql("SELECT sql FROM sqlite_schema WHERE name = 't'") };
+        return [same(outcome, {
+            error: null, after: { db: 'x!,y!', file: 'x!,y!', unsaved: false, others: 'free' }, enforced: 1, children: 2,
+            schema: 'CREATE TABLE "t" (id INTEGER PRIMARY KEY, v TEXT NOT NULL)'
+        }), JSON.stringify(outcome)];
+    }],
+
+    // A script that fails after its own COMMIT or ROLLBACK: what was kept and what was not.
+    ['after-its-own-end-a-failure-says-what-was-kept', async ({ host, edit, consoleRun, now }) => {
+        await consoleRun('CREATE TABLE u (k UNIQUE ON CONFLICT ROLLBACK); INSERT INTO u VALUES (1)');
+        await host.saveToDisk();
+        const discarded = 'SQLite rolled back the open transaction: the unsaved changes to console-rollback-after-its-own-end-a-failure-says-what-was-kept.sqlite were discarded, back to the last Save.';
+        const kept = 'What the run changed after its last COMMIT or ROLLBACK is kept, and unsaved.';
+        const lost = 'SQLite rolled back what the run changed after its last COMMIT or ROLLBACK.';
+        const wrong = [];
+        for (const [script, db, file, note, applied] of [
+            ["ROLLBACK; INSERT INTO t VALUES (1, 'taken')", 'a,b', 'a,b', discarded, true],
+            ["ROLLBACK; UPDATE t SET v = 'later' WHERE id = 2; INSERT INTO t VALUES (1, 'taken')", 'a,later', 'a,b', `${discarded} ${kept}`, true],
+            ["ROLLBACK; UPDATE t SET v = 'later' WHERE id = 2; SELECT * FROM nope", 'a,later', 'a,b', `${discarded} ${kept}`, true],
+            ["ROLLBACK; UPDATE t SET v = 'later' WHERE id = 2; INSERT INTO u VALUES (1)", 'a,b', 'a,b', `${discarded} ${lost}`, false],
+            ["COMMIT; INSERT INTO t VALUES (1, 'taken')", 'x,y', 'x,y', undefined, true],
+            ["COMMIT; UPDATE t SET v = 'later' WHERE id = 2; INSERT INTO t VALUES (1, 'taken')", 'x,later', 'x,y', kept, true],
+            ["COMMIT; UPDATE t SET v = 'later' WHERE id = 2; INSERT INTO u VALUES (1)", 'x,y', 'x,y', lost, false]
+        ]) {
+            await edit('a', 'b');
+            await host.saveToDisk();
+            await edit('x', 'y');
+            const run = await consoleRun(script);
+            const after = await now();
+            await host.saveToDisk();
+            const saved = await now();
+            const unsaved = db !== file;
+            if (!/constraint failed|no such table/.test(String(run.error)) || !same([run.notice, run.multiStatement], [note, applied])
+                || !same(after, { db, file, unsaved, others: unsaved ? 'locked out' : 'free' }) || !same(saved, { db, file: db, unsaved: false, others: 'free' })) {
+                wrong.push([script, run.error, run.notice, run.multiStatement, after, saved]);
+            }
+        }
+        return [wrong.length === 0, JSON.stringify(wrong)];
+    }]
 ];
 
 /**
@@ -223,6 +408,10 @@ export async function runConsoleRollbackCase(binary, scratch, note) {
         seed.exec(SEED);
         seed.close();
         const { bridge, sidecars } = makeLaneBridge(binary, { maxUndoMemory: 50 * 1024 * 1024, queryTimeout: caseOptions?.queryTimeout });
+        if (caseOptions?.instantCommit) {
+            const { loadSettings } = bridge;
+            bridge.loadSettings = async () => ({ ...await loadSettings(), instantCommit: caseOptions.instantCommit });
+        }
         const host = createDesktopHost({ bridge, createWorker: scratchWorker });
         let refreshes = 0;
         let seen = 0;
@@ -252,6 +441,20 @@ export async function runConsoleRollbackCase(binary, scratch, note) {
                     } finally {
                         file.close();
                     }
+                },
+                // The database, the file, the unsaved mark, and whether another program can write to the file.
+                now: async () => {
+                    const db = await values();
+                    let others = 'free';
+                    const other = new DatabaseSync(dbPath);
+                    try {
+                        other.exec('BEGIN IMMEDIATE; ROLLBACK');
+                    } catch {
+                        others = 'locked out';
+                    } finally {
+                        other.close();
+                    }
+                    return { db, file: helpers.disk(), unsaved: host.hasUnsavedChanges(), others };
                 },
                 // What the file holds, as another connection reads it.
                 disk: () => {

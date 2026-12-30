@@ -1728,6 +1728,9 @@ const NATIVE_SESSION_RESERVE_BYTES = 8192;
  *   - and when this frame began the transaction and the run changed nothing, its
  *     COMMIT (the host's endSessionTxn after its probe).
  *
+ * A script that ends the transaction itself has the worker open it again for
+ * its next change (worker.js runConsole openSessionAgain).
+ *
  * The answer's content carries `nativeSession: { open }` (and `commitError`
  * when that COMMIT failed), on a refusal too, so the host's flag is always the
  * engine's state after the frame. No statement runs here that the host did not

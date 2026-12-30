@@ -2233,15 +2233,31 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      */
     function consoleStopNotice(entry, result, run) {
         const name = entry.currentName;
+        const later = changedAfterOwnEnd(entry, result);
         if (result.rolledBack === true && result.rolledBackTo === 'transaction') {
             if (entry.engine !== 'native') {
                 return `Stopped. SQLite rolled back the open transaction: every change to ${name} since its BEGIN was discarded.`;
             }
+            if (later !== null) return ['Stopped.', run.unsaved ? unsavedDiscarded(entry) : null, later].filter(Boolean).join(' ');
             return run.unsaved
                 ? `Stopped. ${unsavedDiscarded(entry)}`
                 : `Stopped. SQLite rolled back the open transaction, with this run's changes; ${name} had no unsaved changes.`;
         }
+        if (later !== null) return `Stopped. ${later}`;
         return 'Stopped. Nothing before the stopped statement was rolled back; the statements after it did not run.';
+    }
+
+    /**
+     * What became of what a native run changed after its own COMMIT or
+     * ROLLBACK, where it ended early (worker.js openSessionAgain): kept for
+     * Save, or taken back by the failure. Null where it changed nothing after one.
+     */
+    function changedAfterOwnEnd(entry, result) {
+        if (entry.engine !== 'native') return null;
+        if (result.rolledBackLater === true) return 'SQLite rolled back what the run changed after its last COMMIT or ROLLBACK.';
+        const endedIt = result.committed === true || (result.rolledBackTo === 'transaction' && result.rolledBackBy !== 'error');
+        if (!endedIt || result.pendingAtEnd !== true) return null;
+        return `What the run changed after its last COMMIT or ROLLBACK is kept${entry.tracker.hasUncommittedChanges() ? ', and unsaved' : ''}.`;
     }
 
     /** What a console run's wait resolves to when a Stop took it out of the queue before it was sent. */
@@ -4971,7 +4987,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     if (discarded && result.rolledBackBy === 'error') noteLoss(entry);
                     const loss = !result?.error ? null
                         : discarded ? unsavedDiscarded(entry) : damageWarning(entry, result.error);
-                    return loss === null ? result : { ...result, notice: [result.notice, loss].filter(Boolean).join(' ') };
+                    const later = result?.error ? changedAfterOwnEnd(entry, result) : null;
+                    return loss === null && later === null ? result
+                        : { ...result, notice: [result.notice, loss, later].filter(Boolean).join(' ') };
                 } catch (error) {
                     throw await retireIfSessionEnded(entry, error, issuedTo);
                 } finally {

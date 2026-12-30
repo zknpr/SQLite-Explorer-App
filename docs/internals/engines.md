@@ -9,7 +9,15 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   asks the sidecar to open when none is open (`inSession`, `native-host.js` `dispatchFrame`), so a
   console ROLLBACK, Stop and discard or a Save's COMMIT queued ahead of it cannot put it on the file
   before Save, and a console frame opens one the same way (`runConsoleInFrame`; the page always asks, since it takes the
-  session for open until a Save's COMMIT is answered) and commits only a transaction it began. SQLite ends the whole
+  session for open until a Save's COMMIT is answered) and commits only a transaction it began. A script that ends the
+  session itself (its `COMMIT`, `END` or `ROLLBACK`) has it opened again before its next change (`worker.js`
+  `openSessionAgain`), which waits for Save like any console change; what counts as one is a list
+  (`src/core/console-session.ts`). Everything else right behind that `COMMIT` or `ROLLBACK` runs in autocommit, as it is
+  written, and a change that left nothing in the session ends it at once (`endUnusedSession`), so no lock stays. After a
+  write in the same run, statements that cannot run in an open transaction (`VACUUM`, `BEGIN`, some pragmas) are refused
+  or have no effect, as in a run that starts with that write: they belong right behind a `COMMIT`. When such a script fails or is stopped,
+  its answer says whether what it changed since was taken back (`rolledBackLater`), and the host says what was kept
+  (`desktop-host.js` `changedAfterOwnEnd`). The WebAssembly engine has no session, and opens none. SQLite ends the whole
   transaction with some failures (`SQLITE_FULL`, `SQLITE_IOERR`), so a refused change and a refused
   `COMMIT` say in their own answer whether one is still open (`refusalNamesSession`): asked after it,
   the engine could answer for the one a change queued behind had opened. A refused change in a transaction

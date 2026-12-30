@@ -208,6 +208,7 @@ import {
 import { buildFilteredSortSelect, readFilteredSort } from '../src/core/filtered-sort.ts';
 import { buildFilterConditions } from '../src/core/query-builder.ts';
 import { isReadStatement } from '../src/core/read-statement.ts';
+import { belongsInSession } from '../src/core/console-session.ts';
 import { normalizeTablePageOptions } from '../src/core/table-pagination.ts';
 import {
   decodeCellMetadata,
@@ -3058,7 +3059,8 @@ function trackConsoleTransaction(countersAtStart) {
   // Before a pragma on the WebAssembly engine: whether Save would write the
   // database in WAL mode. No counter sees a journal mode that changes it.
   let savedWal = null;
-  const state = { known: atStart !== null, ended: null, byError: false, partial: false };
+  // later: a failure took back what the run changed after it had ended that transaction itself.
+  const state = { known: atStart !== null, ended: null, byError: false, partial: false, later: false };
   const lastIndexOf = (name) => {
     for (let index = made.length - 1; index >= 0; index--) if (made[index].name === name) return index;
     return -1;
@@ -3120,6 +3122,7 @@ function trackConsoleTransaction(countersAtStart) {
       if (ended) {
         const committed = succeeded && (keyword === 'COMMIT' || keyword === 'END' || keyword === 'RELEASE');
         if (committed) kept = kept || pending;
+        else if (!succeeded && pending && !startLive) state.later = true;
         pending = false;
         made.length = 0;
         if (startLive) {
@@ -3154,6 +3157,7 @@ function trackConsoleTransaction(countersAtStart) {
     settle() {
       if (inTxn !== true || connectionInTransaction() !== false) return;
       inTxn = false;
+      if (pending && !startLive) state.later = true;
       pending = false;
       made.length = 0;
       if (startLive) {
@@ -3365,7 +3369,9 @@ function consoleRunRolledBack(run) {
  *
  * No transaction wrapping: statements before a failing one remain applied,
  * matching how the same script would behave pasted into any other sqlite3
- * client one statement at a time.
+ * client one statement at a time. Natively a script that ends the session
+ * transaction it runs in has it opened again for its next change
+ * (openSessionAgain).
  *
  * FAILURE IS A RESOLUTION, NOT A REJECTION -- but only once execution has
  * begun. The pre-execution guards below (no database, a NUL byte, malformed
@@ -3414,6 +3420,7 @@ function consoleRunRolledBack(run) {
  *   rolledBack?: boolean | null,
  *   rolledBackTo?: 'transaction' | 'savepoint',
  *   rolledBackBy?: 'error',
+ *   rolledBackLater?: true,
  *   committed?: boolean,
  *   pendingAtEnd?: boolean,
  *   notice?: string
@@ -3423,6 +3430,7 @@ function consoleRunRolledBack(run) {
  *   ran past the query timeout untimed). `rolledBack` says the run rolled back work done before it started
  *   (trackConsoleTransaction, markConsoleRun), null when it could not tell;
  *   `rolledBackBy: 'error'` that SQLite ended that transaction over a failure and no statement asked for it;
+ *   `rolledBackLater` (native) that the run ended it itself and a failure took back what it changed since;
  *   `rolledBackTo` how far: the whole transaction open at its start, or to a
  *   savepoint; `committed` that the run committed that transaction.
  *   `statementsSkipped` means the statement cap left part of the script
@@ -3625,6 +3633,36 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   };
   // The statement running, for the transaction tracker when it fails.
   let currentStatementText = null;
+  // Natively the transaction open as the run starts is the session's, where a
+  // change waits for Save (core/native/native-host.js runConsoleInFrame). Once
+  // a statement of the run has ended it, the next one that writes
+  // (belongsInSession) opens it again, or its change would be on the file at
+  // once. The tracker follows that BEGIN as one of the user's.
+  let openedForStatement = false;
+  const runForSession = (text) => {
+    consoleTransaction.before(text);
+    db.run(text);
+    consoleTransaction.after(text, true, true);
+  };
+  const openSessionAgain = (text) => {
+    if (!import.meta.env.DESKTOP_NATIVE_ENGINE || consoleTransaction.state.ended === null
+      || connectionInTransaction() !== false || !belongsInSession(stripSqlComments(text))) return;
+    runForSession('BEGIN');
+    openedForStatement = true;
+  };
+  // Ends it again after a statement that left nothing in it, so that what
+  // follows finds the connection as the script left it, and no lock stays:
+  // by COMMIT, which keeps what it did in TEMP, or by ROLLBACK when it failed.
+  const endUnusedSession = (end) => {
+    const opened = openedForStatement;
+    openedForStatement = false;
+    if (!opened || consoleTransaction.pendingAtEnd || connectionInTransaction() !== true) return;
+    try {
+      runForSession(end);
+    } catch (error) {
+      console.warn('[Worker] ending a session transaction that holds nothing failed:', getErrorMessage(error));
+    }
+  };
   // writable_schema, read once a run, before its first write of rows
   // (consoleStatementKeepsKeyOrder): only a pragma changes it, and any pragma
   // that sets something drops the key order before it compiles.
@@ -3864,6 +3902,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           // database it is armed for the whole session, so a misread write
           // still steps with SQLite refusing it.
           if (readOnlyMode && !read) throw readOnlyConsoleRefusal(nextStatementKeyword(text), true);
+          if (!read) openSessionAgain(boundedReadText);
           // The class a stop is decided by (src/core/console-stop.ts), from the
           // engine's state: a write discards unsaved work when the transaction
           // open at the run's start, which the page says holds unsaved edits,
@@ -3901,6 +3940,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           // rolled back (a ROLLBACK, an OR ROLLBACK conflict, a trigger's
           // RAISE(ROLLBACK)), which can bring back rows a key-order read never saw.
           if (openBefore && connectionInTransaction() === false && !commitsWhatItEnds) keyOrderConsoleDrops += 1;
+          endUnusedSession('COMMIT');
           currentStatementText = null;
         } finally {
           // iterateStatements()'s own next() frees the previous statement
@@ -4006,10 +4046,12 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     // A statement that ran and failed; one that failed to prepare changed no row.
     if (currentStatementText !== null) consoleTransaction.after(currentStatementText, false);
     consoleTransaction.settle();
+    endUnusedSession('ROLLBACK');
     // A failed statement may have rolled the transaction back with it.
     keyOrderConsoleDrops += 1;
     const metadata = { ...mutationMetadataAfterFailure(), ...consoleMutation(consoleTransaction) };
     const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
+    const rolledBackLater = import.meta.env.DESKTOP_NATIVE_ENGINE && consoleTransaction.state.later;
     settleHistoryDrops('runConsole');
     return {
       results: [],
@@ -4018,11 +4060,12 @@ async function runConsole(sql, options = {}, cancellationFlag) {
       ...(stop?.stopped === true ? { stopped: true } : {}),
       ...untimedWriteNotice(untimedPastDeadlineMs),
       ...rollback,
+      ...(rolledBackLater ? { rolledBackLater } : {}),
       // Computed here rather than guessed by the caller from a `;` scan: the
       // worker knows how far it actually got, so the renderer's "statements
       // before the error were applied" note is only shown when statements
-      // really did precede the failure.
-      multiStatement: statementIndex > 1,
+      // really did precede the failure, and none of them was taken back later.
+      multiStatement: statementIndex > 1 && !rolledBackLater,
       statementsSkipped,
       ...metadata
     };

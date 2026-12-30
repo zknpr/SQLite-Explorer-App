@@ -11273,6 +11273,22 @@ describe('desktop host over the WebAssembly worker: history the undo budget boun
         assert.equal(run.rolledBack, false);
     });
 
+    // Its changes are in memory until Save, in no session transaction: none is opened for them (worker.js openSessionAgain).
+    it('a console write after the script\'s own COMMIT or ROLLBACK opens no transaction', async () => {
+        const { host, scalar, saved } = await twoRows();
+        for (const end of ['COMMIT', 'ROLLBACK']) {
+            const run = await host.invoke('runConsole', [`BEGIN; UPDATE t SET v = 'x' WHERE id = 1; ${end}; UPDATE t SET v = '${end}' WHERE id = 2`, {}]) as any;
+            assert.deepEqual([run.error, run.mutated, run.pendingAtEnd, host.hasUnsavedChanges()], [undefined, true, false, true]);
+            const failed = await host.invoke('runConsole', ["BEGIN; COMMIT; UPDATE t SET v = v; SELECT * FROM nope", {}]) as any;
+            assert.deepEqual([failed.notice, failed.multiStatement], [undefined, true]);
+        }
+        const vacuum = await host.invoke('runConsole', ['VACUUM', {}]) as any;
+        assert.equal(vacuum.error, undefined);
+        assert.equal(await values(scalar), 'x,ROLLBACK');
+        await host.saveToDisk();
+        assert.equal(await imageValues(saved.at(-1)!), 'x,ROLLBACK');
+    });
+
     it('a console ROLLBACK; BEGIN that takes back a batch edit is a barrier: the grid, undo, redo and Save follow the database', async () => {
         const { host, scalar, saved, refreshes } = await twoRows();
         await host.invoke('runConsole', ['BEGIN', {}]);

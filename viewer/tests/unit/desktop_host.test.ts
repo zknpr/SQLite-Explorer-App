@@ -4442,6 +4442,43 @@ test('a console statement whose failure rolled back the session says which chang
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
+test('a console run that failed after its own COMMIT or ROLLBACK says what became of what it changed since', async () => {
+  const discarded = 'SQLite rolled back the open transaction: the unsaved changes to y.db were discarded, back to the last Save.';
+  const kept = 'What the run changed after its last COMMIT or ROLLBACK is kept, and unsaved.';
+  const lost = 'SQLite rolled back what the run changed after its last COMMIT or ROLLBACK.';
+  const rollback = { rolledBack: true, rolledBackTo: 'transaction', committed: false };
+  const commit = { rolledBack: false, committed: true };
+  const failed = { results: [], error: 'statement 3: no such table: nope', changes: 1 };
+  const stopped = { ...failed, error: 'statement 3: Stopped', stopped: true };
+  const pending = { mutated: true, pendingAtEnd: true };
+  const gone = { mutated: false, pendingAtEnd: false, rolledBackLater: true };
+  for (const [answer, notice, unsaved, instantCommit] of [
+    [{ ...failed, ...rollback, ...pending }, `${discarded} ${kept}`, true],
+    [{ ...failed, ...rollback, ...gone }, `${discarded} ${lost}`, false],
+    [{ ...failed, ...rollback, mutated: false, pendingAtEnd: false }, discarded, false],
+    [{ ...failed, ...commit, ...pending }, kept, true],
+    [{ ...failed, ...commit, ...gone }, lost, false],
+    [{ ...failed, ...commit, mutated: false, pendingAtEnd: false }, undefined, false],
+    [{ ...stopped, ...rollback, ...pending }, `Stopped. ${discarded} ${kept}`, true],
+    [{ ...stopped, ...commit, ...gone }, `Stopped. ${lost}`, false],
+    [{ ...stopped, ...commit, mutated: false, pendingAtEnd: false },
+      'Stopped. Nothing before the stopped statement was rolled back; the statements after it did not run.', false],
+    // Saved with the run.
+    [{ ...failed, ...commit, ...pending }, kept.replace(', and unsaved', ''), false, 'always']
+  ] as const) {
+    const { host, txn } = makeNativeHost({
+      updateCell: () => 1,
+      runConsole: () => { txn.open = answer.pendingAtEnd; return { ...answer }; }
+    }, {}, instantCommit ? { loadSettings: async () => ({ instantCommit }) } : {});
+    await host.start();
+    host.setWebviewMethods({ refreshContent: async () => ({ success: true }) });
+    await host.openFromShellPath('/tmp/y.db');
+    await host.invoke('updateCell', ['t', 1, 'c', 'v1', 'o', 1048576]);
+    const run = await host.invoke('runConsole', ['the script', {}]) as { notice?: string };
+    assert.deepEqual([run.notice, host.hasUnsavedChanges()], [notice, unsaved], JSON.stringify(answer));
+  }
+});
+
 test('a statement that meets damage while changes are unsaved says that a Save may be refused', async () => {
   const damage = 'database disk image is malformed (SQLITE_CORRUPT)';
   const { host } = makeNativeHost({
