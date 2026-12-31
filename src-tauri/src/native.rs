@@ -11351,7 +11351,9 @@ mod tests {
                 env
             })
         };
-        let outcome = export_to_dest(&core, method, args, dest, Duration::from_secs(5), &root);
+        // Every fake answers, so the time only bounds a broken test: some of them start
+        // PowerShell first, which took over 5 s on a busy Windows runner.
+        let outcome = export_to_dest(&core, method, args, dest, Duration::from_secs(60), &root);
         let env = fake.join().expect("fake sidecar thread");
         assert!(
             core.pending.lock().unwrap().is_empty(),
