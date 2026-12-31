@@ -519,6 +519,13 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   to the bundle, run `npm run build:viewer` and commit `viewer-dist/` with the binaries.
   `check:viewer`, a script test and the native lane fail on an image that is not the pinned
   runtime's compile of the committed bundle.
+  `refresh-natives.mjs` takes all five binaries from one run of the fork's `master`. A run is not
+  reproducible (it holds its build time), so pin the hashes of that very run, and put its commit
+  into `third-party/inventory.json` and `THIRD_PARTY_NOTICES.txt`.
+- **SQLite's profile.** For `aarch64-macos` the fork compiles SQLite with a recorded profile
+  (`BUILD_WITH_SQLITE_PGO`, `deps/sqlite3/tjs-sqlite3.proftext` there); the other targets have none.
+  A profile that no longer fits SQLite's source stops the fork's build: record it again after a
+  SQLite update.
 - **The first collection.** The loader raises QuickJS's next-collection mark to 16 MiB
   (`IMAGE_GC_FLOOR`) before it evaluates the image, so that the first collection falls neither in a
   ready spare's bind nor in the first grid page (`loaderSource`'s comment has the measurements).

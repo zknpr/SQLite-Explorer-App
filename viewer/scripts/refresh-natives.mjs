@@ -7,8 +7,8 @@
  * An already-downloaded artifact can be verified without network access only
  * when its complete pinned provenance is supplied explicitly:
  *   node scripts/refresh-natives.mjs --from /path/to/run-artifacts \
- *     --run 48352136412 --branch master \
- *     --commit 391925446adcec36452893b9dbcc47300c4c502a
+ *     --run 52972189236 --branch master \
+ *     --commit 75126ed5294506328586dff2eb4b7534cf449de5
  */
 
 import { execFileSync } from 'node:child_process';
@@ -20,14 +20,14 @@ import { createPinnedArtifactPolicy } from './lib/pinned-artifacts.mjs';
 
 const REPOSITORY = 'zknpr/txiki.js';
 const SOURCE_BRANCH = 'master';
-const SOURCE_COMMIT = '391925446adcec36452893b9dbcc47300c4c502a';
-const PINNED_RUN_ID = '48352136412';
+const SOURCE_COMMIT = '75126ed5294506328586dff2eb4b7534cf449de5';
+const PINNED_RUN_ID = '52972189236';
 const PINNED_SHA256 = Object.freeze({
-  'aarch64-linux-gnu/tjs': '05a76cb36fd26ec55cd62fa85be7cf7f01dcac841b0d88283f5cd093c0909b1d',
-  'aarch64-macos/tjs': '573af264b322157b39b703b56133660f92a2b397e8281b53dc62ca050401d742',
-  'x86_64-linux-gnu/tjs': 'b535e26ecc5fd180fe487bb9c6ed05fb52816550c137917fd1024819fcbc1d0a',
-  'x86_64-macos/tjs': 'b38c02ff27c7a939e01ed1152527a263df3feb4bca04f851b98aa0c167442718',
-  'x86_64-windows/tjs.exe': '1eb49def46e1c480972cd614bffe939a3ecd042e674fa7db282242d14acd7778'
+  'aarch64-linux-gnu/tjs': 'f416d618b76d9a3038be4977c90df4aa81fd20d515226a0b9a43e12ce5fef376',
+  'aarch64-macos/tjs': '5cb76e6b12fd8d4c78aa1fca5b90b45ed66127add9278f14ee24694bcb76435a',
+  'x86_64-linux-gnu/tjs': 'c0bf385b4bc17a2b9cd1e5fc0648e0f131a0fa76dd5611bd222092bb77a5aecd',
+  'x86_64-macos/tjs': '9e03ace04b55845057d12707f4e9eeea8d74c67f7836969dcf73a8f75354559a',
+  'x86_64-windows/tjs.exe': '27afe34fc78b878dc33eb5b3cdfbcb7ffa72b22307049efd7c683d190d202981'
 });
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
