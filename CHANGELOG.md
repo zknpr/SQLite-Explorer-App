@@ -1,12 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.5.4
+
+### Unsaved changes
 
 - When Add Row, Add Column, Create Table, a delete or saving a view fails and its dialog is closed by
   then, a message that stays now gives the reason and what was typed, up to 200 characters of each
   value. On the native engine, SQLite can take back every unsaved change with such a failure, as on a
   disk error. The app then loads the table again, which closes the dialog. Before, it did not say that
   the changes were gone.
+
+### SQL console
+
 - On the native engine, a change in the SQL console behind a `COMMIT` or `ROLLBACK` in the same run now
   waits for Save like any other change. Before, it was written to the file at once and not shown as
   unsaved. After such a change, statements that cannot run in an open transaction (`VACUUM`, `BEGIN`,
@@ -25,6 +30,9 @@
   (WebAssembly engine), `PRAGMA "incremental_vacuum"` with the name in quotes, and a pragma that gives an
   empty file its first page, such as `user_version = 0`, now count as unsaved changes. Before, they did
   not, and on the native engine they changed the file at once.
+
+### Native engine
+
 - On Macs with Apple silicon, SQLite in the native engine is now compiled with a recording of the work
   the app gives it. Measured on one Mac, it takes about 15% less processor time for full-text
   searches, about 12% less for batch edits and for undoing or redoing large changes, about 8% less for
