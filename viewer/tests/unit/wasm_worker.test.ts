@@ -11273,6 +11273,57 @@ describe('desktop host over the WebAssembly worker: history the undo budget boun
         assert.equal(run.rolledBack, false);
     });
 
+    // Its changes are in memory until Save, in no session transaction: none is opened for them (worker.js openSessionAgain).
+    it('a console write after the script\'s own COMMIT or ROLLBACK opens no transaction', async () => {
+        const { host, scalar, saved } = await twoRows();
+        for (const end of ['COMMIT', 'ROLLBACK']) {
+            const run = await host.invoke('runConsole', [`BEGIN; UPDATE t SET v = 'x' WHERE id = 1; ${end}; UPDATE t SET v = '${end}' WHERE id = 2`, {}]) as any;
+            assert.deepEqual([run.error, run.mutated, run.pendingAtEnd, host.hasUnsavedChanges()], [undefined, true, false, true]);
+            const failed = await host.invoke('runConsole', ["BEGIN; COMMIT; UPDATE t SET v = v; SELECT * FROM nope", {}]) as any;
+            assert.deepEqual([failed.notice, failed.multiStatement], [undefined, true]);
+        }
+        const vacuum = await host.invoke('runConsole', ['VACUUM', {}]) as any;
+        assert.equal(vacuum.error, undefined);
+        assert.equal(await values(scalar), 'x,ROLLBACK');
+        await host.saveToDisk();
+        assert.equal(await imageValues(saved.at(-1)!), 'x,ROLLBACK');
+    });
+
+    // SQLite says nothing about it, so the run does (worker.js ignoredForeignKeysNotice).
+    it('a console run says that SQLite ignored a PRAGMA foreign_keys in an open transaction', async () => {
+        const { host, scalar } = await twoRows();
+        const ignored = (value: string) => `SQLite ignored PRAGMA foreign_keys = ${value} because a transaction was open. Run it again when no transaction is open.`;
+        const enforced = () => scalar('SELECT foreign_keys FROM pragma_foreign_keys');
+        const refused = async () => (await host.invoke('setPragma', ['foreign_keys', false]) as any).value;
+        for (const [script, notice, after] of [
+            // Outside a transaction it takes effect.
+            ['PRAGMA foreign_keys = OFF', undefined, 0],
+            ['PRAGMA foreign_keys = ON', undefined, 1],
+            ['PRAGMA foreign_keys = OFF; BEGIN; UPDATE t SET v = v; COMMIT; PRAGMA foreign_keys = ON', undefined, 1],
+            // In one: read, or already as asked.
+            ['BEGIN; PRAGMA foreign_keys; PRAGMA foreign_keys = 1; PRAGMA main.foreign_keys(yes); ROLLBACK', undefined, 1],
+            ['BEGIN; PRAGMA defer_foreign_keys = 1; ROLLBACK', undefined, 1],
+            // Ignored: by the user's BEGIN of this run, or of an earlier one, or by a SAVEPOINT.
+            ['BEGIN; /* off */ PRAGMA main.foreign_keys(0); COMMIT', ignored('OFF'), 1],
+            ['SAVEPOINT s; PRAGMA foreign_keys = no; RELEASE s', ignored('OFF'), 1],
+            ['PRAGMA foreign_keys = OFF; BEGIN; PRAGMA foreign_keys = ON; ROLLBACK', ignored('ON'), 0],
+            // One that a later statement of the run made good was still ignored where it stood.
+            ['BEGIN; PRAGMA foreign_keys = ON; COMMIT; PRAGMA foreign_keys = ON', ignored('ON'), 1],
+            ['PRAGMA foreign_keys = ON; BEGIN', undefined, 1],
+            ['PRAGMA foreign_keys = OFF', ignored('OFF'), 1],
+            // Once a run, and with a failure too.
+            ['PRAGMA foreign_keys = OFF; UPDATE t SET v = v; PRAGMA foreign_keys = OFF; PRAGMA foreign_keys = ON', ignored('OFF'), 1],
+            ['PRAGMA foreign_keys = OFF; SELECT * FROM nope', ignored('OFF'), 1]
+        ] as const) {
+            const run = await host.invoke('runConsole', [script, {}]) as any;
+            assert.deepEqual([run.notice, await enforced(), run.error ?? null], [notice, after, /nope/.test(script) ? 'statement 2: no such table: nope' : null], script);
+        }
+        // Configuration meets the same transaction; what the hint names works.
+        assert.equal(await refused(), 1);
+        const ended = await host.invoke('runConsole', ['COMMIT; PRAGMA foreign_keys = OFF', {}]) as any;
+        assert.deepEqual([ended.notice, await enforced()], [undefined, 0]);
+    });
+
     it('a console ROLLBACK; BEGIN that takes back a batch edit is a barrier: the grid, undo, redo and Save follow the database', async () => {
         const { host, scalar, saved, refreshes } = await twoRows();
         await host.invoke('runConsole', ['BEGIN', {}]);
@@ -12446,6 +12497,63 @@ describe('console runs count what they change, whatever reads come first', () =>
         assert.deepStrictEqual([back.rolledBack, back.rolledBackTo, back.mutated], [true, 'transaction', false]);
     });
 
+    it('counts a pragma that writes pages, whose change no counter sees, with its name in quotes too', async () => {
+        const worker = await createWorkerHarness();
+        const pages = async () => (await worker.invoke('runQuery', 'PRAGMA page_count'))[0].rows[0][0];
+        await worker.invoke('runConsole', 'PRAGMA auto_vacuum = INCREMENTAL; VACUUM; CREATE TABLE f (b); INSERT INTO f VALUES (zeroblob(50000)); DROP TABLE f', {});
+        for (const sql of ['PRAGMA incremental_vacuum(1)', 'PRAGMA "incremental_vacuum"(1)', "PRAGMA 'main'.[incremental_vacuum](1)"]) {
+            const before = await pages();
+            assert.deepStrictEqual([await outcome(worker, sql), await pages() < before], [[true, 0, true, false], true], sql);
+        }
+    });
+
+    const headerField = async (worker: WorkerHarness, offset: number) =>
+        Buffer.from((await worker.invoke('exportDatabase', 'test.db')).slice(0, 100)).readUInt32BE(offset);
+    const changed = [true, 0, true, false];
+    const same = [false, 0, true, false];
+
+    it('counts a change of auto_vacuum, which no counter sees, by what the file holds', async () => {
+        const worker = await createWorkerHarness();
+        const incremental = () => headerField(worker, 64);
+        // Without auto-vacuum the pragma changes nothing until a VACUUM.
+        await worker.invoke('runConsole', 'CREATE TABLE t (x)');
+        assert.deepStrictEqual(await outcome(worker, 'PRAGMA auto_vacuum = FULL'), same);
+        assert.deepStrictEqual(await outcome(worker, 'VACUUM'), changed);
+        for (const [sql, expected, flag] of [
+            ['PRAGMA auto_vacuum = FULL', same, 0],
+            ['PRAGMA auto_vacuum = NONE', same, 0],
+            ['PRAGMA auto_vacuum = INCREMENTAL', changed, 1],
+            ['PRAGMA "auto_vacuum"(2)', same, 1],
+            ['SELECT 1; pragma main . [auto_vacuum] = 1', changed, 0],
+            ['BEGIN; PRAGMA auto_vacuum = 2; COMMIT', changed, 1],
+            // SQLite goes on with the value a ROLLBACK took back until it reads the file again.
+            ['BEGIN; PRAGMA auto_vacuum = 1; ROLLBACK', same, 1],
+            ['PRAGMA auto_vacuum = 1', changed, 0],
+            ['BEGIN; PRAGMA auto_vacuum = 2; ROLLBACK; PRAGMA auto_vacuum = 2', changed, 1],
+            ['BEGIN; SAVEPOINT s; PRAGMA auto_vacuum = 1; ROLLBACK TO s; PRAGMA auto_vacuum = 1; COMMIT', changed, 0],
+            ['PRAGMA auto_vacuum = 1', same, 0]
+        ] as const) {
+            assert.deepStrictEqual([await outcome(worker, sql), await incremental()], [expected, flag], sql);
+        }
+        // Behind a ROLLBACK TO, and behind a pragma that failed, the value SQLite holds is not the file's.
+        assert.deepStrictEqual(await outcome(worker, 'BEGIN; SAVEPOINT s; PRAGMA auto_vacuum = 2; ROLLBACK TO s'), [true, 0, true, true]);
+        assert.deepStrictEqual(await outcome(worker, 'ROLLBACK; BEGIN; PRAGMA query_only = 1; PRAGMA auto_vacuum = 2'), [false, 0, false, false]);
+        assert.deepStrictEqual(await outcome(worker, 'PRAGMA query_only = 0; PRAGMA auto_vacuum = 2'), [true, 0, true, true]);
+        await worker.invoke('runConsole', 'COMMIT');
+        assert.equal(await incremental(), 1);
+    });
+
+    it('counts a change of default_cache_size, and the first page a pragma gives an empty file', async () => {
+        const worker = await createWorkerHarness();
+        assert.deepStrictEqual(await outcome(worker, 'PRAGMA default_cache_size = 100'), changed);
+        assert.equal(await headerField(worker, 48), 100);
+        assert.deepStrictEqual(await outcome(worker, 'PRAGMA default_cache_size = 100'), same);
+        const empty = await createWorkerHarness();
+        assert.deepStrictEqual(await outcome(empty, 'PRAGMA auto_vacuum = FULL'), same, 'SQLite does not take it there');
+        assert.deepStrictEqual(await outcome(empty, 'PRAGMA user_version = 0'), changed);
+        assert.deepStrictEqual(await outcome(empty, 'PRAGMA user_version = 0; PRAGMA application_id(0)'), same);
+    });
+
     it('stops at the statement whose counters cannot be read, before it runs', async () => {
         const worker = await seeded();
         await worker.invoke('runConsole', "ATTACH ':memory:' AS pragma");
@@ -12489,6 +12597,13 @@ describe('engine history under its second review', () => {
         const own = await worker.invoke('runConsole', 'SAVEPOINT s2; INSERT INTO t VALUES (2); ROLLBACK /* back */ TO s2; RELEASE s2', {});
         assert.equal(own.mutated, false);
         assert.equal(own.rolledBack, false);
+        await worker.invoke('runConsole', 'ROLLBACK', {});
+        // SQLite takes a quoted name with no space before it: the ROLLBACK TO goes back to the second one.
+        for (const again of ['SAVEPOINT s', 'SAVEPOINT "s"', 'SAVEPOINT"s"', 'SAVEPOINT[S]', 'SAVEPOINT`s`', "SAVEPOINT's'"]) {
+            const kept = await worker.invoke('runConsole', `BEGIN; SAVEPOINT s; INSERT INTO t VALUES (3); ${again}; INSERT INTO t VALUES (4); ROLLBACK TO s`, {});
+            assert.deepEqual([kept.error, kept.mutated, kept.pendingAtEnd, await workerScalar(worker, 'SELECT group_concat(x) FROM t')], [undefined, true, true, '3'], again);
+            await worker.invoke('runConsole', 'ROLLBACK', {});
+        }
     });
 
     it('refuses an import whose preview a rollback inside a console run made stale at the same schema_version', async () => {

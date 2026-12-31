@@ -253,7 +253,7 @@ function renderError(container, message, withNote) {
 
 /**
  * The run's `notice` (worker.js runConsole: a write that ran past the query
- * timeout untimed), as a note line. Only a non-blank string is shown.
+ * timeout untimed, a PRAGMA foreign_keys that SQLite ignored), as a note line. Only a non-blank string is shown.
  *
  * @param {HTMLElement} container
  * @param {unknown} payload
@@ -321,7 +321,8 @@ function isRenderableRun(payload) {
  *   when) there is more than one result set, and one pane per set, whose table
  *   is built when the pane is first shown.
  * - failure: the error message, plus the fixed multi-statement note when the
- *   failed run had more than one statement.
+ *   failed run had more than one statement, and behind them what the run read
+ *   where its answer still holds that.
  *
  * Rendering is TOTAL: anything that is neither of those (a nullish payload, a
  * blank error message, a missing/non-array/sparse `results`, a set without
@@ -338,7 +339,7 @@ function isRenderableRun(payload) {
  * host seam.
  *
  * @param {HTMLElement} container
- * @param {{ results: Array<{ headers: string[], rows: unknown[][], truncated: boolean }>, mutated: boolean, changes: number, durationMs: number, explain?: boolean } | { error: string, multiStatement?: boolean }} payload
+ * @param {{ results: Array<{ headers: string[], rows: unknown[][], truncated: boolean }>, mutated: boolean, changes: number, durationMs: number, explain?: boolean } | { error: string, multiStatement?: boolean, results?: Array<{ headers: string[], rows: unknown[][], truncated: boolean }> }} payload
  * @param {{ onExportCsv?: (set: { headers: string[], rows: unknown[][], truncated: boolean }, payload: object) => unknown }} [options]
  * @returns {void}
  */
@@ -349,13 +350,13 @@ export function renderConsoleResults(container, payload, options) {
     // error branch is the worst possible place to throw a second time, so a
     // caller that hands over an Error instead of its message still gets its
     // failure rendered.
-    if (isErrorPayload(payload)) {
+    const failed = isErrorPayload(payload);
+    if (failed) {
         renderError(container, String(payload.error), Boolean(payload.multiStatement));
         renderNotice(container, payload);
-        return;
-    }
-
-    if (!isRenderableRun(payload)) {
+        // What the run read stays beside a failure that came behind it.
+        if (!(payload.results?.length > 0) || !isRenderableRun(payload)) return;
+    } else if (!isRenderableRun(payload)) {
         // Loud in devtools (raw payload, for whoever has to debug the caller)
         // and visible on screen (the user must not be left staring at an
         // empty pane wondering whether the query did anything).
@@ -366,7 +367,7 @@ export function renderConsoleResults(container, payload, options) {
 
     const selected = { index: 0 };
     container.appendChild(buildStatusRow(payload, options, selected));
-    renderNotice(container, payload);
+    if (!failed) renderNotice(container, payload);
 
     // A set's table is built when its pane is first shown: a script of several
     // SELECTs pays for the ones that are looked at.

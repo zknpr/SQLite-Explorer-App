@@ -9,7 +9,32 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   asks the sidecar to open when none is open (`inSession`, `native-host.js` `dispatchFrame`), so a
   console ROLLBACK, Stop and discard or a Save's COMMIT queued ahead of it cannot put it on the file
   before Save, and a console frame opens one the same way (`runConsoleInFrame`; the page always asks, since it takes the
-  session for open until a Save's COMMIT is answered) and commits only a transaction it began. SQLite ends the whole
+  session for open until a Save's COMMIT is answered) and commits only a transaction that holds nothing unsaved: the one it
+  began, or one a script left open after it had ended the session itself. A script that ends the
+  session itself (its `COMMIT`, `END` or `ROLLBACK`) has it opened again before its next change (`worker.js`
+  `openSessionAgain`), which waits for Save like any console change; what counts as one is a list
+  (`src/core/console-session.ts`, which reads a pragma's name, in quotes too, for this and for what counts as unsaved).
+  Where no counter sees what a pragma sets in the file's header (`auto_vacuum` between FULL and INCREMENTAL,
+  `default_cache_size`, which only the WebAssembly engine has, and the first page any of them gives an empty file), its
+  value is read before the statement compiles and after it ran (`headerMeasure`, `trackConsoleTransaction`): a value the
+  file has already is no change. SQLite holds a new `auto_vacuum` value past a `ROLLBACK TO` and a failure, and its `COMMIT` goes
+  by it, so until that transaction ends each such pragma counts as a change, and a `ROLLBACK TO` behind one leaves the run
+  unsaved (`autoVacuumInDoubt`). Everything else right behind that `COMMIT` or `ROLLBACK` runs in autocommit, as it is
+  written, and a change that left nothing in the session ends it at once (`endUnusedSession`). So no run leaves a
+  transaction that it opened, or that a script opened behind its own end of the session, open with nothing unsaved in it,
+  and with it a lock: a `BEGIN` or `SAVEPOINT` left there is gone for the next run. A program that reads a rollback-journal file refuses
+  the `COMMIT` that ends one: it is rolled back then, TEMP with it (`endUnusedTransaction`), and the refusal is the
+  error of the statement, or of the run where the frame ends it (`commitError`, `desktop-host.js` `withCommitRefused`),
+  beside the results so far. A run refused before its first statement leaves nothing open either. After a
+  write in the same run, statements that cannot run in an open transaction (`VACUUM`, `BEGIN`, some pragmas) are refused
+  or have no effect, as in a run that starts with that write: they belong right behind a `COMMIT`. A `page_size`, or an
+  `auto_vacuum` that only a `VACUUM` brings about, is no such write, and the `VACUUM` behind it runs. SQLite ignores
+  `PRAGMA foreign_keys` without a word in any open transaction, the session's or, on WebAssembly, the user's own
+  `BEGIN`: the run then says so in its `notice` (`worker.js` `ignoredForeignKeysNotice`), judged by the value after the
+  statement against the one asked for (`src/core/foreign-keys-pragma.ts`). Natively it names Configuration as the way,
+  which refuses while something is unsaved, never a `COMMIT`, which would save that. When such a script fails or is stopped,
+  its answer says whether what it changed since was taken back (`rolledBackLater`), and the host says what was kept
+  (`desktop-host.js` `changedAfterOwnEnd`). The WebAssembly engine has no session, and opens none. SQLite ends the whole
   transaction with some failures (`SQLITE_FULL`, `SQLITE_IOERR`), so a refused change and a refused
   `COMMIT` say in their own answer whether one is still open (`refusalNamesSession`): asked after it,
   the engine could answer for the one a change queued behind had opened. A refused change in a transaction
@@ -30,8 +55,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   leaves the transaction open and other programs locked out, as an unsaved change does. A history that cannot
   be written again is lost whole, and the answer says so (`historyLost`), on which the host forgets what could
   be redone. The answer's `nativeSession` tells the host that no transaction is open. A change whose failure ended the
-  transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). A
-  statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
+  transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). The host has
+  the page loaded again before it answers, which closes the dialogs, so the page says it in a message that stays,
+  with what was typed in the dialog (`unsaved-notice.js` `showChangeFailed`). A change whose answer was lost
+  (`ERR_MUTATION_OUTCOME_UNKNOWN`) may have been made, so that message does not call it failed. A statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
   refuses its writes and rolls it back at the `COMMIT`: with unsaved changes, that statement's error
   says so (`damageWarning`). A console SELECT still reads the changes, which is why the native column
   probe goes on answering "no columns" there. A Save whose transaction ended

@@ -1725,15 +1725,22 @@ const NATIVE_SESSION_RESERVE_BYTES = 8192;
  *     transaction"), without asking SQLite to refuse it;
  *   - after it, `inTransaction` (sqlite3_get_autocommit) in place of the
  *     host's probe, a BEGIN that failed exactly when a transaction was open;
- *   - and when this frame began the transaction and the run changed nothing, its
- *     COMMIT (the host's endSessionTxn after its probe).
+ *   - and the end of a transaction that holds nothing unsaved, since it would
+ *     lock other programs out with nothing for the user to save: the one this
+ *     frame began, when the run changed nothing, and one the script left open
+ *     after it had ended the session itself. By COMMIT, or by ROLLBACK where
+ *     that is refused (console-session.ts endUnusedTransaction), and by
+ *     ROLLBACK alone behind a run that was refused before it began.
  *
- * The answer's content carries `nativeSession: { open }` (and `commitError`
- * when that COMMIT failed), on a refusal too, so the host's flag is always the
- * engine's state after the frame. No statement runs here that the host did not
- * already send as runQuery, and none on a read-only connection, where runQuery
- * refuses them: such a request is refused before anything runs. A payload that
- * is not this shape is the worker's to answer, unchanged.
+ * A script that ends the transaction itself has the worker open it again for
+ * its next change (worker.js runConsole openSessionAgain).
+ *
+ * The answer's content carries `nativeSession: { open }` (and `commitError`,
+ * the run's failure, when that COMMIT was refused), on a refusal too, so the
+ * host's flag is always the engine's state after the frame. None of these
+ * statements runs on a read-only connection, where runQuery refuses them: such
+ * a request is refused before anything runs. A payload that is not this shape
+ * is the worker's to answer, unchanged.
  */
 async function runConsoleInFrame(content) {
   const { messageId } = content;
@@ -1812,9 +1819,10 @@ async function runConsoleInFrame(content) {
   let nativeSession;
   if (session !== undefined) {
     nativeSession = sessionState();
-    if (captured.success === true && began && !captured.data?.mutated && nativeSession.open) {
+    const itsOwn = began || ran?.committed === true || ran?.rolledBackTo === 'transaction';
+    if (nativeSession.open && itsOwn && !(ran?.pendingAtEnd ?? ran?.mutated)) {
       try {
-        activeDb.run('COMMIT');
+        globalThis.__sqliteExplorerEndConsoleTransaction(captured.success === true ? 'COMMIT' : 'ROLLBACK');
         nativeSession = sessionState();
       } catch (error) {
         nativeSession = { ...sessionState(), commitError: toFrameErrorData(error) };

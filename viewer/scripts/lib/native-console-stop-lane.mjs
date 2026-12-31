@@ -93,6 +93,30 @@ const CASES = [
         }), JSON.stringify(outcome)];
     }],
 
+    // The script ended the session itself: what it changed since is its own, so
+    // a stop does not ask, and the notice says what became of it.
+    ['a-stop-after-the-scripts-own-commit-or-rollback-says-what-was-kept', async ({ host, edit, consoleRun, values, disk }) => {
+        const wrong = [];
+        for (const [end, tail, saved, kept] of [
+            ['COMMIT', ENDLESS_WRITE, 'x,y', false], ['ROLLBACK', ENDLESS_WRITE, 'a,b', false], ['COMMIT', ENDLESS_READ, 'x,y', true], ['ROLLBACK', ENDLESS_READ, 'a,b', true]
+        ]) {
+            await edit('a', 'b');
+            await host.saveToDisk();
+            await edit('x', 'y');
+            const running = consoleRun(`${end}; UPDATE t SET v = 'later' WHERE id = 2; ${tail}`);
+            const stop = await stopAfter(host, 300, false);
+            const run = await running;
+            const db = kept ? saved.split(',')[0] + ',later' : saved;
+            const outcome = [stop.outcome, run.error, await values(), disk(), host.hasUnsavedChanges()];
+            const notice = String(run.notice);
+            const said = [/unsaved changes to .+ were discarded, back to the last Save/.test(notice), /COMMIT or ROLLBACK is kept, and unsaved\.$/.test(notice),
+                /SQLite rolled back what the run changed after its last COMMIT or ROLLBACK\.$/.test(notice)];
+            if (!same([outcome, said], [['stopped', 'statement 3: Stopped', db, saved, kept], [end === 'ROLLBACK', kept, !kept]])) wrong.push([end, outcome, notice]);
+            await host.saveToDisk();
+        }
+        return [wrong.length === 0, JSON.stringify(wrong)];
+    }],
+
     ['keep-running-the-write-completes-and-the-edits-survive', async ({ host, edit, consoleRun, values, scalar, disk }) => {
         await edit('x', 'y');
         const running = consoleRun(finiteWrite(6000000));

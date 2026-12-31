@@ -104,7 +104,7 @@ class ConsoleOutcomeUnknownError extends Error {
         super(
             `The console run got no usable answer (${cause?.message ?? cause}), so its statements may have changed the database. `
             + (keptOpen
-                ? 'Any change is kept as unsaved: Save keeps it, File > Refresh discards it.'
+                ? 'What the run did not commit or roll back itself is kept as unsaved: Save keeps it, File > Refresh discards it.'
                 : 'No transaction is open any more: its changes, and any made before it and not saved, are in the file or were '
                     + 'rolled back. The table now shows what the file holds.'),
             { cause }
@@ -2233,15 +2233,31 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      */
     function consoleStopNotice(entry, result, run) {
         const name = entry.currentName;
+        const later = changedAfterOwnEnd(entry, result);
         if (result.rolledBack === true && result.rolledBackTo === 'transaction') {
             if (entry.engine !== 'native') {
                 return `Stopped. SQLite rolled back the open transaction: every change to ${name} since its BEGIN was discarded.`;
             }
+            if (later !== null) return ['Stopped.', run.unsaved ? unsavedDiscarded(entry) : null, later].filter(Boolean).join(' ');
             return run.unsaved
                 ? `Stopped. ${unsavedDiscarded(entry)}`
                 : `Stopped. SQLite rolled back the open transaction, with this run's changes; ${name} had no unsaved changes.`;
         }
+        if (later !== null) return `Stopped. ${later}`;
         return 'Stopped. Nothing before the stopped statement was rolled back; the statements after it did not run.';
+    }
+
+    /**
+     * What became of what a native run changed after its own COMMIT or
+     * ROLLBACK, where it ended early (worker.js openSessionAgain): kept for
+     * Save, or taken back by the failure. Null where it changed nothing after one.
+     */
+    function changedAfterOwnEnd(entry, result) {
+        if (entry.engine !== 'native') return null;
+        if (result.rolledBackLater === true) return 'SQLite rolled back what the run changed after its last COMMIT or ROLLBACK.';
+        const endedIt = result.committed === true || (result.rolledBackTo === 'transaction' && result.rolledBackBy !== 'error');
+        if (!endedIt || result.pendingAtEnd !== true) return null;
+        return `What the run changed after its last COMMIT or ROLLBACK is kept${entry.tracker.hasUncommittedChanges() ? ', and unsaved' : ''}.`;
     }
 
     /** What a console run's wait resolves to when a Stop took it out of the queue before it was sent. */
@@ -2313,18 +2329,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     const isNativeSessionState = (value) => value !== null && typeof value === 'object' && typeof value.open === 'boolean';
 
     /**
-     * The COMMIT that closes a read-only console run's transaction failed in
-     * its frame: endSessionTxn's two outcomes, judged from the state the
-     * sidecar read right after the COMMIT instead of a probe of its own. Kept
-     * open (`session.open`, the flag already says so) is the retryable
-     * failure; closed is commitEndedTransaction's. Returns the error to throw.
+     * The answer of a console run whose frame was refused the COMMIT of a
+     * transaction that held nothing unsaved (native-host.js runConsoleInFrame):
+     * the run's failure, behind its own if it had one, beside what it read.
+     * TEMP went back with the transaction, so statements are called applied
+     * only where the script committed a change itself.
      */
-    async function consoleCommitFailure(entry, session) {
-        const failure = new Error(typeof session.commitError?.message === 'string' ? session.commitError.message : 'COMMIT failed');
-        if (typeof session.commitError?.code === 'string') failure.code = session.commitError.code;
-        if (Number.isSafeInteger(session.commitError?.errno)) failure.errno = session.commitError.errno;
-        if (session.open) return failure;
-        return commitEndedTransaction(entry, failure);
+    function withCommitRefused(result, commitError) {
+        const refusal = typeof commitError.message === 'string' ? commitError.message : 'COMMIT failed';
+        return {
+            ...result,
+            error: result?.error ? `${String(result.error).replace(/\.$/, '')}. ${refusal}` : refusal,
+            multiStatement: result?.mutated === true
+        };
     }
 
     /**
@@ -4881,10 +4898,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                             return stoppedBeforeSent;
                         }
                     } catch (error) {
-                        // A refusal from the frame still says what it left open
-                        // (a BEGIN before a pre-execution refusal is kept, as
-                        // ensureSessionTxn kept it).
-                        if (inFrame && isNativeSessionState(session)) entry.nativeTxnOpen = session.open;
+                        // A refusal from the frame still says what it left open,
+                        // and why where it could not end its own BEGIN.
+                        if (inFrame && isNativeSessionState(session)) {
+                            entry.nativeTxnOpen = session.open;
+                            if (session.commitError) error.message += `. ${session.commitError.message}`;
+                        }
                         // Lost with the sidecar still there (the shell gave up
                         // waiting, or the answer was too large to send): the
                         // statements may have written, so the run is recorded
@@ -4904,7 +4923,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     const answeredInFrame = inFrame && isNativeSessionState(session);
                     if (answeredInFrame) {
                         entry.nativeTxnOpen = session.open;
-                        if (session.commitError) throw await consoleCommitFailure(entry, session);
+                        if (session.commitError) result = withCommitRefused(result, session.commitError);
                         // A run that could not say whether it rolled anything
                         // back: the session's end, as the probe would have
                         // seen it (reconcileConsoleTxnState).
@@ -4964,14 +4983,18 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     }
                     // What the stop did, said once the history and the grid
                     // follow it (the reconciliation above).
-                    if (result?.stopped === true) return { ...result, notice: consoleStopNotice(entry, result, run) };
+                    if (result?.stopped === true) {
+                        return { ...result, notice: [consoleStopNotice(entry, result, run), result.notice].filter(Boolean).join(' ') };
+                    }
                     // So does a statement whose failure made SQLite roll back
                     // the session, or may keep it from being saved: its error
                     // names only itself.
                     if (discarded && result.rolledBackBy === 'error') noteLoss(entry);
                     const loss = !result?.error ? null
                         : discarded ? unsavedDiscarded(entry) : damageWarning(entry, result.error);
-                    return loss === null ? result : { ...result, notice: [result.notice, loss].filter(Boolean).join(' ') };
+                    const later = result?.error ? changedAfterOwnEnd(entry, result) : null;
+                    return loss === null && later === null ? result
+                        : { ...result, notice: [result.notice, loss, later].filter(Boolean).join(' ') };
                 } catch (error) {
                     throw await retireIfSessionEnded(entry, error, issuedTo);
                 } finally {

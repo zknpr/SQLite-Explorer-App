@@ -208,6 +208,8 @@ import {
 import { buildFilteredSortSelect, readFilteredSort } from '../src/core/filtered-sort.ts';
 import { buildFilterConditions } from '../src/core/query-builder.ts';
 import { isReadStatement } from '../src/core/read-statement.ts';
+import { belongsInSession, endUnusedTransaction, headerMeasure, writesUncounted } from '../src/core/console-session.ts';
+import { foreignKeysAsked } from '../src/core/foreign-keys-pragma.ts';
 import { normalizeTablePageOptions } from '../src/core/table-pagination.ts';
 import {
   decodeCellMetadata,
@@ -2255,10 +2257,19 @@ let transactionMayHoldMore = false;
  * more. Cleared as transactionHoldsWork is.
  */
 let transactionHistory = { applied: new Map(), made: new Set(), unknown: false };
+/**
+ * Whether a console PRAGMA auto_vacuum changed what SQLite holds for it in the
+ * open transaction. SQLite takes the value as it compiles the statement and
+ * the file's only with the next transaction, so behind a ROLLBACK TO or a
+ * failure it goes on by a value the file does not have: it answers that one,
+ * and its COMMIT can take free pages off the file. Cleared as
+ * transactionHoldsWork is, and where a console run ends the transaction.
+ */
+let autoVacuumInDoubt = false;
 
 /** A transaction begins, or none is open. */
 function forgetTransactionState() {
-  transactionHoldsWork = transactionMayHoldMore = false;
+  transactionHoldsWork = transactionMayHoldMore = autoVacuumInDoubt = false;
   transactionHistory = { applied: new Map(), made: new Set(), unknown: false };
 }
 
@@ -3058,7 +3069,10 @@ function trackConsoleTransaction(countersAtStart) {
   // Before a pragma on the WebAssembly engine: whether Save would write the
   // database in WAL mode. No counter sees a journal mode that changes it.
   let savedWal = null;
-  const state = { known: atStart !== null, ended: null, byError: false, partial: false };
+  // Before a pragma that sets a value in the file's header (compiling).
+  let measured = null;
+  // later: a failure took back what the run changed after it had ended that transaction itself.
+  const state = { known: atStart !== null, ended: null, byError: false, partial: false, later: false };
   const lastIndexOf = (name) => {
     for (let index = made.length - 1; index >= 0; index--) if (made[index].name === name) return index;
     return -1;
@@ -3071,6 +3085,16 @@ function trackConsoleTransaction(countersAtStart) {
     /** The counters after the run's own write between two statements (its mark), which is no statement's change. */
     rebase(now) { counters = now; },
     get pendingAtEnd() { return pending && connectionInTransaction() === true; },
+    /**
+     * Before the PRAGMA at `from` compiles, which is where some act: the value
+     * that shows a change of the file's header (headerMeasure). A semicolon in
+     * a comment of its own hides it here; after() then counts a change.
+     */
+    compiling(script, from) {
+      const start = statementStart(script, from);
+      const end = script.indexOf(';', start);
+      measured = readHeaderMeasure(headerMeasure(stripSqlComments(script.slice(start, end < 0 ? script.length : end))));
+    },
     /** Before a statement (its text) runs: its counters, unless the last statement's are still current. */
     before(rawText) {
       if (counters === null) counters = readConsoleCounters();
@@ -3098,19 +3122,25 @@ function trackConsoleTransaction(countersAtStart) {
       // The statement's own change, unless it took changes back.
       // Statements that write pages no counter sees (statistics, rebuilt
       // indexes) count as changes when they succeed.
-      const writesUncounted = succeeded && (keyword === 'ANALYZE' || keyword === 'REINDEX'
-        || (keyword === 'PRAGMA' && /^PRAGMA\s+(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)?(?:optimize|incremental_vacuum)\b/i.test(text)));
+      const uncounted = succeeded && writesUncounted(text);
       const crossedWal = succeeded && savedWal !== null && savesInWalMode() !== savedWal;
+      // Behind the counters' read: outside a transaction SQLite takes the file's auto_vacuum with it.
+      const measure = readHeaderMeasure(headerMeasure(text));
+      const moved = measure !== null && (measured?.name !== measure.name || measured.value !== measure.value);
+      const setsAutoVacuum = measure?.name === 'auto_vacuum';
+      const setHeader = succeeded && (moved || (setsAutoVacuum && autoVacuumInDoubt));
+      if (setsAutoVacuum && moved && now === true) autoVacuumInDoubt = true;
       const changed = counters === COUNTERS_NOT_READ ? false : counters === null || after === null
         ? !undoing
-        : !undoing && (writesUncounted || crossedWal || after.changes > counters.changes || after.schema !== counters.schema || after.header !== counters.header);
+        : !undoing && (uncounted || crossedWal || setHeader || after.changes > counters.changes || after.schema !== counters.schema || after.header !== counters.header);
       counters = after;
       if (changed) {
         if (now === true) pending = true;
         else kept = true;
       }
       if (succeeded && keyword === 'SAVEPOINT') {
-        const name = savepointNameAfter(text, /^SAVEPOINT\s+/i);
+        // \s*: a quoted name needs no space before it.
+        const name = savepointNameAfter(text, /^SAVEPOINT\s*/i);
         if (name !== null) made.push({ name, pending });
       } else if (succeeded && keyword === 'RELEASE') {
         const name = savepointNameAfter(text, /^RELEASE(\s+SAVEPOINT)?\s+/i);
@@ -3120,7 +3150,8 @@ function trackConsoleTransaction(countersAtStart) {
       if (ended) {
         const committed = succeeded && (keyword === 'COMMIT' || keyword === 'END' || keyword === 'RELEASE');
         if (committed) kept = kept || pending;
-        pending = false;
+        else if (!succeeded && pending && !startLive) state.later = true;
+        pending = autoVacuumInDoubt = false;
         made.length = 0;
         if (startLive) {
           startLive = false;
@@ -3136,7 +3167,7 @@ function trackConsoleTransaction(countersAtStart) {
           if (startLive) state.partial = true;
           made.length = 0;
         } else {
-          pending = made[at].pending;
+          pending = made[at].pending || autoVacuumInDoubt;
           made.length = at + 1;
         }
       }
@@ -3154,7 +3185,8 @@ function trackConsoleTransaction(countersAtStart) {
     settle() {
       if (inTxn !== true || connectionInTransaction() !== false) return;
       inTxn = false;
-      pending = false;
+      if (pending && !startLive) state.later = true;
+      pending = autoVacuumInDoubt = false;
       made.length = 0;
       if (startLive) {
         startLive = false;
@@ -3174,6 +3206,16 @@ function readConsoleCounters() {
     return readCounters();
   } catch {
     return null;
+  }
+}
+
+/** What headerMeasure names, as main has it now; NaN, which equals nothing, where it cannot be read. */
+function readHeaderMeasure(name) {
+  if (name === null) return null;
+  try {
+    return { name, value: db.exec('PRAGMA main.' + name)[0]?.values?.[0]?.[0] };
+  } catch {
+    return { name, value: NaN };
   }
 }
 
@@ -3267,11 +3309,46 @@ function consoleMutation(tracked) {
 
 /** The console's note for a write that ran past the query timeout untimed. */
 function untimedWriteNotice(pastMs) {
-  if (!(pastMs > 0)) return {};
-  return {
-    notice: 'A statement that writes ran past the ' + queryTimeout + ' ms query timeout without being stopped: ' +
-      'inside the open transaction, stopping a write would also discard every unsaved change.'
-  };
+  if (!(pastMs > 0)) return null;
+  return 'A statement that writes ran past the ' + queryTimeout + ' ms query timeout without being stopped: ' +
+    'inside the open transaction, stopping a write would also discard every unsaved change.';
+}
+
+/**
+ * The console's note for a PRAGMA foreign_keys that SQLite ignored, which it
+ * does without an error in an open transaction. `asked`: the value it was to
+ * have, null when none was ignored. Natively every run starts in a
+ * transaction, and the user's own COMMIT would save what is unsaved: the note
+ * names the Configuration dialog, which asks about that itself (desktop-host.js).
+ */
+function ignoredForeignKeysNotice(asked) {
+  if (asked === null) return null;
+  return `SQLite ignored PRAGMA foreign_keys = ${asked ? 'ON' : 'OFF'} because a transaction was open. ` +
+    (import.meta.env.DESKTOP_NATIVE_ENGINE
+      ? 'Change Foreign Keys in Configuration instead, while nothing is unsaved.'
+      : 'Run it again when no transaction is open.');
+}
+
+/**
+ * The value a statement that just ran in an open transaction was to give
+ * foreign_keys, when SQLite kept another; null for any other statement. The
+ * statement has run, so a value that cannot be read is no failure of it.
+ */
+function ignoredForeignKeysValue(text) {
+  const asked = foreignKeysAsked(stripSqlComments(text));
+  if (asked === null) return null;
+  try {
+    return (db.exec('PRAGMA foreign_keys')[0].values[0][0] === 1) === asked ? null : asked;
+  } catch (error) {
+    console.warn('[Worker] PRAGMA foreign_keys could not be read after it was set:', getErrorMessage(error));
+    return null;
+  }
+}
+
+/** What a run says of itself, as its answer carries it. */
+function consoleNotice(...notes) {
+  const notice = notes.filter(Boolean).join(' ');
+  return notice === '' ? {} : { notice };
 }
 
 /** The run's rollback and commit, from its transaction's statements first and its mark second. */
@@ -3365,7 +3442,9 @@ function consoleRunRolledBack(run) {
  *
  * No transaction wrapping: statements before a failing one remain applied,
  * matching how the same script would behave pasted into any other sqlite3
- * client one statement at a time.
+ * client one statement at a time. Natively a script that ends the session
+ * transaction it runs in has it opened again for its next change
+ * (openSessionAgain).
  *
  * FAILURE IS A RESOLUTION, NOT A REJECTION -- but only once execution has
  * begun. The pre-execution guards below (no database, a NUL byte, malformed
@@ -3414,15 +3493,19 @@ function consoleRunRolledBack(run) {
  *   rolledBack?: boolean | null,
  *   rolledBackTo?: 'transaction' | 'savepoint',
  *   rolledBackBy?: 'error',
+ *   rolledBackLater?: true,
  *   committed?: boolean,
  *   pendingAtEnd?: boolean,
  *   notice?: string
  * }>} `mutated` is judged statement by statement (trackConsoleTransaction);
  *   `pendingAtEnd` says the run's changes still wait uncommitted in the
  *   transaction open after it; `notice` is a line for the user (a write that
- *   ran past the query timeout untimed). `rolledBack` says the run rolled back work done before it started
+ *   ran past the query timeout untimed, a PRAGMA foreign_keys that SQLite ignored). `rolledBack` says the run rolled back work done before it started
  *   (trackConsoleTransaction, markConsoleRun), null when it could not tell;
  *   `rolledBackBy: 'error'` that SQLite ended that transaction over a failure and no statement asked for it;
+ *   `rolledBackLater` (native) that the run ended it itself and a failure took back what it changed since;
+ *   `results` beside an `error` holds what the run read when only the end of a
+ *   session transaction was refused (endUnusedSession), and nothing otherwise;
  *   `rolledBackTo` how far: the whole transaction open at its start, or to a
  *   savepoint; `committed` that the run committed that transaction.
  *   `statementsSkipped` means the statement cap left part of the script
@@ -3625,6 +3708,39 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   };
   // The statement running, for the transaction tracker when it fails.
   let currentStatementText = null;
+  // Natively the transaction open as the run starts is the session's, where a
+  // change waits for Save (core/native/native-host.js runConsoleInFrame). Once
+  // a statement of the run has ended it, the next one that writes
+  // (belongsInSession) opens it again, or its change would be on the file at
+  // once. The tracker follows that BEGIN as one of the user's.
+  let openedForStatement = false;
+  const runForSession = (text) => {
+    consoleTransaction.before(text);
+    db.run(text);
+    consoleTransaction.after(text, true, true);
+  };
+  const openSessionAgain = (text) => {
+    if (!import.meta.env.DESKTOP_NATIVE_ENGINE || consoleTransaction.state.ended === null
+      || connectionInTransaction() !== false || !belongsInSession(stripSqlComments(text))) return;
+    runForSession('BEGIN');
+    openedForStatement = true;
+  };
+  // Ends it again after a statement that left nothing in it, so that what
+  // follows finds the connection as the script left it, and no lock stays:
+  // by COMMIT, or by ROLLBACK when the statement failed. A refused COMMIT is
+  // the statement's failure, though it ran: what the run read stays in the answer.
+  let endRefused = false;
+  const endUnusedSession = (by) => {
+    const opened = openedForStatement;
+    openedForStatement = false;
+    if (!opened || consoleTransaction.pendingAtEnd || connectionInTransaction() !== true) return;
+    try {
+      endUnusedTransaction(runForSession, () => connectionInTransaction() !== false, by);
+    } catch (error) {
+      endRefused = by === 'COMMIT';
+      throw error;
+    }
+  };
   // writable_schema, read once a run, before its first write of rows
   // (consoleStatementKeepsKeyOrder): only a pragma changes it, and any pragma
   // that sets something drops the key order before it compiles.
@@ -3643,15 +3759,17 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   // (executeWithProgressHandler): the time the longest of them took past it.
   const deadline = {};
   let untimedPastDeadlineMs = 0;
+  // What the last PRAGMA foreign_keys that SQLite ignored was to set (ignoredForeignKeysNotice).
+  let ignoredForeignKeys = null;
   // Natively a statement runs on the runtime's thread pool, where the stop can
   // interrupt it and the sidecar can read the stop meanwhile; sql.js steps it
   // right here, under the progress handler.
   const settle = (statement) => stop?.signal !== undefined && typeof statement.materializeAsync === 'function'
     ? statement.materializeAsync(stop.signal)
     : undefined;
+  const collected = [];
   try {
     results = await executeWithProgressHandlerAsync(async () => {
-      const collected = [];
       const iterator = db.iterateStatements(typed.sql);
       let capped = false;
       // The script from where SQLite compiles next (scriptAt), for the checks before
@@ -3696,6 +3814,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           consoleTransaction.rebase(countersBefore);
         }
         if (mayWrite && markDue) markRun();
+        if (nextKeyword?.toUpperCase() === 'PRAGMA') consoleTransaction.compiling(script, scriptAt);
         // A statement that may change a key b-tree's order or take back what
         // a key-order read saw, counted before it compiles (a pragma acts while
         // it is prepared) and again below from its compiled text: a run that
@@ -3864,6 +3983,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           // database it is armed for the whole session, so a misread write
           // still steps with SQLite refusing it.
           if (readOnlyMode && !read) throw readOnlyConsoleRefusal(nextStatementKeyword(text), true);
+          if (!read) openSessionAgain(boundedReadText);
           // The class a stop is decided by (src/core/console-stop.ts), from the
           // engine's state: a write discards unsaved work when the transaction
           // open at the run's start, which the page says holds unsaved edits,
@@ -3897,11 +4017,15 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           }
           // A read ran under query_only (readRefusingWritesAsync): it changed nothing.
           consoleTransaction.after(currentStatementText, true, read);
+          if (String(nextKeyword ?? '').toUpperCase() === 'PRAGMA' && connectionInTransaction() === true) {
+            ignoredForeignKeys = ignoredForeignKeysValue(boundedReadText) ?? ignoredForeignKeys;
+          }
           // A transaction this statement ended other than by a commit was
           // rolled back (a ROLLBACK, an OR ROLLBACK conflict, a trigger's
           // RAISE(ROLLBACK)), which can bring back rows a key-order read never saw.
           if (openBefore && connectionInTransaction() === false && !commitsWhatItEnds) keyOrderConsoleDrops += 1;
           currentStatementText = null;
+          endUnusedSession('COMMIT');
         } finally {
           // iterateStatements()'s own next() frees the previous statement
           // lazily, right before preparing the next one -- but only on the
@@ -4000,32 +4124,40 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     // harness is not this worker's own realm, so a strict instanceof check
     // silently misses and double-wraps via String(error). Built BEFORE the
     // metadata read so a second failure there cannot lose the real one.
-    const message = error?.name === 'ConsoleStoppedError' && error.before !== undefined
+    let message = error?.name === 'ConsoleStoppedError' && error.before !== undefined
       ? getErrorMessage(error)
       : `statement ${statementIndex}: ${getErrorMessage(error)}`;
     // A statement that ran and failed; one that failed to prepare changed no row.
     if (currentStatementText !== null) consoleTransaction.after(currentStatementText, false);
     consoleTransaction.settle();
+    try {
+      endUnusedSession('ROLLBACK');
+    } catch (stillOpen) {
+      message += '. ' + getErrorMessage(stillOpen);
+    }
     // A failed statement may have rolled the transaction back with it.
     keyOrderConsoleDrops += 1;
     const metadata = { ...mutationMetadataAfterFailure(), ...consoleMutation(consoleTransaction) };
     const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
+    const rolledBackLater = import.meta.env.DESKTOP_NATIVE_ENGINE && consoleTransaction.state.later;
     settleHistoryDrops('runConsole');
-    return {
-      results: [],
+    return fitConsoleAnswer({
+      results: endRefused ? collected : [],
       error: message,
       // The user stopped the run (consoleStopControl).
       ...(stop?.stopped === true ? { stopped: true } : {}),
-      ...untimedWriteNotice(untimedPastDeadlineMs),
+      // The host's words for a stop take the timeout's place (desktop-host.js consoleStopNotice).
+      ...consoleNotice(stop?.stopped === true ? null : untimedWriteNotice(untimedPastDeadlineMs), ignoredForeignKeysNotice(ignoredForeignKeys)),
       ...rollback,
+      ...(rolledBackLater ? { rolledBackLater } : {}),
       // Computed here rather than guessed by the caller from a `;` scan: the
       // worker knows how far it actually got, so the renderer's "statements
       // before the error were applied" note is only shown when statements
-      // really did precede the failure.
-      multiStatement: statementIndex > 1,
+      // really did precede the failure, and none of them was taken back later.
+      multiStatement: statementIndex > 1 && !rolledBackLater,
       statementsSkipped,
       ...metadata
-    };
+    });
   }
 
   // The counters the tracker read after the last statement: the drain of a
@@ -4037,7 +4169,8 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   const metadata = { ...mutationMetadataAfterFailure(consoleTransaction.lastCounters), ...consoleMutation(consoleTransaction) };
   const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
   settleHistoryDrops('runConsole');
-  return fitConsoleAnswer({ results, statementsSkipped, ...metadata, ...untimedWriteNotice(untimedPastDeadlineMs), ...rollback });
+  const notice = consoleNotice(untimedWriteNotice(untimedPastDeadlineMs), ignoredForeignKeysNotice(ignoredForeignKeys));
+  return fitConsoleAnswer({ results, statementsSkipped, ...metadata, ...notice, ...rollback });
 }
 
 /**
@@ -11222,6 +11355,17 @@ function endEmptyTransaction() {
 
 if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
   self.__sqliteExplorerEndEmptyTransaction = endEmptyTransaction;
+  // Behind a console run, which core/native/native-host.js runConsoleInFrame knows to have left nothing in it.
+  self.__sqliteExplorerEndConsoleTransaction = (by) => {
+    try {
+      endUnusedTransaction((sql) => db.run(sql), () => connectionInTransaction() !== false, by);
+    } catch (error) {
+      // Rolled back, with what the run did in TEMP.
+      keyOrderEpoch += 1;
+      settleHistoryDrops('a console run');
+      throw error;
+    }
+  };
 }
 
 /**

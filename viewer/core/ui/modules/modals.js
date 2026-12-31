@@ -228,9 +228,12 @@ export function closeAllModals() {
  * app's own. As a part
  * it is never split on, and it reads among the app's words exactly as an
  * ordinary name always did; only what an ordinary name does not hold is shown
- * differently (`showMessageParagraph`, `shownName`).
+ * differently (`showMessageParagraph`, `shownName`). A part `{typed}` is a
+ * text the user typed, so that they can use it again: shown as a name is, but
+ * its line breaks are line breaks, in a box that shows where it ends (a view's
+ * query, say, comes out of the file at first).
  *
- * @param {{title?: string, message: string | Array<string | Array<string | {name: string} | {names: string[]}>>, confirmLabel?: string, cancelLabel?: string, cancelAnswer?: string}} options
+ * @param {{title?: string, message: string | Array<string | Array<string | {name: string} | {names: string[]} | {typed: string}>>, confirmLabel?: string, cancelLabel?: string, cancelAnswer?: string}} options
  * @returns {Promise<boolean | string>} true only if the user activated the confirm button
  */
 export function confirmDestructiveAction({ title = 'Confirm', message, confirmLabel = 'Continue', cancelLabel = 'Cancel', cancelAnswer }) {
@@ -343,6 +346,7 @@ function isMessagePart(part) {
     if (typeof part === 'string') return true;
     if (part === null || typeof part !== 'object') return false;
     if (typeof part.name === 'string') return part.names === undefined;
+    if (typeof part.typed === 'string') return true;
     return Array.isArray(part.names) && part.names.every(name => typeof name === 'string');
 }
 
@@ -372,15 +376,16 @@ const paragraphParts = new WeakMap();
  * commas, reads as it did among the app's words.
  *
  * @param {{textContent: string}} element
- * @param {Array<string | {name: string} | {names: string[]}>} parts
+ * @param {Array<string | {name: string} | {names: string[]} | {typed: string}>} parts
  */
 export function showMessageParagraph(element, parts) {
     paragraphParts.set(element, parts);
     renderParagraph(element, parts);
 }
 
-/** The text a part of names shows: one name, or a list of them. */
+/** The text a part of names shows: one name, a list of them, or a typed text. */
 function shownPart(part) {
+    if (part.typed !== undefined) return part.typed.split(/\r\n|[\r\n]/).map(shownName).join('\n');
     if (part.names === undefined) return shownName(part.name);
     // A list of printable ASCII names is shown as written, as each name is.
     const listed = part.names.join(', ');
@@ -394,16 +399,18 @@ const drawnPieces = new WeakMap();
  * Draw `parts` into `element` (showMessageParagraph). The parts of names
  * `boxed` picks (by index among the parts) are elements of their own (`span`,
  * or the `bdi` isolate), which keepNamesInView can box; answers those
- * elements, in order.
+ * elements, in order. A typed text of several lines always is one
+ * (`.typed-lines`).
  */
 function renderParagraph(element, parts, boxed = () => false) {
     const pieces = parts.map((part) => {
-        if (typeof part === 'string') return { text: part, names: false, isolated: false };
+        if (typeof part === 'string') return { text: part, names: false, isolated: false, lines: 1 };
         const text = shownPart(part);
-        return { text, names: true, isolated: !PLAIN_NAME.test(text) && RIGHT_TO_LEFT.test(text) };
+        return { text, names: true, isolated: !PLAIN_NAME.test(text) && RIGHT_TO_LEFT.test(text), lines: text.split('\n').length };
     });
     const regions = [];
-    const single = !pieces.some((piece, index) => piece.isolated || (piece.names && boxed(index)));
+    const drawnAlone = (piece, index) => piece.isolated || piece.lines > 1 || (piece.names && boxed(index));
+    const single = !pieces.some(drawnAlone);
     drawnPieces.set(element, { pieces, single });
     if (single) {
         element.textContent = pieces.map(piece => piece.text).join('');
@@ -411,9 +418,10 @@ function renderParagraph(element, parts, boxed = () => false) {
     }
     element.replaceChildren();
     pieces.forEach((piece, index) => {
-        if (piece.isolated || (piece.names && boxed(index))) {
+        if (drawnAlone(piece, index)) {
             const region = document.createElement(piece.isolated ? 'bdi' : 'span');
             if (piece.isolated) region.setAttribute('dir', 'ltr');
+            if (piece.lines > 1) region.className = 'typed-lines';
             if (piece.names && boxed(index)) {
                 fillBreakable(region, piece.text);
                 regions.push(region);
@@ -493,7 +501,7 @@ function measureNames(paragraph) {
             const rights = rects.map(rect => rect.right);
             measured.push({
                 index,
-                lines: new Set(rects.map(rect => Math.round(rect.top))).size,
+                lines: Math.max(piece.lines, new Set(rects.map(rect => Math.round(rect.top))).size),
                 width: rects.length ? Math.max(...rights) - Math.min(...lefts) : 0,
                 length: rects.reduce((sum, rect) => sum + rect.width, 0)
             });

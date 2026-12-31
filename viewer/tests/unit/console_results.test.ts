@@ -321,6 +321,29 @@ test('error payloads render the message, with the applied-statements note only w
     assert.equal(textOf(findAllByClass(container, 'sql-console-results-error')[0]), 'no such column: nope');
 });
 
+test('an error beside what the run had read shows both', () => {
+    installDocument();
+    const container = new FakeNode('div');
+    const payload = {
+        error: 'statement 3: database is locked', multiStatement: true, results: [rowSet(2), rowSet(1)], mutated: false, changes: 0, durationMs: 1
+    };
+    const exported: unknown[] = [];
+    renderConsoleResults(container as unknown as HTMLElement, payload, { onExportCsv: set => exported.push(set) });
+    assert.equal(textOf(container.children[0]), 'statement 3: database is locked');
+    assert.equal(textOf(container.children[1]), 'Statements before the error were applied.');
+    assert.equal(textOf(findAllByClass(container, 'sql-console-results-status-text')[0]), '3 rows in 2 sets · 1 ms');
+    assert.equal(findAllByClass(container, 'sql-console-results-tab').length, 2);
+    assert.equal(findAllByTag(container, 'table').length, 1);
+    findAllByClass(container, 'sql-console-results-export')[0].click();
+    assert.deepEqual(exported, [payload.results[0]]);
+
+    // Without any it is the error alone, whatever else the answer holds.
+    for (const results of [[], undefined, [null]]) {
+        renderConsoleResults(container as unknown as HTMLElement, { ...payload, results } as any);
+        assert.equal(container.children.length, 2);
+    }
+});
+
 test('an error payload carrying a non-string still renders as an error, not a crash', () => {
     installDocument();
     const container = new FakeNode('div');

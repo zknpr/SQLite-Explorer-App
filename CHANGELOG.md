@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+- When Add Row, Add Column, Create Table, a delete or saving a view fails and its dialog is closed by
+  then, a message that stays now gives the reason and what was typed, up to 200 characters of each
+  value. On the native engine, SQLite can take back every unsaved change with such a failure, as on a
+  disk error. The app then loads the table again, which closes the dialog. Before, it did not say that
+  the changes were gone.
+- On the native engine, a change in the SQL console behind a `COMMIT` or `ROLLBACK` in the same run now
+  waits for Save like any other change. Before, it was written to the file at once and not shown as
+  unsaved. After such a change, statements that cannot run in an open transaction (`VACUUM`, `BEGIN`,
+  some `PRAGMA`s) no longer run or have no effect: put them right behind a `COMMIT`. When such a run
+  fails or is stopped, the console says whether its changes were kept.
+- The SQL console now says when SQLite ignored a `PRAGMA foreign_keys` because a transaction was open,
+  and how to change the setting. On the native engine that is so for every run that does not end the
+  transaction first. Before, the run looked as if it had worked.
+- On the native engine, a run in the SQL console that leaves nothing unsaved no longer keeps the file
+  locked for other programs. Before, it could until the next Save, as after an `UPDATE` that matched no
+  row while another program was reading the file. The console still says that the database is locked
+  then, and now also shows what the run had read; temporary tables the run made are gone. A `BEGIN` or
+  `SAVEPOINT` left open behind the script's own `COMMIT` or `ROLLBACK`, with nothing changed in it, ends
+  with the run too.
+- In the SQL console, `PRAGMA auto_vacuum` between FULL and INCREMENTAL, `PRAGMA default_cache_size`
+  (WebAssembly engine), `PRAGMA "incremental_vacuum"` with the name in quotes, and a pragma that gives an
+  empty file its first page, such as `user_version = 0`, now count as unsaved changes. Before, they did
+  not, and on the native engine they changed the file at once.
+
 ## 0.5.3
 
 ### Unsaved changes and Save
