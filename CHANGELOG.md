@@ -25,6 +25,11 @@
   (WebAssembly engine), `PRAGMA "incremental_vacuum"` with the name in quotes, and a pragma that gives an
   empty file its first page, such as `user_version = 0`, now count as unsaved changes. Before, they did
   not, and on the native engine they changed the file at once.
+- On Macs with Apple silicon, SQLite in the native engine is now compiled with a recording of the work
+  the app gives it. Measured on one Mac, it takes about 15% less processor time for full-text
+  searches, about 12% less for batch edits and for undoing or redoing large changes, about 8% less for
+  imports, and about 6% less at the median of 152 operations.
+- The native engine's runtime includes the changes of txiki.js up to December 30, 2026.
 
 ## 0.5.3
 

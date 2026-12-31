@@ -10,7 +10,7 @@
     "web/codicons/codicon.ttf": "2bb558cb693451e73c28c33fe64aa89bc19b1a4b70f95948322c243f93476920",
     "native/native-worker-desktop.js": "fbea4ef657f646e3f0a4ac3cbc219c20cfd59e6ad1002ea645162580f5bb3306",
     "native/query-plan.dylib": "6ddbb8fdf992610d4359e78d74e6268cdcd0fcc495e33fa1f5c64419a0364a2f",
-    "native/tjs": "573af264b322157b39b703b56133660f92a2b397e8281b53dc62ca050401d742",
+    "native/tjs": "5cb76e6b12fd8d4c78aa1fca5b90b45ed66127add9278f14ee24694bcb76435a",
     "native/native-worker-desktop.bytecode": "3534bc37252a48775d09e5eda73178e56d20dd7f122bf8fe660da68bf7306dce",
     "native/native-worker-loader.js": "48e3e321254673f086eb247943405d1be8ceea5206bf1003bd4e6c6d795942b4"
   }
