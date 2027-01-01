@@ -479,6 +479,22 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   valid text), where a table has no identity to give, and where the statement fails, the answer is
   read as rows, as on WebAssembly, and refused in the same words.
 
+## Kept changes (native)
+
+- **The copy beside the connection** (`sqlite_explorer_keep_*`, `src/runtime/query-plan.c`, native builds
+  only, behind `#ifndef __EMSCRIPTEN__`, so `sql-wasm.js` and `sql-wasm.wasm` are the bytes they were):
+  rows kept in a second, in-memory database of the same process, where neither a transaction SQLite takes
+  back nor the close of the connection reaches them. `keep_begin`, `keep_rows` (an aggregate over the rows,
+  which answers how many it kept), `keep_commit` and `keep_rollback` copy one entry whole or not at all;
+  `keep_value` gives one value back, exactly as stored, a UTF-16 TEXT with a byte order mark included;
+  `keep_clear` closes the database, so its memory goes back. At most 256 MiB of pages
+  (`SQLITE_EXPLORER_KEEP_MAX_BYTES`, held by `max_page_count`), never a file. Every function but
+  `keep_claim` wants the 32 bytes the first `keep_claim` gave, so a console statement that names one is
+  refused, and all are DIRECTONLY. Every failure is a plain SQLITE_ERROR: the code of the copy's own database
+  (FULL, NOMEM) would make SQLite roll back the transaction of the statement that asked.
+  `scripts/test-runtime-sanitizers.mjs` fuzzes them on the native engine's SQLite, with ten injected
+  defects; the extension stays loaded (`SQLITE_OK_LOAD_PERMANENTLY`), since the copy outlives a connection.
+
 ## The sidecar's bytecode image
 
 - **What runs.** The shell starts the native sidecar on `native/native-worker-loader.js`
