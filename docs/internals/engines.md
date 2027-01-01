@@ -45,9 +45,12 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   included, where its undo did not end the transaction), or a console run or a pragma change ran in it.
   An undo or a redo that leaves nothing in the transaction ends it too (`worker.js` `endUndoneTransaction`):
   every entry made, undone or redone in it is back where the transaction found it (`transactionHistory` counts
-  them by id), and nothing else ran in it. A console run, a pragma, a schema or view change, any other message
-  that is not known to leave nothing (`countsInHistory`), an applied entry that was dropped, and an open cell
-  read keep it open. It is ended by `ROLLBACK`, never `COMMIT`. TEMP goes back with it, so the history of the
+  them by id), and nothing else ran in it. A console statement that is not a read, a pragma, a schema or view
+  change, any other message that is not known to leave nothing (`countsInHistory`), an applied entry that was
+  dropped, and an open cell read keep it open. A console read does not, also where it fails or is stopped:
+  SQLite refuses its writes (`readRefusingWritesAsync`). Nor does a statement the console explains, which never
+  runs. Every other statement counts before it compiles (`runConsole`), also one that changed no row, a pragma
+  that only reads and a typed `EXPLAIN`. It is ended by `ROLLBACK`, never `COMMIT`. TEMP goes back with it, so the history of the
   entries made in it, which a redo needs, is read before, checked value by value against what stands there
   (`engine-history.js` `carryEntries`), and written again after (`restoreCarried`), under no more than a read
   lock while it runs (SQLite takes one for `json_each`). A history past `MAX_CARRIED_BYTES` (1 MiB) or

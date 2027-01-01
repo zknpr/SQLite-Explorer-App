@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- On the native engine, undoing every unsaved change now frees the file for other programs also when
+  queries ran in the SQL console in between. Before, the file stayed locked until the next Save. It
+  still does after a statement other than a `SELECT`, or a `VALUES` or `WITH` that only reads.
+
 ## 0.5.4
 
 ### Unsaved changes

@@ -190,6 +190,75 @@ const CASES = [
         }
     },
     {
+        name: 'console runs that only read, between every two steps',
+        async run({ edit, undo, redo, save, free, codes, page, call, host, title }) {
+            const reads = ['SELECT count(*) FROM t', 'VALUES (1)', "WITH c AS (SELECT code FROM t) SELECT * FROM c; SELECT 'two'", ';SELECT 1;;',
+                'SELECT nothing FROM t', 'SELECT abs(-9223372036854775808)', 'SELECT 1; SELECT * FROM missing'];
+            const query = async () => { for (const sql of reads) await call('runConsole', sql, {}); };
+            const shown = async (codesShown, unsaved, what) => same([await page(), host.hasUnsavedChanges(), / — Edited/.test(title())], [codesShown, unsaved, unsaved], what);
+            await query();
+            free();
+            await edit(1, 'mine');
+            await query();
+            await undo();
+            await shown('a b c later', false, 'after the undo');
+            free();
+            await query();
+            await redo();
+            await query();
+            await shown('mine b c later later', true, 'after the redo');
+            await undo();
+            free('UPDATE doc SET id = id');
+            await redo();
+            await query();
+            same(codes(), 'a b c later later', 'the file before the Save');
+            await save();
+            await shown('mine b c later later', false, 'after the Save');
+            await query();
+            await undo();
+            await query();
+            await redo();
+            await shown('mine b c later later', false, 'back at the Save');
+            free();
+            same(codes(), 'mine b c later later later', 'the file');
+        }
+    },
+    {
+        name: 'a stopped read keeps nothing open',
+        async run({ edit, undo, free, call, host }) {
+            await edit(1, 'mine');
+            const running = call('runConsole', 'WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT count(*) FROM c', {});
+            await sleep(300);
+            await host.stopConsoleRun(false);
+            same((await running).stopped, true, 'the run');
+            await undo();
+            free();
+        }
+    },
+    {
+        name: 'an explained statement keeps nothing open',
+        async run({ edit, undo, free, call }) {
+            await edit(1, 'mine');
+            for (const sql of ['SELECT * FROM t', "UPDATE t SET code = 'x'", 'SELECT * FROM missing']) await call('runConsole', sql, { explain: true });
+            await undo();
+            free();
+        }
+    },
+    {
+        name: 'an undo keeps the transaction open behind any console statement that is not a read',
+        async run({ edit, undo, save, call, elsewhere: at }) {
+            for (const sql of ["UPDATE t SET code = 'x' WHERE 0", 'WITH c(v) AS (VALUES (1)) UPDATE t SET code = v FROM c WHERE 0', 'SELECT 1; CREATE TEMP TABLE kept(x)',
+                'PRAGMA cache_size = 500', 'PRAGMA defer_foreign_keys = ON', 'BEGIN', 'SAVEPOINT mine', "INSERT INTO t VALUES (1, 'twice')"]) {
+                await edit(1, 'mine');
+                await call('runConsole', sql, {});
+                await call('runConsole', 'SELECT 1', {});
+                await undo();
+                same(at('BEGIN IMMEDIATE'), 'refused: database is locked', 'another program\'s write behind ' + sql);
+                await save();
+            }
+        }
+    },
+    {
         name: 'an undo keeps a change that undo cannot take back',
         setup: "INSERT INTO t VALUES (4, 'longer than the limit');",
         async run({ edit, undo, call, save, elsewhere: at, host }) {
@@ -418,6 +487,8 @@ export async function runIdleLockCases({ binary, scratch, note, only }) {
             const { bridge, sidecars } = makeLaneBridge(binary, { maxUndoMemory: 52428800 });
             const commits = [];
             const { nativeRpc } = bridge;
+            let title = '';
+            bridge.setTitle = async (shown) => { title = shown; };
             bridge.nativeRpc = async (dbId, json) => {
                 const [{ content }, began] = [JSON.parse(json), performance.now()];
                 try {
@@ -444,6 +515,7 @@ export async function runIdleLockCases({ binary, scratch, note, only }) {
                     undo: () => step('triggerUndo'),
                     redo: () => step('triggerRedo'),
                     save: () => host.saveToDisk(),
+                    title: () => title,
                     saveWaiting: () => host.saveToDisk(null, undefined, { waitForLock: true }),
                     commits,
                     elsewhere: (sql) => elsewhere(dbPath, sql),

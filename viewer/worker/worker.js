@@ -2252,7 +2252,8 @@ let transactionMayHoldMore = false;
  * applied: by entry id, how many more times it was applied in the transaction
  * (made, or redone) than undone, for every entry where the two differ; made:
  * the entries made in it, whose TEMP history a ROLLBACK takes back; unknown: a
- * message ran in it whose part is not named here (countsInHistory). An entry
+ * message, or a console statement that is no read (runConsole), ran in it
+ * whose part is not named here (countsInHistory). An entry
  * dropped or evicted while it counts stays in applied: nothing can undo it any
  * more. Cleared as transactionHoldsWork is.
  */
@@ -3814,6 +3815,11 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           consoleTransaction.rebase(countersBefore);
         }
         if (mayWrite && markDue) markRun();
+        // What a statement leaves in the open transaction is known only of a
+        // read: SQLite refuses its writes (readRefusingWritesAsync), also where it
+        // fails or is stopped. Any other counts before it compiles, as it may act
+        // there; one that starts as a read can and is none, once it is classified.
+        if (nextKeyword !== '' && !READ_STATEMENT_KEYWORDS.has(nextKeyword?.toUpperCase())) transactionHistory.unknown = true;
         if (nextKeyword?.toUpperCase() === 'PRAGMA') consoleTransaction.compiling(script, scriptAt);
         // A statement that may change a key b-tree's order or take back what
         // a key-order read saw, counted before it compiles (a pragma acts while
@@ -3969,6 +3975,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           else script = null;
           boundedReadText = text.slice(statementStart(text));
           read = isReadStatement(boundedReadText);
+          if (!read) transactionHistory.unknown = true;
           // Compiled as a read's first word starts it, and not one: it runs
           // with writes allowed, so it is measured as a write is.
           if (!read && countersBefore === null) {
@@ -9566,13 +9573,16 @@ const RECORDED_WRITE_METHODS = new Set([
  * entry of the engine's history: transactionHistory counts the ones made, undone
  * and redone. Everything else counts as unknown, whether it succeeds or fails.
  * Named one by one: a ROLLBACK discards what a method named here by mistake wrote.
+ * A console run is named for its reads, and for a statement it explains, which
+ * is compiled and never run: runConsole counts its every other statement as unknown.
  */
 const COUNTED_IN_HISTORY = new Set([
   updateCellBatch, deleteRows, insertRowWithHistory, importRows, undoHistoryEntry, redoHistoryEntry,
   // These write nothing to the file: the history's own TEMP rows at most.
   dropHistoryEntries, historyEntriesHeld, getCellMetadata, fetchTableData, fetchTableCount, fetchSchema,
   getTableInfo, ping, startKeyOrderRead, exportTable, exportDatabase, openCellReadSession, readCellChunk,
-  closeCellReadSession, getPragmas, getViewDefinition, getImportTarget, findDependentIndexes, executeReadQuery
+  closeCellReadSession, getPragmas, getViewDefinition, getImportTarget, findDependentIndexes, executeReadQuery,
+  runConsole
 ]);
 const countsInHistory = (handler, payload) => COUNTED_IN_HISTORY.has(handler)
   || (handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT'
