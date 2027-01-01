@@ -5,6 +5,10 @@
 - On the native engine, undoing every unsaved change now frees the file for other programs also when
   queries ran in the SQL console in between. Before, the file stayed locked until the next Save. It
   still does after a statement other than a `SELECT`, or a `VALUES` or `WITH` that only reads.
+- On Linux and Windows, when the app has crashed, each file opened while the system still holds the
+  crashed process starts a copy of the app. Files opened later now come to one of these copies as tabs,
+  if the process is gone within 30 seconds. Before, each of them started one more copy for as long as the
+  first was open.
 
 ## 0.5.4
 

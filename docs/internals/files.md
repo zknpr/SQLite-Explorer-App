@@ -92,7 +92,11 @@ Which paths may be read or written, how a save is made, how a replaced file is n
     (its own restart must find nobody), and while an update has hidden the windows. A request on its way to the
     main thread by then is turned down there (`RunningApp::takes`). Where the app goes on after all (an installer that
     did not start, `RunningApp::go_on`), it asks for the address until 30 s after
-    the last start from before is served: on Windows such a start keeps the pipe's name taken. The app looks once more
+    the last start from before is served: on Windows such a start keeps the pipe's name taken. A start that goes on
+    as a copy because the app there did not take its files asks for the address too, for 30 s (`RunningApp::beside`):
+    a process that crashed answers nothing and keeps the address for as long as the system looks at it (about 5 s on
+    Ubuntu), and without it every later start would be one more copy. Later starts go to the copy from then on. An app
+    that only hung still holds the address and keeps it, and a copy that ends asks no more. The app looks once more
     right after it has opened a start's files: where it stopped meanwhile (an update hides the windows from another
     thread), the start opens them too. A full window is sent none: they go together
     to another with room, or to a new one (`window_with_room`), counted by what `OpenFiles` holds for it, what
