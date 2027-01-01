@@ -1105,6 +1105,27 @@ static void key_order_final(sqlite3_context *context) {
 
 #ifndef __EMSCRIPTEN__
 /*
+ * sqlite_explorer_file_read(): 0 while the main database's file answers a read
+ * through the file SQLite has open, else the result code of that read. No
+ * statement tells this: SQLite answers it from its page cache, and reports a
+ * page it cannot read as a damaged database. 0 too where SQLite has no file
+ * open for it (in memory).
+ */
+static void file_read(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    unsigned char header[16];
+    sqlite3_file *file = 0;
+    int rc = SQLITE_OK;
+    (void) argc;
+    (void) argv;
+    if (sqlite3_file_control(sqlite3_context_db_handle(context), "main", SQLITE_FCNTL_FILE_POINTER, &file) == SQLITE_OK && file && file->pMethods) {
+        rc = file->pMethods->xRead(file, header, (int) sizeof header, 0);
+        /* An empty file. */
+        if (rc == SQLITE_IOERR_SHORT_READ) rc = SQLITE_OK;
+    }
+    sqlite3_result_int(context, rc);
+}
+
+/*
  * sqlite_explorer_keep_*: rows kept a second time, in an in-memory database of
  * the library's own, where a ROLLBACK of the caller's transaction does not
  * reach them. worker/kept-changes.js keeps the undo history of the unsaved
@@ -1464,6 +1485,7 @@ int sqlite3_sqliteexplorer_init(sqlite3 *db, char **error, const sqlite3_api_rou
 #ifndef __EMSCRIPTEN__
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_console_row", -1,
         SQLITE_UTF8 | SQLITE_DIRECTONLY | SQLITE_DETERMINISTIC, 0, console_row, 0, 0, 0);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_file_read", 0, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, file_read, 0, 0, 0);
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_keep_claim", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, keep_claim, 0, 0, 0);
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_keep_begin", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, keep_begin, 0, 0, 0);
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_keep_commit", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, keep_commit, 0, 0, 0);

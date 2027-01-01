@@ -566,6 +566,51 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   and compare random runs with a twin that never loses its transaction (`native-kept-random.mjs`; the losses come from
   `native-losing-bundle.mjs`, a full disk from a small disk image on macOS); `native-image-host-check.mjs` puts one change
   back on every system.
+- **A file that stopped answering** (`native-host.js` `fileAnswers`, `worker.js` `openAgain`). A drive that was pulled
+  out, or a share that was taken away, leaves a connection whose file never answers again, also once it is back.
+  Measured with disk images detached by force on macOS (HFS+, APFS, exFAT, FAT): a read of the file fails as
+  `SQLITE_CORRUPT`, one from SQLite's cache goes on answering, the transaction still stands, and the `COMMIT` fails and
+  takes it back. So the file is asked itself, never by a statement the cache can answer:
+  `sqlite_explorer_file_read()` (`query-plan.c`, native builds only, DIRECTONLY) reads the first 16 bytes through SQLite's
+  own file and answers SQLite's code, 0 when they were read.
+  - The sidecar asks behind a call that failed as they do then (`sqljs-shim.js` `FILE_FAILURES`), and counts a file that
+    does not answer in `sessionsLost`, once for a connection, also with nothing unsaved (`fileNoLongerAnswers`): no read
+    of the file works from there on. One that stops inside a restore is counted with the next answer. While the file
+    is away the shell sends the sidecar nothing (`files.md`, `ERR_NATIVE_FILE_UNREACHABLE`), a restore neither.
+  - `restoreUnsavedChanges` always asks. Where the file does not answer it closes the connection, opens the database
+    again and goes on with the restore on the new one. Closed first, since SQLite keeps one lock state a file in a
+    process. The dead connection writes nothing as it closes; the journal it leaves is played back by the open, as
+    after a crash, so the file is as the last Save left it.
+  - On Windows the shell sends it under a handle it took on the file for it, and adds `openAgain` where it
+    cannot vouch for what the connection was opened on (`files.md`, `PinHold`): the connection is then replaced
+    though its file answers.
+  - The open is the first one's own way with its checks (`createNativeEngine`, `files.md`): the path, the pins and
+    the mode of the argv or the bind, never anything a page sends. It must reach the same file, and be able to write
+    it where the first one was. Anything else is `refused` as `unreadable` with the reason in `message`. The sidecar has
+    no database then, every other call fails (`historyEntriesHeld` names none), and the next restore tries again.
+  - New with the connection is everything the worker and the shim keep for one: prepared statements, column probes
+    and functions, the plan reader, schema facts, key orders, a cell read session, every TEMP object, the undo history
+    and its catalog. What lasts is the list of the unsaved changes with the copy of their entries, and the
+    connection's own pragmas (`CARRIED_PRAGMAS`), read from the dead connection, which has them without its file, or as
+    Configuration last set them. `temp_store` is as after any open, and `case_sensitive_like`, which cannot be read, is
+    off.
+  - So the undo history of what was saved before is gone. Only the entries the restore names are there
+    (`applied`, `redoable`), and until the next Save they are part of the transaction: a `ROLLBACK` takes them too.
+    `reopened` in every answer of `restoreUnsavedChanges`, a refusal too, says how often the file was opened again since
+    the host opened the database, once it was: a count, so an answer that was lost is made up for by the next.
+  - A console run or a change of the schema that failed as the file went stops the restore like one that succeeded,
+    since nothing could take back what it had done. A transaction the sidecar gives up because a write in it cannot
+    be taken back alone (`discardParkedWrite`) is put back like one SQLite took (`sessionGoes`).
+  - Not covered: a database in WAL mode, whose sidecar ends at the close of the dead connection (SIGBUS, on macOS,
+    measured), so the database is retired with its changes; a file that comes back under another device number, which is
+    another file (`files.md`); a handle whose first bytes the system still answers from its own cache, which counts as
+    one that answers (Reload Database opens the file again). Not measured: SMB and NFS shares, and a drive pulled out on
+    Windows or Linux.
+
+  The native lane's `file-away` cases hold this: the same rules with a file that goes at any call
+  (`native-losing-bundle.mjs` `die`, `die-cached`), the `opened-file` checks and the method sweep on the connection opened again, random
+  runs against a twin whose file always answers, and the disk images. Through the shell:
+  `live_unsaved_changes_are_put_back_once_their_drive_is_back`.
 
 ## The sidecar's bytecode image
 

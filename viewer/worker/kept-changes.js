@@ -157,6 +157,23 @@ export function createKeptChanges(env) {
         env.warn('Unsaved changes are not kept beside the connection: ' + env.messageOf(error));
       }
     },
+    /** The same file was opened anew (worker.js openAgain) and its history started empty: the list and the copies, the process's, are what is left. */
+    reopened() {
+      failuresSeen = env.failures();
+    },
+    /**
+     * The open transaction is about to be given up though nobody asked for it: with its connection, whose file does not
+     * answer any more (worker.js openAgain), or because a write in it could not be taken back alone
+     * (core/native/native-host.js discardParkedWrite). To be called before, while it still says how it stands.
+     */
+    sessionGoes() {
+      settle();
+      if (changes.lost || isEmpty()) return;
+      if (copyDue !== null) cut(operationOf(copyDue), 'unknown');
+      changes.lost = true;
+    },
+    /** The answer of a restore that could not begin: the file cannot be opened. */
+    unreadable: (message) => refused('unreadable', message),
     /** A COMMIT succeeded, or the user gave the changes up. */
     emptied: empty,
     /** The worker ended a transaction that held nothing: none of the list is in effect, and the copy may serve a redo. */
@@ -245,7 +262,7 @@ export function createKeptChanges(env) {
     },
     /**
      * Puts the unsaved changes back in a transaction of their own (worker.js
-     * restoreUnsavedChanges): the answer, with `operations` beside it for the worker's own count of the transaction.
+     * restoreUnsavedChanges): the answer, with `operations` and `written` beside it for the worker's own count of the transaction.
      */
     async restore() {
       settle();
@@ -270,6 +287,8 @@ export function createKeptChanges(env) {
       const { operations, dropped, first } = changes;
       const last = new Map(operations.map(([id, operation], index) => [id, { operation, index }]));
       let held = new Set();
+      // The entries TEMP has from the copy: only this transaction holds them (worker.js transactionHistory).
+      const written = new Set();
       try {
         if (operations.length > 0) env.begin();
         held = heldOf([...first.keys()]);
@@ -278,6 +297,7 @@ export function createKeptChanges(env) {
           if (!held.has(id)) {
             if (copies.get(id)?.mark !== mark) throw new Error('The history entry ' + id + ' is not kept.');
             env.history.restoreKept(id, token);
+            written.add(id);
             held.add(id);
           }
           await env.replay(id, operation === 'undone' ? 'undo' : 'redo');
@@ -322,7 +342,7 @@ export function createKeptChanges(env) {
       changes.barrier = null;
       for (const id of [...first.keys()]) if (!last.has(id)) first.delete(id);
       failuresSeen = env.failures();
-      return { answer, operations: operations.map(([id, operation]) => [id, operation]) };
+      return { answer, written, operations: operations.map(([id, operation]) => [id, operation]) };
     }
   };
 

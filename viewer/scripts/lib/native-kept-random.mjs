@@ -9,6 +9,9 @@
  * table, the answer, what undo and redo then do and what a Save writes are
  * compared. The twin sets a savepoint before each operation, so that it can go
  * back to the operation a restore says it reached.
+ *
+ * `pulledOut`: most of the losses are of the file itself, which the restore opens
+ * again (native-file-away.mjs). The history of what was saved before is gone then.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -91,9 +94,9 @@ export function differences(a, b) {
 }
 
 /** One random run. Answers what it did; throws, naming the step, where the two differ. */
-export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, trace = null }) {
+export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, trace = null, pulledOut = false }) {
     const { below, chance, pick } = generator(seed);
-    const counts = { operations: 0, losses: 0, restored: 0, partly: 0, refusals: 0, gaps: 0, saves: 0, discards: 0, historyLost: 0, left: 0 };
+    const counts = { operations: 0, losses: 0, restored: 0, partly: 0, refusals: 0, gaps: 0, saves: 0, discards: 0, historyLost: 0, left: 0, ...(pulledOut ? { reopened: 0 } : {}) };
     const encoding = ['UTF-8', 'UTF-16le', 'UTF-16be'][seed % 3];
     const journal = seed % 2 === 0 ? 'WAL' : 'DELETE';
     const paths = ['subject', 'twin'].map(name => path.join(scratch, 'kept-' + seed + '-' + name + '.db'));
@@ -122,6 +125,10 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
     let savepoints = 0;
     let lossesKnown = 0;
     let armed = false;
+    /** The file itself is to go, or went: its transaction still stands. */
+    let goes = false;
+    let reopened = 0;
+    let failedAt = null;
     let step = '';
     const fail = (what, detail = '') => {
         throw new Error('seed ' + seed + ', ' + step + ': ' + what + (detail ? '\n      ' + detail : ''));
@@ -161,7 +168,7 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
      * the last of them was answered before the loss, so its copy may be missing.
      */
     async function restore(gapPossible) {
-        if (chance(0.08) && made.length > 0) {
+        if (chance(0.08) && made.length > 0 && !goes) {
             await goOnWithout();
             return;
         }
@@ -169,9 +176,10 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
         // What was armed for the restore and did not fire there takes the restored transaction back.
         while (armed) {
             const answer = await subject.call('runQuery', ["SELECT 'lose:off:0'"]);
-            armed = false;
+            armed = goes = false;
             if (lostIn(answer)) told = await restoreOnce(false);
         }
+        goes = false;
         for (const entry of [...tracker.done, ...tracker.undone]) {
             const held = await subject.call('historyEntriesHeld', [[entry.s]]);
             same(held.data.held, [entry.s], 'an entry the page holds is held');
@@ -197,7 +205,7 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
         made.push(before);
         const asked = await subject.call('restoreUnsavedChanges');
         const { said, ...answer } = asked.data;
-        same([answer, Number.isSafeInteger(said)], [{ state: 'standing', lost, open: true }, true], 'a restore asked for too late');
+        same([answer, Number.isSafeInteger(said)], [{ state: 'standing', lost, ...(reopened > 0 ? { reopened } : {}), open: true }, true], 'a restore asked for too late');
         await compareTables('after a loss that was left');
     }
     /** Back to what the page held then; what it has told the engine to drop stays gone. */
@@ -208,14 +216,18 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
     }
     async function restoreOnce(gapPossible) {
         counts.losses++;
+        // One this connection has lost already has nothing more to lose.
         if (chance(0.35)) {
-            await subject.call('runQuery', ["SELECT 'lose:any:" + (1 + below(80)) + "'"]);
+            goes = pulledOut && chance(0.7);
+            await subject.call('runQuery', ["SELECT 'lose:" + (goes ? pick(['die', 'die-cached']) : 'any') + ':' + (1 + below(80)) + "'"]);
             armed = true;
         }
         let answer;
         for (let attempt = 0; ; attempt++) {
             answer = await subject.call('restoreUnsavedChanges');
             if (answer.success !== true) fail('the restore failed', answer.errorMessage);
+            // A file that went inside a restore is counted with the next answer.
+            if (pulledOut) lossesKnown = answer.sessionsLost ?? 0;
             same(answer.sessionsLost ?? 0, lossesKnown, 'a loss in a restore is told as its refusal alone');
             if (answer.data.state !== 'refused') break;
             counts.refusals++;
@@ -223,12 +235,18 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
             if (attempt > 2) fail('the restore is refused again and again', answer.data.message);
         }
         const { state, restored, of, stoppedBy, applied, redoable } = answer.data;
+        if ((answer.data.reopened ?? 0) !== reopened) {
+            counts.reopened += answer.data.reopened - reopened;
+            ({ reopened } = answer.data);
+            await withoutOlderHistory(new Set([...applied ?? [], ...redoable ?? []]));
+        }
         if (made.length === 0 && state === 'nothing') {
             // Nothing was in effect in it; the twin's still has the history.
             emptied();
             return 'nothing unsaved';
         }
-        same([state, of], ['restored', made.length], 'the restore');
+        // A console run that failed as the file went can have left something, for all the engine knows.
+        same([state, failedAt === 'console' && of === made.length + 1 ? of - 1 : of], ['restored', made.length], 'the restore');
         const reach = barrier === null ? made.length : barrier.at;
         let expected = [reach, barrier === null ? null : barrier.reason];
         if (gapPossible && restored === made.length - 1 && made.length - 1 < reach) {
@@ -236,7 +254,7 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
             expected = [made.length - 1, 'unknown'];
         }
         // A console run that left nothing stops a restore only where something came after it.
-        if (restored === made.length && stoppedBy === null) expected[1] = null;
+        if (restored === made.length && (stoppedBy === null || stoppedBy === failedAt)) expected[1] = stoppedBy;
         same([restored, stoppedBy], expected, 'how far the restore reached');
         if (restored < made.length) {
             counts.partly++;
@@ -251,16 +269,46 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
         for (const [ids, list, word] of [[applied, tracker.done, 'applied'], [redoable, tracker.undone, 'redoable']]) {
             for (const id of ids) if (![...list, ...unheld].some(e => e.s === id)) fail('an entry called ' + word + ' that the page does not hold so', String(id));
         }
+        const ended = restored > 0 && answer.data.open === false;
+        if (ended) await nothingInEffect();
         if (!armed && chance(0.3)) {
             const again = await subject.call('restoreUnsavedChanges');
-            same(again.data, restored === 0 ? { state: 'nothing', open: false } : answer.data, 'a second restore');
+            same(again.data, restored === 0 || ended ? { state: 'nothing', ...(reopened > 0 ? { reopened } : {}), open: false } : answer.data, 'a second restore');
         }
         return restored + ' of ' + of;
+    }
+
+    /** The subject's transaction ended with everything in it undone: it is back at the file, where a trigger's rows and a sequence went back too. */
+    async function nothingInEffect() {
+        const [last] = Object.values(file.prepare('SELECT coalesce(max(seq), 0) FROM log').get());
+        const [sequence] = Object.values(file.prepare("SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'au'").get());
+        await twin.call('runQuery', ['DELETE FROM log WHERE seq > ' + last]);
+        await twin.call('runQuery', ["UPDATE sqlite_sequence SET seq = " + sequence + " WHERE name = 'au'"]);
+        emptied();
+    }
+
+    /** The file was opened again: what the page holds of the history is what the restore put back, `listed`, and nothing older. */
+    async function withoutOlderHistory(listed) {
+        // The page's trackers of before each operation too: a restore goes back to one of them.
+        const entries = [...new Map([tracker, saved, ...made.map((before) => before.tracker)]
+            .flatMap(({ done, undone }) => [...done, ...undone]).map((entry) => [entry.s, entry])).values()].filter(({ s }) => !gone.has(s));
+        // Where the next loss is this read's, the answer of the restore has to do.
+        const held = new Set((await subject.call('historyEntriesHeld', [entries.map(({ s }) => s)])).data?.held ?? listed);
+        for (const { s } of entries) {
+            if (held.has(s) !== listed.has(s)) fail('an entry is held and not named, or named and not held', String(s));
+            if (!held.has(s)) gone.add(s);
+        }
+        tracker = without(tracker);
+        // What a ROLLBACK goes back to: every entry that is held now is in the transaction, and would go with it.
+        saved = { done: [], undone: [] };
+        for (const before of made) before.tracker = without(before.tracker);
     }
 
     /** Has a call from now on fail. One of this read's own can be the one. */
     async function arm(what) {
         armed = true;
+        goes = pulledOut && /any/.test(what) && chance(0.7);
+        if (goes) what = what.replace('any', pick(['die', 'die-cached']));
         const answers = [await subject.call('runQuery', ['SELECT ' + what]), await subject.call('ping')];
         if (answers.map(lostIn).includes(true)) {
             armed = false;
@@ -268,16 +316,18 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
         } else if (answers[0].success !== true) armed = false;
     }
 
+    async function armSometimes() {
+        if (armed || !chance(0.3)) return;
+        await arm(chance(0.25) ? "'lose:keep:1'" : "'lose:any:" + (1 + below(130)) + "'");
+    }
+
     /**
      * One operation on both sides. send(side, id) sends it; took(answerS, answerT): the page's own books.
      * kind: 'entry' (the restore can replay it), or why it cannot.
      */
-    async function operate(kind, send, took) {
+    async function operate(kind, send, took, mayArm = armSometimes) {
         counts.operations++;
-        if (!armed && chance(0.3)) {
-            const what = chance(0.25) ? "'lose:keep:1'" : "'lose:any:" + (1 + below(130)) + "'";
-            await arm(what);
-        }
+        await mayArm();
         const trackerBefore = copyOf(tracker);
         const answer = await send(subject, 's');
         // A console run whose change went with the transaction behind it says so, as one that failed does.
@@ -286,7 +336,10 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
         trace?.('   ' + step, lost ? 'LOST' : '');
         if (lost && failed) {
             armed = false;
+            // On a file that went nothing could take a half of it back, so the engine cannot rule it out.
+            failedAt = goes && kind !== 'entry' ? kind : null;
             await restore(false);
+            failedAt = null;
             return;
         }
         // Nothing was unsaved, so the failure took nothing with it.
@@ -307,20 +360,16 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
         if (kind !== 'entry' && barrier === null && !ended && (counted || kind === 'console')) barrier = { at: made.length - (counted ? 1 : 0), reason: kind };
         // Whatever the loss behind the answer was, the next one tells of it.
         if (!lost) lost = lostIn(await subject.call('ping'));
-        if (lost) {
-            armed = false;
-            await restore(kind === 'entry' && !failed);
-        } else if (ended) {
-            // Nothing was in effect: the subject is back at the file, where a trigger's rows and a sequence went back too.
-            const [[last]] = [Object.values(file.prepare('SELECT coalesce(max(seq), 0) FROM log').get())];
-            const [sequence] = Object.values(file.prepare("SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'au'").get());
-            await twin.call('runQuery', ['DELETE FROM log WHERE seq > ' + last]);
-            await twin.call('runQuery', ["UPDATE sqlite_sequence SET seq = " + sequence + " WHERE name = 'au'"]);
-            emptied();
+        if (ended && (goes || !lost)) {
+            await nothingInEffect();
             if (answer.nativeSession.historyLost === true) {
                 counts.historyLost++;
                 back(saved);
             }
+        }
+        if (lost) {
+            armed = false;
+            await restore(kind === 'entry' && !failed && !ended);
         }
     }
 
@@ -376,17 +425,20 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
             if (rows.length > 0) await edit('a', rows.map(rowId => ({ rowId, column: 'v', value: value() })));
         }],
         [16, 'an undo', async () => {
+            // First: a file that is opened again there has less history.
+            await armSometimes();
             const last = tracker.done.at(-1);
             if (last) {
                 await operate('entry', (side, id) => side.change('undoHistoryEntry', [last[id]]),
-                    () => { tracker = { done: tracker.done.slice(0, -1), undone: [...tracker.undone, last] }; });
+                    () => { tracker = { done: tracker.done.slice(0, -1), undone: [...tracker.undone, last] }; }, () => {});
             }
         }],
         [12, 'a redo', async () => {
+            await armSometimes();
             const last = tracker.undone.at(-1);
             if (last) {
                 await operate('entry', (side, id) => side.change('redoHistoryEntry', [last[id]]),
-                    () => { tracker = { done: [...tracker.done, last], undone: tracker.undone.slice(0, -1) }; });
+                    () => { tracker = { done: [...tracker.done, last], undone: tracker.undone.slice(0, -1) }; }, () => {});
             }
         }],
         [5, 'an eviction', async () => {

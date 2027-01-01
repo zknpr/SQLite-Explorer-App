@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 
 import {
     assertOpenedAtItsName,
+    assertSameFileAsFirst,
+    fileIdentityAt,
     folderByIdentity,
     isPinnedFolder,
     parseFolderArgument,
@@ -115,5 +117,22 @@ describe('the native open reaches the file the shell pinned (opened-file.js)', (
         assert.throws(() => assertOpenedAtItsName('/b/x.db', '/.vol/1/2/x.db', '/a/x.db'),
             /^Error: ERR_NATIVE_FILE_CHANGED: the database file at \/a\/x\.db is not the file the shell checked \(the open went through a link\)/);
         assert.throws(() => assertOpenedAtItsName(undefined, '/a/x.db', '/a/x.db'), /ERR_NATIVE_FILE_CHANGED/);
+    });
+
+    it('holds an open that stands in for the first one to the file that one had', async () => {
+        const at = (answer: { dev: number; ino: number } | null) => fileIdentityAt('C:\\x.db', {
+            stat: async () => { if (answer === null) throw new Error('ENOENT'); return answer; }
+        });
+        const first = await at({ dev: 7, ino: 42 });
+        assertSameFileAsFirst(first, await at({ dev: 7, ino: 42 }), 'C:\\x.db');
+        for (const other of [{ dev: 7, ino: 43 }, { dev: 8, ino: 42 }]) {
+            const reached = await at(other);
+            assert.throws(() => assertSameFileAsFirst(first, reached, 'C:\\x.db'), /^Error: ERR_NATIVE_FILE_CHANGED: .*the first one 7:42/);
+        }
+        // One of the two is not known: refused, never taken for the same.
+        assert.equal(await at(null), null);
+        for (const [one, two] of [[null, '7:42'], ['7:42', null], [null, null]]) {
+            assert.throws(() => assertSameFileAsFirst(one, two, 'C:\\x.db'), /^Error: ERR_NATIVE_FILE_UNCHECKED: /);
+        }
     });
 });

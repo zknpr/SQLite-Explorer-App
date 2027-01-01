@@ -304,6 +304,13 @@ const SQLITE_READONLY = 8;
 /** SQLite primary result code 5, `SQLITE_BUSY`: "database is locked". */
 const SQLITE_BUSY = 5;
 
+/**
+ * SQLITE_IOERR, SQLITE_CORRUPT, SQLITE_CANTOPEN and SQLITE_NOTADB: how a
+ * statement fails on a file that no longer answers. SQLite reports a page it
+ * could not read for a device's own error as a damaged database.
+ */
+const FILE_FAILURES = new Set([10, 11, 14, 26]);
+
 /** True when another connection's lock refused the statement. */
 function isLockRefusal(error) {
     return (Number(error?.errno) & 0xff) === SQLITE_BUSY;
@@ -818,7 +825,7 @@ function watchLockRefusals(database, onRefused, onRunFailed, onFailed, mayRun) {
         try {
             return call();
         } catch (error) {
-            onFailed();
+            onFailed(error);
             if (isLockRefusal(error)) onRefused();
             throw error;
         }
@@ -861,7 +868,7 @@ function watchLockRefusals(database, onRefused, onRunFailed, onFailed, mayRun) {
             try {
                 return await database.allAsync(sql, params ?? [], options);
             } catch (error) {
-                onFailed();
+                onFailed(error);
                 if (isLockRefusal(error)) onRefused();
                 onRunFailed?.();
                 throw error;
@@ -872,7 +879,7 @@ function watchLockRefusals(database, onRefused, onRunFailed, onFailed, mayRun) {
             try {
                 return await database.allAsync(sql, params ?? [], options);
             } catch (error) {
-                onFailed();
+                onFailed(error);
                 throw error;
             }
         },
@@ -1246,6 +1253,8 @@ export function createShimDatabase(config = {}, deps = {}) {
     }
     /** Calls that failed and left no transaction open. */
     let failuresOutsideTransaction = 0;
+    /** Calls that failed in a way a file that no longer answers can make them fail. */
+    let fileFailures = 0;
     /** Whether what runs now belongs to the session transaction (holdSession). */
     let sessionHeld = false;
     /** Whether the last statement that ran in it was one that ends it. */
@@ -1264,8 +1273,9 @@ export function createShimDatabase(config = {}, deps = {}) {
         // A read run quietly that failed with the transaction as it found it
         // rolled nothing back (runQuietly).
         if (quiet === null || opened.inTransaction !== quiet.open) unsettleProbeAnswers();
-    }, () => {
+    }, (error) => {
         if (opened.inTransaction !== true) failuresOutsideTransaction += 1;
+        if (FILE_FAILURES.has(Number(error?.errno) & 0xff)) fileFailures += 1;
     }, (sql) => {
         if (!sessionHeld) return;
         const text = stripLeadingTrivia(sql);
@@ -2125,6 +2135,15 @@ export function createShimDatabase(config = {}, deps = {}) {
          */
         get failuresOutsideTransaction() {
             return failuresOutsideTransaction;
+        },
+
+        /**
+         * How many calls have failed as they do where the file no longer
+         * answers (FILE_FAILURES): what tells native-host.js to ask the file.
+         * Not part of the sql.js surface.
+         */
+        get fileFailures() {
+            return fileFailures;
         },
 
         /** True for a connection opened read-only or escalated by enforceReadOnly(). */

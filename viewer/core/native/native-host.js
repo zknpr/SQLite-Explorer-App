@@ -43,6 +43,8 @@ import {
 import { decodeBoundPathArgument } from './bound-path-argument.js';
 import {
   assertOpenedAtItsName,
+  assertSameFileAsFirst,
+  fileIdentityAt,
   folderByIdentity,
   isPinnedFolder,
   namesPinnedFile,
@@ -194,8 +196,8 @@ const tempRoot = (tjs.env.TMPDIR ?? tjs.env.TEMP ?? tjs.env.TMP ?? '/tmp').repla
 /**
  * Whether this process checks which file its open reached (opened-file.js
  * `openNamedFile`, from the runtime's tjs:sqlite `mainFileIdentity`): Unix. On
- * Windows the shell keeps the pinned file from being renamed until the open has
- * it instead (native.rs admit_file).
+ * Windows the shell holds the pinned file at its name instead, with a handle it
+ * takes for each frame on which this process may open the file (native.rs PinHold).
  */
 const checksOpenedFile = path.sep !== '\\';
 
@@ -248,7 +250,9 @@ let folderFlushMapped = false;
  * this process's life (native.rs FolderPin), so its identity names no other folder
  * meanwhile. Only the lookup is kept: every open still runs, through the name, and
  * is checked, and meets whatever refuses it then (search permission along the
- * folder's current path, the privacy layer). Only a lookup that found the folder is
+ * folder's current path, the privacy layer). Once the folder's volume was away the
+ * identity can name another volume's folder: before and after every frame the shell
+ * then compares the volume too. Only a lookup that found the folder is
  * kept: one that refused, or found none (the bound path is then opened), is not,
  * and an open that fails drops the one it went through, so the next open looks again.
  */
@@ -293,6 +297,39 @@ let activeIoPath = null;
  */
 let activeOpenFoundNoWal = false;
 
+/** Windows: the file this process's first open reached (`fileIdentityAt`), for the open that stands in for it. */
+let firstOpenedFile = null;
+
+/**
+ * Whether the frame that is running has the shell's word to open the file again
+ * (`openAgain`, which the shell admits from no page): what there is was opened
+ * while nobody held the file at its name (native.rs submit_opening), so that it
+ * answers says nothing. Until the file is opened.
+ */
+let mustOpenAgain = false;
+
+/** How many connections createNativeEngine has handed out. */
+let connectionsMade = 0;
+
+/**
+ * The call being served, if the file may be opened in it (native.rs
+ * OPENING_METHODS): its messageId, and connectionsMade as it came.
+ */
+let openingCall = null;
+
+/**
+ * `message`, and if it answers that call what became of the connection in it:
+ * `new`, `none` (there is none now), or `kept` (the one there was, if nothing
+ * else is known). The shell believes a connection on this word (native.rs
+ * assert_held_through), so it is made here, from what createNativeEngine did,
+ * and goes beside the content, which is the worker's and the page's.
+ */
+function withConnectionWord(message) {
+  if (openingCall === null || message?.channel !== 'rpc' || message.content?.messageId !== openingCall.messageId) return message;
+  const connection = activeDb === null ? 'none' : connectionsMade === openingCall.before ? 'kept' : 'new';
+  return { ...message, connection };
+}
+
 /** The shell installs the pinned reader beside the executable, never at a page-supplied path. */
 async function loadQueryPlanReader(db) {
   const directory = path.dirname(tjs.exePath);
@@ -331,12 +368,17 @@ async function loadQueryPlanReader(db) {
  * this factory is the only code in the process that opens databases.
  * Refusals throw; worker.js's dispatch catch turns them into a structured
  * `{ success: false, errorMessage }` response for the caller.
+ *
+ * `again`: the open stands in for the one before it, whose file no longer
+ * answered (worker.js openAgain). It takes the same way and meets the same
+ * checks, and must reach the same file.
  */
-export async function createNativeEngine(config) {
+export async function createNativeEngine(config, again = false) {
   // Whatever happens next, the engine we handed out before this call is gone:
   // worker.js closes it before asking for a new one.
   activeDb = null;
   activeOpenFoundNoWal = false;
+  mustOpenAgain = false;
 
   if (boundPath === null) throw new Error('refusing to open a database: this sidecar is not bound to one yet');
   if (config?.path !== boundPath) {
@@ -376,6 +418,16 @@ export async function createNativeEngine(config) {
       db.close();
       throw error;
     }
+  } else {
+    const reached = await fileIdentityAt(boundPath, tjs);
+    if (!again) firstOpenedFile = reached;
+    else {
+      try { assertSameFileAsFirst(firstOpenedFile, reached, boundPath); }
+      catch (error) {
+        db.close();
+        throw error;
+      }
+    }
   }
   try { await loadQueryPlanReader(db); }
   catch (error) {
@@ -409,6 +461,7 @@ export async function createNativeEngine(config) {
   };
 
   activeDb = db;
+  connectionsMade += 1;
   activeIoPath = ioPath;
   folderIdentityLookup = folderLookupInUse;
   activeOpenFoundNoWal = foundNoWal;
@@ -431,8 +484,30 @@ export async function createNativeEngine(config) {
     db,
     measureReply,
     cellWire: FRAME_CELL_WIRE,
-    consoleStop
+    consoleStop,
+    fileAnswers: () => !mustOpenAgain && fileAnswers(db)
   };
+}
+
+/**
+ * Whether the file of `db` still answers a read through SQLite's own file
+ * (query-plan.c file_read). A drive that was pulled out, or a share that was
+ * taken away, leaves a connection whose file never answers again, also once it
+ * is back, while SQLite goes on answering what it has in its cache. True too
+ * where the connection cannot be asked (a read on the thread pool holds it, no
+ * memory): that says nothing of the file.
+ */
+function fileAnswers(db) {
+  try {
+    const statement = db.backingDatabase.prepare('SELECT sqlite_explorer_file_read() AS code');
+    try {
+      return !(Number(statement.all()[0]?.code) > 0);
+    } finally {
+      statement.finalize();
+    }
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -822,6 +897,7 @@ let servesSessionChange = false;
  * between frames has none, and an export's goes to the shell. So this only
  * grows, and every answer after the first loss carries it (`sessionsLost`):
  * the page compares it with what it knows (desktop-host.js hearOfLoss).
+ * A file that no longer answers counts too, once (fileNoLongerAnswers).
  */
 let sessionsLost = 0;
 /** Whether a transaction was open when the last frame ended, or since this one began it. */
@@ -858,9 +934,27 @@ function sessionIsOpen() {
 function noteLostSession() {
   // What puts the changes back (worker/kept-changes.js) tells a loss by its own rule.
   globalThis.__sqliteExplorerKeptChanges?.settle();
-  if (!sessionWasOpen || activeDb === null || sessionIsOpen() !== false) return;
-  if (!readBeganSession) sessionsLost += 1;
-  sessionWasOpen = false;
+  const fileLost = fileNoLongerAnswers();
+  const sessionLost = sessionWasOpen && activeDb !== null && sessionIsOpen() === false;
+  if (fileLost || (sessionLost && !readBeganSession)) sessionsLost += 1;
+  if (sessionLost) sessionWasOpen = false;
+}
+/** The connection whose file was last asked for (fileNoLongerAnswers), how many of its calls had failed then, and whether it answered. */
+let askedFile = { db: null, failures: 0, answers: true };
+/**
+ * True once for a connection whose file is found not to answer any more, asked
+ * only behind a call that failed as they do then. Its transaction still stands,
+ * so nothing else tells the page that it has lost it: no Save can write it. Counted
+ * also with nothing unsaved, since every read of the file fails from here on.
+ * Either way restoreUnsavedChanges opens the file again.
+ */
+function fileNoLongerAnswers() {
+  if (activeDb === null) return false;
+  if (askedFile.db !== activeDb) askedFile = { db: activeDb, failures: 0, answers: true };
+  if (!askedFile.answers || activeDb.fileFailures === askedFile.failures) return false;
+  askedFile.failures = activeDb.fileFailures;
+  askedFile.answers = fileAnswers(activeDb);
+  return !askedFile.answers;
 }
 /** What every answer says of them; nothing while there is none. */
 const lostSessions = () => (sessionsLost === 0 ? undefined : { sessionsLost });
@@ -917,7 +1011,7 @@ const messageIdOf = (message) => {
  * back into worker.js.
  */
 const sendGuarded = (message) => {
-  let reply = withSessionState(message);
+  let reply = withConnectionWord(withSessionState(message));
   for (let round = 0; ; round++) {
     let failure;
     try {
@@ -949,7 +1043,7 @@ const sendGuarded = (message) => {
     }
     try {
       const bounded = frameErrorResponse(nameEngineFailure(failure), messageIdOf(message));
-      transport.postMessage({ ...bounded, content: { ...bounded.content, ...lostSessions() } });
+      transport.postMessage(withConnectionWord({ ...bounded, content: { ...bounded.content, ...lostSessions() } }));
     } catch (secondary) {
       console.error(
         `[native-worker] failed to send bounded error response: ${secondary?.message ?? secondary}`
@@ -1435,6 +1529,7 @@ function discardParkedWrite(startedTxn, why) {
     console.error(`[native-worker] rolling back ${why} failed: ${error?.message ?? error}`);
   }
   try {
+    globalThis.__sqliteExplorerKeptChanges?.sessionGoes();
     if (activeDb?.inTransaction) activeDb.run('ROLLBACK');
     return false;
   } catch (error) {
@@ -1876,6 +1971,10 @@ async function dispatchFrame(event) {
   const envelope = event?.data;
   refusalNamesSession = servesSessionChange = false;
   frameEndsSession = 'never';
+  // First, so that every answer to it has the word, one to a call that fails below too.
+  const called = envelope?.channel === 'rpc' && envelope.content?.kind === 'invoke' ? envelope.content : undefined;
+  openingCall = called !== undefined && (called.targetMethod === 'initializeDatabase' || called.targetMethod === 'restoreUnsavedChanges')
+    ? { messageId: called.messageId, before: connectionsMade } : null;
   try {
     // A sidecar started unbound reads the shell's bind first, and once: any
     // other first frame, or a second bind, is a shell bug and ends the process
@@ -1939,6 +2038,13 @@ async function dispatchFrame(event) {
     // It begins the transaction itself, and says so when one stands.
     if (content?.kind === 'invoke' && content.targetMethod === 'restoreUnsavedChanges' && content.inSession !== undefined) {
       throw new Error('restoreUnsavedChanges begins its own session transaction');
+    }
+    mustOpenAgain = false;
+    if (content?.kind === 'invoke' && content.openAgain !== undefined) {
+      if (content.targetMethod !== 'restoreUnsavedChanges' || content.openAgain !== true) {
+        throw new Error('only restoreUnsavedChanges is told to open the file again');
+      }
+      mustOpenAgain = true;
     }
     servesSessionChange = activeDb !== null && content?.kind === 'invoke' && content.inSession === true;
     refusalNamesSession = servesSessionChange || (activeDb !== null && content?.kind === 'invoke'

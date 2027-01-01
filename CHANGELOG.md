@@ -16,18 +16,21 @@
   mark the database as edited when it is as saved again, also where changes were made in between. Before,
   every such `ROLLBACK` did. It still does where changes were already unsaved at the `BEGIN`, after a Save
   in between, for a `ROLLBACK TO` a savepoint, and with `PRAGMA journal_mode = OFF`.
-- On the native engine, unsaved changes are now put back when SQLite takes them back after an error, such
-  as a file that cannot be read or a full disk. They stay unsaved, with their undo history, and a failed
-  Save can be repeated. Before, such an error cost every change since the last Save. While the file cannot
-  be read, or where another program has changed the same data, the app keeps them, says so below the table
-  and refuses further changes, Saves and exports until they are back or you choose Discard changes. A write
-  in the SQL console, a change to tables, columns or views, and unsaved changes of more than 256 MB in all
-  are not put back, nor is anything made after them: a message then says how many changes are left.
-- On the native engine, a table that could not be read once, because of an error while the file was read,
-  can be read again when that error is over. Before, it could go on failing with "Cell containment requires
-  a positive column count" until the database was opened again or its schema changed.
-- On the native engine, when SQLite takes the unsaved changes back in the middle of a change, the rest of
-  that change no longer runs. Before, it could be written to the file without a Save.
+- On the native engine, the app now keeps a copy of unsaved edits in memory. If a read fails or the
+  disk fills up during Save, it puts the edits back when it can. They stay unsaved. You can try Save
+  again. If another program has changed the same data, the app keeps your edits aside and offers
+  Try again and Discard changes below the table. Further edits, saves and exports wait until your
+  edits are back or you discard them.
+  Recovery stops at a write in the SQL console, a change to the schema or a view, or the limit on
+  the copy (256 MB). The app tells you how many changes came back. A table that could not be read
+  during the error can be read again without closing the database.
+- When a database folder moves, the app keeps your unsaved edits while it waits for the folder to
+  return. On a Mac, the native engine can also resume work when a drive returns with the same file
+  in the same place. You can save the edits it recovered. Reopening the file clears the undo history
+  from before the last Save. This drive recovery applies to rollback journals only. Databases in WAL
+  mode have to be opened again and lose their unsaved changes.
+- On the native engine, if SQLite rolls back the transaction in the middle of a change, the rest of
+  that change stops too. Previously, part of it could reach the file before Save.
 
 ## 0.5.4
 

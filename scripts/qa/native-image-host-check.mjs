@@ -161,6 +161,8 @@ try {
       await invoke('__shell_init_ping', 'ping', []);
       await invoke('init', 'initializeDatabase', [path.basename(dbPath), { path: dbPath, readOnlyMode: false, queryTimeout: 30000 }]);
       await invoke('read', 'executeReadQuery', ['SELECT v FROM t']);
+      // How the sidecar learns that a file stopped answering (native-host.js fileAnswers): this one answers.
+      await invoke('file', 'executeReadQuery', ['SELECT sqlite_explorer_file_read()']);
       await invoke('insert', 'insertRowWithHistory', ['t', { v: 'KEPT' }], { inSession: true });
       await invoke('lose', 'runConsole', ["INSERT OR ROLLBACK INTO t(rowid, v) VALUES (1, 'again')", { nativeSession: { begin: true } }]);
       await invoke('restore', 'restoreUnsavedChanges', []);
@@ -170,7 +172,8 @@ try {
   });
   // The ping is answered by the worker's own code, so by whatever the loader ran.
   const pinged = (run) => run.answers?.get('__shell_init_ping')?.success === true && run.code === 0;
-  const opened = (run) => run.answers?.get('init')?.success === true && run.answers?.get('read')?.data?.rows?.[0]?.[0] === 'READ';
+  const opened = (run) => run.answers?.get('init')?.success === true && run.answers?.get('read')?.data?.rows?.[0]?.[0] === 'READ'
+    && run.answers?.get('file')?.data?.rows?.[0]?.[0] === 0;
   const restored = (run) => JSON.stringify([run.answers?.get('insert')?.success, run.answers?.get('lose')?.sessionsLost, run.answers?.get('restore')?.data,
     run.answers?.get('kept')?.data?.rows]) === JSON.stringify([true, 1, { state: 'restored', restored: 1, of: 1, stoppedBy: null, applied: [1], redoable: [], open: true },
     [['READ'], ['KEPT']]]);
