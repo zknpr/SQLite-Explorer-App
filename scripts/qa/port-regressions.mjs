@@ -1624,8 +1624,9 @@ try {
                 fetchTableData: [{ success: false, errorMessage: 'disk I/O error (SQLITE_IOERR)', sessionsLost: count }],
                 restoreUnsavedChanges: [{ success: true, data: answer }]
             } });
-            // A read of the page: the rows in another order.
-            await shown.locator('.header-cell[data-column="name"] .header-sort-button').click();
+            // A read of the page: the rows in another order. As an event, since a load of the page that is still out can
+            // be the read that fails, and its message is then in the way of a mouse.
+            await shown.locator('.header-cell[data-column="name"] .header-sort-button').dispatchEvent('click');
         };
         const back = { state: 'restored', restored: 1, of: 1, own: 0, stoppedBy: null, applied: [1], redoable: [], others: 0, open: true };
 
@@ -1637,12 +1638,17 @@ try {
         assert.match(await title(), /Edited/);
         await shown.screenshot({ path: join(evidence, '10-changes-kept.png') });
         await set({ says: { restoreUnsavedChanges: [{ success: true, data: back }] } });
+        // The page loads the table again at the same time, whose own line may follow at once.
+        await shown.evaluate(() => {
+            const line = document.querySelector('#statusText');
+            window.__QA_LAUNCH__.lines = [];
+            new MutationObserver(() => window.__QA_LAUNCH__.lines.push(line.textContent)).observe(line, { childList: true, characterData: true, subtree: true });
+        });
         await notice.locator('button', { hasText: 'Try again' }).click();
         await notice.waitFor({ state: 'hidden' });
-        await shown.waitForFunction(() => document.querySelector('#statusText').textContent
-            === 'The unsaved changes to secondary.sqlite are back. They are still unsaved.');
+        await shown.waitForFunction(() => window.__QA_LAUNCH__.lines.includes('The unsaved changes to secondary.sqlite are back. They are still unsaved.'));
         assert.match(await title(), /Edited/);
-        assert.equal(await name.innerText(), 'not saved');
+        await shown.waitForFunction(() => document.querySelector('.data-row[data-rowid="1"] .data-cell[data-colidx="1"]')?.textContent === 'not saved');
 
         await loses(2, { ...back, of: 3, stoppedBy: 'console' });
         await shown.locator('#noticeModal:not(.hidden)').waitFor();
