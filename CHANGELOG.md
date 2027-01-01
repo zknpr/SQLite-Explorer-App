@@ -12,6 +12,10 @@
 - The Batch Update panel now closes when the selection of its cells ends with an edit, a change in the
   value window, a clear or a dropped column. Before, it stayed open with the old value, and its Apply did
   nothing.
+- On the WebAssembly engine, a `BEGIN` in one SQL console run and a `ROLLBACK` in a later one no longer
+  mark the database as edited when it is as saved again, also where changes were made in between. Before,
+  every such `ROLLBACK` did. It still does where changes were already unsaved at the `BEGIN`, after a Save
+  in between, for a `ROLLBACK TO` a savepoint, and with `PRAGMA journal_mode = OFF`.
 
 ## 0.5.4
 

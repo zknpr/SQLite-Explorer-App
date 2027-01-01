@@ -2267,10 +2267,19 @@ let transactionHistory = { applied: new Map(), made: new Set(), unknown: false }
  * transactionHoldsWork is, and where a console run ends the transaction.
  */
 let autoVacuumInDoubt = false;
+/**
+ * WebAssembly engine: whether the open transaction began on the database as
+ * the file has it, so that a ROLLBACK of it leaves nothing for Save. Only a
+ * console run begins one that stays open, and only what the page says of the
+ * database then (`atFile`), with what the run itself did before it, can
+ * tell (trackConsoleTransaction). Cleared as transactionHoldsWork is, by an
+ * export (the file is another one after a Save), and wherever it is not known.
+ */
+let transactionBeganAtFile = false;
 
 /** A transaction begins, or none is open. */
 function forgetTransactionState() {
-  transactionHoldsWork = transactionMayHoldMore = autoVacuumInDoubt = false;
+  transactionHoldsWork = transactionMayHoldMore = autoVacuumInDoubt = transactionBeganAtFile = false;
   transactionHistory = { applied: new Map(), made: new Set(), unknown: false };
 }
 
@@ -3050,8 +3059,15 @@ let consoleMarkRun = 0;
  * pending while its transaction is open. `mutated` is kept or pending;
  * `pendingAtEnd` the run's changes still uncommitted in the transaction
  * open at its end.
+ *
+ * The file, on the WebAssembly engine. `startsAtFile`: the page says the database
+ * is as the file has it when the run starts. It stays so until a change, and
+ * a ROLLBACK by a statement of the run brings back what its transaction began
+ * on; anything else (a savepoint, a failure, what cannot be read) is taken as
+ * a difference. `state.toFile`: the transaction open at the start was rolled
+ * back, and the database was the file again.
  */
-function trackConsoleTransaction(countersAtStart) {
+function trackConsoleTransaction(countersAtStart, startsAtFile) {
   const atStart = connectionInTransaction();
   let startLive = atStart === true;
   let inTxn = atStart;
@@ -3073,7 +3089,8 @@ function trackConsoleTransaction(countersAtStart) {
   // Before a pragma that sets a value in the file's header (compiling).
   let measured = null;
   // later: a failure took back what the run changed after it had ended that transaction itself.
-  const state = { known: atStart !== null, ended: null, byError: false, partial: false, later: false };
+  const state = { known: atStart !== null, ended: null, byError: false, partial: false, later: false, toFile: false };
+  let atFile = !import.meta.env.DESKTOP_NATIVE_ENGINE && startsAtFile;
   const lastIndexOf = (name) => {
     for (let index = made.length - 1; index >= 0; index--) if (made[index].name === name) return index;
     return -1;
@@ -3099,9 +3116,11 @@ function trackConsoleTransaction(countersAtStart) {
     /** Before a statement (its text) runs: its counters, unless the last statement's are still current. */
     before(rawText) {
       if (counters === null) counters = readConsoleCounters();
+      const keyword = import.meta.env.DESKTOP_NATIVE_ENGINE ? undefined : nextStatementKeyword(rawText)?.toUpperCase();
       // Natively a journal mode is on the file when it answers: nothing for Save.
-      savedWal = !import.meta.env.DESKTOP_NATIVE_ENGINE && nextStatementKeyword(rawText)?.toUpperCase() === 'PRAGMA'
-        ? savesInWalMode() : null;
+      savedWal = keyword === 'PRAGMA' ? savesInWalMode() : null;
+      // With no journal a ROLLBACK cannot bring back every page, and says nothing of it.
+      if (keyword === 'ROLLBACK' && transactionBeganAtFile && journalMode() === 'off') transactionBeganAtFile = false;
     },
     /**
      * After a statement (its text from its first token) ran: to completion
@@ -3135,10 +3154,12 @@ function trackConsoleTransaction(countersAtStart) {
         ? !undoing
         : !undoing && (uncounted || crossedWal || setHeader || after.changes > counters.changes || after.schema !== counters.schema || after.header !== counters.header);
       counters = after;
+      if (inTxn === false && now === true) transactionBeganAtFile = atFile;
       if (changed) {
         if (now === true) pending = true;
         else kept = true;
       }
+      if (changed || rollbackTo || now === null) atFile = false;
       if (succeeded && keyword === 'SAVEPOINT') {
         // \s*: a quoted name needs no space before it.
         const name = savepointNameAfter(text, /^SAVEPOINT\s*/i);
@@ -3150,6 +3171,8 @@ function trackConsoleTransaction(countersAtStart) {
       }
       if (ended) {
         const committed = succeeded && (keyword === 'COMMIT' || keyword === 'END' || keyword === 'RELEASE');
+        if (!committed) atFile = transactionBeganAtFile && succeeded && keyword === 'ROLLBACK';
+        transactionBeganAtFile = false;
         if (committed) kept = kept || pending;
         else if (!succeeded && pending && !startLive) state.later = true;
         pending = autoVacuumInDoubt = false;
@@ -3158,6 +3181,7 @@ function trackConsoleTransaction(countersAtStart) {
           startLive = false;
           state.ended = committed ? 'commit' : 'rollback';
           state.byError = !succeeded;
+          state.toFile = !committed && atFile;
         }
       } else if (rollbackTo) {
         const name = savepointNameAfter(text, /^ROLLBACK(\s+TRANSACTION)?\s+TO(\s+SAVEPOINT)?\s+/i);
@@ -3357,7 +3381,11 @@ function consoleRollbackAnswer(tracked, markGone) {
   const committed = tracked.known && tracked.ended === 'commit';
   if (tracked.known) {
     if (tracked.ended === 'rollback') {
-      return { rolledBack: true, rolledBackTo: 'transaction', ...(tracked.byError ? { rolledBackBy: 'error' } : {}), committed: false };
+      return {
+        rolledBack: true, rolledBackTo: 'transaction',
+        ...(tracked.byError ? { rolledBackBy: 'error' } : {}), ...(tracked.toFile ? { rolledBackToFile: true } : {}),
+        committed: false
+      };
     }
     if (tracked.partial) return { rolledBack: true, rolledBackTo: 'savepoint', committed };
     // Gone with no statement to say how (the script deleted it, say): the worst.
@@ -3494,6 +3522,7 @@ function consoleRunRolledBack(run) {
  *   rolledBack?: boolean | null,
  *   rolledBackTo?: 'transaction' | 'savepoint',
  *   rolledBackBy?: 'error',
+ *   rolledBackToFile?: true,
  *   rolledBackLater?: true,
  *   committed?: boolean,
  *   pendingAtEnd?: boolean,
@@ -3504,6 +3533,7 @@ function consoleRunRolledBack(run) {
  *   ran past the query timeout untimed, a PRAGMA foreign_keys that SQLite ignored). `rolledBack` says the run rolled back work done before it started
  *   (trackConsoleTransaction, markConsoleRun), null when it could not tell;
  *   `rolledBackBy: 'error'` that SQLite ended that transaction over a failure and no statement asked for it;
+ *   `rolledBackToFile` (WebAssembly) that the database was the file again behind that rollback;
  *   `rolledBackLater` (native) that the run ended it itself and a failure took back what it changed since;
  *   `results` beside an `error` holds what the run read when only the end of a
  *   session transaction was refused (endUnusedSession), and nothing otherwise;
@@ -3693,7 +3723,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   // Work earlier messages left in that transaction, whatever the page knew.
   const transactionWorkAtStart = transactionAtStart && transactionHoldsWork;
   // The baseline just read, with nothing run since, or none yet.
-  const consoleTransaction = trackConsoleTransaction(countersBefore ?? COUNTERS_NOT_READ);
+  const consoleTransaction = trackConsoleTransaction(countersBefore ?? COUNTERS_NOT_READ, options.atFile === true);
   // The mark's write is not the run's change: the baseline and the tracker
   // move past it. (A TEMP table's CREATE leaves main's schema_version.)
   const markRun = () => {
@@ -4218,9 +4248,11 @@ function fitConsoleAnswer(answer) {
   }
 }
 
+const journalMode = () => db.exec('PRAGMA journal_mode')[0]?.values[0]?.[0];
+
 /** Whether exportDatabase writes the database as one in WAL mode. A writable page-on-demand database is never in it. */
 function savesInWalMode() {
-  return !(storageMode === 'paged' && !readOnlyMode) && db.exec('PRAGMA journal_mode')[0]?.values[0]?.[0] === 'wal';
+  return !(storageMode === 'paged' && !readOnlyMode) && journalMode() === 'wal';
 }
 
 /**
@@ -4252,6 +4284,7 @@ async function exportDatabase(_name) {
   let exported;
   try {
     exported = db.export();
+    transactionBeganAtFile = false;
     // sql.js exports through the backup API and marks the copy as a
     // rollback-journal file; download a WAL database in WAL mode, as the
     // extension's save writes it.

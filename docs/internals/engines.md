@@ -722,7 +722,13 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   from the run's first statement that is not a SELECT or VALUES on, before it compiles: those two
   run under `query_only` and move none, `COUNTERS_NOT_READ`), and
   `markConsoleRun`'s TEMP mark, written before a run's first statement that is not a SELECT or VALUES), takes a console COMMIT as a Save, and marks the database clean
-  only once it is the file again (`reconcileConsoleRun`'s `settle`); a drop that a
+  only once it is the file again (`reconcileConsoleRun`'s `settle`). On the WebAssembly engine, which has no
+  session transaction, a ROLLBACK goes back to a console `BEGIN` (or `SAVEPOINT`): that is the last Save only
+  where the page had nothing unsaved and no change on its way when it sent the run that began it (`atFile`; a
+  change asked for after the run can reach the engine before it) and the run changed nothing before it
+  (`transactionBeganAtFile`), no export came since, the journal mode is not `OFF` and a `ROLLBACK` statement
+  ended it. The run then answers `rolledBackToFile`, and the history goes back as natively. Any other
+  rollback there is a change undo cannot cross, and the database stays Edited. A drop that a
   rollback took back is made again (`settleDrops`); a reopen, Refresh From Disk or
   `temp_store` change drops it all; a page reload loses it. The native engine sets `temp_store = MEMORY` at open, so no
   history reaches a temp file beside a guarded database. The tracker charges each entry's

@@ -11324,8 +11324,8 @@ describe('desktop host over the WebAssembly worker: history the undo budget boun
         assert.deepEqual([ended.notice, await enforced()], [undefined, 0]);
     });
 
-    it('a console ROLLBACK; BEGIN that takes back a batch edit is a barrier: the grid, undo, redo and Save follow the database', async () => {
-        const { host, scalar, saved, refreshes } = await twoRows();
+    it('a console ROLLBACK; BEGIN that takes back a batch edit leaves nothing unsaved: the grid, undo and redo follow the database', async () => {
+        const { host, scalar, refreshes } = await twoRows();
         await host.invoke('runConsole', ['BEGIN', {}]);
         await editBoth(host, 'x', 'y');
         const before = refreshes.count;
@@ -11333,19 +11333,15 @@ describe('desktop host over the WebAssembly worker: history the undo budget boun
         assert.equal(run.error, undefined);
         assert.equal(await values(scalar), 'a,b');
         assert.ok(refreshes.count > before, 'the grid is refreshed from the engine');
-        // Where the database stands against the history is not known here: a
-        // barrier, so the database reads unsaved and nothing replays across it.
-        assert.equal(host.hasUnsavedChanges(), true);
-        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'runConsole' });
+        // The BEGIN found nothing unsaved, so the database is the file again.
+        assert.equal(host.hasUnsavedChanges(), false);
+        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
         assert.deepEqual(await host.invoke('triggerRedo', []), { performed: false, reason: 'empty' });
         assert.equal(await values(scalar), 'a,b');
-        await host.saveToDisk();
-        assert.equal(host.hasUnsavedChanges(), false);
-        assert.equal(await imageValues(saved.at(-1)!), 'a,b');
         assert.equal(run.rolledBack, true);
     });
 
-    it('under a query_only the console armed, a console ROLLBACK that takes back a batch edit is still a barrier', async () => {
+    it('under a query_only the console armed, a console ROLLBACK that takes back a batch edit leaves nothing unsaved too', async () => {
         // query_only refuses the run's TEMP mark; the worker reads the
         // transaction statement by statement (trackConsoleTransaction).
         const { host, scalar, refreshes } = await twoRows();
@@ -11356,9 +11352,123 @@ describe('desktop host over the WebAssembly worker: history the undo budget boun
         const run = await host.invoke('runConsole', ['ROLLBACK', {}]) as any;
         assert.equal(await values(scalar), 'a,b');
         assert.ok(refreshes.count > before, 'the grid is refreshed from the engine');
-        assert.equal(host.hasUnsavedChanges(), true);
-        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'runConsole' });
+        assert.equal(host.hasUnsavedChanges(), false);
+        assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
         assert.equal(run.rolledBack, true);
+    });
+
+    // Steps of these tests: a console run, or what the page does in between.
+    const step = (host: any, action: string) => action === 'edit' ? editBoth(host, 'x', 'y')
+        : action === 'save' ? host.saveToDisk().catch((error: Error) => assert.match(error.message, /Finish active write transactions/)) : action === 'undo' ? host.invoke('triggerUndo', []) : action === 'redo' ? host.invoke('triggerRedo', [])
+            : host.invoke('runConsole', [action, {}]);
+
+    it('a console transaction begun on the saved database leaves nothing unsaved when it is rolled back', async () => {
+        for (const steps of [
+            ['BEGIN', 'ROLLBACK'],
+            ['BEGIN; PRAGMA foreign_keys = OFF', 'ROLLBACK'],
+            ['SAVEPOINT s', "UPDATE t SET v = 'x'", 'ROLLBACK'],
+            ['BEGIN', "UPDATE t SET v = 'x'; CREATE TABLE u (x)", 'edit', 'undo', 'ROLLBACK TRANSACTION'],
+            ['BEGIN', 'SAVEPOINT s', 'edit', 'ROLLBACK TO s', '/* all of it */ ROLLBACK'],
+            ['BEGIN; PRAGMA user_version = 7; PRAGMA application_id = 7; PRAGMA default_cache_size = 7', 'ROLLBACK; SELECT 1'],
+            ['BEGIN', 'edit', 'ROLLBACK; BEGIN', 'edit', 'ROLLBACK'],
+            ['BEGIN; COMMIT; BEGIN', 'edit', 'ROLLBACK'],
+            ['edit', 'undo', 'BEGIN', 'edit', 'ROLLBACK'],
+            // The Save is refused, and the file as it was.
+            ['BEGIN', 'edit', 'save', 'ROLLBACK']
+        ]) {
+            const { host, scalar } = await twoRows();
+            for (const action of steps) await step(host, action);
+            assert.deepEqual([host.hasUnsavedChanges(), await values(scalar), await scalar('SELECT count(*) FROM sqlite_schema'), await scalar('SELECT user_version FROM pragma_user_version')],
+                [false, 'a,b', 1, 0], steps.join(' | '));
+            assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
+        }
+        // An edit saved before the BEGIN and undone behind it is there again, and can be undone.
+        const { host, scalar } = await twoRows();
+        for (const action of ['edit', 'save', 'BEGIN', 'undo', 'ROLLBACK']) await step(host, action);
+        assert.deepEqual([host.hasUnsavedChanges(), await values(scalar)], [false, 'x,y']);
+        assert.deepEqual([await step(host, 'undo'), await values(scalar), host.hasUnsavedChanges()], [{ performed: true }, 'a,b', true]);
+    });
+
+    it('a console ROLLBACK leaves the database unsaved where it is not, or may not be, the file again', async () => {
+        for (const [steps, after] of [
+            // Unsaved already when the transaction began.
+            [['edit', 'BEGIN', 'ROLLBACK'], 'x,y'],
+            [["UPDATE t SET v = 'x'; BEGIN", 'ROLLBACK'], 'x,x'],
+            [["BEGIN; UPDATE t SET v = 'x'; COMMIT; BEGIN", 'ROLLBACK'], 'x,x'],
+            [['BEGIN', 'edit', 'COMMIT', 'BEGIN', 'ROLLBACK'], 'x,y'],
+            [['BEGIN', 'edit', 'COMMIT; BEGIN', 'ROLLBACK'], 'x,y'],
+            // Saved since it began.
+            [['edit', 'BEGIN', 'save', "UPDATE t SET v = 'z'", 'ROLLBACK'], 'x,y'],
+            // Changed by the run itself, or taken back only in part.
+            [['BEGIN', 'edit', "ROLLBACK; UPDATE t SET v = 'z'"], 'z,z'],
+            [['BEGIN', "UPDATE t SET v = 'z'", 'SAVEPOINT s', 'edit', 'ROLLBACK TO s'], 'z,z'],
+            // By a failure, not by a statement that asked for it.
+            [['BEGIN', 'edit', 'INSERT OR ROLLBACK INTO t VALUES (1, 1)'], 'a,b']
+        ] as const) {
+            const { host, scalar, saved } = await twoRows();
+            for (const action of steps) await step(host, action);
+            assert.deepEqual([host.hasUnsavedChanges(), await values(scalar)], [true, after], steps.join(' | '));
+            await step(host, 'COMMIT');
+            await host.saveToDisk();
+            assert.deepEqual([host.hasUnsavedChanges(), await imageValues(saved.at(-1)!)], [false, after], steps.join(' | '));
+        }
+        // With no journal SQLite cannot take a change back, and says nothing.
+        const { host } = await twoRows();
+        for (const action of ['PRAGMA journal_mode = OFF', 'BEGIN', 'edit', 'ROLLBACK']) await step(host, action);
+        assert.equal(host.hasUnsavedChanges(), true);
+    });
+
+    it('an edit asked for beside a console BEGIN or ROLLBACK keeps the database unsaved', async () => {
+        for (const order of [['edit', 'BEGIN'], ['BEGIN'], []]) {
+            const { host, scalar } = await twoRows();
+            await Promise.all(order.map(action => step(host, action)));
+            if (order.length === 0) await step(host, 'BEGIN');
+            await Promise.all(order.length === 2 ? [step(host, 'ROLLBACK')] : [step(host, 'ROLLBACK'), step(host, 'edit')]);
+            assert.deepEqual([host.hasUnsavedChanges(), await values(scalar)], [true, 'x,y'], order.join());
+        }
+    });
+
+    it('a setting changed beside a console BEGIN keeps the database unsaved behind its ROLLBACK', async () => {
+        // Asked for after the run, and made before its BEGIN.
+        const seed = await createSeedDatabase();
+        await seed.executeQuery("PRAGMA auto_vacuum = FULL; CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+        const file = await seed.serializeDatabase();
+        const seen: unknown[] = [];
+        for (const [pragma, value] of [['journal_mode', 'wal'], ['auto_vacuum', 2]] as const) {
+            const { host, scalar } = await hostOver(file.slice());
+            await Promise.all([step(host, 'BEGIN'), host.invoke('setPragma', [pragma, value])]);
+            await step(host, 'ROLLBACK');
+            seen.push([await scalar('PRAGMA ' + pragma), host.hasUnsavedChanges()]);
+        }
+        assert.deepEqual(seen, [['wal', true], [2, true]]);
+    });
+
+    it('whatever runs and edits come behind each other, a database shown as saved is the file', async () => {
+        const { host, scalar, saved } = await twoRows();
+        let seed = 7;
+        const pick = <T>(list: readonly T[]): T => {
+            seed = (seed + 0x6D2B79F5) | 0;
+            let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+            t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+            return list[((t ^ (t >>> 14)) >>> 0) % list.length];
+        };
+        const statements = ['BEGIN', 'BEGIN', 'ROLLBACK', 'ROLLBACK', 'COMMIT', 'SAVEPOINT s', 'ROLLBACK TO s', 'RELEASE s', 'SELECT 1', 'PRAGMA foreign_keys = OFF',
+            "UPDATE t SET v = v || '+' WHERE id = 1", "UPDATE OR ROLLBACK t SET id = 1 WHERE id = 2"];
+        let onFile = 'a,b';
+        let clean = 0;
+        const trace: string[] = [];
+        for (let round = 0; round < 600; round++) {
+            const action = pick(['run', 'run', 'run', 'run', 'edit', 'undo', 'redo', 'save']);
+            if (action === 'edit') await editBoth(host, 'e' + round, 'f' + round);
+            else if (action !== 'run') await step(host, action);
+            else await host.invoke('runConsole', [trace[trace.push(Array.from({ length: pick([1, 1, 2, 3]) }, () => pick(statements)).join('; ')) - 1], {}]);
+            if (action !== 'run') trace.push(action);
+            if (saved.length > 0) onFile = String(await imageValues(saved.pop()!));
+            if (host.hasUnsavedChanges()) continue;
+            clean++;
+            assert.equal(await values(scalar), onFile, trace.slice(-25).join(' | '));
+        }
+        assert.ok(clean > 60, clean + ' rounds shown as saved');
     });
 
     it('keeps a schema change after a rollback inside one console run unsaved', async () => {

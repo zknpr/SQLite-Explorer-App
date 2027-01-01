@@ -864,6 +864,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // the end of it, so the page is told then, if that Save told it nothing.
         if (mayChange && endSaveWait(entry) && settings.instantCommit !== 'always') tellSave(entry, 'changed');
         return {
+            /** Whether a change beside this one is on its way. */
+            besideChange: () => changeOnItsWay(entry, turn),
             ready: waits.length === 0 ? null
                 : Promise.all(waits).then(() => assertSameConnection(entry, generation, kind, method)),
             begun() {
@@ -1931,8 +1933,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * 'transaction') leaves the database the file as of the last Save, so the
      * history goes back there (revertToCheckpoint); a COMMIT of it makes the
      * file the database as of that COMMIT, a new checkpoint (as a Save makes
-     * one). Otherwise (a rollback to a savepoint, or on the WebAssembly engine,
-     * whose rollback goes back to a console BEGIN no history entry marks) where
+     * one). On the WebAssembly engine a rollback goes back to a console BEGIN no
+     * history entry marks. Where that BEGIN found the database as the file has
+     * it, and no Save came since (`rolledBackToFile`: the worker's
+     * transactionBeganAtFile), that is the last Save too. Otherwise (any other
+     * one, or a rollback to a savepoint) where
      * the database stands against the history is not known, so the run is a
      * barrier, as a mutating run is: no undo or redo across it.
      *
@@ -1945,9 +1950,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     async function reconcileConsoleRun(entry, result) {
         const native = entry.engine === 'native';
         const wholeRollback = result?.rolledBack === true && result.rolledBackTo === 'transaction';
-        if (native && wholeRollback) entry.tracker.revertToCheckpoint();
+        const toLastSave = wholeRollback && (native || result.rolledBackToFile === true);
+        if (toLastSave) entry.tracker.revertToCheckpoint();
         if (native && result?.committed === true) await entry.tracker.createCheckpoint();
-        const unmapped = result?.rolledBack === true && !(native && wholeRollback);
+        const unmapped = result?.rolledBack === true && !toLastSave;
         const ended = native && (result?.committed === true || wholeRollback);
         return {
             barrier: result?.mutated === true || unmapped,
@@ -2219,11 +2225,18 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         if (consoleRun === run) consoleRun = null;
     }
 
-    /** runConsole's arguments with the run's stop channel: `unsavedEdits` in its options, the shared words third. */
-    function withConsoleStop(args, run) {
+    /**
+     * runConsole's arguments with the run's stop channel: `unsavedEdits` in its
+     * options, the shared words third. `atFile`, for the WebAssembly engine: the
+     * database is as the file has it when the run is sent. A change on its way,
+     * which the history does not hold yet, may reach the engine before the run.
+     * It does not count in `unsavedEdits`, which is for the stop: the engine
+     * counts itself what landed in the transaction a stop would take back.
+     */
+    function withConsoleStop(args, run, atFile) {
         const options = args[1] ?? {};
         if (!isPlainRunOptions(options)) return args;
-        return [args[0], { ...options, unsavedEdits: run.unsaved }, ...(run.words === null ? args.slice(2) : [run.words])];
+        return [args[0], { ...options, unsavedEdits: run.unsaved, ...(run.engine === 'wasm' ? { atFile } : {}) }, ...(run.words === null ? args.slice(2) : [run.words])];
     }
 
     /**
@@ -2745,11 +2758,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     /**
-     * Whether a change of `entry` is asked for and not answered: it may be made,
-     * and the history does not hold it yet. A console run counts unless its text
-     * can only read (ONLY_READS).
+     * Whether a change of `entry`, but the one of the turn `except`, is asked for
+     * and not answered: it may be made, and the history does not hold it yet. A
+     * console run counts unless its text can only read (ONLY_READS).
      */
-    const changeOnItsWay = (entry) => entry.comingChanges.size > 0 || [...entry.turns].some(turn => turn.mayChange);
+    const changeOnItsWay = (entry, except = null) => entry.comingChanges.size > 0 || [...entry.turns].some(turn => turn !== except && turn.mayChange);
     /** What a close, a window's or the tab's, would lose. The title and the edited marks show the history alone. */
     const hasUnsavedWork = (entry) => entry.hasCellDraft || entry.tracker.hasUncommittedChanges() || changeOnItsWay(entry);
     /** The same as told to the shell, which hears of a change on its way only once it takes long. */
@@ -4878,7 +4891,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     if (bracketed && !inFrame) await ensureSessionTxn(entry);
                     let session;
                     let result;
-                    const runArgs = withConsoleStop(args, run);
+                    const runArgs = withConsoleStop(args, run, !entry.tracker.hasUncommittedChanges() && !turn.besideChange());
                     try {
                         const call = callWorker(entry, method, inFrame
                             ? [runArgs[0], { ...(runArgs[1] ?? {}), nativeSession: { begin: true } }, ...runArgs.slice(2)]
