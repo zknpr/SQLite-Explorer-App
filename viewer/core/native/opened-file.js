@@ -166,10 +166,13 @@ export async function fileIdentityAt(target, fs) {
 }
 
 /**
- * Throws unless an open that stands in for this process's first one (worker.js
- * openAgain) reached the file that one had. Windows, where `openNamedFile`
- * does not look: SQLite's own handle keeps the file it opened from being
- * renamed, so `fileIdentityAt` the bound path behind an open is that file's.
+ * Throws unless the bound path leads, behind an open that stands in for this
+ * process's first one (worker.js openAgain), to the file it led to behind that
+ * one. Windows, where `openNamedFile` does not look. A second look at the name
+ * and no more: it does not ask SQLite's own handle. That the open reached the
+ * pinned file is the shell's to prove, which takes a handle on the file at its
+ * name for the frame this runs in, and believes the answer only once that
+ * handle has answered behind it (native.rs PinHold).
  */
 export function assertSameFileAsFirst(first, reached, boundPath) {
     if (first === null || reached === null) {

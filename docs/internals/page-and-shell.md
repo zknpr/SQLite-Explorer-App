@@ -300,7 +300,8 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
   array of at most 4,096 of them; the worker checks
   the same (`assertHistoryId`). `restoreUnsavedChanges`, which replays the engine's own list of them (`engines.md`,
   Kept changes), takes nothing: the gate admits an empty payload and no `inSession` (`check_restore_payload`). Where it opens the
-  database's file again, that is the path, with the pins, that the shell bound the sidecar to. Beside its id an undo or a redo may carry what the page showed of a cell edit's
+  database's file again, that is the path, with the pins, that the shell bound the sidecar to; the shell's own word to do so
+  (`content.openAgain`, `files.md`, `PinHold`) is refused in any envelope of a page. Beside its id an undo or a redo may carry what the page showed of a cell edit's
   rows (the next entry), which is compared and never written; the gate admits nothing else on them. TEMP table names are built only from those minted integers,
   identifiers are quoted, and a page value reaches SQL only as a bound parameter or inside
   the one bound JSON edit list. `undoModification`/`redoModification` replay only a view's

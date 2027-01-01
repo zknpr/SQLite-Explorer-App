@@ -550,6 +550,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     again and goes on with the restore on the new one. Closed first, since SQLite keeps one lock state a file in a
     process. The dead connection writes nothing as it closes; the journal it leaves is played back by the open, as
     after a crash, so the file is as the last Save left it.
+  - On Windows the shell sends it under a handle it took on the file for it, and adds `openAgain` where it
+    cannot vouch for what the connection was opened on (`files.md`, `PinHold`): the connection is then replaced
+    though its file answers.
   - The open is the first one's own way with its checks (`createNativeEngine`, `files.md`): the path, the pins and
     the mode of the argv or the bind, never anything a page sends. It must reach the same file, and be able to write
     it where the first one was. Anything else is `refused` as `unreadable` with the reason in `message`. The sidecar has

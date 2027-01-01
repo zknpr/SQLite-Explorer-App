@@ -468,9 +468,10 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   `ERR_NATIVE_FILE_UNCHECKED`, never passed. Ordinary concurrent opens all open
   (`sidecar/opened-file/concurrent-opens-all-open`). The open of a file that stopped answering
   (`worker.js` `openAgain`) is held to all of this (native lane `file-away/opened-file/*`). On Windows,
-  where the sidecar gets no pin to compare and the shell's handle keeps the file its name, that open
-  is also compared with the first one, by a `stat` of the bound path behind each
-  (`assertSameFileAsFirst`; unit-tested, not run on a drive that went).
+  where the sidecar gets no pin to compare, the shell's handle on the file is what proves that an open
+  reached it (`PinHold`, below). The sidecar also compares that open with the first one, by a `stat`
+  of the bound path behind each (`assertSameFileAsFirst`; unit-tested, not run on a drive that went):
+  a second look at the name, not at the file SQLite has.
   SQLite opens the database's `-wal`, `-shm` and `-journal` BY NAME later (a rollback
   database looks for a `-wal` at the start of every read and keeps the one it finds; a write
   transaction creates its `-journal`), so after every answer, before the page sees it, the
@@ -533,9 +534,27 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   page only from a sidecar whose open files are the ones listed above.
   Measured: 6.5-7.5 us an answer for a WAL database's sidecar (debug build, macOS).
   `live_a_session_caught_holding_another_databases_logs_is_stopped` holds this. Windows cannot ask that of a process, so there the shell keeps
-  the handle the pin was read from (`SidecarHandle::_pin_hold`), shared read and write but not
-  delete as SQLite's own is, for the sidecar's life: the file cannot be renamed or deleted, nor
-  a folder above it renamed (measured on NTFS, Windows 11 build 26200), before the sidecar's open has it. Every
+  a handle on the file (`PinHold`), first the one the pin was read from, shared read and write but not
+  delete as SQLite's own is, while the sidecar is registered: the file cannot be renamed or deleted, nor
+  a folder above it renamed (measured on NTFS, Windows 11 build 26200), before the sidecar's open has it.
+  **Each frame on which the sidecar may open the file goes under a handle taken for it**
+  (`OPENING_METHODS`: `initializeDatabase`, Refresh From Disk's too, and `restoreUnsavedChanges`), by the
+  lookup and checks of the first open (`submit_opening`, `hold_anew`). A handle dies with its drive and
+  stays dead once the drive is back (measured with disk images on macOS, HFS+ and exFAT), so the one of an
+  earlier open says nothing of a later one, and none is asked whether it does:
+  - before: the file at the path must be the pinned one, or the call is `ERR_NATIVE_FILE_CHANGED`. Where
+    it cannot be opened, or a link leads to it, the call is `ERR_NATIVE_FILE_UNREACHABLE`. Either way
+    nothing is sent, and the sidecar keeps the unsaved changes. `maxFileSize` is not asked: it is for
+    opening a database, and this one may have grown past it by its own edits;
+  - after: that handle has to answer once more, with the pinned identity and the path (`assert_held_through`). One
+    that does was alive all along, and held the name when the sidecar opened the file. Where it does not,
+    or the call was never answered, the page gets `ERR_NATIVE_FILE_UNREACHABLE` (or the timeout), and
+    nothing is sent from then on but another such frame. A restore then carries the shell's `openAgain`,
+    on which the sidecar opens the file again however well its connection answers.
+
+  `the_sidecar_opens_its_file_only_under_a_handle_taken_for_that` and the test behind it hold this on every
+  system, `a_later_open_takes_the_file_at_its_own_path_and_holds_its_folders` with the handles of Windows,
+  `live_unsaved_changes_are_put_back_once_their_drive_is_back` with a real sidecar on macOS. Every
   `native_rpc`/`native_read_page` re-`stat`s the bound path BEFORE forwarding and AFTER the answer (an export
   once, before its dialog) and refuses with `ERR_NATIVE_FILE_CHANGED` on a mismatch, so a sidecar whose
   descriptor points at an orphaned inode (atomic rename over the path, move, delete)

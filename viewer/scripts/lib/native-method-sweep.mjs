@@ -1419,13 +1419,13 @@ function shippedMethods() {
 }
 
 /**
- * @param {{binary: string, scratch: string, note: (ok: boolean, label: string, detail?: string) => void}} context
- * @returns {Promise<number>} number of checks run
- */
-/**
  * `opened`, when given, is run on the session right after its first open, and
  * `label` stands for `sweep` in the names: native-file-away.mjs sweeps a
  * database that was opened again. `script`: startSidecar's.
+ *
+ * @param {{binary: string, scratch: string, note: (ok: boolean, label: string, detail?: string) => void,
+ *   label?: string, script?: string, opened?: (session: object) => Promise<void>}} context
+ * @returns {Promise<number>} number of checks run
  */
 export async function runMethodSweep({ binary, scratch, note, label: prefix = 'sweep', script, opened }) {
     let checks = 0;

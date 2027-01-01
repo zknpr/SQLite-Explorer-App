@@ -47,7 +47,8 @@
 //! The Rust side is a FRAMING PROXY, not a codec: payloads are opaque JSON
 //! forwarded verbatim (the `__type` BigInt/Uint8Array/Error markers are the
 //! webview transport's concern); only `content.messageId` (routing) and the
-//! layer-3 fields are ever inspected.
+//! layer-3 fields are ever inspected, and one field is ever added, to a restore
+//! (`submit_opening`).
 //!
 //! SHELL-ORIGINATED EXPORT ROUTE. Exports larger than the 16 MiB frame cap
 //! never ride a frame: the two `native_export_*` commands dialog-pick a dest,
@@ -542,6 +543,11 @@ const TRANSPORT_METHODS: [&str; 1] = ["nativeTransfer"];
 /// payload in pieces would hide both.
 const REQUEST_TRANSFER_METHODS: [&str; 4] = ["updateCellBatch", "deleteRows", "insertRowWithHistory", "importRows"];
 
+/// The methods on which the sidecar may open its file by name: the page's open and its
+/// Refresh From Disk, and a restore, where the file stopped answering (worker.js
+/// `openConnection`, which nothing else there calls). See `PinHold`.
+const OPENING_METHODS: [&str; 2] = ["initializeDatabase", "restoreUnsavedChanges"];
+
 /// The longest value one transfer carries, in UTF-16 code units of JSON text (the
 /// sidecar's bound; not pinned by build-viewer).
 const MAX_TRANSFER_UNITS: u64 = 256 * 1024 * 1024;
@@ -717,7 +723,8 @@ fn check_key_order_intent_payload(
     }
 }
 
-/// `restoreUnsavedChanges` takes nothing: what it writes is the sidecar's own
+/// `restoreUnsavedChanges` takes nothing from the page (`submit_opening` may add the shell's
+/// `openAgain` behind this check): what it writes is the sidecar's own
 /// history, so the page names no value, id or table, and its payload is exactly
 /// []. It begins the session transaction itself, so it never asks for one
 /// (`inSession`).
@@ -853,6 +860,15 @@ fn check_payload_transfer(
 /// prevents a hang: worker.js silently DROPS envelopes that are not
 /// well-formed rpc invokes, which would strand the pending entry forever.)
 pub(crate) fn gate_envelope(envelope_json: &str, bound_path: &str) -> Result<MessageKey, String> {
+    gate_envelope_naming_opens(envelope_json, bound_path).map(|(key, _)| key)
+}
+
+/// `gate_envelope`, and the method when it is one on which the sidecar may open its file
+/// (`OPENING_METHODS`).
+fn gate_envelope_naming_opens(
+    envelope_json: &str,
+    bound_path: &str,
+) -> Result<(MessageKey, Option<&'static str>), String> {
     if envelope_json.len() as u64 > MAX_FRAME_BYTES as u64 {
         return Err(format!(
             "ERR_NATIVE_FRAME_TOO_LARGE: envelope is {} bytes; the frame cap is {} bytes (inclusive)",
@@ -892,6 +908,10 @@ pub(crate) fn gate_envelope(envelope_json: &str, bound_path: &str) -> Result<Mes
         return Err(format!(
             "ERR_NATIVE_METHOD_UNLISTED: method {method:?} is not in the shell's audited method list and is not forwarded"
         ));
+    }
+    if content.contains_key("openAgain") {
+        // The shell's own word to the sidecar (`submit_opening`).
+        return Err("ERR_NATIVE_ENVELOPE_MALFORMED: content.openAgain is reserved for the shell".into());
     }
     check_payload_transfer(method, content)?;
     match method {
@@ -952,7 +972,7 @@ pub(crate) fn gate_envelope(envelope_json: &str, bound_path: &str) -> Result<Mes
             }
         }
     }
-    Ok(key)
+    Ok((key, OPENING_METHODS.into_iter().find(|opening| *opening == method)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,6 +1047,27 @@ impl Responder {
 
 type PendingMap = HashMap<MessageKey, Responder>;
 
+/// Windows: the handle the shell keeps on a database's file while its sidecar is
+/// registered, first the one `admit_file` took the pin from. While it is alive the file
+/// cannot be renamed or deleted, nor a folder above it renamed, so its path leads to it.
+///
+/// A handle dies with its drive and stays dead once the drive is back, so the one of an
+/// earlier open vouches for no later one. Each frame on which the sidecar may open the file
+/// (`OPENING_METHODS`) therefore goes with a handle taken for it, by the checks of the first
+/// open (`submit_opening`), and nothing else is sent until that handle has answered once more
+/// behind the frame's answer (`assert_held_through`): one that is alive then was alive when
+/// the sidecar opened the file.
+struct PinHold {
+    file: Option<Arc<fs::File>>,
+    /// How many were taken, so that an answer proves only its own frame's.
+    taken: u64,
+    /// Whether nothing was opened since the last one that was proven.
+    proven: bool,
+    /// Stands in for a handle whose drive went away.
+    #[cfg(test)]
+    dead: bool,
+}
+
 pub(crate) struct SidecarCore {
     /// The canonical path this sidecar's argv binds it to; layer 3 compares
     /// against this exact string.
@@ -1051,6 +1092,13 @@ pub(crate) struct SidecarCore {
     /// files earlier forgets a log a later one admitted.
     #[cfg_attr(not(unix), allow(dead_code))]
     own_logs: Mutex<Vec<(&'static str, FileIdentity)>>,
+    /// Windows: see `PinHold`. Set by the open; never on Unix, where the sidecar compares the
+    /// file its own open reached with the pin, nor for most test fakes.
+    hold: OnceLock<Mutex<PinHold>>,
+    /// Held while a handle is taken and its frame is queued, so the frames that may open the
+    /// file reach the sidecar in the order their handles were taken. Apart from `hold`, which a
+    /// close takes: a volume that does not answer must not hold that up.
+    opening: Mutex<()>,
     pending: Mutex<PendingMap>,
     /// Sender side of the writer thread's bounded frame queue. `None` once
     /// shutdown began (submissions after that fail with a structured error).
@@ -1102,6 +1150,8 @@ impl SidecarCore {
             folder,
             process: None,
             own_logs: Mutex::default(),
+            hold: OnceLock::new(),
+            opening: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
             writer_tx: Mutex::new(Some(writer_tx)),
             dead: Mutex::new(None),
@@ -1119,6 +1169,25 @@ impl SidecarCore {
             Err(why) => (Vec::new(), Some(why)),
         };
         Self { process: Some(SidecarProcess { pid, child, inherited, unlisted }), ..self }
+    }
+
+    /// Keeps the handle the file was admitted by (`PinHold`).
+    fn hold_from_open(&self, file: fs::File) {
+        let hold = PinHold {
+            file: Some(Arc::new(file)),
+            taken: 0,
+            proven: true,
+            #[cfg(test)]
+            dead: false,
+        };
+        // A core is opened once.
+        let _ = self.hold.set(Mutex::new(hold));
+    }
+
+    fn let_go(&self) {
+        if let Some(Ok(mut hold)) = self.hold.get().map(Mutex::lock) {
+            hold.file = None;
+        }
     }
 
     /// Keeps `kept` until request `key` is answered or the sidecar process is reaped
@@ -2460,8 +2529,7 @@ pub(crate) fn assert_not_relinked(
 }
 
 /// What `admit_file` admitted: the pin, and on Windows the handle it was taken
-/// from, which the open keeps for as long as the sidecar is registered
-/// (`SidecarHandle::_pin_hold`); the folder the file was found in, when it could be
+/// from, which the open keeps for as long as the sidecar is registered (`PinHold`); the folder the file was found in, when it could be
 /// told, on Unix held (`FolderPin`).
 #[derive(Debug)]
 pub(crate) struct Admitted {
@@ -2585,6 +2653,8 @@ impl FolderPin {
 
     /// Whether `file`, just found with the identity it was opened with, is on the volume it
     /// was opened on: the folder is held from the open on, or is the same one again (`held`).
+    /// Windows holds no folder: the identity has the volume's serial number in it, and what
+    /// the sidecar opens it opens under a handle on the file (`PinHold`).
     fn confirm(&self, file: &Path) -> io::Result<()> {
         #[cfg(unix)]
         match self.held(file) {
@@ -2648,7 +2718,8 @@ fn drive_is_silent(error: &io::Error) -> bool {
 ///   from being renamed (Windows refuses to rename a folder that holds an open
 ///   file), until the sidecar's own open has the file: there is no way to ask a
 ///   Windows sidecar which file its SQLite handle reached, which native-host.js
-///   checks on Unix.
+///   checks on Unix. An open the sidecar makes later has a handle of its own
+///   (`submit_opening`).
 pub(crate) fn admit_file(bound: &Path, max_bytes: Option<u64>, picked: Option<FileIdentity>) -> Result<Admitted, String> {
     let not_allowed = |e: String| format!("ERR_NATIVE_PATH_NOT_ALLOWED: {e}");
     let linked = || {
@@ -2846,7 +2917,116 @@ fn look_at_file(core: &SidecarCore) -> io::Result<()> {
 /// orphaned inode. A look that failed (`unsent_error`) refuses too: nothing is
 /// ever sent to a file nobody could check.
 fn assert_file_current_before_sending(core: &SidecarCore) -> Result<(), String> {
+    look_before_sending(core)?;
+    match core.hold.get() {
+        Some(hold) if !hold.lock().unwrap().proven => Err(not_held_error(core)),
+        _ => Ok(()),
+    }
+}
+
+fn look_before_sending(core: &SidecarCore) -> Result<(), String> {
     look_at_file(core).map_err(|e| unsent_error(&core.bound_path, &e))
+}
+
+/// The sidecar may have opened the file while nothing held it at its name (`PinHold`). The
+/// next restore opens it again.
+fn not_held_error(core: &SidecarCore) -> String {
+    unsent_error(&core.bound_path, &io::Error::other("its drive went away while it was being opened"))
+}
+
+/// Sends a frame on which the sidecar may open its file (`OPENING_METHODS`) where the shell
+/// holds the file (`PinHold`): under a handle taken for it, whatever the one before it would
+/// answer. Queued by `submit`; answers what that gives and the handle's number, for
+/// `assert_held_through`. Nothing is sent where the file cannot be taken so, and the handle
+/// there is stays.
+///
+/// Where the one before was never proven, the connection the sidecar has may be to any file,
+/// however well it answers: a restore then says to open it again (`openAgain`, a field the
+/// gate admits from no page). `initializeDatabase` always opens it.
+fn submit_opening<T>(
+    core: &SidecarCore,
+    hold: &Mutex<PinHold>,
+    method: &str,
+    envelope: &str,
+    submit: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<(T, u64), String> {
+    let _in_order = core.opening.lock().unwrap();
+    let file = hold_anew(core)?;
+    let (taken, again) = {
+        let mut hold = hold.lock().unwrap();
+        let again = !hold.proven;
+        hold.file = Some(Arc::new(file));
+        hold.taken += 1;
+        hold.proven = false;
+        #[cfg(test)]
+        {
+            hold.dead = false;
+        }
+        (hold.taken, again)
+    };
+    let sent = if again && method == "restoreUnsavedChanges" {
+        submit(&with_open_again(envelope)?)?
+    } else {
+        submit(envelope)?
+    };
+    Ok((sent, taken))
+}
+
+/// A handle on the file as `admit_file` takes it for the first open, on the file that one
+/// pinned. No size limit: it is for opening a database, and this one is open and may have
+/// grown past it by its own edits, which must not wait on a setting. No picked file either:
+/// the pin is the stricter comparison.
+fn hold_anew(core: &SidecarCore) -> Result<fs::File, String> {
+    let bound = Path::new(&core.bound_path);
+    let unreachable = |why: String| unsent_error(&core.bound_path, &io::Error::other(why));
+    let admitted = admit_file(bound, None, None)
+        .map_err(|e| unreachable(e.split_once(": ").map_or(e.as_str(), |(_, why)| why).to_string()))?;
+    if core.identity != Some(admitted.identity) {
+        return Err(file_changed_error(&core.bound_path, "another file is at its name"));
+    }
+    match admitted.hold {
+        Some(file) => Ok(file),
+        // Unix, where only the tests hold the file.
+        None => fs::File::open(bound).map_err(|e| unreachable(e.to_string())),
+    }
+}
+
+/// `envelope`, which the gate admitted, with the shell's `openAgain`.
+fn with_open_again(envelope: &str) -> Result<String, String> {
+    let malformed = |e: String| format!("ERR_NATIVE_ENVELOPE_MALFORMED: {e}");
+    let mut envelope: serde_json::Value = serde_json::from_str(envelope).map_err(|e| malformed(e.to_string()))?;
+    let content = envelope.get_mut("content").and_then(|c| c.as_object_mut()).ok_or_else(|| malformed("no content".into()))?;
+    content.insert("openAgain".into(), true.into());
+    Ok(envelope.to_string())
+}
+
+/// Behind the answer to a frame `submit_opening` sent under handle number `taken`: refuses
+/// it unless that handle still answers, with the file's own identity. Until one does, nothing
+/// but another such frame is sent (`assert_file_current_before_sending`).
+fn assert_held_through(core: &SidecarCore, taken: u64) -> Result<(), String> {
+    let hold = core.hold.get().ok_or_else(|| not_held_error(core))?;
+    let file = {
+        let hold = hold.lock().unwrap();
+        hold.file.clone().filter(|_| hold.taken == taken)
+    };
+    let bound = Path::new(&core.bound_path);
+    let alive = file.is_some_and(|file| {
+        // Where the system has the file now, too: of a volume that is gone it has no path.
+        #[cfg(windows)]
+        if !crate::reached_at(&file, bound).unwrap_or(false) {
+            return false;
+        }
+        FileIdentity::of_open(bound, &file).is_ok_and(|(identity, _)| core.identity == Some(identity))
+    });
+    let mut hold = hold.lock().unwrap();
+    let answers = alive && hold.taken == taken;
+    #[cfg(test)]
+    let answers = answers && !hold.dead;
+    if !answers {
+        return Err(not_held_error(core));
+    }
+    hold.proven = true;
+    Ok(())
 }
 
 /// The post-check of every answer, so a replacement that landed DURING the
@@ -2936,7 +3116,9 @@ struct SidecarProcess {
 /// killed the sidecar. The second look before
 /// refusing is for a file the sidecar opened or closed between the list and the lookups. macOS reads the sidecar's descriptors with
 /// `proc_pidfdinfo`, Linux through /proc; Windows needs none (the shell's handle on
-/// the file keeps its folders from being renamed, `admit_file`). A sidecar whose list
+/// the file keeps its folders from being renamed, `PinHold`; one that died with its drive
+/// left SQLite's own dead too, and by SQLite's source no statement on that gets the lock it
+/// takes before it opens a log by name). A sidecar whose list
 /// could not be read when it started is never handed out (`handshake`). One whose list
 /// read then and cannot be read now refuses the answer as unchecked, without retiring
 /// anything: the system changed under a running session (a ptrace or security-module
@@ -3254,12 +3436,14 @@ struct SidecarHandle {
     /// window-destroyed drain, the page-load reap, app exit, and a refused
     /// `register_sidecar` — releases it without having to remember to.
     _native_hold: Option<NativeHold>,
-    /// Windows: the handle `admit_file` took the pin from, kept while the
-    /// sidecar is registered so the file it names cannot be renamed, deleted or
-    /// reached through a swapped folder before the sidecar's own open (and any
-    /// re-open, Refresh From Disk) has it. `None` elsewhere: on Unix the sidecar
-    /// checks what its open reached itself.
-    _pin_hold: Option<fs::File>,
+}
+
+/// The handle on the file (`PinHold`) goes with the registry entry too, not with the last
+/// call that still holds the core.
+impl Drop for SidecarHandle {
+    fn drop(&mut self) {
+        self.core.let_go();
+    }
 }
 
 impl SidecarHandle {
@@ -3272,7 +3456,6 @@ impl SidecarHandle {
             core,
             child,
             _native_hold: None,
-            _pin_hold: None,
         }
     }
 }
@@ -4659,7 +4842,6 @@ fn try_fake_entry_with(
             core: Arc::clone(&core),
             child: Arc::new(Mutex::new(child)),
             _native_hold: native_hold,
-            _pin_hold: None,
         },
     )?;
     Ok((id, core, rx))
@@ -4723,13 +4905,15 @@ pub(crate) fn open_inner(
         None => launch_sidecar(&paths, &bound_str, read_only, identity, folder),
     };
     let (core, child) = launched?;
+    if let Some(file) = admitted.hold {
+        core.hold_from_open(file);
+    }
     let db_id = register_sidecar(
         manager,
         SidecarHandle {
             core,
             child,
             _native_hold: native_hold,
-            _pin_hold: admitted.hold,
         },
     )?;
     Ok(OpenedDatabase {
@@ -4769,16 +4953,23 @@ fn unknown_db_error(db_id: &str) -> String {
 /// THE authority half of an rpc, shared by both waiters below so neither can
 /// drift from the other: resolve the sidecar BY ID (never by envelope
 /// content), then run layer 3 against THAT sidecar's binding. Everything
-/// after this point is only about how the answer is waited for.
+/// after this point is only about how the answer is waited for. The method comes with it
+/// where the sidecar may open its file on it and the shell holds that file (`PinHold`).
+#[allow(clippy::type_complexity)]
 fn rpc_prepare(
     manager: &NativeSidecar,
     db_id: &str,
     envelope: &str,
-) -> Result<(Arc<SidecarCore>, MessageKey), String> {
+) -> Result<(Arc<SidecarCore>, MessageKey, Option<&'static str>), String> {
     let core = core_for(manager, db_id)?; // ROUTING (by id, never by content)
-    let key = gate_envelope(envelope, &core.bound_path)?; // LAYER 3, per sidecar
-    assert_file_current_before_sending(&core)?; // the file is still the one this sidecar opened
-    Ok((core, key))
+    let (key, opening) = gate_envelope_naming_opens(envelope, &core.bound_path)?; // LAYER 3, per sidecar
+    let opening = opening.filter(|_| core.hold.get().is_some());
+    // The file is still the one this sidecar opened.
+    match opening {
+        Some(_) => look_before_sending(&core)?,
+        None => assert_file_current_before_sending(&core)?,
+    }
+    Ok((core, key, opening))
 }
 
 /// The production `native_rpc` body.
@@ -4817,8 +5008,19 @@ async fn rpc_awaited_within(
     envelope: &str,
     limit: Duration,
 ) -> Result<String, String> {
-    let (core, key) = rpc_prepare(manager, db_id, envelope)?;
-    let mut rx = core.submit_awaited(key.clone(), envelope)?;
+    let (core, key, opening) = rpc_prepare(manager, db_id, envelope)?;
+    let (mut rx, taken) = match opening {
+        Some(method) => {
+            let (core, key, envelope) = (Arc::clone(&core), key.clone(), envelope.to_string());
+            let (rx, taken) = crate::blocking(move || {
+                let hold = core.hold.get().ok_or_else(|| not_held_error(&core))?;
+                submit_opening(&core, hold, method, &envelope, |sent| core.submit_awaited(key, sent))
+            })
+            .await?;
+            (rx, Some(taken))
+        }
+        None => (core.submit_awaited(key.clone(), envelope)?, None),
+    };
     let waited = match tokio::time::timeout(limit, &mut rx).await {
         // Asked once the limit has passed, so no ordinary call pays for the parse.
         Err(_elapsed) if has_no_limit(envelope) => Ok(rx.await),
@@ -4833,6 +5035,9 @@ async fn rpc_awaited_within(
             // database, and a clean close would checkpoint them).
             assert_holds_only_its_files(&core)?;
             assert_file_current(&core)?;
+            if let (Some(taken), Ok(_)) = (taken, &outcome) {
+                crate::blocking(move || assert_held_through(&core, taken)).await?;
+            }
             outcome
         }
         // The responder was dropped without answering. Unreachable today —
@@ -4863,7 +5068,8 @@ pub(crate) fn rpc_inner(
     db_id: &str,
     envelope: &str,
 ) -> Result<String, String> {
-    let (core, key) = rpc_prepare(manager, db_id, envelope)?;
+    let (core, key, opening) = rpc_prepare(manager, db_id, envelope)?;
+    assert!(opening.is_none(), "a held file's opens are tested on the awaited path");
     let rx = core.submit(key, envelope)?;
     match rx.recv() {
         Ok(outcome) => {
@@ -8837,6 +9043,18 @@ mod tests {
         assert!(err.contains("ERR_NATIVE"), "{err}");
     }
 
+    /// Whether the sidecar opens its file again is the shell's word (`submit_opening`).
+    #[test]
+    fn the_gate_takes_no_word_to_open_the_file_again_from_a_page() {
+        use serde_json::json;
+        for method in ["restoreUnsavedChanges", "fetchSchema", "runQuery"] {
+            for said in [json!(true), json!(false), json!(null)] {
+                let err = gate_envelope(&invoke_with(method, json!({ "payload": [], "openAgain": said })), BOUND).unwrap_err();
+                assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED") && err.contains("openAgain"), "{method}, {said}: {err}");
+            }
+        }
+    }
+
     #[test]
     fn the_gate_replays_only_view_entries_by_payload() {
         use serde_json::json;
@@ -8970,6 +9188,8 @@ mod tests {
             folder: None,
             process: None,
             own_logs: Mutex::default(),
+            hold: OnceLock::new(),
+            opening: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
             writer_tx: Mutex::new(None),
             dead: Mutex::new(None),
@@ -10062,7 +10282,7 @@ mod tests {
             "the launched or bound sidecar must carry the pin and the folder it was found in"
         );
         assert!(body.contains("let folder = admitted.folder;"), "the folder is the one admit_file found the file in");
-        assert!(body.contains("_pin_hold: admitted.hold"), "the admitted handle (Windows) lives with the sidecar");
+        assert!(body.contains("core.hold_from_open(file)"), "the admitted handle (Windows) lives with the sidecar");
         // The pin reaches the sidecar in its argv and in the bind, which it compares
         // with the file its own open reached (opened-file.js openNamedFile).
         let spawn = source.split("fn spawn_sidecar(").nth(1).expect("spawn_sidecar");
@@ -15103,10 +15323,229 @@ mod tests {
         remove_test_dir(&dir);
     }
 
+    // -- the handle under which the sidecar opens its file ---------------------
+
+    /// A fake sidecar whose file the shell holds (`PinHold`), as it does on Windows: with the
+    /// handle of the admission there, with one of the same file elsewhere.
+    fn held_entry(manager: &NativeSidecar, db: &Path) -> FakeEntry {
+        let entry = try_fake_entry_pinned(manager, db.to_str().unwrap(), FileIdentity::of(db).unwrap()).expect("register");
+        let admitted = admit_file(db, None, None).expect("admitted");
+        entry.1.hold_from_open(admitted.hold.unwrap_or_else(|| fs::File::open(db).unwrap()));
+        entry
+    }
+
+    /// Calls `method` as the page does. Runs `as_it_runs` once the sidecar has the frame, and
+    /// answers it then; hands back the frame's content, if one was sent, and what the page gets.
+    fn ask_held(
+        manager: &NativeSidecar,
+        (id, core, rx): &FakeEntry,
+        method: &str,
+        as_it_runs: impl FnOnce(),
+    ) -> (Option<serde_json::Value>, Result<String, String>) {
+        let payload = match method {
+            "initializeDatabase" => serde_json::json!(["x.db", { "path": core.bound_path }]),
+            _ => serde_json::json!([]),
+        };
+        let envelope = invoke(method, payload);
+        std::thread::scope(|threads| {
+            let asked = threads.spawn(|| {
+                tauri::async_runtime::block_on(rpc_awaited_within(manager, id, &envelope, Duration::from_secs(20)))
+            });
+            let frame = loop {
+                match rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(frame) => break Some(frame),
+                    Err(_) if asked.is_finished() => break rx.try_recv().ok(),
+                    Err(_) => {}
+                }
+            };
+            let content = frame.map(|frame| serde_json::from_slice::<serde_json::Value>(&frame).unwrap()["content"].take());
+            if content.is_some() {
+                as_it_runs();
+                let answer = r#"{"channel":"rpc","content":{"kind":"response","messageId":"rpc_1_123","success":true}}"#;
+                route_payload(core, answer.as_bytes().to_vec());
+            }
+            (content, asked.join().unwrap())
+        })
+    }
+
+    fn handles_taken(core: &SidecarCore) -> (u64, bool) {
+        let hold = core.hold.get().unwrap().lock().unwrap();
+        (hold.taken, hold.proven)
+    }
+
+    /// Each frame on which the sidecar may open its file goes under a handle taken for it, and
+    /// is believed only once that handle has answered behind the answer. Until then no other
+    /// frame is sent, and a restore tells the sidecar to open the file again.
+    #[test]
+    fn the_sidecar_opens_its_file_only_under_a_handle_taken_for_that() {
+        let dir = fs::canonicalize(scratch("held-opens")).unwrap();
+        let db = dir.join("x.db");
+        fs::write(&db, b"x").unwrap();
+        let unreachable = |answer: Result<String, String>, what: &str| {
+            let refusal = answer.expect_err(what);
+            assert!(refusal.starts_with("ERR_NATIVE_FILE_UNREACHABLE: "), "{what}: {refusal}");
+        };
+        for opening in OPENING_METHODS {
+            let manager = NativeSidecar::default();
+            let entry = held_entry(&manager, &db);
+            let core = Arc::clone(&entry.1);
+            let handle = || core.hold.get().unwrap().lock().unwrap().file.clone().unwrap();
+            let first = handle();
+
+            let (sent, answer) = ask_held(&manager, &entry, "fetchSchema", || {});
+            assert!(sent.is_some() && answer.is_ok(), "{answer:?}");
+            assert_eq!(handles_taken(&core), (0, true), "a call that opens nothing takes none");
+
+            let mut as_it_ran = None;
+            let (sent, answer) = ask_held(&manager, &entry, opening, || as_it_ran = Some(handles_taken(&core)));
+            answer.unwrap_or_else(|e| panic!("{opening}: {e}"));
+            assert_eq!(as_it_ran, Some((1, false)), "{opening}: taken before the sidecar had the frame");
+            assert!(!Arc::ptr_eq(&first, &handle()), "{opening}: another handle");
+            assert_eq!(sent.unwrap().get("openAgain"), None, "{opening}");
+            assert_eq!(handles_taken(&core), (1, true), "{opening}: proven behind the answer");
+
+            let die = || core.hold.get().unwrap().lock().unwrap().dead = true;
+            let (sent, answer) = ask_held(&manager, &entry, opening, die);
+            assert!(sent.is_some());
+            unreachable(answer, "its handle died while the sidecar had the frame");
+            for other in ["fetchSchema", "runQuery", "fetchTableData"] {
+                let (sent, answer) = ask_held(&manager, &entry, other, || {});
+                assert_eq!(sent, None, "{opening}, then {other}: nothing is sent");
+                unreachable(answer, other);
+            }
+            assert!(assert_file_current_before_sending(&core).is_err(), "nor a page read or an export");
+
+            let (sent, answer) = ask_held(&manager, &entry, "restoreUnsavedChanges", || {});
+            answer.unwrap();
+            let sent = sent.unwrap();
+            assert_eq!((&sent["openAgain"], &sent["payload"]), (&true.into(), &serde_json::json!([])), "{opening}");
+            let (sent, answer) = ask_held(&manager, &entry, "fetchSchema", || {});
+            assert!(sent.is_some() && answer.is_ok(), "{answer:?}");
+            let (sent, _) = ask_held(&manager, &entry, "restoreUnsavedChanges", || {});
+            assert_eq!(sent.unwrap().get("openAgain"), None, "{opening}: said once");
+
+            // One that was never answered proves nothing.
+            let envelope = invoke("restoreUnsavedChanges", serde_json::json!([]));
+            let limit = Duration::from_millis(30);
+            let late = tauri::async_runtime::block_on(rpc_awaited_within(&manager, &entry.0, &envelope, limit)).unwrap_err();
+            assert!(late.starts_with("ERR_NATIVE_RPC_TIMEOUT"), "{late}");
+            entry.2.try_recv().expect("it was sent");
+            let (sent, answer) = ask_held(&manager, &entry, "fetchSchema", || {});
+            assert_eq!(sent, None, "{opening}, then one without an answer");
+            unreachable(answer, "behind one without an answer");
+
+            // Nor does an answer that comes once another handle has been taken.
+            let hold = core.hold.get().unwrap();
+            let numbers = [(); 2].map(|()| submit_opening(&core, hold, opening, "{\"content\":{}}", |_| Ok(())).unwrap().1);
+            assert!(assert_held_through(&core, numbers[0]).is_err() && !handles_taken(&core).1, "{opening}");
+            assert!(assert_held_through(&core, numbers[1]).is_ok() && handles_taken(&core).1, "{opening}");
+
+            // Let go with the registry entry, whoever still holds the core.
+            close_all_inner(&manager, "test over");
+            assert!(core.hold.get().unwrap().lock().unwrap().file.is_none(), "{opening}: closed");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where the file cannot be taken for an open, nothing is sent and nothing changes: another
+    /// file at the name is a change, anything else says nothing of the file.
+    #[test]
+    fn a_file_that_cannot_be_taken_for_an_open_is_sent_nothing() {
+        let dir = fs::canonicalize(scratch("held-opens-refused")).unwrap();
+        let (folder, moved) = (dir.join("folder"), dir.join("moved"));
+        fs::create_dir(&folder).unwrap();
+        let db = folder.join("x.db");
+        fs::write(&db, b"x").unwrap();
+        let manager = NativeSidecar::default();
+        let entry = held_entry(&manager, &db);
+        let core = Arc::clone(&entry.1);
+        // As a handle that died: nothing keeps the file where it is.
+        core.let_go();
+        let refusal = || {
+            let hold = core.hold.get().unwrap();
+            let refused = submit_opening(&core, hold, "restoreUnsavedChanges", "{}", |_| -> Result<(), String> { panic!("sent") });
+            assert_eq!(handles_taken(&core), (0, true), "nothing was opened");
+            refused.expect_err("refused")
+        };
+        fs::rename(&db, folder.join("aside")).unwrap();
+        assert!(refusal().starts_with("ERR_NATIVE_FILE_UNREACHABLE: "), "{}", refusal());
+        fs::write(&db, b"another").unwrap();
+        assert!(refusal().starts_with("ERR_NATIVE_FILE_CHANGED: "), "{}", refusal());
+        for opening in OPENING_METHODS {
+            let (sent, answer) = ask_held(&manager, &entry, opening, || {});
+            assert_eq!(sent, None, "{opening}");
+            assert!(answer.unwrap_err().starts_with("ERR_NATIVE_FILE_CHANGED: "), "{opening}");
+        }
+        fs::remove_file(&db).unwrap();
+        fs::rename(folder.join("aside"), &db).unwrap();
+        // The file itself, reached through a link.
+        #[cfg(unix)]
+        {
+            fs::rename(&folder, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, &folder).unwrap();
+            assert!(refusal().starts_with("ERR_NATIVE_FILE_UNREACHABLE: "), "{}", refusal());
+            fs::remove_file(&folder).unwrap();
+            fs::rename(&moved, &folder).unwrap();
+        }
+        #[cfg(windows)]
+        let _ = &moved;
+        let (sent, answer) = ask_held(&manager, &entry, "restoreUnsavedChanges", || {});
+        assert!(sent.is_some() && answer.is_ok(), "the file is back: {answer:?}");
+        close_all_inner(&manager, "test over");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     // -- Windows: the pin's handle -------------------------------------------
 
-    /// The handle `admit_file` reads the pin from, kept as `SidecarHandle::_pin_hold` for
-    /// the sidecar's life, shares read and write but not delete, as SQLite's own does: no
+    /// The same with the handles of Windows and a junction where the file's folder was: a
+    /// frame on which the sidecar may open the file goes only while the file is at its own
+    /// path, and from then on its folder keeps its name again.
+    #[cfg(windows)]
+    #[test]
+    fn a_later_open_takes_the_file_at_its_own_path_and_holds_its_folders() {
+        let dir = scratch("held-later-open");
+        let (folder, moved, other) = (dir.join("folder"), dir.join("moved"), dir.join("other"));
+        for (made, bytes) in [(&folder, b"x"), (&other, b"y")] {
+            fs::create_dir(made).unwrap();
+            fs::write(made.join("x.db"), bytes).unwrap();
+        }
+        let db = fs::canonicalize(&folder).unwrap().join("x.db");
+        let manager = NativeSidecar::default();
+        let entry = held_entry(&manager, &db);
+        assert!(fs::rename(&folder, &moved).is_err(), "control: the open's handle holds the folder");
+        // As a handle that died with its drive.
+        entry.1.let_go();
+        fs::rename(&folder, &moved).expect("nothing holds the folder");
+        let mut seen = Vec::new();
+        for (to, code) in [(&other, "ERR_NATIVE_FILE_CHANGED: "), (&moved, "ERR_NATIVE_FILE_UNREACHABLE: ")] {
+            let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&folder).arg(to).output().unwrap();
+            assert!(made.status.success(), "{made:?}");
+            for opening in OPENING_METHODS {
+                let (sent, answer) = ask_held(&manager, &entry, opening, || {});
+                seen.push((opening, code, sent, answer));
+            }
+            // rmdir removes the junction, never what it leads to.
+            assert!(Command::new("cmd").args(["/c", "rmdir"]).arg(&folder).status().unwrap().success());
+        }
+        fs::rename(&moved, &folder).unwrap();
+        for (opening, code, sent, answer) in seen {
+            assert_eq!(sent, None, "{opening}: {answer:?}");
+            assert!(answer.as_ref().is_err_and(|e| e.starts_with(code)), "{opening}: {answer:?}, not {code}");
+        }
+        for opening in OPENING_METHODS {
+            entry.1.let_go();
+            let (sent, answer) = ask_held(&manager, &entry, opening, || {
+                assert!(fs::rename(&folder, &moved).is_err(), "{opening}: the folder was renamed while the sidecar had the frame");
+            });
+            assert!(sent.is_some() && answer.is_ok(), "{opening}: {answer:?}");
+            assert!(fs::rename(&folder, &moved).is_err(), "{opening}: nor after it");
+        }
+        close_all_inner(&manager, "test over");
+        fs::rename(&folder, &moved).expect("let go with the sidecar");
+        remove_test_dir(&dir);
+    }
+
+    /// The handle `admit_file` reads the pin from, kept (`PinHold`) for the sidecar's life, shares read and write but not delete, as SQLite's own does: no
     /// folder above the database can be renamed while it is held, so none on the bound
     /// path can be swapped for another under the sidecar, and SQLite names the journals
     /// in the database's own folder. Control: the same renames go through once the
@@ -15679,6 +16118,8 @@ mod tests {
     /// the drive is away, attached elsewhere or replaced by its twin no call reaches the sidecar,
     /// the restore among them, and the twin stays as it was. Once it is back the connection has
     /// to be opened again, which restoreUnsavedChanges does; the next Save writes everything.
+    /// `held`: with the shell holding the file as on Windows (`PinHold`). That handle dies with
+    /// its drive and is still dead once the drive is back.
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "needs hdiutil, the native artifacts and the sqlite3 CLI; run: cargo test --lib -- --ignored"]
@@ -15694,9 +16135,9 @@ mod tests {
             assert!(out.status.success(), "{out:?}");
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
-        for file_system in ["HFS+", "APFS", "ExFAT", "MS-DOS"] {
-            let mut drive = Drive::create(dir.join(format!("{file_system}.dmg").replace('+', "")), file_system);
-            let mut twin = Drive::create(dir.join(format!("{file_system}-twin.dmg").replace('+', "")), file_system);
+        for (file_system, held) in [("HFS+", false), ("APFS", false), ("ExFAT", false), ("MS-DOS", false), ("HFS+", true), ("ExFAT", true)] {
+            let mut drive = Drive::create(dir.join(format!("{file_system}-{held}.dmg").replace('+', "")), file_system);
+            let mut twin = Drive::create(dir.join(format!("{file_system}-{held}-twin.dmg").replace('+', "")), file_system);
             for made in [&mut twin, &mut drive] {
                 made.attach(&mount);
                 sqlite3(
@@ -15711,6 +16152,10 @@ mod tests {
             let identity = FileIdentity::of(&db).unwrap();
             let manager = NativeSidecar::default();
             let (core, child) = launch_sidecar(&paths, &bound, false, identity, admitted_folder(&bound)).expect("spawn + handshake");
+            if held {
+                core.hold_from_open(fs::File::open(&db).unwrap());
+            }
+            let handle = || core.hold.get().map(|hold| hold.lock().unwrap().file.clone().unwrap());
             let id = register_sidecar(&manager, SidecarHandle::unclaimed(Arc::clone(&core), child)).expect("register");
             let calls = std::cell::Cell::new(0);
             let call = |method: &str, payload: serde_json::Value, in_session: bool| -> Result<serde_json::Value, String> {
@@ -15743,7 +16188,14 @@ mod tests {
                     assert!(refusal.starts_with(code), "{file_system}, {while_it}: {refusal}");
                 }
             };
+            let first = handle();
+            let dead = |when: &str| {
+                if let Some(file) = &first {
+                    assert!(FileIdentity::of_open(&db, file).is_err(), "{file_system}: the handle of the open answers {when}");
+                }
+            };
             drive.pull();
+            dead("without its drive");
             refused("ERR_NATIVE_FILE_UNREACHABLE: ", "while it is away");
             drive.attach(&dir.join("elsewhere"));
             refused("ERR_NATIVE_FILE_UNREACHABLE: ", "while it is attached elsewhere");
@@ -15758,7 +16210,12 @@ mod tests {
             assert_eq!(FileIdentity::of(&db).unwrap(), identity, "{file_system}: the system gave the drive other numbers, so this run tells nothing");
             let read = call("fetchTableData", serde_json::json!(["big", { "columns": ["rowid", "v"], "limit": 20, "offset": 200 }]), false).unwrap();
             assert_eq!((&read["success"], &read["sessionsLost"]), (&false.into(), &1.into()), "{file_system}: a read on the connection of before: {read}");
+            dead("once its drive is back");
             let answer = restore().unwrap();
+            if let Some(file) = handle() {
+                assert_eq!(FileIdentity::of_open(&db, &file).unwrap().0, identity, "{file_system}: the handle of the restore");
+                assert_eq!(handles_taken(&core), (2, true), "{file_system}: one for the open, one for the restore");
+            }
             let data = &answer["data"];
             assert_eq!(
                 (&data["state"], &data["restored"], &data["of"], &data["reopened"], &data["open"]),

@@ -232,6 +232,48 @@ const CASES = [
         }
     },
     {
+        // What the shell says where it cannot vouch for what the connection was opened on (native.rs submit_opening).
+        name: 'told to open it again, a restore does so though the file answers, and nothing else is told so',
+        async run({ edit, side, codes, restore, save, file, other, lost }) {
+            const told = async () => {
+                const answer = await side.call('restoreUnsavedChanges', [], { openAgain: true });
+                if (answer.success !== true) throw new Error(answer.errorMessage);
+                return said(answer.data);
+            };
+            const big = () => Object.values(other.prepare('SELECT sum(length(v)) FROM big').get())[0];
+            const saved = big();
+            const fill = () => side.change('updateCellBatch', cellEditArgs('big', Array.from({ length: 200 }, (_, i) => ({ rowId: i + 1, column: 'v', value: 'y'.repeat(7000) }))));
+            await side.call('setPragma', ['cache_size', 20]);
+            await edit([[1, 'one'], [2, 'two']]);
+            await side.call('openCellReadSession', CELL);
+            same([await told(), await codes()], [back(1, 1, [1]), 'one two c'], 'with a transaction that stood');
+            same([file(), (await restore()).state, await lost()], ['a b c', 'standing', 0], 'the restore after it');
+            await side.call('runQuery', ["SELECT 'lose:any:1'"]);
+            await side.call('fetchTableData', PAGE);
+            same([await told(), await codes()], [back(1, 1, [1], { reopened: 2 }), 'one two c'], 'with one SQLite took back');
+            // More than the cache holds, so a part of it is in the file.
+            await fill();
+            same([await told(), await codes()], [back(2, 2, [1, 2], { reopened: 3 }), 'one two c'], 'with a part of it in the file');
+            await side.call('runQuery', ['ROLLBACK']);
+            same([file(), big()], ['a b c', saved], 'the file after a ROLLBACK');
+            await edit([[1, 'one'], [2, 'two']]);
+            await fill();
+            for (const [method, payload, openAgain] of [
+                ['restoreUnsavedChanges', [], false], ['restoreUnsavedChanges', [], 'x'], ['restoreUnsavedChanges', [], null],
+                ['runQuery', ['SELECT 1'], true], ['fetchTableData', PAGE, true]
+            ]) {
+                same((await side.call(method, payload, { openAgain })).success, false, method + ' with openAgain ' + openAgain);
+            }
+            same((await restore()).reopened, 3, 'said of one frame only');
+            await save();
+            same([file(), big() === saved], ['one two c', false], 'the Save');
+            same(await told(), { state: 'nothing', reopened: 4, open: false }, 'with nothing unsaved');
+            await edit([[3, 'three']]);
+            await save();
+            same(file(), 'one two three', 'an edit after it');
+        }
+    },
+    {
         name: 'refused while it can only be read, and put back once it can be written',
         skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'its mode does not keep this user from writing',
         async run({ edit, side, codes, restore, dbPath }) {

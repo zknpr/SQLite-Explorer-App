@@ -1877,7 +1877,8 @@ async function initializeDatabase(filename, config) {
 
 /**
  * Closes the connection there is and opens one as `config` says, with nothing
- * of the other's on it. `again` (native engine, openAgain): it stands in for
+ * of the other's on it. The methods that come here are the shell's
+ * OPENING_METHODS (native.rs). `again` (native engine, openAgain): it stands in for
  * that one, so the unsaved changes kept beside it are not given up, and it
  * must reach the same file.
  */

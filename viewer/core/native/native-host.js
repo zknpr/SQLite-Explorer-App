@@ -196,8 +196,8 @@ const tempRoot = (tjs.env.TMPDIR ?? tjs.env.TEMP ?? tjs.env.TMP ?? '/tmp').repla
 /**
  * Whether this process checks which file its open reached (opened-file.js
  * `openNamedFile`, from the runtime's tjs:sqlite `mainFileIdentity`): Unix. On
- * Windows the shell keeps the pinned file from being renamed until the open has
- * it instead (native.rs admit_file).
+ * Windows the shell holds the pinned file at its name instead, with a handle it
+ * takes for each frame on which this process may open the file (native.rs PinHold).
  */
 const checksOpenedFile = path.sep !== '\\';
 
@@ -300,6 +300,14 @@ let activeOpenFoundNoWal = false;
 /** Windows: the file this process's first open reached (`fileIdentityAt`), for the open that stands in for it. */
 let firstOpenedFile = null;
 
+/**
+ * Whether the frame that is running has the shell's word to open the file again
+ * (`openAgain`, which the shell admits from no page): what there is was opened
+ * while nobody held the file at its name (native.rs submit_opening), so that it
+ * answers says nothing. Until the file is opened.
+ */
+let mustOpenAgain = false;
+
 /** The shell installs the pinned reader beside the executable, never at a page-supplied path. */
 async function loadQueryPlanReader(db) {
   const directory = path.dirname(tjs.exePath);
@@ -348,6 +356,7 @@ export async function createNativeEngine(config, again = false) {
   // worker.js closes it before asking for a new one.
   activeDb = null;
   activeOpenFoundNoWal = false;
+  mustOpenAgain = false;
 
   if (boundPath === null) throw new Error('refusing to open a database: this sidecar is not bound to one yet');
   if (config?.path !== boundPath) {
@@ -453,7 +462,7 @@ export async function createNativeEngine(config, again = false) {
     measureReply,
     cellWire: FRAME_CELL_WIRE,
     consoleStop,
-    fileAnswers: () => fileAnswers(db)
+    fileAnswers: () => !mustOpenAgain && fileAnswers(db)
   };
 }
 
@@ -2002,6 +2011,13 @@ async function dispatchFrame(event) {
     // It begins the transaction itself, and says so when one stands.
     if (content?.kind === 'invoke' && content.targetMethod === 'restoreUnsavedChanges' && content.inSession !== undefined) {
       throw new Error('restoreUnsavedChanges begins its own session transaction');
+    }
+    mustOpenAgain = false;
+    if (content?.kind === 'invoke' && content.openAgain !== undefined) {
+      if (content.targetMethod !== 'restoreUnsavedChanges' || content.openAgain !== true) {
+        throw new Error('only restoreUnsavedChanges is told to open the file again');
+      }
+      mustOpenAgain = true;
     }
     servesSessionChange = activeDb !== null && content?.kind === 'invoke' && content.inSession === true;
     refusalNamesSession = servesSessionChange || (activeDb !== null && content?.kind === 'invoke'
