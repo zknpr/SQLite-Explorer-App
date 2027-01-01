@@ -351,6 +351,24 @@ test('a console run that took them along changed nothing, and they are there', a
   assert.equal((await undo(host)).performed, true, 'no barrier stands in the way');
 });
 
+test('a stopped write with nothing unsaved says that it was taken back, not that nothing was', async () => {
+  const { host, bridge, told } = await keepingSession();
+  const { nativeRpc } = bridge;
+  bridge.nativeRpc = async (dbId: string, json: string) => {
+    const { content } = JSON.parse(json);
+    const answer = JSON.parse(await nativeRpc(dbId, json));
+    if (content.targetMethod === 'restoreUnsavedChanges') answer.content.data = { state: 'nothing', open: false };
+    if (content.targetMethod === 'runConsole') {
+      Object.assign(answer.content, { sessionsLost: 1, ...OPEN });
+      Object.assign(answer.content.data, { error: 'statement 1: Stopped', stopped: true, mutated: false, rolledBack: true, rolledBackTo: 'transaction', rolledBackBy: 'error' });
+    }
+    return JSON.stringify(answer);
+  };
+  const run = await host.invoke('runConsole', ["UPDATE t SET v = 'x'", {}]) as Content;
+  assert.match(run.notice, /^Stopped\. SQLite rolled back the open transaction, with this run's changes; a\.db had no unsaved changes\.$/);
+  assert.deepEqual([run.rolledBackTo, told('changesLost')], ['transaction', []]);
+});
+
 test('a console run whose answer was lost: what the probe brings back is not saved by it', async () => {
   const { host, edit, bridge, lose, engine, order } = await keepingSession();
   await edit('one');

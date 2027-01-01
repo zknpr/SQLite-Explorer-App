@@ -2421,9 +2421,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     /**
      * The answer of a run in which a failure took the session transaction back,
      * once what was unsaved before it is put back or kept (putBack): the run left
-     * nothing, and took nothing.
+     * nothing, and took nothing. Not so for a run the user stopped with nothing
+     * unsaved before it: that its own changes went is what consoleStopNotice says.
      */
     function withChangesKept(entry, result, kept, unsaved) {
+        if (result?.stopped === true && !unsaved) return result;
         if (result?.rolledBack !== true || result.rolledBackTo !== 'transaction' || result.rolledBackBy !== 'error') return result;
         const { rolledBackTo: _to, rolledBackBy: _by, ...rest } = result;
         const before = !unsaved || kept === 'part' ? null
