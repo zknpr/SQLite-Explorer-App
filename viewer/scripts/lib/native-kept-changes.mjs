@@ -279,6 +279,44 @@ const CASES = [
         }
     },
     {
+        name: 'a second loss before the first is told: the changes between them do not come back alone',
+        async run({ edit, side, lose, restore, codes, file }) {
+            await side.call('runQuery', ["SELECT 'lose:keep:1'"]);
+            await edit([[1, 'one']]);
+            await edit([[2, 'two']]);
+            await lose();
+            same([await restore(), await codes()], [{ state: 'lost', of: 2, open: false }, 'a b c'], 'the restore');
+            same((await restore()).state, 'nothing', 'asked again');
+            await edit([[3, 'three']]);
+            await lose();
+            const { state, restored: back } = await restore();
+            same([state, back, await codes(), file()], ['restored', 1, 'a b three', 'a b c'], 'the next one');
+        }
+    },
+    {
+        name: 'what an answer said is gone is said again until something is done: that answer may be lost',
+        async run({ edit, side, lose, ask }) {
+            const answers = async () => {
+                await lose();
+                const { restored, of, said, before } = await ask();
+                return [restored, of, said, before];
+            };
+            await edit([[1, 'one']]);
+            await side.console("UPDATE t SET code = 'console' WHERE id = 3");
+            same(await answers(), [1, 2, 1, undefined], 'a part');
+            const part = { said: 1, restored: 1, of: 2, stoppedBy: 'console' };
+            same(await answers(), [1, 1, 1, [part]], 'lost again');
+            same(await answers(), [1, 1, 1, [part]], 'and again');
+            await edit([[2, 'two']]);
+            same(await answers(), [2, 2, undefined, undefined], 'after a change');
+            await lose();
+            await edit([[3, 'three']]);
+            const { state, lost, said } = await ask();
+            same([state, lost, said, (await ask()).said], ['standing', 2, 2, 2], 'a change came first');
+            same(await answers(), [1, 1, 2, [{ said: 2, restored: null }]], 'lost again behind it');
+        }
+    },
+    {
         name: 'a loss at any call of a change, a console write or a Save leaves the file as it was',
         async run({ side, codes, file, restore, edit }) {
             let losses = 0;
@@ -375,6 +413,7 @@ async function withLane(binary, scratch, dbPath, run) {
         const CODES = "SELECT coalesce(group_concat(code, ' '), '') AS codes FROM (SELECT code FROM t ORDER BY id)";
         const lost = async () => (await side.call('ping')).sessionsLost ?? 0;
         const failing = (action) => withoutLog(dbPath, action);
+        const ask = async () => (await ok(side.call('restoreUnsavedChanges'))).data;
         let reads = 0;
         await run({
             side, other, change, lost, failing,
@@ -383,7 +422,12 @@ async function withLane(binary, scratch, dbPath, run) {
             codes: async () => (await side.rows(CODES))[0][0],
             file: () => other.prepare(CODES).get().codes,
             save: () => ok(side.call('runQuery', ['COMMIT'])),
-            restore: async () => (await ok(side.call('restoreUnsavedChanges'))).data,
+            /** `said` and `before` have a case of their own. */
+            async restore() {
+                const { said, before, ...answer } = await ask();
+                return answer;
+            },
+            ask,
             /** SQLite's own failure: a page is read from a log that was cut short. */
             async lose() {
                 const before = await lost();

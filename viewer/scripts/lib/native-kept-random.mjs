@@ -30,7 +30,7 @@ const SCHEMA = [
 const KEY = [{ identifier: 'k1', declaredType: 'TEXT', position: 1 }, { identifier: 'k2', declaredType: 'INTEGER', position: 2 }];
 const keyId = ([k1, k2]) => encodePrimaryKeyRecordId(KEY, [k1, BigInt(k2)]);
 
-function generator(seed) {
+export function generator(seed) {
     let s = (seed * 2654435761 + 12345) >>> 0;
     const next = () => {
         s = (s + 0x6d2b79f5) >>> 0;
@@ -76,7 +76,7 @@ const exact = (column) => "typeof(" + column + ") || ':' || CASE typeof(" + colu
 
 /** Every table's rows, exactly, and the schema, as one text a table. */
 const TABLES_SQL = "SELECT name FROM sqlite_schema WHERE type = 'table' AND (name NOT LIKE 'sqlite_%' OR name = 'sqlite_sequence') ORDER BY name";
-async function dump(read) {
+export async function dump(read) {
     const out = {};
     out['(schema)'] = JSON.stringify(await read("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name"));
     for (const [table] of await read(TABLES_SQL)) {
@@ -85,7 +85,7 @@ async function dump(read) {
     }
     return out;
 }
-function differences(a, b) {
+export function differences(a, b) {
     return [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(name => a[name] !== b[name])
         .map(name => name + ':\n      subject ' + String(a[name]).slice(0, 700) + '\n      twin    ' + String(b[name]).slice(0, 700));
 }
@@ -196,7 +196,8 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
         entry(...answers);
         made.push(before);
         const asked = await subject.call('restoreUnsavedChanges');
-        same(asked.data, { state: 'standing', lost, open: true }, 'a restore asked for too late');
+        const { said, ...answer } = asked.data;
+        same([answer, Number.isSafeInteger(said)], [{ state: 'standing', lost, open: true }, true], 'a restore asked for too late');
         await compareTables('after a loss that was left');
     }
     /** Back to what the page held then; what it has told the engine to drop stays gone. */
@@ -289,7 +290,7 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
             return;
         }
         // Nothing was unsaved, so the failure took nothing with it.
-        if (failed && made.length === 0 && /disk I\/O error|took the unsaved changes back/.test(String(answer.errorMessage ?? answer.data?.error))) {
+        if (failed && made.length === 0 && /disk I\/O error|took it back/.test(String(answer.errorMessage ?? answer.data?.error))) {
             armed = false;
             return;
         }

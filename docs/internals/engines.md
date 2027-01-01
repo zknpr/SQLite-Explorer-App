@@ -532,7 +532,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     method: told as a loss (`noteLostSession`). The history is cleared, a waiting Save ends, the table is loaded again and a message that stays
     says it (`changesLost`); an answer that names its own loss is left to its caller. A sidecar that ended retires the
     database, as ever.
-  A change may get in before the count of a loss that came between two frames arrives (`standing`). The shell's own
+  A change may get in before the count of a loss that came between two frames arrives (`standing`): the earlier ones are
+  told as lost and it stays, but an undo or redo is taken back with its history, and a `COMMIT` in the SQL console that
+  got in so saved none of them. Where nothing was unsaved and only a part of what had been undone again is back, all of
+  it is given up and nobody is told: what was made before the last Save can still be undone. The shell's own
   exports answer the page with no count, so the host asks (`ping`) before one, in its turn, and after one that failed
   (`exportInTurn`). The native lane's `lost-session` cases hold this.
 - **`restoreUnsavedChanges`** (no argument, never `inSession`) begins a deferred transaction, writes the entries back
@@ -546,7 +549,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     many of those the message that lost them had made itself (a console run's statements before the one that failed),
     the barrier that stopped it or null, the ids of the entries now applied and now undone that the page still holds,
     and how many it had let go of that are not as the file has them. Asked again before anything else is done, it says
-    the same again: the answer may have been lost on its way.
+    the same again: the answer may have been lost on its way. Where something is gone for good the answer has a number
+    (`said`), and until something is done the answers after it, those after another loss too, repeat it as `before`.
+    The host keeps the last number it heard and counts what came with a later one (`withUnheard`).
   - `{state: 'refused', code, message, of, own}`: nothing was changed, no transaction is open and the copy is kept, so it can
     be asked for again. `conflict` (another program changed what it would write, or a constraint), `unreadable` (the
     file cannot be read or is locked, or SQLite took this transaction back too), `full`, `failed`. A loss inside a

@@ -63,12 +63,20 @@ export function createKeptChanges(env) {
   let failuresSeen = 0;
   /** The last restore's answer, while nothing was done since: one that got lost on its way is asked for again. */
   let told = null;
+  /**
+   * What the last answers said is gone for good, while nothing was done since: the next answer says it again as
+   * `before`, for a page that never got one of them (by its number, `said`). restored: null where what is gone
+   * came before all that is there.
+   */
+  let missing = [];
+  let said = 0;
 
   const isEmpty = () => changes.count === 0 && changes.barrier === null;
 
   function empty() {
     changes = noChanges();
     told = null;
+    missing = [];
     noted = [];
     givenUp = 0;
     copyDue = null;
@@ -77,7 +85,7 @@ export function createKeptChanges(env) {
   }
 
   function giveUp() {
-    const gone = changes.count;
+    const gone = givenUp + changes.count;
     empty();
     givenUp = gone;
   }
@@ -94,6 +102,7 @@ export function createKeptChanges(env) {
 
   function add({ id, operation, reason, counted }) {
     told = null;
+    missing = [];
     if (counted) changes.count += 1;
     if (id !== undefined && !changes.first.has(id)) changes.first.set(id, operation);
     // The entry before it was never copied: a gap.
@@ -155,6 +164,7 @@ export function createKeptChanges(env) {
       if (changes.lost) return;
       changes = noChanges();
       told = null;
+      missing = [];
       noted = [];
       copyDue = null;
     },
@@ -243,10 +253,19 @@ export function createKeptChanges(env) {
       // Said once: a later loss is not to be told with what this one cost.
       const gone = givenUp;
       givenUp = 0;
-      if (open === true) return { answer: told ?? { state: 'standing', lost: gone } };
+      if (open === true) {
+        if (gone > 0) missing = [{ said: ++said, restored: null }];
+        return { answer: told ?? { state: 'standing', lost: gone, ...(missing.length > 0 ? { said } : {}) } };
+      }
       if (!changes.lost) {
         if (open === null && !isEmpty()) return { answer: refused('unreadable', 'The database is not open.') };
         return { answer: gone > 0 ? { state: 'lost', of: gone } : { state: 'nothing' } };
+      }
+      if (gone > 0) {
+        // Lost a second time before the first was told: what is on the list came after what is gone, and was never one state with it.
+        const of = gone + changes.count;
+        empty();
+        return { answer: { state: 'lost', of } };
       }
       const { operations, dropped, first } = changes;
       const last = new Map(operations.map(([id, operation], index) => [id, { operation, index }]));
@@ -291,6 +310,11 @@ export function createKeptChanges(env) {
         state: 'restored', restored: operations.length, of: changes.count, own: changes.own, stoppedBy: changes.barrier,
         applied: applied.sort(ascending), redoable: redoable.sort(ascending), others
       };
+      if (missing.length > 0) answer.before = missing;
+      if (operations.length < changes.count) {
+        missing = [...missing, { said: ++said, restored: operations.length, of: changes.count, stoppedBy: changes.barrier }];
+      }
+      if (missing.length > 0) answer.said = said;
       told = answer;
       changes.lost = false;
       changes.own = 0;

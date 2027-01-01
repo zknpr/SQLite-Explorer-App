@@ -239,8 +239,12 @@ const ANSWERED_WHILE_HELD = new Set([
     'getViewDefinition', 'validateViewDefinition', 'previewViewDefinition', 'findDependentIndexes', 'getImportTarget',
     'historyEntriesHeld', 'dropHistoryEntries', 'startKeyOrderRead'
 ]);
-/** The failure of a change SQLite took back before it was answered as made (putBack). */
+/** The calls that undo or redo: what they write is a step of a history, and nothing without it. */
+const REPLAYS = new Set(['undoHistoryEntry', 'redoHistoryEntry', 'undoModification', 'redoModification']);
+/** The failure of a change SQLite took back before it was answered as made (putBack), in the words of sqljs-shim.js. */
 const CHANGE_NOT_KEPT = 'The change could not be made: an error while the file was read or written took it back.';
+/** What a change can fail with that went on after the loss: it names nothing the user did. */
+const AFTER_A_LOSS = /^no such (savepoint: |table: (temp\.)?"?__sqlx_)/;
 /** A refresh of the page that leaves its pinned rows on their records: nothing it shows has changed. */
 const NOTHING_CHANGED = { rowIdentity: { table: null, removedRowIds: [], movedRowIds: [] } };
 
@@ -1896,27 +1900,41 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             countLosses(entry, nativeDbId, back);
             answer = back.success === true ? back.data
                 : /^Unknown method/.test(back.errorMessage ?? '') ? null
-                    : { state: 'refused', code: 'failed', message: back.errorMessage, of: 0, own: 0 };
+                    : { state: 'refused', code: 'failed', message: back.errorMessage, of: 0, own: 0, open: false };
         } catch (error) {
             const failure = nativeCallFailed(entry, nativeDbId, 'restoreUnsavedChanges', error);
             // No answer, and the sidecar may have them back: it says the same again when it is asked again.
             answer = isShellError(failure, 'ERR_NATIVE_METHOD_UNLISTED') ? null
-                : { state: 'refused', code: 'unreadable', message: errorText(failure), of: 0, own: 0 };
+                : { state: 'refused', code: 'unreadable', message: errorText(failure), of: 0, own: 0, open: false };
         }
+        answer = withUnheard(entry, nativeDbId, answer);
         // Closed or retired meanwhile, which told the user what it had to.
         if (!runsOn(entry, nativeDbId)) return 'gone';
-        // A change that was made, and went before its answer did: nothing of it is kept.
-        if (content?.success === true && method !== 'runConsole' && answer?.own > 0) {
-            Object.assign(content, { success: false, data: undefined, errorMessage: CHANGE_NOT_KEPT });
+        if (answer?.state === 'standing' && answer.open && REPLAYS.has(method)) {
+            // An undo or redo of a history that goes with the loss: standing alone it would be a change nobody knows of.
+            await callInTurn(entry, nativeDbId, 'runQuery', ['ROLLBACK'])
+                .catch(error => console.warn('Taking back an undo or redo behind a loss failed:', error));
+            answer = { state: 'lost', of: answer.lost, open: false };
+            if (!runsOn(entry, nativeDbId)) return 'gone';
+        }
+        if (madeAndGone(content, method, answer)) {
+            if (method === 'runConsole') {
+                // As the engine answers a run whose change it knew to be gone.
+                Object.assign(content.data, { mutated: false, rolledBack: true, rolledBackTo: 'transaction', rolledBackBy: 'error', error: CHANGE_NOT_KEPT });
+            } else Object.assign(content, { success: false, data: undefined, errorMessage: CHANGE_NOT_KEPT });
+        } else if (content?.success === false && AFTER_A_LOSS.test(content.errorMessage)) {
+            content.errorMessage = CHANGE_NOT_KEPT;
         }
         const had = unsaved ?? entry.step?.unsaved ?? entry.tracker.hasUncommittedChanges();
         const failed = entry.held ? entry.held.failed
             : content !== null && (content.success === false || (method === 'runConsole' && content.data?.rolledBackBy === 'error'));
-        if (answer?.state === 'refused' && !had) {
-            // Only changes that were all undone: not worth waiting for.
+        if (!had && !answersChange(content, method) && (answer?.state === 'refused' || (answer?.state === 'restored' && keptBy(answer, had, failed) !== 'all'))) {
+            // Only changes that were all undone: not worth waiting for, and with a part of them back there would be
+            // something unsaved. What was made before the last Save can be undone as before.
             await callInTurn(entry, nativeDbId, 'runQuery', ['ROLLBACK'])
                 .catch(error => console.warn('Giving up undone changes failed:', error));
-            answer = { state: 'nothing', open: false };
+            answer = { state: 'restored', restored: 0, of: 0, own: 0, stoppedBy: null, applied: [], redoable: [], others: 0, open: false };
+            if (runsOn(entry, nativeDbId)) await followPart(entry, nativeDbId, answer);
             if (!runsOn(entry, nativeDbId)) return 'gone';
         }
         const kept = keptBy(answer, had, failed);
@@ -1928,10 +1946,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // Whether a loss names itself is read from the answer as it came.
         if (kept !== 'lost') say();
         if (kept === 'held') {
+            // A COMMIT in the console that came first ended a transaction of its own: it saved none of them.
+            if (method === 'runConsole' && content?.data?.committed === true) content.data.committed = false;
             holdChanges(entry, answer, failed);
             return kept;
         }
         const wasHeld = entry.held !== null;
+        if (kept === 'lost' && wasHeld && answer?.open) {
+            // A change came in before the restore that was asked for first, whose answer was lost: the history has no
+            // entry for what stands there, and the user is about to be told that nothing does.
+            await callInTurn(entry, nativeDbId, 'runQuery', ['ROLLBACK'])
+                .catch(error => console.warn('Giving up what stands beside the history failed:', error));
+            if (!runsOn(entry, nativeDbId)) return 'gone';
+        }
         releaseHeld(entry, kept === 'all');
         if (kept === 'lost') {
             if (content !== null) noteLostSession(entry, content, method, unsaved, raised);
@@ -1958,6 +1985,39 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
         updateTitle();
         return kept;
+    }
+
+    /** Whether `content` answers a change as made. */
+    function answersChange(content, method) {
+        if (content?.success !== true || method === 'runQuery' || ANSWERED_WHILE_HELD.has(method)) return false;
+        return method !== 'runConsole' || content.data?.mutated === true;
+    }
+
+    /**
+     * Whether such a change is not there any more: it went before its answer
+     * did, and was not put back. One that is kept may come back with the rest,
+     * and an answer of 'standing' says that it stands.
+     */
+    function madeAndGone(content, method, answer) {
+        return answersChange(content, method) && (answer?.state === 'lost' || (answer?.state === 'restored' && answer.restored < answer.of));
+    }
+
+    /**
+     * An answer may come after one that got lost on its way. Its `before` is
+     * what such ones said is gone (kept-changes.js), each with its number, and
+     * is missing still.
+     */
+    function withUnheard(entry, nativeDbId, answer) {
+        const heard = entry.heardMissing?.nativeDbId === nativeDbId ? entry.heardMissing.said : 0;
+        if (Number.isSafeInteger(answer?.said)) entry.heardMissing = { nativeDbId, said: answer.said };
+        const unheard = answer?.state === 'restored' && Array.isArray(answer.before) ? answer.before.filter(({ said }) => !(said <= heard)) : [];
+        if (unheard.length === 0) return answer;
+        // What is gone came before what is back: that is no state the user ever had.
+        if (unheard.some(({ restored }) => restored === null)) return { state: 'lost', of: answer.of, open: answer.open };
+        return {
+            ...answer, of: unheard.reduce((sum, { of, restored }) => sum + of - restored, answer.of),
+            stoppedBy: answer.restored < answer.of ? answer.stoppedBy : unheard.at(-1).stoppedBy
+        };
     }
 
     /** What an answer of restoreUnsavedChanges means (putBack); `failed`: what the failed call had done itself is not missed. */
@@ -5493,8 +5553,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // the session, or may keep it from being saved: its error
                     // names only itself.
                     if (discarded && result.rolledBackBy === 'error') noteLoss(entry);
-                    const loss = !result?.error ? null
-                        : discarded ? unsavedDiscarded(entry) : damageWarning(entry, result.error);
+                    const loss = discarded && (result.error || result.rolledBackBy === 'error') ? unsavedDiscarded(entry)
+                        : result?.error ? damageWarning(entry, result.error) : null;
                     const later = result?.error ? changedAfterOwnEnd(entry, result) : null;
                     return loss === null && later === null ? result
                         : { ...result, notice: [result.notice, loss, later].filter(Boolean).join(' ') };

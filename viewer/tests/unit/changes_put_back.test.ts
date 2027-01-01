@@ -150,6 +150,122 @@ test('a change answered as made that went before its answer did is no change', a
   assert.deepEqual([(await undo(host)).performed, (await undo(host)).performed], [true, false]);
 });
 
+test('a change answered as made that is back with the rest stays one, and so does one that is kept', async () => {
+  for (const answer of [part(2, 2, { own: 1, stoppedBy: null }), refused('conflict', { of: 2, own: 1 })]) {
+    const { host, edit, failNext, answers, told } = await keepingSession();
+    await edit('one');
+    answers.push(answer);
+    failNext('updateCellBatch', { success: true, errorMessage: undefined, data: { history: { id: 2, bytes: 10, cells: 1, rows: 1 }, moved: [] } });
+    await edit('two');
+    assert.deepEqual([host.hasUnsavedChanges(), told('changesLost'), told('changesPartlyBack')], [true, [], []]);
+    if (answer.state === 'restored') assert.deepEqual([(await undo(host)).performed, (await undo(host)).performed, (await undo(host)).performed], [true, true, false]);
+  }
+});
+
+test('a change or a console run answered as made that was given up with the rest is none', async () => {
+  for (const method of ['updateCellBatch', 'runConsole']) {
+    const { host, edit, failNext, answers, told } = await keepingSession();
+    await edit('one');
+    answers.push({ state: 'lost', of: 2, open: false });
+    failNext(method, { success: true, errorMessage: undefined, ...(method === 'runConsole'
+      ? { data: { results: [], mutated: true, rolledBack: false, committed: false }, nativeSession: { open: true } }
+      : { data: { history: { id: 2, bytes: 10, cells: 1, rows: 1 }, moved: [] } }) });
+    if (method === 'runConsole') {
+      const run = await host.invoke('runConsole', ["UPDATE t SET v = 'two'", {}]) as any;
+      assert.deepEqual([run.mutated, run.rolledBackBy], [false, 'error']);
+      assert.match(JSON.stringify(run), /were discarded/);
+    } else {
+      await assert.rejects(edit('two'), /The change could not be made/);
+      assert.equal(told('changesLost').length, 1);
+    }
+    assert.equal(host.hasUnsavedChanges(), false, method);
+  }
+});
+
+test('an answer that got lost had said what is gone: the next one tells the user', async () => {
+  for (const [before, expected] of [
+    [{ said: 1, restored: 1, of: 2, stoppedBy: 'console' }, { part: [[1, 2, 'console']], lost: 0, unsaved: true }],
+    [{ said: 1, restored: null }, { part: [], lost: 1, unsaved: false }]
+  ] as const) {
+    const { host, edit, lose, answers, told, order } = await keepingSession();
+    await edit('one');
+    answers.push(() => { throw new Error('ERR_NATIVE_RPC_TIMEOUT: restoreUnsavedChanges'); }, { ...part(1, 1, { stoppedBy: null }), said: 1, before: [before] });
+    lose();
+    await read(host);
+    assert.equal(told('changesHeld').length, 1);
+    await host.tryHeldChanges(host.activeDatabaseId());
+    assert.deepEqual({
+      part: told('changesPartlyBack').map(({ restored, of, stoppedBy }: any) => [restored, of, stoppedBy]),
+      lost: told('changesLost').length, unsaved: host.hasUnsavedChanges()
+    }, expected);
+    assert.equal(order().includes('ROLLBACK'), before.restored === null);
+    // Said again after another loss, it is known.
+    if (before.restored === null) await edit('two');
+    lose();
+    await read(host);
+    assert.deepEqual([told('changesPartlyBack').length, told('changesLost').length], [expected.part.length, expected.lost]);
+  }
+});
+
+test('a COMMIT in the console behind a loss saved nothing of what was lost, also where that is not known yet', async () => {
+  const { host, edit, answers, failNext, told } = await keepingSession();
+  await edit('one');
+  answers.push(() => { throw new Error('ERR_NATIVE_RPC_TIMEOUT: restoreUnsavedChanges'); }, { state: 'nothing', open: false });
+  failNext('runConsole', { success: true, errorMessage: undefined, nativeSession: { open: false },
+    data: { results: [], mutated: false, rolledBack: false, committed: true } });
+  await host.invoke('runConsole', ['COMMIT', {}]);
+  assert.deepEqual([host.hasUnsavedChanges(), told('changesHeld').length, told('changesLost').length], [true, 1, 0]);
+  await host.tryHeldChanges(host.activeDatabaseId());
+  assert.deepEqual([host.hasUnsavedChanges(), told('changesLost').length], [false, 1]);
+});
+
+test('an undo that got in before the restore goes with the history it was of', async () => {
+  const { host, edit, failNext, answers, told, order } = await keepingSession();
+  await edit('one');
+  await host.saveToDisk();
+  await edit('two');
+  answers.push({ state: 'standing', lost: 1, said: 1, open: true });
+  failNext('undoHistoryEntry', { success: true, errorMessage: undefined, data: { performed: true } });
+  const outcome = await undo(host).catch((error: Error) => error.message);
+  await settled();
+  assert.notEqual((outcome as any).performed, true);
+  assert.deepEqual([order().filter(sent => sent === 'ROLLBACK').length, told('changesLost').length, host.hasUnsavedChanges()], [1, 1, false]);
+});
+
+test('the first change, made and kept, whose restore is not answered: it is waited for, not given up', async () => {
+  const { host, edit, failNext, answers, told, order } = await keepingSession();
+  answers.push(() => { throw new Error('ERR_NATIVE_RPC_TIMEOUT: restoreUnsavedChanges'); }, part(1, 1, { stoppedBy: null }));
+  failNext('updateCellBatch', { success: true, errorMessage: undefined, data: { history: { id: 1, bytes: 10, cells: 1, rows: 1 }, moved: [] } });
+  await edit('one');
+  assert.deepEqual([order().includes('ROLLBACK'), told('changesHeld').length, host.hasUnsavedChanges()], [false, 1, true]);
+  await host.tryHeldChanges(host.activeDatabaseId());
+  assert.deepEqual([told('changesHeld').at(-1).back, told('changesLost').length, (await undo(host)).performed], [true, 0, true]);
+});
+
+test('nothing was unsaved, and what is back would be: it is taken back, and what was saved can still be undone', async () => {
+  for (const answer of [part(1, 3, { stoppedBy: 'view' }), refused('unreadable')]) {
+    const { host, edit, lose, answers, told, order } = await keepingSession();
+    await edit('one');
+    await host.saveToDisk();
+    await edit('two');
+    await undo(host);
+    answers.push(answer, part(1, 1));
+    lose();
+    await read(host);
+    await settled();
+    assert.equal(order().includes('ROLLBACK'), true);
+    assert.deepEqual([host.hasUnsavedChanges(), told('changesLost'), told('changesPartlyBack'), told('changesHeld')], [false, [], [], []]);
+    assert.deepEqual([(await redo(host)).performed, (await undo(host)).performed], [false, true]);
+  }
+});
+
+test('a change that fails only because the loss came first says so in words', async () => {
+  const { edit, failNext } = await keepingSession();
+  await edit('one');
+  failNext('updateCellBatch', { errorMessage: 'no such savepoint: sp_create_table_1' });
+  await assert.rejects(edit('two'), /^Error: The change could not be made: an error while the file was read or written took it back\.$/);
+});
+
 test('an undo or a redo that fails is still there to be made', async () => {
   const { host, edit, failNext, told } = await keepingSession();
   await edit('one');
@@ -467,6 +583,17 @@ test('Auto-Commit: a change whose Save failed and could not be put back is held,
   answers.push(refused('full'));
   await edit('one');
   assert.deepEqual([told('changeNotSaved'), told('changesHeld').length, host.hasUnsavedChanges()], [[], 1, true]);
+});
+
+test('held for an answer that got lost, and a change had come first: told as lost, and nothing of it stands', async () => {
+  const { host, edit, failNext, answers, told, order, engine } = await keepingSession();
+  await edit('one');
+  failNext('getTableInfo');
+  answers.push(() => { throw new Error('ERR_NATIVE_RPC_TIMEOUT: restoreUnsavedChanges'); }, { state: 'standing', lost: 1, open: true });
+  await assert.rejects(read(host));
+  assert.equal(told('changesHeld').at(-1)!.held, true);
+  await host.tryHeldChanges(host.activeDatabaseId());
+  assert.deepEqual([order().includes('ROLLBACK'), told('changesLost').length, host.hasUnsavedChanges(), engine.saved], [true, 1, false, []]);
 });
 
 test('held changes that are given up by the engine after all are told as lost', async () => {

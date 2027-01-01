@@ -26,7 +26,8 @@ const PREFIX = `import { Database as LaneDatabase } from 'tjs:sqlite';
   };
   const meet = (db, sql) => {
     // query_only is a flag of the connection: no file is read for it, and a connection that could not set it is disabled.
-    if (what === 'off' || /query_only/.test(String(sql)) || (/^(keep|slow)$/.test(what) && !/sqlite_explorer_keep_begin/.test(String(sql)))
+    // And a ROLLBACK ends its transaction without a word of what the disk did.
+    if (what === 'off' || /query_only/.test(String(sql)) || String(sql) === 'ROLLBACK' || (/^(keep|slow)$/.test(what) && !/sqlite_explorer_keep_begin/.test(String(sql)))
       || (what === 'commit' && String(sql) !== 'COMMIT') || (what === 'page' && !/"big"[^]* LIMIT /.test(String(sql)))) return;
     if (what === 'slow') {
       what = 'off';

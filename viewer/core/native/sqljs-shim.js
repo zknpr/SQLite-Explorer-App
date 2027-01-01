@@ -1275,7 +1275,8 @@ export function createShimDatabase(config = {}, deps = {}) {
             // Ended by the worker or the console's user: what follows is no part of it.
             sessionHeld = false;
         } else if (!WITHOUT_SESSION_SQL.test(text)) {
-            throw new Error('SQLite took the unsaved changes back, so this change was not made.');
+            // As desktop-host.js CHANGE_NOT_KEPT: what becomes of the changes before it is the host's to say.
+            throw new Error('The change could not be made: an error while the file was read or written took it back.');
         }
     });
 
