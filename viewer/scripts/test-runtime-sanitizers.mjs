@@ -58,8 +58,9 @@ const variants = {
 /**
  * Defects the lane must catch, as exact replacements in query-plan.c. A
  * mutation whose anchor is gone fails the run, so the control arm cannot
- * silently stop covering code that was rewritten. The kept rows' defects run
- * against the native runtime's SQLite alone, where the driver checks them.
+ * silently stop covering code that was rewritten. The kept rows' defects and the
+ * file read's run against the native runtime's SQLite alone, where the driver
+ * checks them.
  */
 const mutations = [
   ['pack descriptor one byte short',
@@ -146,6 +147,12 @@ const mutations = [
 ];
 
 const keptRowMutations = [
+  ['a file that cannot be read passes for read',
+    'rc = file->pMethods->xRead(file, header, (int) sizeof header, 0);',
+    '(void) header;'],
+  ['an empty file passes for one that cannot be read',
+    '        if (rc == SQLITE_IOERR_SHORT_READ) rc = SQLITE_OK;\n',
+    ''],
   ['a kept row fails with the code of the copy\'s own database',
     '    sqlite3_result_error(context, message, -1);\n}\n\nstatic void keep_stop_read',
     '    sqlite3_result_error(context, message, -1);\n    if (rc) sqlite3_result_error_code(context, rc);\n}\n\nstatic void keep_stop_read'],

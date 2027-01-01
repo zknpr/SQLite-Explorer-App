@@ -24,7 +24,10 @@
  *   - keep_*: gives back every kept value as it was stored, whatever became
  *     of the transaction and the connection it was kept from; refuses a call
  *     without the token; and a copy that fails, a full one included, leaves
- *     the caller's transaction and the copies before it alone (check_keep).
+ *     the caller's transaction and the copies before it alone (check_keep);
+ *   - file_read: 0 for every file that answers, an empty one included, and
+ *     the read's own code for one that does not, also where SQLite still
+ *     answers the database from its cache (check_file_read).
  * The SQL oracles run in UTF-8 databases only, where engines use them.
  */
 #include <math.h>
@@ -32,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "sqlite3.h"
 
 int sqlite_explorer_register_query_plan(void);
@@ -1160,6 +1164,49 @@ static void check_keep(int encoding) {
     if (sqlite3_memory_used() != memory) fail("a cleared copy kept memory", "SELECT sqlite_explorer_keep_clear(?1)");
 }
 
+/* ---- the read of the main file -------------------------------------------- */
+
+static int file_read_fails(sqlite3_file *file, void *out, int amount, sqlite3_int64 offset) {
+    (void) file; (void) out; (void) amount; (void) offset;
+    return SQLITE_IOERR_READ;
+}
+
+static void file_read_is(sqlite3 *db, sqlite3_int64 want, const char *what) {
+    static const char *const sql = "SELECT sqlite_explorer_file_read()";
+    sqlite3_stmt *stmt = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, 0) != SQLITE_OK || sqlite3_step(stmt) != SQLITE_ROW) fail(sqlite3_errmsg(db), sql);
+    else if (sqlite3_column_int64(stmt, 0) != want) fail(what, sql);
+    sqlite3_finalize(stmt);
+}
+
+static void check_file_read(void) {
+    const char *folder = getenv("TMPDIR");
+    char name[1024];
+    snprintf(name, sizeof name, "%s/file-read-XXXXXX", folder && *folder ? folder : "/tmp");
+    int made = mkstemp(name);
+    if (made < 0) { fail("no temporary file", name); return; }
+    close(made);
+    sqlite3 *db = 0;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) { fail("no database in memory", name); return; }
+    file_read_is(db, SQLITE_OK, "a database in memory did not pass for read");
+    sqlite3_close(db);
+    sqlite3_file *file = 0;
+    if (sqlite3_open(name, &db) != SQLITE_OK || sqlite3_file_control(db, 0, SQLITE_FCNTL_FILE_POINTER, &file) != SQLITE_OK || !file) { fail("no database file", name); return; }
+    file_read_is(db, SQLITE_OK, "an empty file did not pass for read");
+    if (sqlite3_exec(db, "CREATE TABLE t(a); INSERT INTO t VALUES (1); BEGIN; SELECT * FROM t", 0, 0, 0) != SQLITE_OK) fail(sqlite3_errmsg(db), name);
+    file_read_is(db, SQLITE_OK, "a file did not pass for read");
+    const sqlite3_io_methods *methods = file->pMethods;
+    sqlite3_io_methods failing = *methods;
+    failing.xRead = file_read_fails;
+    file->pMethods = &failing;
+    if (sqlite3_exec(db, "SELECT * FROM t", 0, 0, 0) != SQLITE_OK) fail("the cache did not answer", name);
+    file_read_is(db, SQLITE_IOERR_READ, "a file that cannot be read passed for read");
+    file->pMethods = methods;
+    file_read_is(db, SQLITE_OK, "a file that is read again did not pass for read");
+    if (sqlite3_close(db) != SQLITE_OK) fail("the database file was not closed", name);
+    unlink(name);
+}
+
 int main(int argc, char **argv) {
     uint64_t seed = argc > 1 ? strtoull(argv[1], 0, 10) : 1;
     long databases = argc > 2 ? atol(argv[2]) : 30, per_database = argc > 3 ? atol(argv[3]) : 2000;
@@ -1167,6 +1214,7 @@ int main(int argc, char **argv) {
     seen = calloc(SEEN_SLOTS, sizeof *seen);
     if (!seen) return 2;
     if (sqlite_explorer_register_query_plan() != SQLITE_OK) { fprintf(stderr, "registration failed\n"); return 2; }
+    check_file_read();
     for (long index = 0; index < databases; index++) {
         rng_state = (seed + (uint64_t) index) * 0x9E3779B97F4A7C15ULL + 1;
         for (int warm = 0; warm < 8; warm++) rng();
