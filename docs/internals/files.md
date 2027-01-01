@@ -554,7 +554,10 @@ Which paths may be read or written, how a save is made, how a replaced file is n
     counts as `kept`. Where the handle does not answer, the connection is not believed or the call was never answered,
     the page gets `ERR_NATIVE_FILE_UNREACHABLE`, the sidecar's own refusal or the timeout, and nothing is queued from
     then on (`submit_with`) but another such frame and the console's stop. A restore then carries the shell's
-    `openAgain`, on which the sidecar opens the file again however well its connection answers.
+    `openAgain`, on which the sidecar opens the file again however well its connection answers. The host asks for
+    the restore again, including on a clean tab (`engines.md`, `retryOpening`). After a Refresh on a clean tab
+    that the shell could not confirm, the next call first asks for a ping. If the shell still refuses ordinary
+    calls the host repeats the open on the same bound path, with the same checks.
 
   `the_sidecar_opens_its_file_only_under_a_handle_taken_for_that`,
   `an_answer_vouches_for_no_connection_that_stayed_and_was_not_known` and the test behind them hold this on every

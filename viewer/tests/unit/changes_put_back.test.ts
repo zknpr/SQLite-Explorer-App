@@ -243,15 +243,19 @@ test('the first change, made and kept, whose restore is not answered: it is wait
 });
 
 test('nothing was unsaved, and what is back would be: it is taken back, and what was saved can still be undone', async () => {
-  for (const answer of [part(1, 3, { stoppedBy: 'view' }), refused('unreadable')]) {
+  for (const answer of [part(1, 3, { stoppedBy: 'view' }), refused('conflict'), refused('unreadable')]) {
     const { host, edit, lose, answers, told, order } = await keepingSession();
     await edit('one');
     await host.saveToDisk();
     await edit('two');
     await undo(host);
-    answers.push(answer, part(1, 1));
+    answers.push(answer, part(1, 3, { stoppedBy: 'view' }), part(1, 1));
     lose();
     await read(host);
+    if (answer.code === 'unreadable') {
+      assert.equal(order().includes('ROLLBACK'), false);
+      await read(host);
+    }
     await settled();
     assert.equal(order().includes('ROLLBACK'), true);
     assert.deepEqual([host.hasUnsavedChanges(), told('changesLost'), told('changesPartlyBack'), told('changesHeld')], [false, [], [], []]);
@@ -711,4 +715,161 @@ test('a change answered as made on a new connection is counted only by its calle
   answers.push(part(2, 2, { reopened: 1, stoppedBy: null }));
   await edit('second');
   assert.deepEqual([(await undo(host)).performed, (await undo(host)).performed, host.hasUnsavedChanges()], [true, true, false]);
+});
+
+const unavailable = () => { throw new Error('ERR_NATIVE_FILE_UNREACHABLE: The file is away.'); };
+const malformed = { errorMessage: 'database disk image is malformed (SQLITE_CORRUPT)' };
+
+test('a restore the shell cannot confirm keeps the edits until the next confirmed answer', async () => {
+  const { host, edit, lose, answers, told, engine } = await keepingSession();
+  await edit('one');
+  answers.push(unavailable, part(1, 1, { reopened: 1 }));
+  lose();
+  await read(host);
+  assert.deepEqual([host.hasUnsavedChanges(), told('changesHeld').at(-1)?.choices, engine.saved], [true, false, []]);
+  assert.equal((await host.saveToDisk()).success, true);
+  assert.deepEqual([host.hasUnsavedChanges(), told('changesHeld').at(-1)?.held, engine.saved], [false, false, [1]]);
+});
+
+test('with nothing unsaved the next read keeps asking for a connection without announcing edits', async () => {
+  for (const first of [refused('unreadable', { of: 0 }), unavailable]) {
+    const { host, failNext, answers, order, told } = await keepingSession();
+    answers.push(first, unavailable, { state: 'nothing', open: false, reopened: 1 });
+    failNext('getTableInfo', malformed);
+    await assert.rejects(read(host), /cannot be read|file is away/);
+    await assert.rejects(read(host), /cannot be read|file is away/);
+    await read(host);
+    await read(host);
+    assert.deepEqual(order().slice(-6), ['getTableInfo', 'restoreUnsavedChanges', 'restoreUnsavedChanges',
+      'restoreUnsavedChanges', 'getTableInfo', 'getTableInfo']);
+    assert.deepEqual([host.hasUnsavedChanges(), told('changesLost'), told('changesHeld'), order().includes('ROLLBACK')], [false, [], [], false]);
+  }
+});
+
+test('Discard opens the bound file again when there is no connection for a rollback', async () => {
+  const { host, edit, lose, answers, engine, bridge, order } = await keepingSession();
+  await edit('one');
+  answers.push(refused('unreadable'));
+  lose();
+  await read(host);
+  const { nativeRpc } = bridge;
+  bridge.nativeRpc = async (id: string, json: string) => {
+    const reply = JSON.parse(await nativeRpc(id, json));
+    if (JSON.parse(json).content.payload[0] === 'ROLLBACK') Object.assign(reply.content, { success: false, errorMessage: 'No database initialized' });
+    return JSON.stringify(reply);
+  };
+  assert.deepEqual(await host.discardHeldChanges(host.activeDatabaseId()), { discarded: true });
+  assert.deepEqual(order().slice(-2), ['ROLLBACK', 'initializeDatabase']);
+  assert.equal(engine.sent.at(-1)?.payload[1].path, '/tmp/a.db');
+  assert.equal(host.hasUnsavedChanges(), false);
+  await read(host);
+  assert.equal((await undo(host)).performed, false);
+});
+
+test('a refused Discard keeps the changes until the bound file can be opened', async () => {
+  const { host, edit, lose, answers, engine, told } = await keepingSession();
+  await edit('one');
+  answers.push(refused('unreadable'));
+  lose();
+  await read(host);
+  engine.before = ({ targetMethod, payload }) => {
+    if (targetMethod === 'initializeDatabase' || payload[0] === 'ROLLBACK') unavailable();
+  };
+  const id = host.activeDatabaseId();
+  await assert.rejects(host.discardHeldChanges(id), /file is away/);
+  assert.deepEqual([host.hasUnsavedChanges(), told('changesHeld').at(-1)?.held], [true, true]);
+  engine.before = ({ payload }) => { if (payload[0] === 'ROLLBACK') unavailable(); };
+  assert.deepEqual(await host.discardHeldChanges(id), { discarded: true });
+  assert.deepEqual([host.hasUnsavedChanges(), told('changesHeld').at(-1)?.held], [false, false]);
+});
+
+test('a failed read is sent once more on a replacement connection before a queued edit', async () => {
+  const { host, edit, failNext, answers, order, told } = await keepingSession();
+  await edit('one');
+  answers.push(part(1, 1, { reopened: 1 }));
+  failNext('getTableInfo', malformed);
+  await Promise.all([read(host), edit('two')]);
+  assert.deepEqual(order().slice(-4), ['getTableInfo', 'restoreUnsavedChanges', 'getTableInfo', 'updateCellBatch']);
+  assert.deepEqual([host.hasUnsavedChanges(), told('changesLost')], [true, []]);
+  failNext('getTableInfo', malformed);
+  await assert.rejects(read(host), /malformed/);
+  assert.deepEqual(order().slice(-2), ['getTableInfo', 'restoreUnsavedChanges']);
+});
+
+test('a read that finds another lost connection stops after its one retry', async () => {
+  const { host, failNext, answers, order, engine } = await keepingSession();
+  answers.push({ state: 'nothing', open: false, reopened: 1 }, { state: 'nothing', open: false, reopened: 2 });
+  engine.before = ({ targetMethod }) => { if (targetMethod === 'getTableInfo') failNext('getTableInfo', malformed); };
+  failNext('getTableInfo', malformed);
+  await assert.rejects(read(host), /reopened|cannot be read/);
+  assert.deepEqual(order().slice(-4), ['getTableInfo', 'restoreUnsavedChanges', 'getTableInfo', 'restoreUnsavedChanges']);
+});
+
+test('a failed change on a connection that went away never runs twice or reports file damage', async () => {
+  const { edit, failNext, answers, order } = await keepingSession();
+  await edit('one');
+  answers.push(part(1, 1, { reopened: 1 }));
+  failNext('updateCellBatch', { ...malformed, ...OPEN });
+  await assert.rejects(edit('two'), /could not be made/);
+  assert.deepEqual(order().slice(-2), ['updateCellBatch', 'restoreUnsavedChanges']);
+});
+
+test('after an unconfirmed Refresh a successful open precedes ordinary calls again', async () => {
+  const { host, engine, order } = await keepingSession();
+  let proven = true;
+  let left = 2;
+  engine.before = ({ targetMethod }) => {
+    if (targetMethod === 'initializeDatabase') proven = left-- === 0;
+    if (!proven) unavailable();
+  };
+  await assert.rejects(host.refreshFromDisk(), /file is away/);
+  await assert.rejects(read(host), /file is away/);
+  await read(host);
+  assert.deepEqual(order().slice(-6), ['initializeDatabase', 'ping', 'initializeDatabase', 'ping', 'initializeDatabase', 'getTableInfo']);
+  assert.equal(host.hasUnsavedChanges(), false);
+});
+
+test('while a restore waits, reads report the file as unavailable and the edits stay unsaved', async () => {
+  const { host, edit, failNext, answers, told } = await keepingSession();
+  await edit('one');
+  answers.push(unavailable);
+  failNext('getTableInfo', malformed);
+  await assert.rejects(read(host), /cannot be read/);
+  assert.deepEqual([host.hasUnsavedChanges(), told('changesHeld').at(-1)?.choices], [true, false]);
+  await host.closeDatabase(host.activeDatabaseId());
+});
+
+test('the console names a lost handle only when the file had to be opened again', async () => {
+  for (const reopened of [0, 1]) {
+    const { host, edit, failNext, answers, order } = await keepingSession();
+    await edit('one');
+    answers.push(part(1, 1, { reopened }));
+    failNext('runConsole', {
+      success: true, errorMessage: undefined, data: { results: [], mutated: false, error: 'statement 1: ' + malformed.errorMessage,
+        rolledBack: false, committed: false }, nativeSession: { open: true }
+    });
+    const run = await host.invoke('runConsole', ['SELECT 1', {}]) as Content;
+    if (reopened) {
+      assert.match(run.error, /reopened/);
+      assert.doesNotMatch(run.error + run.notice, /malformed|file is damaged/);
+    } else assert.match(run.error, /malformed/);
+    assert.equal(order().filter(word => word === 'runConsole').length, 1);
+  }
+});
+
+test('the packed page route also reads again on the replacement connection', async () => {
+  const { host, edit, failNext, answers, order, bridge } = await keepingSession();
+  let pages = 0;
+  bridge.nativeReadPage = async (id: string, json: string) => {
+    pages++;
+    const answer = JSON.parse(await bridge.nativeRpc(id, json));
+    if (answer.content.success) answer.content.data = { headers: ['v'], rows: [['one']] };
+    return new TextEncoder().encode(JSON.stringify(answer));
+  };
+  await edit('one');
+  answers.push(part(1, 1, { reopened: 1 }));
+  failNext('fetchTableData', malformed);
+  const page = await host.invoke('fetchTableData', ['t', { columns: ['v'], limit: 1, offset: 0 }]) as any;
+  assert.deepEqual([page.rows, pages], [[['one']], 2]);
+  assert.deepEqual(order().slice(-3), ['fetchTableData', 'restoreUnsavedChanges', 'fetchTableData']);
 });

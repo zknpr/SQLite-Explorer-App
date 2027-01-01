@@ -239,6 +239,13 @@ const ANSWERED_WHILE_HELD = new Set([
     'getViewDefinition', 'validateViewDefinition', 'previewViewDefinition', 'findDependentIndexes', 'getImportTarget',
     'historyEntriesHeld', 'dropHistoryEntries', 'startKeyOrderRead'
 ]);
+/** Reads that can start again from the same arguments on a new connection. A chunk belongs to the old snapshot. */
+const READ_AGAIN = new Set([
+    'fetchTableData', 'fetchTableCount', 'fetchSchema', 'getTableInfo', 'getPragmas', 'getCellMetadata', 'openCellReadSession',
+    'executeReadQuery', 'getViewDefinition', 'validateViewDefinition', 'previewViewDefinition', 'findDependentIndexes', 'getImportTarget'
+]);
+const FILE_NOT_READY = 'The file cannot be read right now. Try again when it is available.';
+const OLD_HANDLE_ERROR = /database disk image is malformed|SQLITE_CORRUPT|No database initialized/i;
 /** The calls that undo or redo: what they write is a step of a history, and nothing without it. */
 const REPLAYS = new Set(['undoHistoryEntry', 'redoHistoryEntry', 'undoModification', 'redoModification']);
 /** The failure of a change SQLite took back before it was answered as made (putBack), in the words of sqljs-shim.js. */
@@ -633,6 +640,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             lostSessions: { nativeDbId: null, count: 0 },
             // A restore can open the same file again before it can put the changes back.
             reopened: { count: 0, awaitingHistory: false },
+            // A clean tab whose last restore or Refresh still needs a confirmed connection.
+            retryOpen: null,
             // Native: the unsaved changes are kept beside the database and could not be
             // put back yet: why, and the next try (holdChanges), or null.
             held: null,
@@ -683,7 +692,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     /** What an engine and its open session give an entry (createEntry, initializeWorkerDatabase); the rest is the tab's own. */
     const ENGINE_SESSION_FIELDS = ['engine', 'worker', 'sharedWords', 'nativeDbId', 'nativeBoundPath', 'canonicalPath',
         'connectionInfo', 'leftNativeForTables', 'copyOfLocked', 'moduleCandidates', 'queryTimeoutMs', 'rowPageTables',
-        'cellReadSessionOpen', 'nativeTxnOpen', 'sessionBegin', 'failedCommit', 'lostSessions', 'reopened'];
+        'cellReadSessionOpen', 'nativeTxnOpen', 'sessionBegin', 'failedCommit', 'lostSessions', 'reopened', 'retryOpen'];
 
     const hasNativeBridge = () =>
         typeof bridge.nativeAvailable === 'function'
@@ -1282,7 +1291,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     function runNativeTurn(entry, method, send, args = []) {
         countGivesWay(entry, method, args);
         const issuedTo = entry.nativeDbId;
-        const turn = entry.nativeQueue.then(() => {
+        const run = () => {
             if (entry.invalidatedError) throw entry.invalidatedError;
             if (entry.engine !== 'native' || entry.nativeDbId === null || entry.nativeDbId !== issuedTo) {
                 throw closedEntryError(entry, method);
@@ -1292,6 +1301,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 throw refusedWhileHeld(entry);
             }
             return send(issuedTo);
+        };
+        const turn = entry.nativeQueue.then(() => {
+            if (entry.retryOpen && runsOn(entry, issuedTo) && method !== 'initializeDatabase' && method !== 'restoreUnsavedChanges') {
+                return retryOpening(entry, issuedTo).then(run);
+            }
+            return run();
         }).catch((error) => {
             throw isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE') ? shellRefusal(error) : error;
         });
@@ -1499,7 +1514,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // soon as this call is failed (close, retire).
                 // A page read may be answered as bytes (nativePage): the
                 // same envelope over native_read_page, one round trip.
-                (nativePage
+                const exchange = () => nativePage
                     ? exchangeNativePage({
                         method,
                         messageId,
@@ -1515,33 +1530,48 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         envelopeJson: nativeJson,
                         send: (json) => bridge.nativeRpc(nativeDbId, json),
                         alive: () => pendingCalls.has(messageId)
-                    })).then(
-                    (envelope) => {
-                        const settle = () => {
-                            // What the response carries besides its data, for the
-                            // caller that asked (runConsole's nativeSession), before
-                            // the call settles.
-                            if (nativeContent && envelope?.channel === 'rpc' && envelope.content?.messageId === messageId) {
-                                nativeContent(envelope.content);
+                    });
+                const receive = (envelope, repeated = false) => {
+                    const settle = () => {
+                        // What the response carries besides its data, for the
+                        // caller that asked (runConsole's nativeSession), before
+                        // the call settles.
+                        if (nativeContent && envelope?.channel === 'rpc' && envelope.content?.messageId === messageId) {
+                            nativeContent(envelope.content);
+                        }
+                        settleFromEnvelope(envelope, entry.dbId);
+                        // The Rust proxy routes by dbId + messageId, so the
+                        // response is ours; if it somehow wasn't, fail this call
+                        // loudly rather than hanging it (no-op after a normal
+                        // settle).
+                        rejectPending(messageId, noteLostAnswer(new Error(
+                            `Native RPC response for ${method} did not settle its own call `
+                            + '(foreign messageId or database)'
+                        )));
+                    };
+                    // Before the call settles: what its caller records next belongs to the session after the loss,
+                    // and the next call of this database is sent only then.
+                    const count = entry.reopened.count;
+                    const content = envelope?.channel === 'rpc' && envelope.content?.messageId === messageId ? envelope.content : null;
+                    const follow = () => {
+                        if (!pendingCalls.has(messageId)) return;
+                        const reopened = entry.reopened.count > count;
+                        const waiting = entry.held?.code === 'unreadable' || entry.retryOpen === 'restore';
+                        if (content?.success === false && (reopened || waiting)) {
+                            // The error came from the old handle. Never repeat a change that may have run.
+                            if (reopened && !repeated && READ_AGAIN.has(method)) return exchange().then(reply => receive(reply, true));
+                            if (OLD_HANDLE_ERROR.test(content.errorMessage)) {
+                                content.errorMessage = waiting ? FILE_NOT_READY : inSession ? CHANGE_NOT_KEPT : 'The file was reopened. Try again.';
                             }
-                            settleFromEnvelope(envelope, entry.dbId);
-                            // The Rust proxy routes by dbId + messageId, so the
-                            // response is ours; if it somehow wasn't, fail this call
-                            // loudly rather than hanging it (no-op after a normal
-                            // settle).
-                            rejectPending(messageId, noteLostAnswer(new Error(
-                                `Native RPC response for ${method} did not settle its own call `
-                                + '(foreign messageId or database)'
-                            )));
-                        };
-                        // Before the call settles: what its caller records next belongs to the session after the loss,
-                        // and the next call of this database is sent only then.
-                        const answered = hearOfLoss(entry, nativeDbId, envelope?.content, method, unsaved);
-                        if (answered === null) settle();
-                        else answered.then(settle, settle);
-                    },
-                    (error) => rejectPending(messageId, nativeCallFailed(entry, nativeDbId, method, error))
-                );
+                        } else if (method === 'runConsole' && (reopened || waiting) && OLD_HANDLE_ERROR.test(content?.data?.error)) {
+                            content.data.error = waiting ? FILE_NOT_READY : 'The file was reopened during the run.';
+                        }
+                        settle();
+                    };
+                    const answered = hearOfLoss(entry, nativeDbId, content, method, unsaved);
+                    return answered === null ? follow() : answered.then(follow);
+                };
+                exchange().then(receive).catch(error => rejectPending(messageId, nativeCallFailed(entry, nativeDbId, method, error)));
             })), args);
         }
         countGivesWay(entry, method, args);
@@ -1654,6 +1684,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             releaseImage(entry);
             throw error;
         }
+        openedDatabase(entry, result, readOnlyReason, locked);
+        return result;
+    }
+
+    function openedDatabase(entry, result, readOnlyReason, locked) {
         const isReadOnly = result?.isReadOnly === true;
         entry.connectionInfo = { isReadOnly, readOnlyReason: result?.readOnlyReason ?? (isReadOnly ? readOnlyReason : undefined) };
         entry.copyOfLocked = entry.engine === 'wasm' && (locked || entry.copyOfLocked);
@@ -1664,6 +1699,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         entry.moduleCandidates = Number.isSafeInteger(result?.moduleCandidates) && result.moduleCandidates >= 0 ? result.moduleCandidates : null;
         entry.connectionGeneration += 1;
         entry.reopened = { count: 0, awaitingHistory: false };
+        entry.retryOpen = null;
         // A new connection tries packed native pages again (fetchTableData).
         entry.rowPageTables = undefined;
         // A new connection holds none of the old one's history.
@@ -1676,7 +1712,41 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         entry.failedCommit = null;
         // Opened again: the engine gave up what it kept of the connection before.
         releaseHeld(entry);
-        return result;
+    }
+
+    /** A clean tab has no held changes to try again. Ask before its next call, inside that call's turn. */
+    async function retryOpening(entry, nativeDbId) {
+        if (entry.retryOpen === 'restore') {
+            await putBack(entry, nativeDbId);
+            if (entry.retryOpen) throw new Error(FILE_NOT_READY);
+            return;
+        }
+        // A Refresh refused before it ran leaves the old connection usable. A shell that
+        // could not confirm the open refuses even a ping until it sees another open.
+        try {
+            const ping = await callInTurn(entry, nativeDbId, 'ping', []);
+            if (ping.success === true) {
+                entry.retryOpen = null;
+                await hearOfLoss(entry, nativeDbId, ping, 'ping');
+                if (entry.retryOpen) throw new Error(FILE_NOT_READY);
+                return;
+            }
+        } catch (error) {
+            if (!isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE')) throw nativeCallFailed(entry, nativeDbId, 'ping', error);
+            if (!runsOn(entry, nativeDbId)) return;
+        }
+        const config = { queryTimeout: settings.queryTimeout, path: entry.nativeBoundPath, readOnlyMode: false };
+        let content;
+        try {
+            content = await callInTurn(entry, nativeDbId, 'initializeDatabase', [entry.currentName, config]);
+        } catch (error) {
+            throw nativeCallFailed(entry, nativeDbId, 'refreshFile', error);
+        }
+        if (content.success !== true) throw new Error(content.errorMessage || FILE_NOT_READY);
+        if (!runsOn(entry, nativeDbId)) return;
+        countLosses(entry, nativeDbId, content);
+        openedDatabase(entry, content.data);
+        void showAgain(entry);
     }
 
     // ---- native session transaction -----------------------------------------
@@ -1937,6 +2007,18 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const had = unsaved ?? entry.step?.unsaved ?? entry.tracker.hasUncommittedChanges();
         const failed = entry.held ? entry.held.failed
             : content !== null && (content.success === false || (method === 'runConsole' && content.data?.rolledBackBy === 'error'));
+        if (!had && !answersChange(content, method) && answer?.state === 'refused' && answer.code === 'unreadable') {
+            // There may be no connection for a ROLLBACK and no further loss to hear about.
+            entry.retryOpen = 'restore';
+            entry.nativeTxnOpen = false;
+            if (content) {
+                content.kept = 'nothing';
+                content.nativeSession = { open: false, heldNothing: true };
+                if (content.success === false) content.errorMessage = FILE_NOT_READY;
+            }
+            return 'nothing';
+        }
+        entry.retryOpen = null;
         if (!had && !answersChange(content, method) && (answer?.state === 'refused' || (answer?.state === 'restored' && keptBy(answer, had, failed) !== 'all'))) {
             // Only changes that were all undone: not worth waiting for, and with a part of them back there would be
             // something unsaved. What was made before the last Save can be undone as before.
@@ -2226,7 +2308,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             try {
                 await callWorker(entry, 'runQuery', ['ROLLBACK'], { nativeContent: (content) => { session = content; } });
             } catch (error) {
-                if (session === undefined) throw error;
+                if (session === undefined && !fileUnreachable(error)) throw error;
+                if (!/no transaction is active/i.test(errorText(error))) {
+                    // A restore can leave no database at all. Only the bound open can finish the discard then.
+                    await reinitializeOrClose(entry, { path: entry.nativeBoundPath, readOnlyMode: false });
+                }
             }
             releaseHeld(entry);
             entry.nativeTxnOpen = false;
@@ -4146,6 +4232,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         try {
             await initializeWorkerDatabase(entry, entry.currentName, config);
         } catch (error) {
+            if (fileUnreachable(error) && !entry.held && !entry.tracker.hasUncommittedChanges()) entry.retryOpen = 'initialize';
             // The file was replaced, or another program has it locked: refreshFile opens it again.
             // Or nothing was sent, and the engine still holds what it held.
             if (error instanceof DatabaseFileChangedError || lockedByAnotherProgram(error) || fileUnreachable(error)) throw error;

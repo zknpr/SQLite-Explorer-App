@@ -516,7 +516,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
 - **The host and a lost session** (`desktop-host.js` `hearOfLoss`, `putBack`). In the turn of the call whose answer
   counted the loss, before that call settles and before the next one is sent, the host asks for
   `restoreUnsavedChanges`, since a change that came first would have them given up. Then:
-  - All are back: nobody is told. What failed fails with its own error, a change that failed is not recorded, an undo or
+  - All are back: nobody is told. On the same connection a failure keeps its own error. A failed change is not recorded, an undo or
     redo that failed can be made again, a Save that failed says that the changes are still there and is not repeated by
     itself, and the page is loaded again. A `COMMIT` sent behind a loss fails with no transaction open and is sent once
     more. A change answered as made that went with the loss fails (`CHANGE_NOT_KEPT`).
@@ -602,6 +602,13 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     entries before changing the history. On success `followPartialRestore` keeps only those ids, also when everything
     is back. An undone saved entry still counts towards Edited. Until Save, `revertToCheckpoint` clears the whole
     history because the transaction also holds those entries. Discard before a successful restore clears it too.
+  - When the file was opened again, the host sends a failed read that can start afresh (`READ_AGAIN`) once more in
+    the same turn. It follows another loss on that answer too. A chunk of a value belongs to the old snapshot, and
+    no write or console statement that may have run is repeated. A failure of the old handle can look like damage
+    to the file. The host then names the interruption, including in the console.
+  - With nothing unsaved an unreadable file needs no notice about changes and no timer. A refusal leaves the tab
+    waiting. Its next ordinary call first asks for the restore again (`retryOpening`). Discard on a tab with held
+    changes tries a rollback. When there is no connection for it, Discard opens the bound file again.
   - A console run or a change of the schema that failed as the file went stops the restore like one that succeeded,
     since nothing could take back what it had done. A transaction the sidecar gives up because a write in it cannot
     be taken back alone (`discardParkedWrite`) is put back like one SQLite took (`sessionGoes`).
