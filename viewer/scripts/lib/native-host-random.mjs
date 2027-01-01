@@ -32,7 +32,7 @@ const SCHEMA = "CREATE TABLE a(id INTEGER PRIMARY KEY, v, w TEXT); CREATE TABLE 
     "INSERT INTO a VALUES (1, 'one', 'w1'), (2, 2, 'w2'), (3, 3.25, NULL), (4, x'00ff', 'w4'), (5, NULL, 'w5'), (6, 6, '');" +
     "INSERT INTO k VALUES ('a', 1, 'x'), ('a', 2, 'y'), ('b', 1, NULL); INSERT INTO q VALUES (1, 'A'), (2, 'B'), (3, 'C'); INSERT INTO theirs VALUES (1, 0);";
 /** What a call fails with for a loss or for changes that are held, and not for what it asked. */
-const FOR_A_LOSS = /disk I\/O error|disk is full|unable to open database file|took it back|has to wait for the unsaved changes|lost meanwhile|was not saved|no transaction is active/;
+const FOR_A_LOSS = /disk I\/O error|disk is full|unable to open database file|took it back|has to wait for the unsaved changes|lost meanwhile|was not saved|no transaction is active|The request did not run/;
 const NOTHING_LEFT = /were discarded|Committing the changes failed/;
 const FORGOTTEN = /undo history was cleared/;
 /** The engine's calls that one operation of the page comes down to. */
@@ -348,9 +348,16 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                 }
                 case 'committed': standing(); add({ ...SAVE }); counts.saves++; break;
                 case 'change': {
-                    const item = flying.find(({ sends, answered }) => !answered && sends.test(event.method));
+                    const item = flying.find(({ refused }) => refused === event.content.messageId)
+                        ?? flying.find(({ sends, answered }) => !answered && sends.test(event.method));
                     if (item === undefined) fail('an answer nobody waits for', event.method);
                     item.answered = true;
+                    if (event.content.error?.code === 'ERR_NATIVE_SESSION_LOST_BEFORE_CALL') {
+                        // It is still the same call if the page sends it after the restore.
+                        item.refused = event.content.messageId;
+                        break;
+                    }
+                    item.refused = null;
                     standing();
                     item.lostAt = list.length;
                     // The transaction of a refused change could not be ended: the history may go, and nothing with it.

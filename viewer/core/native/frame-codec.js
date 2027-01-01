@@ -86,6 +86,8 @@ const MAX_HEADER_VALUE = 0xffffffff;
 /** Stable machine-readable identities carried on both sides of the pipe. */
 export const NATIVE_FRAME_TOO_LARGE = 'ERR_NATIVE_FRAME_TOO_LARGE';
 export const NATIVE_FRAME_MALFORMED = 'ERR_NATIVE_FRAME_MALFORMED';
+/** Only dispatchFrame, before the worker gets the request. */
+export const NATIVE_SESSION_LOST_BEFORE_CALL = 'ERR_NATIVE_SESSION_LOST_BEFORE_CALL';
 /** Unrecoverable: the stream is not framed any more. Always fatal. */
 export const NATIVE_FRAME_DESYNC = 'ERR_NATIVE_FRAME_DESYNC';
 

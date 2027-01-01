@@ -163,15 +163,35 @@ const CASES = [
         }
     },
     {
-        name: 'a change made before the restore is asked for: what was lost stays lost, and is said',
-        async run({ edit, restore, codes, lose }) {
+        name: 'changes wait for the restore even when earlier answers carried the count',
+        async run({ edit, restore, codes, lose, side }) {
             await edit([[1, 'one']]);
             await edit([[1, 'two']]);
             await lose();
+            for (const action of [
+                () => side.change('insertRowWithHistory', ['t', { code: 'another' }]),
+                () => side.call('setPragma', ['user_version', 5]),
+                () => side.call('runQuery', ['BEGIN']),
+                () => side.call('runQuery', ['COMMIT']),
+                () => side.console('COMMIT')
+            ]) {
+                const answer = await action();
+                same([answer.success, answer.error?.code, answer.sessionsLost], [false, 'ERR_NATIVE_SESSION_LOST_BEFORE_CALL', 1], 'before the restore');
+            }
+            same([await restore(), await codes()], [restored(2, 2, null, [1, 2]), 'two b c'], 'the restore');
             await edit([[2, 'after']]);
-            same([await restore(), await codes()], [{ state: 'standing', lost: 2, open: true }, 'a after c'], 'the restore');
             await lose();
-            same([await restore(), await codes()], [restored(1, 1, null, [3]), 'a after c'], 'the restore of the change after it');
+            same([await restore(), await codes()], [restored(3, 3, null, [1, 2, 3]), 'two after c'], 'the next restore');
+        }
+    },
+    {
+        name: 'an explicit discard still works when the shell never sent the restore',
+        async run({ edit, restore, codes, lose, side }) {
+            await edit([[1, 'one']]);
+            await lose();
+            await side.call('runQuery', ['ROLLBACK']);
+            await edit([[2, 'after']]);
+            same([await restore(), await codes()], [{ state: 'standing', lost: 0, open: true }, 'a after c'], 'after discard');
         }
     },
     {
@@ -279,13 +299,13 @@ const CASES = [
         }
     },
     {
-        name: 'a second loss before the first is told: the changes between them do not come back alone',
+        name: 'a loss after the answer blocks a change until the page hears what could be put back',
         async run({ edit, side, lose, restore, codes, file }) {
             await side.call('runQuery', ["SELECT 'lose:keep:1'"]);
             await edit([[1, 'one']]);
-            await edit([[2, 'two']]);
-            await lose();
-            same([await restore(), await codes()], [{ state: 'lost', of: 2, open: false }, 'a b c'], 'the restore');
+            const refused = await side.change('updateCellBatch', cellEditArgs('t', [{ rowId: 2, column: 'code', value: 'two' }]));
+            same([refused.success, refused.error?.code, refused.sessionsLost], [false, 'ERR_NATIVE_SESSION_LOST_BEFORE_CALL', 1], 'the next change');
+            same([await restore(), await codes()], [restored(0, 1, 'unknown', []), 'a b c'], 'the restore');
             same((await restore()).state, 'nothing', 'asked again');
             await edit([[3, 'three']]);
             await lose();
@@ -310,10 +330,8 @@ const CASES = [
             await edit([[2, 'two']]);
             same(await answers(), [2, 2, undefined, undefined], 'after a change');
             await lose();
-            await edit([[3, 'three']]);
-            const { state, lost, said } = await ask();
-            same([state, lost, said, (await ask()).said], ['standing', 2, 2, 2], 'a change came first');
-            same(await answers(), [1, 1, 2, [{ said: 2, restored: null }]], 'lost again behind it');
+            same((await side.console('COMMIT')).error?.code, 'ERR_NATIVE_SESSION_LOST_BEFORE_CALL', 'a run came first');
+            same([(await ask()).restored, (await ask()).restored], [2, 2], 'still repeated');
         }
     },
     {

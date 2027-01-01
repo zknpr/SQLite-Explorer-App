@@ -164,19 +164,19 @@ const CASES = [
         }
     },
     {
-        name: 'a page whose answer never came: told with the next answer, which keeps its own change',
+        name: 'a page whose answer never came: both changes survive the next edit',
         async run({ host, edit, call, failing, losing, page, codes, told }) {
             same(await edit(1, 'first'), 'ok', 'the first edit');
             refusedFor(await failing(() => losing('fetchTableData', () => call('fetchTableData', ...BIG_PAGE))), /TIMEOUT/, 'the read');
             same([host.hasUnsavedChanges(), told.length], [true, 0], 'nothing can be known yet');
             same(await edit(2, 'second'), 'ok', 'the second edit');
-            same([host.hasUnsavedChanges(), told.length], [true, 1], 'after the second edit');
-            same(await page(), 'a second c', 'the page');
+            same([host.hasUnsavedChanges(), told.length], [true, 0], 'after the second edit');
+            same(await page(), 'first second c', 'the page');
             same((await host.invoke('triggerUndo', [])).performed, true, 'the undo of the second edit');
-            same([await page(), (await host.invoke('triggerUndo', [])).performed], ['a b c', false], 'and nothing before it');
-            same((await host.invoke('triggerRedo', [])).performed, true, 'its redo');
+            same([await page(), (await host.invoke('triggerUndo', [])).performed, await page()], ['first b c', true, 'a b c'], 'the first edit too');
+            for (let i = 0; i < 2; ++i) same((await host.invoke('triggerRedo', [])).performed, true, 'redo');
             await host.saveToDisk();
-            same([codes(), told.length], ['a second c', 1], 'after the Save');
+            same([codes(), told.length], ['first second c', 0], 'after the Save');
         }
     },
     {
@@ -189,19 +189,39 @@ const CASES = [
         }
     },
     {
-        name: 'the same, and the next thing asked for is the undo: refused, and there to undo again',
+        name: 'the same, and the next thing asked for is the undo: put back and undone once',
         async run({ host, edit, call, failing, losing, codes, told }) {
             same(await edit(1, 'first'), 'ok', 'the edit');
             await failing(() => losing('fetchTableData', () => call('fetchTableData', ...BIG_PAGE)));
-            const undone = await host.invoke('triggerUndo', []).then(() => 'ok', error => String(error?.message ?? error));
-            if (undone === 'ok') throw new Error('undid a change that was not there');
-            same([host.hasUnsavedChanges(), told.length], [true, 0], 'after it');
-            same((await host.invoke('triggerUndo', [])).performed, true, 'the undo again');
+            same((await host.invoke('triggerUndo', [])).performed, true, 'the undo');
+            same([host.hasUnsavedChanges(), told.length], [false, 0], 'after it');
+            same((await host.invoke('triggerUndo', [])).performed, false, 'nothing else to undo');
             same(host.hasUnsavedChanges(), false, 'after that');
             await host.saveToDisk();
             same(codes(), 'a b c', 'the file');
         }
     },
+    ...['edit', 'Save', 'console change', 'console COMMIT'].map(what => ({
+        name: `after an export loses the transaction, restore before the next ${what}`,
+        async run({ host, edit, loseByExport, page, codes, told, refused }) {
+            same(await edit(1, 'first'), 'ok', 'the first edit');
+            await loseByExport();
+            same([host.hasUnsavedChanges(), codes(), told.length], [true, 'a b c', 0], 'nothing has told the host');
+            if (what === 'edit') same(await edit(2, 'second'), 'ok', 'the next edit');
+            else if (what === 'Save') await host.saveToDisk();
+            else {
+                const sql = what === 'console change' ? "UPDATE t SET code = code || '!' WHERE id = 2" : 'COMMIT';
+                const result = await host.invoke('runConsole', [sql, {}]);
+                same(result.error, undefined, 'the run');
+            }
+            const saved = what === 'Save' || what === 'console COMMIT';
+            const expected = saved ? 'first b c' : what === 'edit' ? 'first second c' : 'first b! c';
+            same(refused, [what === 'edit' ? 'updateCellBatch' : what === 'Save' ? 'runQuery' : 'runConsole'], 'refused before running');
+            same([await page(), codes(), host.hasUnsavedChanges(), told.length], [expected, saved ? expected : 'a b c', !saved, 0], 'after the next call');
+            if (!saved) await host.saveToDisk();
+            same(codes(), expected, 'after Save');
+        }
+    })),
     {
         name: 'an edit that fails says its own error, and the one before it is kept',
         async run({ host, edit, call, failing, page, codes, told }) {
@@ -530,12 +550,14 @@ export async function runLostSessionCases({ binary, scratch, note, only }) {
         const dbPath = path.join(scratch, `lost-session-${index}.db`);
         const other = new DatabaseSync(dbPath, { timeout: 0 });
         let lost = null;
+        const refused = [];
         const { bridge, sidecars } = makeLaneBridge(binary, {
             maxUndoMemory: 52428800,
             ...(losing ? { script: losingBundle(scratch) } : {}),
             // The shell gives up on a call the sidecar still serves: the answer is dropped.
             intercept: async (json, send) => {
                 const answer = await send();
+                if (JSON.parse(answer).content.error?.code === 'ERR_NATIVE_SESSION_LOST_BEFORE_CALL') refused.push(JSON.parse(json).content.targetMethod);
                 if (lost !== null && JSON.parse(json).content.targetMethod === lost) throw new Error(`ERR_NATIVE_RPC_TIMEOUT: ${lost}`);
                 return answer;
             }
@@ -556,7 +578,14 @@ export async function runLostSessionCases({ binary, scratch, note, only }) {
                 .rows.map(row => row[1]).join(' ');
             same(await page(), 'a b c', 'the first page');
             await run({
-                host, call, page, told, partly, other,
+                host, call, page, told, partly, other, refused,
+                // Only the shell gets this answer. Nothing on the page sees the loss yet.
+                async loseByExport() {
+                    const side = [...sidecars.values()].at(-1);
+                    const args = [{ table: 'big' }, [], null, null, { format: 'csv', header: false, maxExportBytes: 1 << 24 }];
+                    const result = await withoutLog(dbPath, () => side.exportTable(args, dbPath + '.csv').then(() => 'ok', error => error.message));
+                    refusedFor(result, /disk I\/O error/, 'the export');
+                },
                 held: () => holding,
                 /** The next call on the connection fails and takes the transaction (native-losing-bundle.mjs). */
                 loseNext: (what = 'page') => [...sidecars.values()].at(-1).rpc(JSON.stringify({ channel: 'rpc', content: {

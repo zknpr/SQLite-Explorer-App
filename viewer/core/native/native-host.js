@@ -32,6 +32,7 @@ import {
   FRAME_CELL_WIRE,
   MAX_FRAME_BYTES,
   NATIVE_FRAME_TOO_LARGE,
+  NATIVE_SESSION_LOST_BEFORE_CALL,
   encodeFrame,
   encodeFrameValue,
   encodeResponseFrame,
@@ -900,6 +901,8 @@ let servesSessionChange = false;
  * A file that no longer answers counts too, once (fileNoLongerAnswers).
  */
 let sessionsLost = 0;
+/** Wait for the page to restore or discard. A reply can be lost on the way. */
+let restorePending = false;
 /** Whether a transaction was open when the last frame ended, or since this one began it. */
 let sessionWasOpen = false;
 /**
@@ -936,7 +939,10 @@ function noteLostSession() {
   globalThis.__sqliteExplorerKeptChanges?.settle();
   const fileLost = fileNoLongerAnswers();
   const sessionLost = sessionWasOpen && activeDb !== null && sessionIsOpen() === false;
-  if (fileLost || (sessionLost && !readBeganSession)) sessionsLost += 1;
+  if (fileLost || (sessionLost && !readBeganSession)) {
+    sessionsLost += 1;
+    restorePending = true;
+  }
   if (sessionLost) sessionWasOpen = false;
 }
 /** The connection whose file was last asked for (fileNoLongerAnswers), how many of its calls had failed then, and whether it answered. */
@@ -2045,6 +2051,18 @@ async function dispatchFrame(event) {
         throw new Error('only restoreUnsavedChanges is told to open the file again');
       }
       mustOpenAgain = true;
+    }
+    // A transfer has delivered its arguments, but nothing of this call has
+    // run yet, even the BEGIN. Only here may the page be told to send it again.
+    if (openingCall !== null || (called?.targetMethod === 'runQuery' && called.payload?.[0] === 'ROLLBACK')) restorePending = false;
+    else if (restorePending && content?.kind === 'invoke' && (
+      content.inSession === true || content.targetMethod === 'runConsole' || content.targetMethod === 'setPragma'
+      || (content.targetMethod === 'runQuery' && ['BEGIN', 'COMMIT'].includes(content.payload?.[0]))
+    )) {
+      const error = new Error('The request did not run because the database connection was interrupted.');
+      error.code = NATIVE_SESSION_LOST_BEFORE_CALL;
+      sendGuarded(frameErrorResponse(error, content.messageId));
+      return;
     }
     servesSessionChange = activeDb !== null && content?.kind === 'invoke' && content.inSession === true;
     refusalNamesSession = servesSessionChange || (activeDb !== null && content?.kind === 'invoke'

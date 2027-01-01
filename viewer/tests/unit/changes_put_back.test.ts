@@ -74,6 +74,98 @@ const part = (restored: number, of: number, more: Content = {}) => ({
   state: 'restored', restored, of, own: 0, stoppedBy: 'console', applied: Array.from({ length: restored }, (_, index) => index + 1), redoable: [], others: 0, open: true, ...more
 });
 const refused = (code: string, more: Content = {}) => ({ state: 'refused', code, message: 'why', of: 1, own: 0, open: false, ...more });
+const notStarted = { error: { code: 'ERR_NATIVE_SESSION_LOST_BEFORE_CALL' }, errorMessage: 'The request did not run.' };
+
+test('only a refusal before the call lets a change run after a restore, ahead of the next read', async () => {
+  const { host, edit, order, failNext, engine } = await keepingSession();
+  await edit('one');
+  failNext('updateCellBatch', notStarted);
+  let queued: Promise<unknown> | undefined;
+  engine.before = ({ targetMethod }) => {
+    if (targetMethod === 'restoreUnsavedChanges') queued = read(host);
+  };
+  await edit('two');
+  await queued;
+  assert.deepEqual(order().slice(-4), ['updateCellBatch', 'restoreUnsavedChanges', 'updateCellBatch', 'getTableInfo']);
+  assert.deepEqual(engine.pending, ['edit', 'edit']);
+  assert.deepEqual(engine.saved, []);
+  await host.saveToDisk();
+  assert.deepEqual(engine.saved, [2]);
+});
+
+test('a Save refused before the call tries once after the changes are all back on a new connection', async () => {
+  const { host, edit, order, failNext, engine, answers } = await keepingSession();
+  await edit('one');
+  answers.push(part(1, 1, { reopened: 1, stoppedBy: null }));
+  failNext('COMMIT', notStarted);
+  await host.saveToDisk();
+  assert.deepEqual(order().slice(-3), ['COMMIT', 'restoreUnsavedChanges', 'COMMIT']);
+  assert.deepEqual(engine.saved, [1]);
+  assert.equal(host.hasUnsavedChanges(), false);
+});
+
+test('a second loss before the call stops there with the first change still unsaved', async () => {
+  const { host, edit, order, failNext, engine } = await keepingSession();
+  await edit('one');
+  failNext('updateCellBatch', notStarted);
+  engine.before = ({ targetMethod }) => {
+    if (targetMethod === 'restoreUnsavedChanges') failNext('updateCellBatch', notStarted);
+  };
+  await assert.rejects(edit('two'), /did not run/);
+  assert.deepEqual(order().slice(-4), ['updateCellBatch', 'restoreUnsavedChanges', 'updateCellBatch', 'restoreUnsavedChanges']);
+  assert.equal(host.hasUnsavedChanges(), true);
+  await host.saveToDisk();
+  assert.deepEqual(engine.saved, [1]);
+});
+
+test('a refusal before the call never repeats a change after a partial restore or when a change is held', async () => {
+  for (const result of [part(1, 2), refused('unreadable')]) {
+    const { host, edit, failNext, answers, engine } = await keepingSession();
+    await edit('one');
+    await edit('two');
+    answers.push(result);
+    failNext('updateCellBatch', notStarted);
+    await assert.rejects(edit('three'));
+    assert.equal(engine.sent.filter(c => c.targetMethod === 'updateCellBatch').length, 3);
+    assert.deepEqual(engine.saved, []);
+    assert.equal(host.hasUnsavedChanges(), true);
+    if (result.state === 'refused') await host.discardHeldChanges(host.activeDatabaseId());
+  }
+});
+
+test('a refusal before the call cannot repeat an undo against another history', async () => {
+  const { host, edit, order, failNext, answers } = await keepingSession();
+  await edit('one');
+  answers.push(part(1, 1, { reopened: 1, stoppedBy: null }));
+  failNext('undoHistoryEntry', notStarted);
+  await assert.rejects(undo(host));
+  assert.equal(order().filter(name => name === 'undoHistoryEntry').length, 1);
+  assert.equal((await undo(host)).performed, true);
+});
+
+test('a console run stopped during the restore after a refusal before the call is never sent again', async () => {
+  const { host, bridge, edit, order, failNext, engine } = await keepingSession();
+  await edit('one');
+  failNext('runConsole', notStarted);
+  bridge.nativeStopConsole = async () => 'idle';
+  let stop: Promise<unknown> | undefined;
+  engine.before = ({ targetMethod }) => {
+    if (targetMethod === 'restoreUnsavedChanges') stop = host.stopConsoleRun(false);
+  };
+  await assert.rejects(host.invoke('runConsole', ['UPDATE t SET v = 2', {}]), /did not run|stopped/);
+  await stop;
+  assert.equal(order().filter(name => name === 'runConsole').length, 1);
+  assert.deepEqual(engine.pending, ['edit']);
+});
+
+test('a failure with the same words but no refusal before the call cannot repeat a change', async () => {
+  const { edit, order, failNext, engine } = await keepingSession();
+  await edit('one');
+  failNext('updateCellBatch', { errorMessage: notStarted.errorMessage });
+  await assert.rejects(edit('two'), /did not run/);
+  assert.deepEqual(order().slice(-2), ['updateCellBatch', 'restoreUnsavedChanges']);
+  assert.deepEqual(engine.pending, ['edit']);
+});
 
 test('a read that fails: the changes are back before the next call, nothing of a loss is told, and the page is loaded again', async () => {
   const { host, edit, failNext, told, order, engine, titles } = await keepingSession();
@@ -293,7 +385,7 @@ test('a Save that fails stays a failed Save, and says that the changes are still
   assert.deepEqual([host.hasUnsavedChanges(), engine.saved], [false, [1]]);
 });
 
-test('a Save that finds them gone saves them once they are back', async () => {
+test('a Save that finds no transaction without a refusal before the call stays a failed Save', async () => {
   const { host, edit, lose, engine, bridge, order } = await keepingSession();
   await edit('one');
   const { nativeRpc } = bridge;
@@ -306,8 +398,20 @@ test('a Save that finds them gone saves them once they are back', async () => {
     return nativeRpc(dbId, json);
   };
   lose();
-  await host.saveToDisk();
-  assert.deepEqual([engine.saved, host.hasUnsavedChanges(), order().slice(-3)], [[1], false, ['COMMIT', 'restoreUnsavedChanges', 'COMMIT']]);
+  await assert.rejects(host.saveToDisk(), /was not saved/);
+  assert.deepEqual([engine.saved, host.hasUnsavedChanges(), order().slice(-2)], [[], true, ['COMMIT', 'restoreUnsavedChanges']]);
+});
+
+test('a waiting Save that meets a refusal before the call leaves the changes unsaved', async () => {
+  const { host, edit, failNext, engine, states } = await keepingSession();
+  await edit('one');
+  engine.locked = true;
+  assert.equal((await host.saveToDisk(null, undefined, { waitForLock: true }) as any).reason, 'waiting');
+  engine.locked = false;
+  failNext('COMMIT', notStarted);
+  await new Promise(resolve => setTimeout(resolve, 800));
+  assert.deepEqual([engine.commits().length, engine.saved, host.hasUnsavedChanges()], [2, [], true]);
+  assert.deepEqual(states(), ['waiting', 'stopped']);
 });
 
 test('Auto-Commit: a change whose own Save failed is kept as unsaved, and the next one saves both', async () => {
@@ -385,6 +489,24 @@ test('a console run whose answer was lost: what the probe brings back is not sav
   await assert.rejects(host.invoke('runConsole', ["UPDATE t SET v = 'x'", {}]));
   assert.deepEqual([order().slice(-2), engine.saved, host.hasUnsavedChanges()], [['BEGIN', 'restoreUnsavedChanges'], [], true]);
 });
+
+for (const statement of ['BEGIN', 'COMMIT']) {
+  test(`a refusal before the call answers the probe's ${statement} without retiring the database or saving`, async () => {
+    const { host, edit, bridge, failNext, engine, order } = await keepingSession();
+    await edit('one');
+    const { nativeRpc } = bridge;
+    bridge.nativeRpc = async (dbId: string, json: string) => {
+      if (JSON.parse(json).content.targetMethod !== 'runConsole') return nativeRpc(dbId, json);
+      engine.open = false;
+      failNext(statement, notStarted);
+      throw new Error('ERR_NATIVE_RPC_TIMEOUT: no answer');
+    };
+    await assert.rejects(host.invoke('runConsole', ["UPDATE t SET v = 'x'", {}]));
+    assert.deepEqual([order().slice(-2), engine.saved, host.hasUnsavedChanges()], [[statement, 'restoreUnsavedChanges'], [], true]);
+    await host.saveToDisk();
+    assert.deepEqual(engine.saved, [1]);
+  });
+}
 
 test('a table export asks for a loss first, and is made with the changes back in', async () => {
   const { host, edit, lose, bridge, order, engine } = await keepingSession();

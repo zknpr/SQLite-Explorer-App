@@ -71,8 +71,7 @@ const CASES = [
             await edit([[2, 'two']]);
             await pullOut(side, 'die-cached');
             const refused = await side.call('runQuery', ['COMMIT']);
-            // Its end is counted beside the file's.
-            same([refused.success, refused.nativeSession, await lost(), file()], [false, { open: false }, 2, 'a b c'], 'the Save');
+            same([refused.success, refused.error?.code, await lost(), file()], [false, 'ERR_NATIVE_SESSION_LOST_BEFORE_CALL', 1, 'a b c'], 'the Save');
             same([said(await restore()), await codes(), file()], [back(2, 2, [1, 2]), 'one two c', 'a b c'], 'the restore');
             await save();
             same(file(), 'one two c', 'the next Save');
@@ -112,13 +111,16 @@ const CASES = [
         }
     },
     {
-        name: 'what SQLite still did from its cache between the failure and the restore comes back too',
+        name: 'even with everything in the cache, further edits wait for the file to open again',
         async run({ edit, codes, side, restore, file }) {
             await edit([[1, 'one']]);
             await pullOut(side, 'die-cached');
+            const refused = await side.change('updateCellBatch', cellEditArgs('t', [{ rowId: 2, column: 'code', value: 'two' }]));
+            same([refused.success, refused.error?.code], [false, 'ERR_NATIVE_SESSION_LOST_BEFORE_CALL'], 'the edit');
+            same([said(await restore()), await codes(), file()], [back(1, 1, [1]), 'one b c', 'a b c'], 'the restore');
             await edit([[2, 'two']]);
             await edit([[3, 'three']]);
-            same([said(await restore()), await codes(), file()], [back(3, 3, [1, 2, 3]), 'one two three', 'a b c'], 'the restore');
+            same([await codes(), file()], ['one two three', 'a b c'], 'the next edits');
         }
     },
     {

@@ -19,7 +19,7 @@ import {
 // response envelopes with exactly this codec (BigInt/Uint8Array/Error markers,
 // ~-escaped scalar sentinels), and the Rust proxy forwards the payload JSON
 // verbatim — importing the same module keeps the two ends incapable of drift.
-import { encodeFrameValue } from '../../native/frame-codec.js';
+import { NATIVE_SESSION_LOST_BEFORE_CALL, encodeFrameValue } from '../../native/frame-codec.js';
 // Values larger than one native frame cross in pieces, inside the call's turn
 // of its database's chain (runNativeTurn): see native-transfer.js.
 import {
@@ -1442,7 +1442,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
     }
 
-    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, unsaved, beforeSend, lockWait } = {}) {
+    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, unsaved, beforeSend, lockWait, sessionProbe } = {}) {
         // A retired connection answers every call with the reason it was
         // retired (the VS Code host rethrows its invalidated error the same
         // way) — never "closed", which would read as a host bug.
@@ -1552,11 +1552,21 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // Before the call settles: what its caller records next belongs to the session after the loss,
                     // and the next call of this database is sent only then.
                     const count = entry.reopened.count;
+                    const tracker = entry.tracker;
                     const content = envelope?.channel === 'rpc' && envelope.content?.messageId === messageId ? envelope.content : null;
-                    const follow = () => {
+                    const follow = (kept) => {
                         if (!pendingCalls.has(messageId)) return;
                         const reopened = entry.reopened.count > count;
                         const waiting = entry.held?.code === 'unreadable' || entry.retryOpen === 'restore';
+                        // Only the sidecar's refusal before dispatch proves the call never ran.
+                        // A waiting Save stops on recovery. A step belongs to its original history.
+                        if (!repeated && !sessionProbe && content?.kind === 'response' && content.success === false
+                            && content.error?.code === NATIVE_SESSION_LOST_BEFORE_CALL
+                            && (kept === 'all' || kept === 'nothing') && !entry.retryOpen && !entry.held
+                            && lockWait !== false && (!REPLAYS.has(method) || tracker === entry.tracker)
+                            && (method !== 'runConsole' || (consoleRun?.messageId === messageId && !consoleRun.stopRequested))) {
+                            return exchange().then(reply => receive(reply, true));
+                        }
                         if (content?.success === false && (reopened || waiting)) {
                             // The error came from the old handle. Never repeat a change that may have run.
                             if (reopened && !repeated && READ_AGAIN.has(method)) return exchange().then(reply => receive(reply, true));
@@ -1783,25 +1793,28 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      */
     async function probeTxnOpen(entry) {
         let heard;
+        // A restore answers the question itself. Repeating the probe's COMMIT
+        // would write the restored changes to disk without a Save.
+        const probe = { sessionProbe: true, nativeContent: (content) => { heard = content; } };
         try {
-            await callWorker(entry, 'runQuery', ['BEGIN'], { nativeContent: (content) => { heard = content; } });
+            await callWorker(entry, 'runQuery', ['BEGIN'], probe);
         } catch (error) {
+            if (heard?.kept !== undefined) return heard.nativeSession.open;
             if (!BEGIN_ALREADY_IN_TXN.test(error?.message ?? '')) throw error;
             return true;
         }
-        // This answer told of a loss (putBack), so the transaction that is open now, if
-        // one is, holds the unsaved changes: a COMMIT of it would be a Save.
         if (heard?.kept !== undefined) return heard.nativeSession.open;
         try {
-            await callWorker(entry, 'runQuery', ['COMMIT']);
+            await callWorker(entry, 'runQuery', ['COMMIT'], probe);
         } catch (error) {
+            if (heard?.kept !== undefined) return heard.nativeSession.open;
             // Unreachable for an empty deferred transaction short of a dying
             // engine — but if it happens, a transaction IS now open: record
             // that truthfully before propagating.
             entry.nativeTxnOpen = true;
             throw error;
         }
-        return false;
+        return heard?.kept !== undefined && heard.nativeSession.open;
     }
 
     /**
@@ -2355,9 +2368,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * engine ended theirs some other way, which is no Save.
      *
      * @param {'COMMIT' | 'ROLLBACK'} statement
-     * @param {{ lockWait?: boolean, again?: boolean }} [options] `again`: this COMMIT repeats one that came too late for a loss that is put back
+     * @param {{ lockWait?: boolean }} [options]
      */
-    async function endSessionTxn(entry, statement, { lockWait, again = false } = {}) {
+    async function endSessionTxn(entry, statement, { lockWait } = {}) {
         if (entry.engine !== 'native') return;
         const unsaved = () => statement === 'COMMIT' && entry.tracker.hasUncommittedChanges();
         const hadUnsaved = unsaved();
@@ -2387,10 +2400,6 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 entry.nativeTxnOpen = session.open;
                 // Undone changes alone, and nothing for a Save to write.
                 if (!hadUnsaved && !session.open) return;
-                // They were gone before this COMMIT came, and are there now: it has not been tried yet.
-                if (kept === 'all' && !again && /no transaction is active/i.test(error?.message ?? '')) {
-                    return endSessionTxn(entry, statement, { lockWait, again: true });
-                }
                 throw notSaved(entry, error, kept);
             }
             // Three failure families share this catch and MUST diverge: "no
@@ -2637,6 +2646,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // Whether the run was sent (its turn came), and a Stop that came
             // first (stopConsoleRun), which keeps it from being sent.
             sent: false,
+            stopRequested: false,
             stoppedBeforeSent: false,
             takeOutOfQueue: null
         };
@@ -2895,6 +2905,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             return { outcome: 'stopped', ...info };
         }
         if (run.engine === 'native') {
+            run.stopRequested = true;
             // Sent, and the shell may not have it pending yet: it answers
             // 'idle' until it does.
             for (let attempt = 0; ; attempt++) {
@@ -3872,6 +3883,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     if (entry.saveWait === wait) later();
                     return;
                 }
+                // Recovery already told the page why this wait ended. No COMMIT ran.
+                if (entry.saveWait !== wait && inBandRefusalCodes.get(error.cause) === NATIVE_SESSION_LOST_BEFORE_CALL) return;
                 endSaveWait(entry);
                 if (databases.get(entry.dbId) === entry) {
                     // The line names the database itself.

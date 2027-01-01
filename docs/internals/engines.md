@@ -88,7 +88,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   `settle`). It can also go around a statement that succeeded, at a read of the run's own: the run then says
   `rolledBackBy: 'error'` and that it changed nothing. The transaction a cell read session's own savepoint began holds no change, so its end is no loss
   (`readBeganSession`); one that ends while the session only sits inside the unsaved changes' transaction is.
-  A `COMMIT` sent before the host knew fails. One not sent yet is refused too: a Save waits for what was asked for
+  A `COMMIT` that arrives before the host knows waits for recovery (below). A Save waits for what was asked for
   before it, and with the changes lost meanwhile nothing would be unsaved and it would answer "Saved". So a loss that
   was not put back, or only in part, leaves its error on the database (`noteLoss`, `putBack`, `commitEndedTransaction`), and a Save, or the Save before an export, compares
   it with the one it found as it was asked for (`saveToDisk` `loss`, `saveAsked`). The table counts as loaded again only
@@ -515,11 +515,16 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   left none open (`failuresOutsideTransaction`); an end with no such failure gives the list up, with a line on stderr.
 - **The host and a lost session** (`desktop-host.js` `hearOfLoss`, `putBack`). In the turn of the call whose answer
   counted the loss, before that call settles and before the next one is sent, the host asks for
-  `restoreUnsavedChanges`, since a change that came first would have them given up. Then:
+  `restoreUnsavedChanges`. The loss can come between frames or the answer carrying the count can go missing.
+  Until a restore, fresh open or explicit discard (`ROLLBACK`), `dispatchFrame` refuses a session change,
+  `setPragma`, `BEGIN`, `COMMIT` or a console run before starting it (`ERR_NATIVE_SESSION_LOST_BEFORE_CALL`).
+  Even when the arguments cross in pieces the refusal belongs to the call itself, before its transaction begins.
+  Only on that refusal and a new count, with everything back or nothing to restore, the host may send it once
+  more in the same turn. It never repeats a waiting Save, a stopped run or a step of a history that changed.
+  An error message alone never authorizes a retry.
   - All are back: nobody is told. On the same connection a failure keeps its own error. A failed change is not recorded, an undo or
     redo that failed can be made again, a Save that failed says that the changes are still there and is not repeated by
-    itself, and the page is loaded again. A `COMMIT` sent behind a loss fails with no transaction open and is sent once
-    more. A change answered as made that went with the loss fails (`CHANGE_NOT_KEPT`).
+    itself, and the page is loaded again. A change answered as made that went with the loss fails (`CHANGE_NOT_KEPT`).
   - Only the first of them are back (`stoppedBy`): the undo history follows (`followPartialRestore`), a Save asked for
     before is refused, and a message that stays says how many are left and why (`changesPartlyBack`).
   - Refused, or no answer from a sidecar that lives: they are held (`holdChanges`). The page shows the file without them
@@ -532,9 +537,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     method: told as a loss (`noteLostSession`). The history is cleared, a waiting Save ends, the table is loaded again and a message that stays
     says it (`changesLost`); an answer that names its own loss is left to its caller. A sidecar that ended retires the
     database, as ever.
-  A change may get in before the count of a loss that came between two frames arrives (`standing`): the earlier ones are
-  told as lost and it stays, but an undo or redo is taken back with its history, and a `COMMIT` in the SQL console that
-  got in so saved none of them. Where nothing was unsaved and only a part of what had been undone again is back, all of
+  With a sidecar that still lets a change through before the restore (`standing`), the earlier changes are
+  told as lost and the new one stays, but an undo or redo is taken back with its history. Where nothing
+  was unsaved and only a part of what had been undone again is back, all of
   it is given up and nobody is told: what was made before the last Save can still be undone. The shell's own
   exports answer the page with no count, so the host asks (`ping`) before one, in its turn, and after one that failed
   (`exportInTurn`). The native lane's `lost-session` cases hold this, and its `host-random` runs

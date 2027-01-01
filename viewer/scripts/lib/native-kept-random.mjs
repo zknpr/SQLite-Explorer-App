@@ -96,7 +96,7 @@ export function differences(a, b) {
 /** One random run. Answers what it did; throws, naming the step, where the two differ. */
 export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, trace = null, pulledOut = false }) {
     const { below, chance, pick } = generator(seed);
-    const counts = { operations: 0, losses: 0, restored: 0, partly: 0, refusals: 0, gaps: 0, saves: 0, discards: 0, historyLost: 0, left: 0, ...(pulledOut ? { reopened: 0 } : {}) };
+    const counts = { operations: 0, losses: 0, restored: 0, partly: 0, refusals: 0, gaps: 0, saves: 0, discards: 0, historyLost: 0, blocked: 0, ...(pulledOut ? { reopened: 0 } : {}) };
     const encoding = ['UTF-8', 'UTF-16le', 'UTF-16be'][seed % 3];
     const journal = seed % 2 === 0 ? 'WAL' : 'DELETE';
     const paths = ['subject', 'twin'].map(name => path.join(scratch, 'kept-' + seed + '-' + name + '.db'));
@@ -168,9 +168,10 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
      * the last of them was answered before the loss, so its copy may be missing.
      */
     async function restore(gapPossible) {
-        if (chance(0.08) && made.length > 0 && !goes) {
-            await goOnWithout();
-            return;
+        if (chance(0.08) && made.length > 0) {
+            const next = await subject.change('insertRowWithHistory', ['a', { v: 'after a loss', w: null }]);
+            same([next.success, next.error?.code, next.sessionsLost], [false, 'ERR_NATIVE_SESSION_LOST_BEFORE_CALL', lossesKnown], 'a change ahead of the restore');
+            counts.blocked++;
         }
         let told = await restoreOnce(gapPossible);
         // What was armed for the restore and did not fire there takes the restored transaction back.
@@ -185,28 +186,6 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
             same(held.data.held, [entry.s], 'an entry the page holds is held');
         }
         await compareTables('after a restore (' + told + ')');
-    }
-    /** The page makes a change before it asks: what was lost stays lost, and the change is the first of a new list. */
-    async function goOnWithout() {
-        counts.losses++;
-        counts.left++;
-        const lost = made.length;
-        await twin.call('runQuery', ['ROLLBACK']);
-        back(saved);
-        emptied();
-        const before = { savepoint: null, tracker: copyOf(tracker) };
-        const answers = [];
-        for (const side of [subject, twin]) {
-            if (side === twin) before.savepoint = await twinSavepoint();
-            answers.push(await side.change('insertRowWithHistory', ['a', { v: 'after a loss', w: null }]));
-        }
-        if (answers.some(answer => answer.success !== true)) fail('the change after a loss', JSON.stringify(answers));
-        entry(...answers);
-        made.push(before);
-        const asked = await subject.call('restoreUnsavedChanges');
-        const { said, ...answer } = asked.data;
-        same([answer, Number.isSafeInteger(said)], [{ state: 'standing', lost, ...(reopened > 0 ? { reopened } : {}), open: true }, true], 'a restore asked for too late');
-        await compareTables('after a loss that was left');
     }
     /** Back to what the page held then; what it has told the engine to drop stays gone. */
     function back(to) {
