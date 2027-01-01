@@ -235,6 +235,20 @@ const CASES = [
         }
     },
     {
+        name: 'the answer of a large import does not wait for its copy',
+        async run({ change, side, lose, restore }) {
+            await side.call('runQuery', ["SELECT 'lose:slow:1000'"]);
+            // Its answer names every row: past the 64 KiB a pipe takes at once.
+            const { history } = (await change('importRows', ['big', Array.from({ length: 30000 }, (_, i) => ({ id: 1000 + i, v: 'x' })), {}])).data;
+            const answered = performance.now();
+            await side.call('ping');
+            const copied = performance.now() - answered;
+            if (copied < 700) throw new Error(`the copy of 1000 ms ended ${Math.round(copied)} ms after the answer`);
+            await lose();
+            same(await restore(), restored(1, 1, null, [history.id]), 'the restore');
+        }
+    },
+    {
         name: 'a loss between an answer and its copy: everything before it comes back',
         async run({ edit, side, restore, codes }) {
             await edit([[1, 'one']]);

@@ -493,7 +493,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   back nor the close of the connection reaches them. `keep_begin`, `keep_rows` (an aggregate over the rows,
   which answers how many it kept), `keep_commit` and `keep_rollback` copy one entry whole or not at all;
   `keep_value` gives one value back, exactly as stored, a UTF-16 TEXT with a byte order mark included;
-  `keep_clear` closes the database, so its memory goes back. At most 256 MiB of pages
+  `keep_clear` closes the database, so its memory is free for the next copy (the process keeps it, as it keeps TEMP's). At most 256 MiB of pages
   (`SQLITE_EXPLORER_KEEP_MAX_BYTES`, held by `max_page_count`), never a file. Every function but
   `keep_claim` wants the 32 bytes the first `keep_claim` gave, so a console statement that names one is
   refused, and all are DIRECTONLY. Every failure is a plain SQLITE_ERROR: the code of the copy's own database
@@ -504,7 +504,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
 - **What is kept** (`worker/kept-changes.js`). Each change that succeeds in the session transaction (an edit, a
   delete, an insert, an import, an undo, a redo) is put on a list in its order, and the history entry it made, or the
   older one it undid or did again, is copied from TEMP into that database after the answer is sent and before the next
-  frame (`dispatchFrame`), so the page does not wait for it. The list ends at the first thing that cannot be replayed,
+  frame (`dispatchFrame`), so the page does not wait for it. An answer larger than the pipe's 64 KiB (an import's,
+  which names its rows) is still leaving when the runtime's write resolves, and a copy made then would hold the rest
+  back: there the copy waits for the next frame, 50 ms at most (`nextFrameOr`). The list ends at the first thing that cannot be replayed,
   the barrier, and nothing after it is ever listed: `console` (a console run with a statement that is no read),
   `schema`, `view`, `pragma` (one the file stores), `size` (the 256 MiB, 100,000 operations, or a value too large for
   the history) or `unknown` (an entry SQLite took back before it was copied, any other message). A method that failed

@@ -94,8 +94,10 @@ export interface StdioTransport {
     postFrame(frame: Uint8Array): Promise<void>;
     /** Begin reading stdin. Resolves at EOF. */
     start(): Promise<void>;
-    /** Resolves when every queued write has been attempted. */
+    /** Resolves when the runtime has taken every queued write; of a frame past the pipe's buffer the rest is still leaving. */
     flush(): Promise<void>;
+    /** The size of the last frame written, its header included. */
+    readonly lastFrameBytes: number;
 }
 
 export function createStdioTransport(options?: StdioTransportOptions): StdioTransport;

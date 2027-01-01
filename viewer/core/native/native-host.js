@@ -2000,6 +2000,7 @@ async function dispatchFrame(event) {
     if (keptChanges?.frameEnded(openTransfer?.kind === 'reply') === true) {
       // Copied behind the answer, which the page then does not wait for, and before the next frame.
       await transport.flush();
+      if (transport.lastFrameBytes > PIPE_BUFFER_BYTES) await nextFrameOr(LARGE_ANSWER_MS);
       keptChanges.keep();
       noteLostSession();
     }
@@ -2121,10 +2122,27 @@ function reportBackgroundStopFailure(error) {
   console.error(`[native-worker] stopping the read between requests failed: ${error?.message ?? error}`);
 }
 
+/** What a pipe takes at once: a larger answer is still leaving when transport.flush resolves. */
+const PIPE_BUFFER_BYTES = 65536;
+const LARGE_ANSWER_MS = 50;
+/** Ends nextFrameOr's wait. */
+let frameArrived = null;
+/**
+ * Lets a large answer leave before the loop is held: until the page, which has it then, sends its next frame, or `ms`.
+ * The runtime's timers count from the start of the loop's turn, which a long change has used up: a turn goes first.
+ */
+function nextFrameOr(ms) {
+  return new Promise((resolve) => {
+    let timer = setTimeout(() => { timer = setTimeout(resolve, ms); }, 0);
+    frameArrived = () => { clearTimeout(timer); resolve(); };
+  }).finally(() => { frameArrived = null; });
+}
+
 let frameChain = Promise.resolve();
 transport.onmessage = (event) => {
   // A console stop skips the chain (answerConsoleStop).
   if (answerConsoleStop(event?.data)) return undefined;
+  frameArrived?.();
   const consoleRunId = noteConsoleRun(event?.data);
   let held = false;
   let idle = false;
