@@ -338,11 +338,12 @@ async function fullDiskCase(binary, scratch) {
     }
 }
 
-async function withLane(binary, scratch, dbPath, run) {
+/** One database, its sidecar on the losing bundle, and what the cases do with them. */
+export async function withLane(binary, scratch, dbPath, run, { tables = TABLES } = {}) {
     const other = new DatabaseSync(dbPath, { timeout: 0 });
     let side = null;
     try {
-        other.exec(TABLES);
+        other.exec(tables);
         side = client(binary, dbPath, scratch);
         const ok = async (answer) => {
             const content = await answer;

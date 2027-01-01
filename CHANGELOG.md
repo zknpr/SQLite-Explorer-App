@@ -18,7 +18,10 @@
   in between, for a `ROLLBACK TO` a savepoint, and with `PRAGMA journal_mode = OFF`.
 - When the folder of an open database is renamed or moved, or its drive goes away, the app no longer says
   that the file was deleted and no longer gives up its unsaved changes. It says that it cannot reach the
-  file. Once a renamed or moved folder is back in its place, work goes on.
+  file. Once a renamed or moved folder is back in its place, work goes on. On a Mac, on the native engine, it
+  does so as well once a drive is connected again: the unsaved changes are still there and can be saved, but
+  changes that were saved before can no longer be undone. Not where the database is in WAL mode: it has to be
+  opened again, without its unsaved changes.
 
 ## 0.5.4
 

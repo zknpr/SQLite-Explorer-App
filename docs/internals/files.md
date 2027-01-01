@@ -466,7 +466,11 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   search, so it holds for every target), the native lane requires it
   (`sidecar/runtime/names-the-file-sqlite-opened`), and an open on a runtime without it is
   `ERR_NATIVE_FILE_UNCHECKED`, never passed. Ordinary concurrent opens all open
-  (`sidecar/opened-file/concurrent-opens-all-open`).
+  (`sidecar/opened-file/concurrent-opens-all-open`). The open of a file that stopped answering
+  (`worker.js` `openAgain`) is held to all of this (native lane `file-away/opened-file/*`). On Windows,
+  where the sidecar gets no pin to compare and the shell's handle keeps the file its name, that open
+  is also compared with the first one, by a `stat` of the bound path behind each
+  (`assertSameFileAsFirst`; unit-tested, not run on a drive that went).
   SQLite opens the database's `-wal`, `-shm` and `-journal` BY NAME later (a rollback
   database looks for a `-wal` at the start of every read and keeps the one it finds; a write
   transaction creates its `-journal`), so after every answer, before the page sees it, the
@@ -568,7 +572,10 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   type and what it is mounted from). The shell's descriptor on the folder dies with the volume; the
   next look then holds the folder anew, and only if it is the same one on the same volume
   (`FolderPin::held`), else the file has changed
-  (`live_a_drive_pulled_out_is_away_until_the_same_one_is_back`, with disk images). A volume that
+  (`live_a_drive_pulled_out_is_away_until_the_same_one_is_back`, with disk images). The sidecar's
+  connection stays dead all the same: `restoreUnsavedChanges` opens the file again, by the same path,
+  pins and checks as the first open (`engines.md`, A file that stopped answering;
+  `live_unsaved_changes_are_put_back_once_their_drive_is_back`). A volume that
   gives no UUID (UDF) has changed once it was away, and a block-for-block copy of a drive cannot be
   told from it. On Linux the held descriptor keeps the device number from another volume, so a
   drive that comes back does so under another number, or its FAT inode numbers are new, and its file

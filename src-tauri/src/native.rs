@@ -14444,6 +14444,15 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Held by every test that attaches a disk image, for its whole run: the system gives a
+    /// volume that comes back the device number that is free, so two such tests side by side
+    /// trade their drives' numbers.
+    #[cfg(target_os = "macos")]
+    fn images_one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static IMAGES: Mutex<()> = Mutex::new(());
+        IMAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Saves and native exports onto FAT32 and exFAT, as onto a USB stick. Both give an
     /// empty file a stand-in inode number and its own only once it holds data
     /// (measured), so a file identified while empty is no longer that file when it is
@@ -14454,6 +14463,7 @@ mod tests {
     #[test]
     #[ignore = "needs hdiutil, the native artifacts and the sqlite3 CLI; run: cargo test --lib -- --ignored"]
     fn live_saves_and_exports_reach_fat32_and_exfat() {
+        let _alone = images_one_at_a_time();
         let native_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("viewer-dist").join("native");
         let paths = locate_native_dir(&[native_dir]).expect("build the native artifacts first: npm run build:viewer");
         let dir = scratch("live-fat");
@@ -14578,6 +14588,7 @@ mod tests {
     #[test]
     #[ignore = "needs hdiutil, the native artifacts and the sqlite3 CLI; run: cargo test --lib -- --ignored"]
     fn live_a_database_export_onto_a_volume_that_ignores_ownership_reaches_dest() {
+        let _alone = images_one_at_a_time();
         let native_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("viewer-dist").join("native");
         let paths = locate_native_dir(&[native_dir]).expect("build the native artifacts first: npm run build:viewer");
         let dir = scratch("live-noowners");
@@ -14692,6 +14703,7 @@ mod tests {
     #[ignore = "needs hdiutil, the native artifacts and the sqlite3 CLI; run: cargo test --lib -- --ignored"]
     fn live_a_database_on_a_volume_that_ignores_ownership_is_edited_and_exported_beside_itself() {
         use std::os::unix::fs::MetadataExt;
+        let _alone = images_one_at_a_time();
         let native_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("viewer-dist").join("native");
         let paths = locate_native_dir(&[native_dir]).expect("build the native artifacts first: npm run build:viewer");
         let dir = fs::canonicalize(scratch("live-noowners-db")).unwrap();
@@ -15608,6 +15620,7 @@ mod tests {
     #[test]
     #[ignore = "needs hdiutil; run: cargo test --lib -- --ignored"]
     fn live_a_drive_pulled_out_is_away_until_the_same_one_is_back() {
+        let _alone = images_one_at_a_time();
         let dir = fs::canonicalize(scratch("live-drive")).unwrap();
         let mount = dir.join("mount");
         let db = mount.join("x.db");
@@ -15660,6 +15673,104 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert!(same_numbers > 0, "no twin had its drive's numbers: the volume was never what told them apart");
         eprintln!("[live drive] {same_numbers} of 4 twins had the numbers of the drive's file");
+    }
+
+    /// The same through the shell's own route, with the real sidecar and unsaved changes: while
+    /// the drive is away, attached elsewhere or replaced by its twin no call reaches the sidecar,
+    /// the restore among them, and the twin stays as it was. Once it is back the connection has
+    /// to be opened again, which restoreUnsavedChanges does; the next Save writes everything.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs hdiutil, the native artifacts and the sqlite3 CLI; run: cargo test --lib -- --ignored"]
+    fn live_unsaved_changes_are_put_back_once_their_drive_is_back() {
+        let _alone = images_one_at_a_time();
+        let native_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("viewer-dist").join("native");
+        let paths = locate_native_dir(&[native_dir]).expect("build the native artifacts first: npm run build:viewer");
+        let dir = fs::canonicalize(scratch("live-drive-restore")).unwrap();
+        let mount = dir.join("mount");
+        let db = mount.join("x.db");
+        let sqlite3 = |sql: &str| {
+            let out = Command::new("sqlite3").arg(&db).arg(sql).output().expect("sqlite3 CLI must be available");
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        for file_system in ["HFS+", "APFS", "ExFAT", "MS-DOS"] {
+            let mut drive = Drive::create(dir.join(format!("{file_system}.dmg").replace('+', "")), file_system);
+            let mut twin = Drive::create(dir.join(format!("{file_system}-twin.dmg").replace('+', "")), file_system);
+            for made in [&mut twin, &mut drive] {
+                made.attach(&mount);
+                sqlite3(
+                    "PRAGMA journal_mode=DELETE; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a'), (2, 'b');
+                     CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT);
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) INSERT INTO big SELECT i, hex(zeroblob(2000)) FROM n;",
+                );
+                made.pull();
+            }
+            drive.attach(&mount);
+            let bound = db.to_str().unwrap().to_string();
+            let identity = FileIdentity::of(&db).unwrap();
+            let manager = NativeSidecar::default();
+            let (core, child) = launch_sidecar(&paths, &bound, false, identity, admitted_folder(&bound)).expect("spawn + handshake");
+            let id = register_sidecar(&manager, SidecarHandle::unclaimed(Arc::clone(&core), child)).expect("register");
+            let calls = std::cell::Cell::new(0);
+            let call = |method: &str, payload: serde_json::Value, in_session: bool| -> Result<serde_json::Value, String> {
+                calls.set(calls.get() + 1);
+                let mut content = serde_json::json!({
+                    "kind": "invoke", "messageId": format!("m{}", calls.get()), "targetMethod": method, "payload": payload
+                });
+                if in_session {
+                    content["inSession"] = true.into();
+                }
+                let envelope = serde_json::json!({ "channel": "rpc", "content": content }).to_string();
+                tauri::async_runtime::block_on(rpc_awaited(&manager, &id, &envelope)).map(|text| serde_json::from_str::<serde_json::Value>(&text).unwrap()["content"].take())
+            };
+            let ok = |method: &str, payload: serde_json::Value, in_session: bool| {
+                let answer = call(method, payload, in_session).unwrap_or_else(|e| panic!("{file_system}, {method}: {e}"));
+                assert_eq!(answer["success"], true, "{file_system}, {method}: {answer}");
+                answer
+            };
+            let restore = || call("restoreUnsavedChanges", serde_json::json!([]), false);
+            ok("initializeDatabase", serde_json::json!(["x.db", { "path": bound, "readOnlyMode": false }]), false);
+            ok("setPragma", serde_json::json!(["cache_size", 20]), false);
+            for (row, value) in [(1, "one"), (2, "two")] {
+                let batch = serde_json::json!({ "identity": "rowid", "columns": ["v"], "edits": format!("[[{row},0,6,\"{value}\"]]"), "n": 1 });
+                ok("updateCellBatch", serde_json::json!(["t", batch, null, null]), true);
+            }
+
+            let refused = |code: &str, while_it: &str| {
+                for answer in [restore(), call("runQuery", serde_json::json!(["COMMIT"]), false)] {
+                    let refusal = answer.expect_err(while_it);
+                    assert!(refusal.starts_with(code), "{file_system}, {while_it}: {refusal}");
+                }
+            };
+            drive.pull();
+            refused("ERR_NATIVE_FILE_UNREACHABLE: ", "while it is away");
+            drive.attach(&dir.join("elsewhere"));
+            refused("ERR_NATIVE_FILE_UNREACHABLE: ", "while it is attached elsewhere");
+            drive.pull();
+            twin.attach(&mount);
+            let before = fs::read(&db).unwrap();
+            refused("ERR_NATIVE_FILE_CHANGED: ", "while another drive is in its place");
+            assert!(fs::read(&db).unwrap() == before && !mount.join("x.db-journal").exists(), "{file_system}: the other drive's file");
+            twin.pull();
+
+            drive.attach(&mount);
+            assert_eq!(FileIdentity::of(&db).unwrap(), identity, "{file_system}: the system gave the drive other numbers, so this run tells nothing");
+            let read = call("fetchTableData", serde_json::json!(["big", { "columns": ["rowid", "v"], "limit": 20, "offset": 200 }]), false).unwrap();
+            assert_eq!((&read["success"], &read["sessionsLost"]), (&false.into(), &1.into()), "{file_system}: a read on the connection of before: {read}");
+            let answer = restore().unwrap();
+            let data = &answer["data"];
+            assert_eq!(
+                (&data["state"], &data["restored"], &data["of"], &data["reopened"], &data["open"]),
+                (&"restored".into(), &2.into(), &2.into(), &1.into(), &true.into()),
+                "{file_system}: {answer}"
+            );
+            ok("runQuery", serde_json::json!(["COMMIT"]), false);
+            close_all_inner(&manager, "test over");
+            assert_eq!(sqlite3("SELECT group_concat(v, '|') FROM t; SELECT count(*) FROM big; PRAGMA integrity_check;"), "one|two\n300\nok", "{file_system}");
+            drive.pull();
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// An NTFS volume can keep an 8.3 short name beside a log's own, and ntfs-3g counts it
@@ -15998,6 +16109,7 @@ mod tests {
     #[test]
     #[ignore = "needs hdiutil, the native artifacts and the sqlite3 CLI; run: cargo test --lib -- --ignored"]
     fn live_the_audit_finds_the_logs_through_the_held_folder_on_exfat() {
+        let _alone = images_one_at_a_time();
         let native_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("viewer-dist").join("native");
         let paths = locate_native_dir(&[native_dir]).expect("build the native artifacts first: npm run build:viewer");
         let dir = fs::canonicalize(scratch("live-exfat-logs")).unwrap();

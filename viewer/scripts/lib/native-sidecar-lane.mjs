@@ -1339,8 +1339,11 @@ export async function runUnboundSidecarCase(binary, scratch, note) {
  * shell takes it, and the change is put back after the open. Unix only: on
  * Windows the shell holds the pinned file open
  * instead (native.rs admit_file), and links there need a privilege.
+ *
+ * `losing` (native-losing-bundle.mjs): the same for the open of a file that
+ * stopped answering (worker.js openAgain), which the change is made before.
  */
-export async function runOpenedFileCase(binary, scratch, note) {
+export async function runOpenedFileCase(binary, scratch, note, losing) {
     if (process.platform === 'win32') return 0;
     // A runtime that pins the folder, or holds it by its identity name, keeps the
     // name inside it as given, and SQLite opens it without following a link
@@ -1348,7 +1351,7 @@ export async function runOpenedFileCase(binary, scratch, note) {
     // SQLite's own words.
     const pinsFolders = runtimePinsFolders(binary);
     let checks = 0;
-    const check = (ok, label, detail) => { note(ok, label, detail); checks++; };
+    const check = (ok, label, detail) => { note(ok, losing ? label.replace('sidecar/', 'file-away/') : label, detail); checks++; };
     const show = (reply) => String(JSON.stringify(reply?.content ?? reply)).slice(0, 300);
     const root = fs.realpathSync(fs.mkdtempSync(path.join(scratch, 'opened-file-')));
     const keepsNames = pinsFolders || (runtimeHoldsFoldersByIdentity(binary) && namesFoldersByIdentity(root));
@@ -1423,15 +1426,25 @@ export async function runOpenedFileCase(binary, scratch, note) {
             const { swapIn, swapBack, created } = arrange({ picked, other, folder, otherFolder });
             const before = fs.readFileSync(picked);
             // The shell's pin, taken before the swap.
-            const session = startSidecar(binary, picked, mode);
+            const session = startSidecar(binary, picked, mode, losing ? { script: losing } : {});
+            const open = () => session.invoke('initializeDatabase', ['x.db', { path: picked, readOnlyMode: mode === 'ro', queryTimeout: 30000 }]);
+            const openAgain = async () => {
+                const { content } = await session.invoke('restoreUnsavedChanges');
+                return { content: { success: content.data?.state === 'nothing' && content.data.reopened === 1, errorMessage: content.data?.message, content } };
+            };
             const control = label.startsWith('no-swap');
             // Where the system names a folder by its identity (macOS, volfs), the
             // sidecar opens the database through the folder the shell pinned, which a
             // link swapped in at the folder's name does not move.
             const throughItsFolder = label === 'a-folder-link' && sidecarOpensThroughFolderIdentity(binary, folder);
             try {
+                if (losing) {
+                    const first = await open();
+                    const read = await session.invoke('executeReadQuery', ["SELECT 'lose:die:1'"]);
+                    check(first.content?.success === true && read.content?.sessionsLost === 1, `sidecar/opened-file/${label}-${mode}-stops-answering`, show({ first, read }));
+                }
                 swapIn();
-                const init = await session.invoke('initializeDatabase', ['x.db', { path: picked, readOnlyMode: mode === 'ro', queryTimeout: 30000 }]);
+                const init = await (losing ? openAgain() : open());
                 swapBack();
                 const rows = await session.invoke('executeReadQuery', ['SELECT v FROM t']);
                 if (control || throughItsFolder) {
@@ -1447,16 +1460,23 @@ export async function runOpenedFileCase(binary, scratch, note) {
                         `sidecar/opened-file/${label}-${mode}-is-refused`, show({ init: init.content, rows: rows.content }));
                 }
                 if (created) check(!created(), `sidecar/opened-file/${label}-${mode}-creates-nothing`);
+                if (losing) {
+                    const back = init.content.success ? null : await openAgain();
+                    const [read, write] = [await session.invoke('executeReadQuery', ['SELECT v FROM t']), await session.invoke('runConsole', ["INSERT INTO t VALUES ('x')"])];
+                    check((back === null || back.content.success) && read.content?.data?.rows?.[0]?.[0] === 'PICKED'
+                        && (write.content?.data?.error === undefined) === (mode === 'rw'), `sidecar/opened-file/${label}-${mode}-is-the-picked-file-after-it`, show({ back, read, write }));
+                }
                 session.endStdin();
                 check(await session.untilExit() === 0, `sidecar/opened-file/${label}-${mode}-clean-shutdown`, session.stderr.slice(0, 300));
             } finally {
                 if (session.exitCode === null) session.child.kill('SIGKILL');
             }
-            check(Buffer.compare(fs.readFileSync(picked), before) === 0 || control || throughItsFolder,
+            check(Buffer.compare(fs.readFileSync(picked), before) === 0 || control || throughItsFolder || (losing && mode === 'rw'),
                 `sidecar/opened-file/${label}-${mode}-left-the-picked-file-as-it-was`);
         }
     }
 
+    if (losing) return checks;
     // Many sidecars opening at once, none of them swapped: every one opens. Under
     // this load macOS answers a `stat` of /dev/fd/N with EBADF for a descriptor
     // that is open, which the check once counted as absent: it refused 7 of 10,000

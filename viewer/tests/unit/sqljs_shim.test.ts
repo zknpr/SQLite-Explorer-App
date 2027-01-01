@@ -3052,6 +3052,23 @@ describe('the native host\'s bound open (native-host.js createNativeEngine)', ()
     });
 });
 
+describe('fileFailures (what has native-host.js ask whether the file still answers)', () => {
+    it('counts a failure that a file can be behind, and no other', () => {
+        const file = path.join(nodeFileSystem.makeTempDir(), 'damaged.sqlite');
+        const shim = createShim({ path: file });
+        try {
+            shim.run('CREATE TABLE a(x UNIQUE); INSERT INTO a VALUES (1)');
+            for (const sql of ['SELEC', 'INSERT INTO a VALUES (1)', 'SELECT * FROM nothing']) assert.throws(() => shim.exec(sql), sql);
+            assert.strictEqual(shim.fileFailures, 0);
+            fs.writeFileSync(file, Buffer.alloc(fs.statSync(file).size, 0x55));
+            assert.throws(() => shim.exec('SELECT * FROM a'), /not a database|malformed/);
+            assert.strictEqual(shim.fileFailures, 1);
+        } finally {
+            shim.close();
+        }
+    });
+});
+
 describe('schemaVersion (the worker\'s read of main\'s schema cookie)', () => {
     it('answers the cookie as another connection moves it, through one kept statement that holds no lock between reads', () => {
         const scratch = nodeFileSystem.makeTempDir();

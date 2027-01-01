@@ -8,22 +8,42 @@
  * on that <what> counts is the one that fails. any: every call; keep: those
  * that copy a history entry; commit: a COMMIT; off: none.
  * slow: nothing fails, the next copy of an entry takes <n> ms longer.
+ * die, die-cached: that call finds that the connection's file no longer
+ * answers, as after a drive was pulled out. From it on this connection, and no
+ * other, is as one measured on a disk image that was detached by force: the
+ * transaction stands, a COMMIT fails and takes it back, a read of the file
+ * fails as of a damaged database, for die-cached only that one call's (the rest
+ * is in SQLite's cache), and the file itself does not answer.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { BUNDLE_PATH } from './native-sidecar-lane.mjs';
 
-const PREFIX = `import { Database as LaneDatabase } from 'tjs:sqlite';
+const PREFIX = String.raw`import { Database as LaneDatabase } from 'tjs:sqlite';
 {
   let what = 'off';
   let left = 0;
+  /** Connection -> whether its cache answers. */
+  const dead = new WeakMap();
+  const unread = () => Object.assign(new Error('database disk image is malformed'), { errno: 11, code: 'SQLITE_CORRUPT' });
+  const fail = (db, sql) => {
+    if (/^\s*COMMIT\b/i.test(String(sql)) && db.inTransaction) exec.call(db, 'ROLLBACK');
+    throw unread();
+  };
+  const needsFile = (sql) => /\bmain\b/i.test(sql) || !/^\s*(?:BEGIN|ROLLBACK|SAVEPOINT|RELEASE|PRAGMA)\b|sqlite_explorer_keep_|\btemp\b/i.test(sql);
   const { prepare, exec, allAsync } = LaneDatabase.prototype;
   const arm = (sql) => {
-    const asked = /'lose:(any|keep|commit|slow|off):([0-9]+)'/.exec(String(sql));
+    const asked = /'lose:(any|keep|commit|slow|off|die|die-cached):([0-9]+)'/.exec(String(sql));
     if (asked) { what = asked[1]; left = Number(asked[2]); }
     return asked !== null;
   };
   const meet = (db, sql) => {
+    // It asks the file itself, with nothing of SQLite's transaction in it.
+    if (/sqlite_explorer_file_read/.test(String(sql))) return;
+    if (dead.has(db)) {
+      if (/^\s*COMMIT\b/i.test(String(sql)) || (!dead.get(db) && needsFile(String(sql)))) fail(db, sql);
+      return;
+    }
     // query_only is a flag of the connection: no file is read for it, and a connection that could not set it is disabled.
     if (what === 'off' || /query_only/.test(String(sql)) || (/^(keep|slow)$/.test(what) && !/sqlite_explorer_keep_begin/.test(String(sql)))
       || (what === 'commit' && String(sql) !== 'COMMIT')) return;
@@ -34,6 +54,12 @@ const PREFIX = `import { Database as LaneDatabase } from 'tjs:sqlite';
     }
     left -= 1;
     if (left > 0) return;
+    if (what.startsWith('die')) {
+      dead.set(db, what === 'die-cached');
+      what = 'off';
+      console.error('[lane] the file is gone at ' + String(sql).slice(0, 120));
+      fail(db, sql);
+    }
     what = 'off';
     const open = db.inTransaction;
     if (open) exec.call(db, 'ROLLBACK');
@@ -45,7 +71,10 @@ const PREFIX = `import { Database as LaneDatabase } from 'tjs:sqlite';
     const statement = prepare.call(this, sql);
     const db = this;
     return {
-      all(...args) { meet(db, sql); return statement.all(...args); },
+      all(...args) {
+        meet(db, sql);
+        return dead.has(db) && /sqlite_explorer_file_read/.test(String(sql)) ? [{ code: 10 }] : statement.all(...args);
+      },
       run(...args) { meet(db, sql); return statement.run(...args); },
       finalize() { return statement.finalize(); },
       toString() { return statement.toString(); }

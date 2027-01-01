@@ -156,6 +156,28 @@ export function assertOpenedAtItsName(mainFile, openPath, boundPath) {
     }
 }
 
+/** The identity of the file at `target` (`fs.stat`, the runtime's), or null when it cannot be looked up. */
+export async function fileIdentityAt(target, fs) {
+    try {
+        return identityOf(await fs.stat(target));
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Throws unless an open that stands in for this process's first one (worker.js
+ * openAgain) reached the file that one had. Windows, where `openNamedFile`
+ * does not look: SQLite's own handle keeps the file it opened from being
+ * renamed, so `fileIdentityAt` the bound path behind an open is that file's.
+ */
+export function assertSameFileAsFirst(first, reached, boundPath) {
+    if (first === null || reached === null) {
+        throw new Error(`ERR_NATIVE_FILE_UNCHECKED: cannot tell whether ${boundPath} is still the file that was opened`);
+    }
+    if (reached !== first) throw openedAnotherFile(boundPath, `the open reached ${reached}, the first one ${first}`);
+}
+
 /**
  * Opens the database (`open()`, synchronous) and returns it once the open is
  * known to have reached the pinned file, before any statement reads it, from the

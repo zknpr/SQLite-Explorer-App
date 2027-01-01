@@ -368,6 +368,24 @@ let frameCellWire = null;
  * channel is the run's shared words. Set by initializeDatabase.
  */
 let engineConsoleStop = null;
+/**
+ * Whether the native engine's file still answers
+ * (core/native/native-host.js fileAnswers); null on WebAssembly, which reads
+ * none. Set by openConnection.
+ */
+let engineFileAnswers = null;
+/** What the host opened the database with (native engine): what openAgain opens it with. */
+let openedConfig = null;
+/**
+ * From the moment openAgain gives the connection up until the file is open
+ * again: { settings, writable } of the connection that was. There is no
+ * database meanwhile, and the unsaved changes are kept for restoreUnsavedChanges.
+ */
+let givenUpConnection = null;
+/** How often openAgain opened the file again since the host opened it. */
+let openedAgain = 0;
+/** What setPragma last set of CARRIED_PRAGMAS, where the connection cannot be asked any more. */
+const pragmasSet = new Map();
 let queryTimeout = DEFAULT_QUERY_TIMEOUT_MS;
 let readOnlyMode = false;
 /** User-facing explanation when safety policy forces a read-only open. */
@@ -1847,8 +1865,24 @@ async function initializeDatabase(filename, config) {
   initializeDatabaseStarted = true;
   // A new connection keeps only the image it is opened from, and only if asked.
   if (!import.meta.env.DESKTOP_NATIVE_ENGINE) fileImage = null;
-  // Close existing database
   keptChanges?.emptied();
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
+    givenUpConnection = null;
+    openedAgain = 0;
+    pragmasSet.clear();
+    openedConfig = config;
+  }
+  return openConnection(config);
+}
+
+/**
+ * Closes the connection there is and opens one as `config` says, with nothing
+ * of the other's on it. `again` (native engine, openAgain): it stands in for
+ * that one, so the unsaved changes kept beside it are not given up, and it
+ * must reach the same file.
+ */
+async function openConnection(config, again = false) {
+  // Close existing database
   closeActiveCellReadSession();
   if (db) {
     db.close();
@@ -1892,11 +1926,14 @@ async function initializeDatabase(filename, config) {
   measureEngineReply = null;
   frameCellWire = null;
   engineConsoleStop = null;
+  engineFileAnswers = null;
   if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
     let measureReply;
     let engineCellWire;
     let consoleStop;
-    ({ SQL, db, measureReply, cellWire: engineCellWire, consoleStop } = await __desktopNativeCreateEngine(config));
+    let fileAnswers;
+    ({ SQL, db, measureReply, cellWire: engineCellWire, consoleStop, fileAnswers } = await __desktopNativeCreateEngine(config, again));
+    engineFileAnswers = typeof fileAnswers === 'function' ? fileAnswers : null;
     measureEngineReply = typeof measureReply === 'function' ? measureReply : null;
     frameCellWire = engineCellWire ?? null;
     engineConsoleStop = typeof consoleStop === 'function' ? consoleStop : null;
@@ -1950,7 +1987,8 @@ async function initializeDatabase(filename, config) {
   db.run('PRAGMA foreign_keys = ON');
   // A new connection holds none of the old one's history (engine-history.js).
   engineHistory.reset();
-  keptChanges?.opened();
+  if (again) keptChanges.reopened();
+  else keptChanges?.opened();
   // The native engine's TEMP tables otherwise spill to an unlinked file in
   // TMPDIR; they hold the undo history (prior values included), which is kept
   // in memory as the WebAssembly engine keeps it (sql.js's filesystem is
@@ -2004,6 +2042,85 @@ async function initializeDatabase(filename, config) {
     ...(readOnlyReason ? { readOnlyReason } : {}),
     ...(moduleCandidates !== null ? { moduleCandidates } : {})
   };
+}
+
+/**
+ * The pragmas that are the connection's alone, not the file's, and change what
+ * a statement does or how a Save is written: a connection opened again has
+ * them as the one before it (openAgain). journal_mode is one in the modes
+ * CARRIED_JOURNAL_MODES names.
+ */
+const CARRIED_PRAGMAS = ['foreign_keys', 'recursive_triggers', 'ignore_check_constraints', 'trusted_schema', 'legacy_alter_table',
+  'reverse_unordered_selects', 'automatic_index', 'cell_size_check', 'fullfsync', 'synchronous', 'cache_size', 'locking_mode', 'journal_mode'];
+const CARRIED_JOURNAL_MODES = /^(?:truncate|persist|memory)$/i;
+
+/** CARRIED_PRAGMAS as the connection has them; what setPragma set where it cannot say. */
+function connectionSettings() {
+  const settings = new Map();
+  for (const pragma of CARRIED_PRAGMAS) {
+    let value;
+    try {
+      [value] = readFirstColumnValues('PRAGMA ' + pragma);
+    } catch {
+      value = pragmasSet.get(pragma);
+    }
+    if (/^-?\w+$/.test(String(value ?? '')) && (pragma !== 'journal_mode' || CARRIED_JOURNAL_MODES.test(value))) settings.set(pragma, String(value));
+  }
+  return settings;
+}
+
+/** Sets on the new connection what it does not have already. */
+function applyConnectionSettings(settings) {
+  for (const [pragma, value] of settings) {
+    try {
+      if (String(readFirstColumnValues('PRAGMA ' + pragma)[0]) !== value) runSingleStatement(`PRAGMA ${pragma} = ${value}`);
+    } catch (error) {
+      console.warn(`[Worker] PRAGMA ${pragma} could not be set again: ${getErrorMessage(error)}`);
+    }
+  }
+}
+
+/**
+ * Opens the database's file again where the connection's own no longer answers
+ * (a drive that was pulled out, a share that was taken away: the connection
+ * stays dead once it is back). The dead one is closed first: SQLite keeps one
+ * lock state a file in a process, and the new connection would meet the dead
+ * one's. Closing it writes nothing, and the open plays back the journal it
+ * left. Nothing of it lasts but the unsaved changes kept beside it
+ * (kept-changes.js) and CARRIED_PRAGMAS: the undo history of changes that were
+ * saved before is gone, with every TEMP object.
+ *
+ * Answers null, or a refusal (restoreUnsavedChanges) while the file cannot be
+ * opened, is another one, or cannot be written although it could be before;
+ * then there is no database until it is asked for again.
+ */
+async function openAgain() {
+  if (db !== null) {
+    keptChanges.sessionGoes();
+    givenUpConnection = { settings: connectionSettings(), writable: !readOnlyMode };
+    try {
+      closeActiveCellReadSession();
+    } catch (error) {
+      // It closed the connection, which is what comes next.
+      console.warn('[Worker] ' + getErrorMessage(error));
+    }
+  }
+  try {
+    await openConnection(openedConfig, true);
+    if (givenUpConnection.writable && readOnlyMode) throw new Error(readOnlyReason);
+  } catch (error) {
+    try {
+      db?.close();
+    } catch (closeError) {
+      console.warn('[Worker] ' + getErrorMessage(closeError));
+    }
+    db = null;
+    return keptChanges.unreadable(getErrorMessage(__desktopNativeNameFailure(error)));
+  }
+  applyConnectionSettings(givenUpConnection.settings);
+  givenUpConnection = null;
+  openedAgain += 1;
+  return null;
 }
 
 /** The rows moduleCandidatesSql reads on this connection (0 to MAX_MODULE_CHECK_TABLES + 1), or null when it cannot be read. */
@@ -6948,6 +7065,7 @@ async function setPragma(pragma, value) {
     // change that happened as one that did not.
     console.warn(`PRAGMA ${pragma} could not be read after it was set: ${getErrorMessage(error)}`);
   }
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE && CARRIED_PRAGMAS.includes(pragma)) pragmasSet.set(pragma, after);
   return { previous, value: after };
 }
 
@@ -11886,6 +12004,7 @@ const keptChanges = !import.meta.env.DESKTOP_NATIVE_ENGINE ? null : createKeptCh
   },
   replay: (id, phase) => replayHistoryEntry(id, phase),
   refusalOf(error, open) {
+    if (engineFileAnswers?.() === false) return 'unreadable';
     const code = sqliteCodeOf(error);
     if (code === 13) return 'full';
     if (code === 19) return 'conflict';
@@ -11903,27 +12022,37 @@ if (import.meta.env.DESKTOP_NATIVE_ENGINE) self.__sqliteExplorerKeptChanges = ke
  * (kept-changes.js restore, which says what the answer is), in a session
  * transaction that stays open behind them. Takes nothing: what is written
  * comes from the engine's own history. The WebAssembly engine has no session.
+ * A connection whose file no longer answers is first replaced (openAgain), with
+ * or without changes to put back and whatever it says of its transaction;
+ * `reopened` in the answer is how often that was done since the host opened the
+ * database, once it was.
  */
 async function restoreUnsavedChanges(...given) {
   if (given.length > 0) throw new Error('restoreUnsavedChanges takes no argument');
   if (!import.meta.env.DESKTOP_NATIVE_ENGINE) return { state: 'nothing' };
-  if (!db) throw new Error('No database initialized');
-  // A cell read session begun since the loss holds a transaction of its own.
-  if (activeCellReadSession?.beganTransaction === true) closeActiveCellReadSession();
-  // One that holds nothing stands in no change's way.
-  endEmptyTransaction();
-  const { answer, operations } = await keptChanges.restore().finally(() => db?.holdSession(false));
+  if (!db && givenUpConnection === null) throw new Error('No database initialized');
+  // The build's own flag again, so that the WebAssembly worker carries none of openAgain.
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE && (!db || engineFileAnswers?.() === false)) {
+    const refusal = await openAgain();
+    if (refusal !== null) return { ...refusal, ...timesOpenedAgain(), open: false };
+  } else {
+    // A cell read session begun since the loss holds a transaction of its own.
+    if (activeCellReadSession?.beganTransaction === true) closeActiveCellReadSession();
+    // One that holds nothing stands in no change's way.
+    endEmptyTransaction();
+  }
+  const { answer, operations, written } = await keptChanges.restore().finally(() => db?.holdSession(false));
   if (operations?.length > 0) {
     transactionHoldsWork = true;
-    for (const [id, operation] of operations) {
-      if (operation === 'done') transactionHistory.made.add(id);
-      countInHistory(id, operation === 'undone' ? -1 : 1);
-    }
+    for (const id of written) transactionHistory.made.add(id);
+    for (const [id, operation] of operations) countInHistory(id, operation === 'undone' ? -1 : 1);
     // Everything in it was undone: nothing to keep a transaction open for.
     endUndoneTransaction();
   }
-  return { ...answer, open: connectionInTransaction() === true };
+  return { ...answer, ...timesOpenedAgain(), open: connectionInTransaction() === true };
 }
+
+const timesOpenedAgain = () => (openedAgain === 0 ? {} : { reopened: openedAgain });
 
 /** Tells the kept changes what a message left in the open transaction, or that it ended it. */
 function noteForKeptChanges(handler, payload, succeeded, result, schemaBefore, consoleWrote) {
