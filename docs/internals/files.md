@@ -547,13 +547,18 @@ Which paths may be read or written, how a save is made, how a replaced file is n
     nothing is sent, and the sidecar keeps the unsaved changes. `maxFileSize` is not asked: it is for
     opening a database, and this one may have grown past it by its own edits;
   - after: that handle has to answer once more, with the pinned identity and the path (`assert_held_through`). One
-    that does was alive all along, and held the name when the sidecar opened the file. Where it does not,
-    or the call was never answered, the page gets `ERR_NATIVE_FILE_UNREACHABLE` (or the timeout), and
-    nothing is sent from then on but another such frame. A restore then carries the shell's `openAgain`,
-    on which the sidecar opens the file again however well its connection answers.
+    that does was alive all along, and held the name for whatever the sidecar opened meanwhile. That says nothing of a
+    connection that stayed, so the sidecar says beside the content of its answer what became of it in the frame
+    (`connection`: `new`, `none` or `kept`; `native-host.js` `withConnectionWord`, from what `createNativeEngine` did, also
+    where the call failed before the worker saw it). One that stayed is believed only if it was before the frame; no word
+    counts as `kept`. Where the handle does not answer, the connection is not believed or the call was never answered,
+    the page gets `ERR_NATIVE_FILE_UNREACHABLE`, the sidecar's own refusal or the timeout, and nothing is queued from
+    then on (`submit_with`) but another such frame and the console's stop. A restore then carries the shell's
+    `openAgain`, on which the sidecar opens the file again however well its connection answers.
 
-  `the_sidecar_opens_its_file_only_under_a_handle_taken_for_that` and the test behind it hold this on every
-  system, `a_later_open_takes_the_file_at_its_own_path_and_holds_its_folders` with the handles of Windows,
+  `the_sidecar_opens_its_file_only_under_a_handle_taken_for_that`,
+  `an_answer_vouches_for_no_connection_that_stayed_and_was_not_known` and the test behind them hold this on every
+  system, the lane's `file-away/the answer to an open or a restore` the sidecar's word, `a_later_open_takes_the_file_at_its_own_path_and_holds_its_folders` with the handles of Windows,
   `live_unsaved_changes_are_put_back_once_their_drive_is_back` with a real sidecar on macOS. Every
   `native_rpc`/`native_read_page` re-`stat`s the bound path BEFORE forwarding and AFTER the answer (an export
   once, before its dialog) and refuses with `ERR_NATIVE_FILE_CHANGED` on a mismatch, so a sidecar whose

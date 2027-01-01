@@ -274,6 +274,31 @@ const CASES = [
         }
     },
     {
+        // The shell believes a connection on this word (native.rs assert_held_through).
+        name: 'the answer to an open or a restore says what became of the connection, also where the worker never saw the call',
+        async run({ side, dbPath }) {
+            let sent = 0;
+            const ask = async (method, payload = [], fields = {}) => {
+                const [answer] = await side.session.sendTogether([{
+                    channel: 'rpc', content: { kind: 'invoke', messageId: 'w' + (++sent), targetMethod: method, payload, ...fields }
+                }], 30000);
+                return [answer.content.success, answer.connection ?? null];
+            };
+            const open = ['x.db', { path: dbPath, readOnlyMode: false }];
+            same(await ask('restoreUnsavedChanges'), [true, 'kept'], 'a restore that opens nothing');
+            same(await ask('initializeDatabase', open), [true, 'new'], 'an open');
+            same(await ask('restoreUnsavedChanges', [], { inSession: true }), [false, 'kept'], 'a restore the worker never saw');
+            same(await ask('initializeDatabase', open, { openAgain: true }), [false, 'kept'], 'an open the worker never saw');
+            same(await ask('restoreUnsavedChanges', [], { openAgain: true }), [true, 'new'], 'a restore that is told to open');
+            await pullOut(side);
+            same(await ask('restoreUnsavedChanges'), [true, 'new'], 'a restore whose file did not answer');
+            same(await ask('initializeDatabase', ['x.db', { path: dbPath + '-other', readOnlyMode: false }]), [false, 'none'], 'an open that failed');
+            same(await ask('restoreUnsavedChanges', [], { inSession: true }), [false, 'none'], 'with no connection');
+            same(await ask('initializeDatabase', open), [true, 'new'], 'the next open');
+            same(await ask('fetchTableData', PAGE), [true, null], 'any other call');
+        }
+    },
+    {
         name: 'refused while it can only be read, and put back once it can be written',
         skip: (process.platform === 'win32' || process.getuid?.() === 0) && 'its mode does not keep this user from writing',
         async run({ edit, side, codes, restore, dbPath }) {

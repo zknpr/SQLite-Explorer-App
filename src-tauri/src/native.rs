@@ -1054,14 +1054,14 @@ type PendingMap = HashMap<MessageKey, Responder>;
 /// A handle dies with its drive and stays dead once the drive is back, so the one of an
 /// earlier open vouches for no later one. Each frame on which the sidecar may open the file
 /// (`OPENING_METHODS`) therefore goes with a handle taken for it, by the checks of the first
-/// open (`submit_opening`), and nothing else is sent until that handle has answered once more
-/// behind the frame's answer (`assert_held_through`): one that is alive then was alive when
-/// the sidecar opened the file.
+/// open (`submit_opening`). Nothing else is queued (`submit_with`) until the connection the
+/// sidecar has is known to be to that file (`assert_held_through`).
 struct PinHold {
     file: Option<Arc<fs::File>>,
     /// How many were taken, so that an answer proves only its own frame's.
     taken: u64,
-    /// Whether nothing was opened since the last one that was proven.
+    /// Whether the connection the sidecar has, if any, is known to be to the file: none was
+    /// opened yet, or the last frame that could open one was believed.
     proven: bool,
     /// Stands in for a handle whose drive went away.
     #[cfg(test)]
@@ -1095,6 +1095,9 @@ pub(crate) struct SidecarCore {
     /// Windows: see `PinHold`. Set by the open; never on Unix, where the sidecar compares the
     /// file its own open reached with the pin, nor for most test fakes.
     hold: OnceLock<Mutex<PinHold>>,
+    /// Where the file is held, the ids of the calls the shell stopped waiting for. None is used
+    /// for another: a late answer would be taken for that one's (`assert_held_through`).
+    given_up: Mutex<Vec<MessageKey>>,
     /// Held while a handle is taken and its frame is queued, so the frames that may open the
     /// file reach the sidecar in the order their handles were taken. Apart from `hold`, which a
     /// close takes: a volume that does not answer must not hold that up.
@@ -1152,6 +1155,7 @@ impl SidecarCore {
             own_logs: Mutex::default(),
             hold: OnceLock::new(),
             opening: Mutex::default(),
+            given_up: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
             writer_tx: Mutex::new(Some(writer_tx)),
             dead: Mutex::new(None),
@@ -1397,6 +1401,17 @@ impl SidecarCore {
         Ok(rx)
     }
 
+    /// `submit_awaited` through `submit_unasked`.
+    fn submit_awaited_unasked(
+        &self,
+        key: MessageKey,
+        envelope: &str,
+    ) -> Result<tokio::sync::oneshot::Receiver<RpcOutcome>, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.submit_unasked(key, envelope, Responder::Awaited(tx))?;
+        Ok(rx)
+    }
+
     /// `submit_awaited` for `native_read_page`: the same registration and
     /// refusals, with a waiter that takes a packed page.
     fn submit_awaited_page(
@@ -1418,6 +1433,10 @@ impl SidecarCore {
     /// Whether the entry was still pending: false when an answer (or a fanout) took it
     /// first and is being delivered.
     fn cancel(&self, key: &MessageKey) -> bool {
+        // First, so that no frame under this id is queued in between (`submit_unasked`).
+        if self.hold.get().is_some() {
+            self.given_up.lock().unwrap().push(key.clone());
+        }
         self.pending.lock().unwrap().remove(key).is_some()
     }
 
@@ -1443,6 +1462,23 @@ impl SidecarCore {
         envelope: &str,
         responder: Responder,
     ) -> Result<(), String> {
+        // Held until the frame is queued: one on which the sidecar may open its file first says
+        // so here and is queued after that (`submit_opening`), so none passes in between.
+        let hold = self.hold.get().map(|hold| hold.lock().unwrap());
+        if hold.as_ref().is_some_and(|hold| !hold.proven) {
+            return Err(not_held_error(self));
+        }
+        self.submit_unasked(key, envelope, responder)
+    }
+
+    /// `submit_with`, whatever the sidecar's connection is to: for the frames that may replace
+    /// it, and for the console's stop, which touches none.
+    fn submit_unasked(
+        &self,
+        key: MessageKey,
+        envelope: &str,
+        responder: Responder,
+    ) -> Result<(), String> {
         {
             let mut pending = self.pending.lock().unwrap();
             if let Some(reason) = self.dead.lock().unwrap().as_ref() {
@@ -1454,6 +1490,9 @@ impl SidecarCore {
                 return Err(format!(
                     "ERR_NATIVE_DUPLICATE_MESSAGE_ID: a request with messageId {key:?} is already pending"
                 ));
+            }
+            if self.given_up.lock().unwrap().contains(&key) {
+                return Err(format!("ERR_NATIVE_DUPLICATE_MESSAGE_ID: a request with messageId {key:?} was given up"));
             }
             pending.insert(key.clone(), responder);
         }
@@ -2936,9 +2975,13 @@ fn not_held_error(core: &SidecarCore) -> String {
 
 /// Sends a frame on which the sidecar may open its file (`OPENING_METHODS`) where the shell
 /// holds the file (`PinHold`): under a handle taken for it, whatever the one before it would
-/// answer. Queued by `submit`; answers what that gives and the handle's number, for
-/// `assert_held_through`. Nothing is sent where the file cannot be taken so, and the handle
-/// there is stays.
+/// answer. Queued by `submit`; answers what that gives and what `assert_held_through` has to
+/// know. Nothing is sent where the file cannot be taken so, and the handle there is stays.
+///
+/// Two at once (no page of ours sends them so) reach the sidecar in the order their handles
+/// were taken (`opening`). The second is sent while the first is not believed, so a restore
+/// says `openAgain`. The first's answer then finds another number and proves nothing; the
+/// second's decides, for the connection behind both.
 ///
 /// Where the one before was never proven, the connection the sidecar has may be to any file,
 /// however well it answers: a restore then says to open it again (`openAgain`, a field the
@@ -2949,12 +2992,12 @@ fn submit_opening<T>(
     method: &str,
     envelope: &str,
     submit: impl FnOnce(&str) -> Result<T, String>,
-) -> Result<(T, u64), String> {
+) -> Result<(T, Opening), String> {
     let _in_order = core.opening.lock().unwrap();
     let file = hold_anew(core)?;
-    let (taken, again) = {
+    let opening = {
         let mut hold = hold.lock().unwrap();
-        let again = !hold.proven;
+        let was_proven = hold.proven;
         hold.file = Some(Arc::new(file));
         hold.taken += 1;
         hold.proven = false;
@@ -2962,14 +3005,75 @@ fn submit_opening<T>(
         {
             hold.dead = false;
         }
-        (hold.taken, again)
+        Opening { taken: hold.taken, was_proven }
     };
-    let sent = if again && method == "restoreUnsavedChanges" {
+    let sent = if !opening.was_proven && method == "restoreUnsavedChanges" {
         submit(&with_open_again(envelope)?)?
     } else {
         submit(envelope)?
     };
-    Ok((sent, taken))
+    Ok((sent, opening))
+}
+
+/// A frame `submit_opening` sent.
+#[derive(Clone, Copy, Debug)]
+struct Opening {
+    /// The number of its handle (`PinHold::taken`).
+    taken: u64,
+    /// Whether the connection there was as it was sent was known to be to the file.
+    was_proven: bool,
+}
+
+/// What became of the sidecar's connection in such a frame, by its own word beside the answer's
+/// content (native-host.js `withConnectionWord`). No word, or one that cannot be read, is the
+/// one that proves least.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Connection {
+    New,
+    Gone,
+    #[default]
+    Kept,
+}
+
+#[derive(Default)]
+struct OpeningAnswer {
+    connection: Connection,
+    outcome: OpeningOutcome,
+}
+
+#[derive(Default)]
+struct OpeningOutcome {
+    failed: bool,
+}
+
+impl HeadFields for OpeningAnswer {
+    fn field<'de, A: serde::de::MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
+        match key {
+            "connection" => {
+                self.connection = match map.next_value::<serde_json::Value>()?.as_str() {
+                    Some("new") => Connection::New,
+                    Some("none") => Connection::Gone,
+                    _ => Connection::Kept,
+                }
+            }
+            "content" => self.outcome = map.next_value::<ObjectOr<OpeningOutcome>>()?.0,
+            _ => {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl HeadFields for OpeningOutcome {
+    fn field<'de, A: serde::de::MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
+        if key == "success" {
+            self.failed = map.next_value::<serde_json::Value>()? == serde_json::Value::Bool(false);
+        } else {
+            map.next_value::<serde::de::IgnoredAny>()?;
+        }
+        Ok(())
+    }
 }
 
 /// A handle on the file as `admit_file` takes it for the first open, on the file that one
@@ -3000,14 +3104,20 @@ fn with_open_again(envelope: &str) -> Result<String, String> {
     Ok(envelope.to_string())
 }
 
-/// Behind the answer to a frame `submit_opening` sent under handle number `taken`: refuses
-/// it unless that handle still answers, with the file's own identity. Until one does, nothing
-/// but another such frame is sent (`assert_file_current_before_sending`).
-fn assert_held_through(core: &SidecarCore, taken: u64) -> Result<(), String> {
+/// Behind `answer`, to a frame `submit_opening` sent: whether the connection the sidecar has
+/// now is to the file. It is where the frame's own handle still answers, with the file's
+/// identity and path (one that is alive was alive all along, and held the name for whatever was
+/// opened meanwhile), and the connection was made in the frame, or there is none, or it is the
+/// one there was and that was known to be to the file already. An answer alone says nothing of a
+/// connection that stayed. Otherwise nothing but another such frame is sent from then on
+/// (`submit_with`), and the answer is refused, unless it is the sidecar's own refusal, which
+/// the page gets as it is.
+fn assert_held_through(core: &SidecarCore, sent: Opening, answer: &str) -> Result<(), String> {
+    let said = serde_json::from_str::<ObjectOr<OpeningAnswer>>(answer).map(|ObjectOr(said)| said).unwrap_or_default();
     let hold = core.hold.get().ok_or_else(|| not_held_error(core))?;
     let file = {
         let hold = hold.lock().unwrap();
-        hold.file.clone().filter(|_| hold.taken == taken)
+        hold.file.clone().filter(|_| hold.taken == sent.taken)
     };
     let bound = Path::new(&core.bound_path);
     let alive = file.is_some_and(|file| {
@@ -3019,14 +3129,16 @@ fn assert_held_through(core: &SidecarCore, taken: u64) -> Result<(), String> {
         FileIdentity::of_open(bound, &file).is_ok_and(|(identity, _)| core.identity == Some(identity))
     });
     let mut hold = hold.lock().unwrap();
-    let answers = alive && hold.taken == taken;
     #[cfg(test)]
-    let answers = answers && !hold.dead;
-    if !answers {
-        return Err(not_held_error(core));
+    let alive = alive && !hold.dead;
+    if alive && hold.taken == sent.taken && (said.connection != Connection::Kept || sent.was_proven) {
+        hold.proven = true;
+        return Ok(());
     }
-    hold.proven = true;
-    Ok(())
+    if said.outcome.failed {
+        return Ok(());
+    }
+    Err(not_held_error(core))
 }
 
 /// The post-check of every answer, so a replacement that landed DURING the
@@ -5009,15 +5121,15 @@ async fn rpc_awaited_within(
     limit: Duration,
 ) -> Result<String, String> {
     let (core, key, opening) = rpc_prepare(manager, db_id, envelope)?;
-    let (mut rx, taken) = match opening {
+    let (mut rx, sent) = match opening {
         Some(method) => {
             let (core, key, envelope) = (Arc::clone(&core), key.clone(), envelope.to_string());
-            let (rx, taken) = crate::blocking(move || {
+            let (rx, sent) = crate::blocking(move || {
                 let hold = core.hold.get().ok_or_else(|| not_held_error(&core))?;
-                submit_opening(&core, hold, method, &envelope, |sent| core.submit_awaited(key, sent))
+                submit_opening(&core, hold, method, &envelope, |frame| core.submit_awaited_unasked(key, frame))
             })
             .await?;
-            (rx, Some(taken))
+            (rx, Some(sent))
         }
         None => (core.submit_awaited(key.clone(), envelope)?, None),
     };
@@ -5035,8 +5147,9 @@ async fn rpc_awaited_within(
             // database, and a clean close would checkpoint them).
             assert_holds_only_its_files(&core)?;
             assert_file_current(&core)?;
-            if let (Some(taken), Ok(_)) = (taken, &outcome) {
-                crate::blocking(move || assert_held_through(&core, taken)).await?;
+            if let (Some(sent), Ok(answer)) = (sent, &outcome) {
+                let answer = answer.clone();
+                crate::blocking(move || assert_held_through(&core, sent, &answer)).await?;
             }
             outcome
         }
@@ -7596,7 +7709,7 @@ async fn stop_console_awaited(
     })
     .to_string();
     let key = MessageKey::Str(message_id);
-    let rx = core.submit_awaited(key.clone(), &envelope)?;
+    let rx = core.submit_awaited_unasked(key.clone(), &envelope)?;
     match tokio::time::timeout(timeout, rx).await {
         Ok(Ok(outcome)) => parse_stop_result(&outcome?),
         Ok(Err(_)) => Err("ERR_NATIVE_SIDECAR_EXITED: the sidecar closed before answering the stop".into()),
@@ -9190,6 +9303,7 @@ mod tests {
             own_logs: Mutex::default(),
             hold: OnceLock::new(),
             opening: Mutex::default(),
+            given_up: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
             writer_tx: Mutex::new(None),
             dead: Mutex::new(None),
@@ -15334,12 +15448,35 @@ mod tests {
         entry
     }
 
+    /// The sidecar's answer to the frame `ask_held` sends, with its word on the connection.
+    fn held_answer(success: bool, connection: Option<serde_json::Value>) -> String {
+        let mut answer = serde_json::json!({
+            "channel": "rpc", "content": { "kind": "response", "messageId": "rpc_1_123", "success": success }
+        });
+        if let Some(connection) = connection {
+            answer["connection"] = connection;
+        }
+        answer.to_string()
+    }
+
+    /// `ask_held_answering` by a sidecar that does what it was asked.
+    fn ask_held(
+        manager: &NativeSidecar,
+        entry: &FakeEntry,
+        method: &str,
+        as_it_runs: impl FnOnce(),
+    ) -> (Option<serde_json::Value>, Result<String, String>) {
+        let connection = OPENING_METHODS.contains(&method).then(|| "new".into());
+        ask_held_answering(manager, entry, method, &held_answer(true, connection), as_it_runs)
+    }
+
     /// Calls `method` as the page does. Runs `as_it_runs` once the sidecar has the frame, and
     /// answers it then; hands back the frame's content, if one was sent, and what the page gets.
-    fn ask_held(
+    fn ask_held_answering(
         manager: &NativeSidecar,
         (id, core, rx): &FakeEntry,
         method: &str,
+        answer: &str,
         as_it_runs: impl FnOnce(),
     ) -> (Option<serde_json::Value>, Result<String, String>) {
         let payload = match method {
@@ -15361,7 +15498,6 @@ mod tests {
             let content = frame.map(|frame| serde_json::from_slice::<serde_json::Value>(&frame).unwrap()["content"].take());
             if content.is_some() {
                 as_it_runs();
-                let answer = r#"{"channel":"rpc","content":{"kind":"response","messageId":"rpc_1_123","success":true}}"#;
                 route_payload(core, answer.as_bytes().to_vec());
             }
             (content, asked.join().unwrap())
@@ -15433,16 +15569,85 @@ mod tests {
             let (sent, answer) = ask_held(&manager, &entry, "fetchSchema", || {});
             assert_eq!(sent, None, "{opening}, then one without an answer");
             unreachable(answer, "behind one without an answer");
+            // The late answer of a call, this one or any other, is taken for no other's.
+            for given_up in ["restoreUnsavedChanges", "fetchSchema"] {
+                let manager = NativeSidecar::default();
+                let entry = held_entry(&manager, &db);
+                let envelope = invoke(given_up, serde_json::json!([]));
+                tauri::async_runtime::block_on(rpc_awaited_within(&manager, &entry.0, &envelope, limit)).unwrap_err();
+                entry.2.try_recv().expect("it was sent");
+                let (sent, answer) = ask_held(&manager, &entry, opening, || {});
+                assert_eq!(sent, None, "{opening} under the id of a {given_up} that was given up");
+                assert!(answer.unwrap_err().starts_with("ERR_NATIVE_DUPLICATE_MESSAGE_ID: "), "{opening}, {given_up}");
+                close_all_inner(&manager, "test over");
+            }
 
             // Nor does an answer that comes once another handle has been taken.
             let hold = core.hold.get().unwrap();
-            let numbers = [(); 2].map(|()| submit_opening(&core, hold, opening, "{\"content\":{}}", |_| Ok(())).unwrap().1);
-            assert!(assert_held_through(&core, numbers[0]).is_err() && !handles_taken(&core).1, "{opening}");
-            assert!(assert_held_through(&core, numbers[1]).is_ok() && handles_taken(&core).1, "{opening}");
+            let new = held_answer(true, Some("new".into()));
+            let opens = [(); 2].map(|()| submit_opening(&core, hold, opening, "{\"content\":{}}", |_| Ok(())).unwrap().1);
+            assert!(!opens[1].was_proven, "{opening}: the first is not believed yet");
+            assert!(assert_held_through(&core, opens[0], &new).is_err() && !handles_taken(&core).1, "{opening}");
+            assert!(assert_held_through(&core, opens[1], &new).is_ok() && handles_taken(&core).1, "{opening}");
+            assert!(assert_held_through(&core, opens[0], &new).is_err() && handles_taken(&core).1, "{opening}: late");
 
             // Let go with the registry entry, whoever still holds the core.
             close_all_inner(&manager, "test over");
             assert!(core.hold.get().unwrap().lock().unwrap().file.is_none(), "{opening}: closed");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What an answer that came under a live handle is believed for: a connection made in its
+    /// frame, or none, or one that stayed and was known to be to the file as the frame was sent.
+    /// Without the sidecar's word it stayed. Where it is not believed, no other call is queued,
+    /// the next restore opens the file again, and the page gets the sidecar's own refusal.
+    #[test]
+    fn an_answer_vouches_for_no_connection_that_stayed_and_was_not_known() {
+        assert!(
+            include_str!("../../viewer/core/native/native-host.js")
+                .contains(&OPENING_METHODS.map(|method| format!("called.targetMethod === '{method}'")).join(" || ")),
+            "the sidecar gives its word on the same methods"
+        );
+        let dir = fs::canonicalize(scratch("held-answers")).unwrap();
+        let db = dir.join("x.db");
+        fs::write(&db, b"x").unwrap();
+        for opening in OPENING_METHODS {
+            for (word, stayed) in [
+                (Some(serde_json::json!("new")), false),
+                (Some(serde_json::json!("none")), false),
+                (Some(serde_json::json!("kept")), true),
+                (None, true),
+                (Some(serde_json::json!("other")), true),
+                (Some(serde_json::json!({ "new": true })), true),
+            ] {
+                for (known, success) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let case = format!("{opening}, {word:?}, known before: {known}, success: {success}");
+                    let manager = NativeSidecar::default();
+                    let entry = held_entry(&manager, &db);
+                    let core = Arc::clone(&entry.1);
+                    core.hold.get().unwrap().lock().unwrap().proven = known;
+                    let told = held_answer(success, word.clone());
+                    let (sent, answer) = ask_held_answering(&manager, &entry, opening, &told, || {});
+                    assert!(sent.is_some(), "{case}");
+                    let believed = !stayed || known;
+                    assert_eq!(handles_taken(&core), (1, believed), "{case}");
+                    match answer {
+                        Ok(answer) => assert!(answer == told && (believed || !success), "{case}: {answer}"),
+                        Err(e) => assert!(!believed && success && e.starts_with("ERR_NATIVE_FILE_UNREACHABLE: "), "{case}: {e}"),
+                    }
+                    let (sent, _) = ask_held(&manager, &entry, "fetchSchema", || {});
+                    assert_eq!(sent.is_some(), believed, "{case}: another call");
+                    let queued = core.submit(MessageKey::Str("export".into()), "{}");
+                    assert_eq!(queued.is_ok(), believed, "{case}: a frame of the shell's own");
+                    if believed {
+                        entry.2.try_recv().expect("queued");
+                    }
+                    let (sent, _) = ask_held(&manager, &entry, "restoreUnsavedChanges", || {});
+                    assert_eq!(sent.unwrap().get("openAgain").is_some(), !believed, "{case}: the next restore");
+                    close_all_inner(&manager, "test over");
+                }
+            }
         }
         fs::remove_dir_all(&dir).unwrap();
     }

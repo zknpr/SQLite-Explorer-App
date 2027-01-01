@@ -308,6 +308,28 @@ let firstOpenedFile = null;
  */
 let mustOpenAgain = false;
 
+/** How many connections createNativeEngine has handed out. */
+let connectionsMade = 0;
+
+/**
+ * The call being served, if the file may be opened in it (native.rs
+ * OPENING_METHODS): its messageId, and connectionsMade as it came.
+ */
+let openingCall = null;
+
+/**
+ * `message`, and if it answers that call what became of the connection in it:
+ * `new`, `none` (there is none now), or `kept` (the one there was, if nothing
+ * else is known). The shell believes a connection on this word (native.rs
+ * assert_held_through), so it is made here, from what createNativeEngine did,
+ * and goes beside the content, which is the worker's and the page's.
+ */
+function withConnectionWord(message) {
+  if (openingCall === null || message?.channel !== 'rpc' || message.content?.messageId !== openingCall.messageId) return message;
+  const connection = activeDb === null ? 'none' : connectionsMade === openingCall.before ? 'kept' : 'new';
+  return { ...message, connection };
+}
+
 /** The shell installs the pinned reader beside the executable, never at a page-supplied path. */
 async function loadQueryPlanReader(db) {
   const directory = path.dirname(tjs.exePath);
@@ -439,6 +461,7 @@ export async function createNativeEngine(config, again = false) {
   };
 
   activeDb = db;
+  connectionsMade += 1;
   activeIoPath = ioPath;
   folderIdentityLookup = folderLookupInUse;
   activeOpenFoundNoWal = foundNoWal;
@@ -988,7 +1011,7 @@ const messageIdOf = (message) => {
  * back into worker.js.
  */
 const sendGuarded = (message) => {
-  let reply = withSessionState(message);
+  let reply = withConnectionWord(withSessionState(message));
   for (let round = 0; ; round++) {
     let failure;
     try {
@@ -1020,7 +1043,7 @@ const sendGuarded = (message) => {
     }
     try {
       const bounded = frameErrorResponse(nameEngineFailure(failure), messageIdOf(message));
-      transport.postMessage({ ...bounded, content: { ...bounded.content, ...lostSessions() } });
+      transport.postMessage(withConnectionWord({ ...bounded, content: { ...bounded.content, ...lostSessions() } }));
     } catch (secondary) {
       console.error(
         `[native-worker] failed to send bounded error response: ${secondary?.message ?? secondary}`
@@ -1948,6 +1971,10 @@ async function dispatchFrame(event) {
   const envelope = event?.data;
   refusalNamesSession = servesSessionChange = false;
   frameEndsSession = 'never';
+  // First, so that every answer to it has the word, one to a call that fails below too.
+  const called = envelope?.channel === 'rpc' && envelope.content?.kind === 'invoke' ? envelope.content : undefined;
+  openingCall = called !== undefined && (called.targetMethod === 'initializeDatabase' || called.targetMethod === 'restoreUnsavedChanges')
+    ? { messageId: called.messageId, before: connectionsMade } : null;
   try {
     // A sidecar started unbound reads the shell's bind first, and once: any
     // other first frame, or a second bind, is a shell bug and ends the process
