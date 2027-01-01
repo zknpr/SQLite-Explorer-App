@@ -22,10 +22,11 @@ const TABLES = 'PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;' +
 const same = (actual, expected, what) => {
     if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error(`${what}: ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
 };
-const restored = (restored, of, stoppedBy, applied, redoable = []) => ({ state: 'restored', restored, of, stoppedBy, applied, redoable, open: restored > 0 });
+const restored = (restored, of, stoppedBy, applied, redoable = [], { own = 0, others = 0 } = {}) =>
+    ({ state: 'restored', restored, of, own, stoppedBy, applied, redoable, others, open: restored > 0 });
 /** What a refusal says, without its message, which is SQLite's. */
-const refusal = ({ message, ...rest }) => {
-    if (typeof message !== 'string' || message === '') throw new Error('a refusal without its reason: ' + JSON.stringify(rest));
+const refusal = ({ message, own, ...rest }) => {
+    if (typeof message !== 'string' || message === '' || own !== 0) throw new Error('not a refusal: ' + JSON.stringify({ message, own, ...rest }));
     return rest;
 };
 
@@ -135,10 +136,30 @@ const CASES = [
             for (const code of ['one', 'two', 'three']) await edit([[1, code]]);
             await side.call('dropHistoryEntries', [[1, 2]]);
             await lose();
-            same([await restore(), await codes()], [restored(3, 3, null, [3]), 'three b c'], 'the restore');
+            same([await restore(), await codes()], [restored(3, 3, null, [3], [], { others: 2 }), 'three b c'], 'the restore');
             same((await side.call('historyEntriesHeld', [[1, 2, 3]])).data.held, [3], 'the entries held');
             await lose();
-            same([await restore(), await codes()], [restored(3, 3, null, [3]), 'three b c'], 'the next restore');
+            same([await restore(), await codes()], [restored(3, 3, null, [3], [], { others: 2 }), 'three b c'], 'the next restore');
+        }
+    },
+    {
+        name: 'a restore asked for again, its answer lost on the way, says the same until something else is done',
+        async run({ edit, restore, lose }) {
+            await edit([[1, 'one']]);
+            await lose();
+            const answer = restored(1, 1, null, [1]);
+            same([await restore(), await restore()], [answer, answer], 'the restore');
+            await edit([[2, 'two']]);
+            same(await restore(), { state: 'standing', lost: 0, open: true }, 'after a change');
+        }
+    },
+    {
+        name: 'what the run that lost the changes had done itself is counted apart',
+        async run({ edit, side, restore, codes, failing }) {
+            await edit([[1, 'one']]);
+            const run = await failing(() => side.console("UPDATE t SET code = 'two' WHERE id = 2; SELECT max(v) FROM big"));
+            same([run.data.rolledBackBy, run.data.multiStatement], ['error', true], 'the run');
+            same([await restore(), await codes()], [restored(1, 2, 'console', [1], [], { own: 1 }), 'one b c'], 'the restore');
         }
     },
     {

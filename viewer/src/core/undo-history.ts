@@ -771,6 +771,79 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
   }
 
   /**
+   * The engine lost the changes made since the checkpoint and put only the
+   * first of them back (the desktop's restoreUnsavedChanges): the history goes
+   * to where it stood behind the last one that is back. Entries leave it, none
+   * comes in, and what was undone by then can be redone as it could then.
+   *
+   * `applied` and `redoable`: the ids of the entries those changes made, undid
+   * or did again, by what they are now. Every other entry the engine still
+   * holds (`held`, its ids, or null where it could not say) is as it was. An
+   * entry without an id (a barrier, a view) is one the engine never puts back.
+   * `others`: how many entries the history had let go of are not as the file has
+   * them; `open`: whether anything unsaved stands at all.
+   */
+  followPartialRestore({ held, applied, redoable, others, open }: {
+    held: ReadonlySet<number> | null;
+    applied: ReadonlySet<number>;
+    redoable: ReadonlySet<number>;
+    others: number;
+    open: boolean;
+  }): void {
+    type Item = { entry: T; size: number; saved: boolean; undone: boolean };
+    const items = (entries: T[], sizes: number[], saved: boolean, undone: boolean): Item[] =>
+      entries.map((entry, index) => ({ entry, size: sizes[index] ?? 0, saved, undone }));
+    const idOf = ({ entry }: Item): number | undefined => (entry as { history?: { id?: number } }).history?.id;
+    // Every entry in the order it was made; `saved`: the file has it applied.
+    const split = this.futureStack.length - Math.max(0, this.checkpointIndex - this.timeline.length);
+    const known = [
+      ...items(this.timeline.slice(0, this.checkpointIndex), this.timelineSizes.slice(0, this.checkpointIndex), true, false),
+      ...items(this.futureStack.slice(split), this.futureStackSizes.slice(split), true, true).reverse(),
+      ...items(this.revertOnRestore, this.revertOnRestoreSizes, true, true).reverse(),
+      ...items(this.timeline.slice(this.checkpointIndex), this.timelineSizes.slice(this.checkpointIndex), false, false),
+      ...items(this.futureStack.slice(0, split), this.futureStackSizes.slice(0, split), false, true).reverse()
+    ];
+    const gone: Item[] = [];
+    let kept = known.filter((item) => {
+      const id = idOf(item);
+      const stays = id === undefined ? item.saved
+        : held !== null ? held.has(id) : item.saved || applied.has(id) || redoable.has(id);
+      if (!stays) gone.push(item);
+      else if (id === undefined || applied.has(id)) item.undone = false;
+      else if (redoable.has(id)) item.undone = true;
+      return stays;
+    });
+    // Undone with one behind it still applied: no redo reaches it. A saved one is still a difference to the file.
+    const lastApplied = kept.reduce((last, item, index) => (item.undone ? last : index), -1);
+    // What a new change had cut off from redo stays so where that change, or one behind it, is among them.
+    const branched = others > 0 || kept.some(item => !item.saved);
+    const cut = kept.filter((item, index) => item.undone
+      && (index < lastApplied || (branched && this.revertOnRestore.includes(item.entry))));
+    gone.push(...cut.filter(item => !item.saved));
+    const reverted = cut.filter(item => item.saved).reverse();
+    kept = kept.filter(item => !cut.includes(item));
+    const timeline = kept.filter(item => !item.undone);
+    const future = kept.filter(item => item.undone).reverse();
+
+    this.timeline = timeline.map(item => item.entry);
+    this.timelineSizes = timeline.map(item => item.size);
+    this.futureStack = future.map(item => item.entry);
+    this.futureStackSizes = future.map(item => item.size);
+    this.revertOnRestore = reverted.map(item => item.entry);
+    this.revertOnRestoreSizes = reverted.map(item => item.size);
+    this.checkpointIndex = kept.filter(item => item.saved).length;
+    this.currentSize = [...timeline, ...future, ...reverted].reduce((sum, item) => sum + item.size, 0);
+    // Changes that are back and that no entry here stands for.
+    const ids = new Set(known.map(idOf));
+    this.uncommittedEntriesEvicted = others + [...applied].filter(id => !ids.has(id)).length;
+    this.historyRecordingBlockedByBarrierLimit = false;
+    this.invalidateCapturedCheckpointPositions();
+    this.discard(gone.map(item => item.entry), 'reverted');
+    // Nothing unsaved stands in the engine: this is the file.
+    if (!open) void this.createCheckpoint();
+  }
+
+  /**
    * Serialize tracker state for backup.
    * Uses a custom JSON replacer for Uint8Array and BigInt cell values.
    *

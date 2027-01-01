@@ -53,19 +53,22 @@ export function createKeptChanges(env) {
   /**
    * The open transaction, or the last one SQLite took back (lost).
    * operations: [entry id, 'done' | 'undone' | 'redone'] in their order, up to the barrier;
-   * count: every operation, those past the barrier too; first: each entry's first operation,
+   * count: every operation, those past the barrier too; own: those of them the message that lost it had made itself; first: each entry's first operation,
    * which says what it was before; dropped: entries the page let go of since.
    */
-  const noChanges = () => ({ operations: [], count: 0, barrier: null, first: new Map(), dropped: new Set(), lost: false });
+  const noChanges = () => ({ operations: [], count: 0, own: 0, barrier: null, first: new Map(), dropped: new Set(), lost: false });
   let changes = noChanges();
   /** The operations of a lost transaction that cannot be put back any more. */
   let givenUp = 0;
   let failuresSeen = 0;
+  /** The last restore's answer, while nothing was done since: one that got lost on its way is asked for again. */
+  let told = null;
 
   const isEmpty = () => changes.count === 0 && changes.barrier === null;
 
   function empty() {
     changes = noChanges();
+    told = null;
     noted = [];
     givenUp = 0;
     copyDue = null;
@@ -90,6 +93,7 @@ export function createKeptChanges(env) {
   }
 
   function add({ id, operation, reason, counted }) {
+    told = null;
     if (counted) changes.count += 1;
     if (id !== undefined && !changes.first.has(id)) changes.first.set(id, operation);
     // The entry before it was never copied: a gap.
@@ -116,7 +120,8 @@ export function createKeptChanges(env) {
     if (changes.lost || (isEmpty() && noted.length === 0) || env.inTransaction() !== false) return;
     const byFailure = env.failures() !== failuresSeen;
     // What the frame did before the loss went with it.
-    if (byFailure) for (const item of noted) if (item.counted) add(item);
+    const own = byFailure ? noted.filter(item => item.counted) : [];
+    for (const item of own) add(item);
     noted = [];
     if (isEmpty()) return;
     if (!byFailure) {
@@ -126,6 +131,8 @@ export function createKeptChanges(env) {
     }
     if (copyDue !== null) cut(operationOf(copyDue), 'unknown');
     changes.lost = true;
+    changes.own = own.length;
+    told = null;
   }
 
   return {
@@ -147,6 +154,7 @@ export function createKeptChanges(env) {
     heldNothing() {
       if (changes.lost) return;
       changes = noChanges();
+      told = null;
       noted = [];
       copyDue = null;
     },
@@ -235,7 +243,7 @@ export function createKeptChanges(env) {
       // Said once: a later loss is not to be told with what this one cost.
       const gone = givenUp;
       givenUp = 0;
-      if (open === true) return { answer: { state: 'standing', lost: gone } };
+      if (open === true) return { answer: told ?? { state: 'standing', lost: gone } };
       if (!changes.lost) {
         if (open === null && !isEmpty()) return { answer: refused('unreadable', 'The database is not open.') };
         return { answer: gone > 0 ? { state: 'lost', of: gone } : { state: 'nothing' } };
@@ -267,18 +275,25 @@ export function createKeptChanges(env) {
       }
       const applied = [];
       const redoable = [];
+      let others = 0;
       for (const [id, operation] of first) {
-        if (dropped.has(id) || !held.has(id)) continue;
         // One the list does not reach is as the transaction found it; one made past the barrier is gone.
-        const now = last.get(id)?.operation ?? { undone: 'done', redone: 'undone' }[operation];
-        if (now !== undefined) (now === 'undone' ? redoable : applied).push(id);
+        const found = { undone: 'done', redone: 'undone' }[operation];
+        const now = last.get(id)?.operation ?? found;
+        if (dropped.has(id)) {
+          if (now !== undefined && (now !== 'undone') !== (found === 'done')) others += 1;
+        } else if (now !== undefined && held.has(id)) {
+          (now === 'undone' ? redoable : applied).push(id);
+        }
       }
       const ascending = (a, b) => a - b;
       const answer = {
-        state: 'restored', restored: operations.length, of: changes.count, stoppedBy: changes.barrier,
-        applied: applied.sort(ascending), redoable: redoable.sort(ascending)
+        state: 'restored', restored: operations.length, of: changes.count, own: changes.own, stoppedBy: changes.barrier,
+        applied: applied.sort(ascending), redoable: redoable.sort(ascending), others
       };
+      told = answer;
       changes.lost = false;
+      changes.own = 0;
       changes.count = operations.length;
       changes.barrier = null;
       for (const id of [...first.keys()]) if (!last.has(id)) first.delete(id);
@@ -288,7 +303,7 @@ export function createKeptChanges(env) {
   };
 
   function refused(code, message) {
-    return { state: 'refused', code, message, of: changes.count };
+    return { state: 'refused', code, message, of: changes.count, own: changes.own };
   }
 
   function heldOf(ids) {

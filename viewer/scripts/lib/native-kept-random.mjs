@@ -252,7 +252,7 @@ export async function runKeptRandomCase({ binary, scratch, seed, steps = 40, tra
         }
         if (!armed && chance(0.3)) {
             const again = await subject.call('restoreUnsavedChanges');
-            same([again.data.state, again.data.open], restored === 0 ? ['nothing', false] : ['standing', true], 'a second restore');
+            same(again.data, restored === 0 ? { state: 'nothing', open: false } : answer.data, 'a second restore');
         }
         return restored + ' of ' + of;
     }

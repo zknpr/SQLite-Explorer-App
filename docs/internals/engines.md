@@ -521,9 +521,12 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   is dropped again once it is replayed. What comes back is a state the transaction had, all of the list or nothing,
   and is as unsaved as it was: only a Save writes it, and the next loss can be put back again. Its answer (always with
   `open`, whether a transaction is open behind it):
-  - `{state: 'restored', restored, of, stoppedBy, applied, redoable}`: how many operations of how many, the barrier
-    that stopped it or null, and the ids of the entries now applied and now undone that the page still holds.
-  - `{state: 'refused', code, message, of}`: nothing was changed, no transaction is open and the copy is kept, so it can
+  - `{state: 'restored', restored, of, own, stoppedBy, applied, redoable, others}`: how many operations of how many, how
+    many of those the message that lost them had made itself (a console run's statements before the one that failed),
+    the barrier that stopped it or null, the ids of the entries now applied and now undone that the page still holds,
+    and how many it had let go of that are not as the file has them. Asked again before anything else is done, it says
+    the same again: the answer may have been lost on its way.
+  - `{state: 'refused', code, message, of, own}`: nothing was changed, no transaction is open and the copy is kept, so it can
     be asked for again. `conflict` (another program changed what it would write, or a constraint), `unreadable` (the
     file cannot be read or is locked, or SQLite took this transaction back too), `full`, `failed`. A loss inside a
     restore is this refusal and is not counted in `sessionsLost`.
