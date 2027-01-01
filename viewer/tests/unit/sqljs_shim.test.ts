@@ -1210,6 +1210,35 @@ describe('sqljs-shim: native-only behaviour', () => {
             });
         });
 
+        it('keeps nothing of a probe that failed because the file could not be read', () => {
+            for (const failing of ['CREATE TEMP VIEW', 'SELECT name FROM pragma.pragma_table_info']) {
+                withFileDatabase(file => {
+                    let armed = false;
+                    const Failing = function (this: unknown, ...args: unknown[]) {
+                        const database = new (standInSqliteModule.Database as unknown as new (...a: unknown[]) => { prepare(sql: string): unknown })(...args);
+                        const prepare = database.prepare.bind(database);
+                        database.prepare = (sql: string) => {
+                            if (armed && sql.startsWith(failing)) {
+                                armed = false;
+                                throw Object.assign(new Error('disk I/O error'), { errno: 10 });
+                            }
+                            return prepare(sql);
+                        };
+                        return database;
+                    } as unknown as typeof standInSqliteModule.Database;
+                    const db = createShimDatabase({ path: file }, { sqlite: { Database: Failing }, fs: nodeFileSystem });
+                    try {
+                        armed = true;
+                        assert.throws(() => namesOf(db, 'SELECT * FROM t WHERE 0'), /disk I\/O error/, failing);
+                        assert.strictEqual(armed, false, failing);
+                        assert.deepStrictEqual(namesOf(db, 'SELECT * FROM t WHERE 0'), ['id', 'name', 'data', 'amount'], failing);
+                    } finally {
+                        db.close();
+                    }
+                });
+            }
+        });
+
         it("keeps a parameterised statement's answer by its own text, whatever it is bound to", () => {
             withFileDatabase(file => {
                 const created: string[] = [];

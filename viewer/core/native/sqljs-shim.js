@@ -309,6 +309,14 @@ function isLockRefusal(error) {
     return (Number(error?.errno) & 0xff) === SQLITE_BUSY;
 }
 
+/** SQLITE_NOMEM, SQLITE_IOERR, SQLITE_FULL and SQLITE_CANTOPEN: the file or the machine failed for now, whatever the statement is. */
+const FAILED_FOR_NOW = new Set([7, 10, 13, 14]);
+
+/** True when a failure says nothing of the statement itself: the same one can succeed the next time. */
+function isPassingFailure(error) {
+    return isLockRefusal(error) || FAILED_FOR_NOW.has(Number(error?.errno) & 0xff);
+}
+
 /**
  * True for "attempt to write a readonly database".
  *
@@ -1554,8 +1562,9 @@ export function createShimDatabase(config = {}, deps = {}) {
             // not read the schema the view compiles against, and the statement
             // itself meets the same lock. Swallowed, it became "no columns",
             // which the grid reported as "Cell containment requires a positive
-            // column count, got 0".
-            if (isLockRefusal(error) && VIEWABLE_PREFIX.test(body)) {
+            // column count, got 0". A read that failed is the same, and as "no
+            // columns" it was kept for the statement's text past the failure.
+            if (isPassingFailure(error) && VIEWABLE_PREFIX.test(body)) {
                 throw describeBackingError(error, body, describeError);
             }
             return null;
@@ -1567,7 +1576,7 @@ export function createShimDatabase(config = {}, deps = {}) {
             return reader({ quoted, literal });
         } catch (error) {
             if (poisoned !== null) throw poisoned;
-            if (isLockRefusal(error)) throw describeBackingError(error, body, describeError);
+            if (isPassingFailure(error)) throw describeBackingError(error, body, describeError);
             return null;
         } finally {
             try {

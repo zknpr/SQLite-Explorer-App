@@ -23,6 +23,9 @@
   and refuses further changes, Saves and exports until they are back or you choose Discard changes. A write
   in the SQL console, a change to tables, columns or views, and unsaved changes of more than 256 MB in all
   are not put back, nor is anything made after them: a message then says how many changes are left.
+- On the native engine, a table that could not be read once, because of an error while the file was read,
+  can be read again when that error is over. Before, it could go on failing with "Cell containment requires
+  a positive column count" until the database was opened again or its schema changed.
 - On the native engine, when SQLite takes the unsaved changes back in the middle of a change, the rest of
   that change no longer runs. Before, it could be written to the file without a Save.
 
