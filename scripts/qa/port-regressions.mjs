@@ -896,6 +896,48 @@ try {
         await page.locator('.cm-content').fill('');
         await menu('sql-console');
     });
+    await step('the Batch Update panel goes with the selection an edit, the value window, a clear or a dropped column ends', async () => {
+        await sql("CREATE TABLE panel(id INTEGER PRIMARY KEY, a TEXT, b TEXT); INSERT INTO panel VALUES(1,'one','uno'),(2,'two','due')");
+        await menu('sql-console');
+        await table('panel');
+        const input = page.locator('.batch-input');
+        const ends = async (what, change) => {
+            await input.waitFor();
+            await change();
+            await page.waitForFunction(() => document.querySelector('#batchUpdateList').classList.contains('hidden')
+                && !document.querySelector('.batch-input, .cell-selected'), null, { timeout: 5000 }).catch(async () => {
+                throw new Error(`the panel stays after ${what}, showing "${await input.getAttribute('placeholder')}"`);
+            });
+            // A click selects nothing until the change has ended.
+            await page.waitForTimeout(100);
+        };
+        const valueWindow = async (text) => {
+            await cell(1, 1).locator('.expand-icon').click();
+            if (text !== null) await page.locator('#cellPreviewTextarea').fill(text);
+            await page.locator('#cellPreviewSaveBtn').click();
+            await page.locator('#cellPreviewModal').waitFor({ state: 'hidden' });
+        };
+        await cell(1, 1).dblclick();
+        await ends('an edit', async () => {
+            await page.locator('.cell-input').fill('edited');
+            await page.locator('.cell-input').press('Enter');
+        });
+        assert.equal(await cell(1, 1).innerText(), 'edited');
+        await cell(1, 1).click();
+        await ends('a change in the value window', () => valueWindow('in the window'));
+        await cell(1, 1).click();
+        await ends('the value window saved as it was', () => valueWindow(null));
+        await cell(2, 1).click();
+        await ends('a clear', () => page.keyboard.press('Control+Delete'));
+        await page.locator('.header-cell[data-column="b"] .select-column-icon').click();
+        await ends('a dropped column', async () => {
+            await page.locator('#btnDeleteRows').click();
+            await page.locator('#btnSubmitDelete').click();
+            await page.getByRole('button', { name: 'Drop column', exact: true }).click();
+            await page.locator('.header-cell[data-column="b"]').waitFor({ state: 'detached' });
+        });
+        assert.equal(await page.locator('.header-cell[data-column="b"]').count(), 0);
+    });
     await step('create WITHOUT ROWID table with literal default', async () => {
         await page.locator('#btnOpenCreateTable').click();
         await page.locator('#newTableName').fill('created_ui');

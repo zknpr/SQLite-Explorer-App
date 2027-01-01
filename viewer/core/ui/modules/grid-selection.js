@@ -121,7 +121,9 @@ export function clearSelection() {
 }
 
 /**
- * Drop only the staged cell selection. Each entry's rowIdx/colIdx index the
+ * Drop only the staged cell selection, and the Batch Update panel with it:
+ * left up, it would show an old value, and its Apply would do nothing.
+ * Each entry's rowIdx/colIdx index the
  * grid rendered at selection time, so the selection must not survive a commit
  * that replaces the rendered rows or columns: batch Apply resolves colIdx
  * against the CURRENT column set while rowId still names a row fetched with

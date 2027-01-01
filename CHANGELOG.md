@@ -9,6 +9,9 @@
   crashed process starts a copy of the app. Files opened later now come to one of these copies as tabs,
   if the process is gone within 30 seconds. Before, each of them started one more copy for as long as the
   first was open.
+- The Batch Update panel now closes when the selection of its cells ends with an edit, a change in the
+  value window, a clear or a dropped column. Before, it stayed open with the old value, and its Apply did
+  nothing.
 
 ## 0.5.4
 
