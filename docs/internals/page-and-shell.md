@@ -296,7 +296,7 @@ CSP, isolation, navigation, capabilities, commands, the clipboard and the payloa
 
 - **Undo and redo carry ids, not values** (`check_history_payload`). The four engine-history
   methods (`undoHistoryEntry`, `redoHistoryEntry`, `dropHistoryEntries`,
-  `historyEntriesHeld`; `KNOWN_METHODS` is 43) take one integer from 1 to 2^53−1, or one
+  `historyEntriesHeld`; `KNOWN_METHODS` is 44) take one integer from 1 to 2^53−1, or one
   array of at most 4,096 of them; the worker checks
   the same (`assertHistoryId`). Beside its id an undo or a redo may carry what the page showed of a cell edit's
   rows (the next entry), which is compared and never written; the gate admits nothing else on them. TEMP table names are built only from those minted integers,

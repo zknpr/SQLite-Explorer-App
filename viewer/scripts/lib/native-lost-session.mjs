@@ -288,7 +288,7 @@ const CASES = [
 ];
 
 /** `action` while the log of `dbPath` is cut short: the pages it held cannot be read. */
-async function withoutLog(dbPath, action) {
+export async function withoutLog(dbPath, action) {
     const log = readFileSync(`${dbPath}-wal`);
     truncateSync(`${dbPath}-wal`, 32);
     try {

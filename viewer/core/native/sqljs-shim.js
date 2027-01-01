@@ -790,6 +790,10 @@ function rejectPathAuthorityViolationsInScript(backing, sql, describe, hooks) {
     }
 }
 
+/** What ends the session transaction on purpose, and what may run without one: reads, savepoints' ends, and drops in TEMP. */
+const SESSION_END_SQL = /^(?:COMMIT|END|ROLLBACK)\b/i;
+const WITHOUT_SESSION_SQL = /^(?:SELECT|VALUES|EXPLAIN|PRAGMA|BEGIN|RELEASE|ROLLBACK|(?:DELETE\s+FROM|DROP\s+(?:TABLE|VIEW)(?:\s+IF\s+EXISTS)?)\s+temp\.)/i;
+
 /**
  * The backing connection, with every call that can meet another connection's
  * lock reporting a refusal to `onRefused` before it is thrown on. The column
@@ -797,13 +801,16 @@ function rejectPathAuthorityViolationsInScript(backing, sql, describe, hooks) {
  * is noticed where it happens rather than where it is caught. A statement
  * that fails while it runs (not while it compiles) may have rolled the
  * transaction back with it (SQLITE_FULL, an interrupt, RAISE(ROLLBACK)), so
- * it reports `onRunFailed` too.
+ * it reports `onRunFailed` too. One that compiles can as well (it reads the
+ * schema): every failure is reported to `onFailed`. `mayRun` sees each
+ * statement's text before it runs, and throws for one that may not.
  */
-function watchLockRefusals(database, onRefused, onRunFailed) {
+function watchLockRefusals(database, onRefused, onRunFailed, onFailed, mayRun) {
     const watch = (call) => {
         try {
             return call();
         } catch (error) {
+            onFailed();
             if (isLockRefusal(error)) onRefused();
             throw error;
         }
@@ -816,15 +823,15 @@ function watchLockRefusals(database, onRefused, onRunFailed) {
             throw error;
         }
     };
-    const watchStatement = (statement) => ({
-        all: (...args) => watchRun(() => statement.all(...args)),
-        run: (...args) => watchRun(() => statement.run(...args)),
+    const watchStatement = (statement, sql) => ({
+        all: (...args) => (mayRun(sql), watchRun(() => statement.all(...args))),
+        run: (...args) => (mayRun(sql), watchRun(() => statement.run(...args))),
         finalize: () => statement.finalize(),
         toString: () => statement.toString()
     });
     return {
-        prepare: (sql) => watchStatement(watch(() => database.prepare(sql))),
-        exec: (sql) => watchRun(() => database.exec(sql)),
+        prepare: (sql) => watchStatement(watch(() => database.prepare(sql)), sql),
+        exec: (sql) => (mayRun(sql), watchRun(() => database.exec(sql))),
         vacuumInto: (target) => watch(() => database.vacuumInto(target)),
         // Only where the runtime has it: native-host.js answers a held export
         // ERR_EXPORT_FOLDER_UNSUPPORTED when it is absent.
@@ -842,16 +849,25 @@ function watchLockRefusals(database, onRefused, onRunFailed) {
          * connection is refused as busy, so nothing else may run then.
          */
         allAsync: async (sql, params, options) => {
+            mayRun(sql);
             try {
                 return await database.allAsync(sql, params ?? [], options);
             } catch (error) {
+                onFailed();
                 if (isLockRefusal(error)) onRefused();
                 onRunFailed?.();
                 throw error;
             }
         },
         /** allAsync for a read whose failure the caller judges (backgroundReadAsync). */
-        allAsyncJudged: (sql, params, options) => database.allAsync(sql, params ?? [], options),
+        allAsyncJudged: async (sql, params, options) => {
+            try {
+                return await database.allAsync(sql, params ?? [], options);
+            } catch (error) {
+                onFailed();
+                throw error;
+            }
+        },
         setQueryDeadline: (ms) => database.setQueryDeadline?.(ms),
         clearQueryDeadline: () => database.clearQueryDeadline?.(),
         interrupt: () => database.interrupt?.()
@@ -1220,6 +1236,12 @@ export function createShimDatabase(config = {}, deps = {}) {
         opened.close();
         throw error;
     }
+    /** Calls that failed and left no transaction open. */
+    let failuresOutsideTransaction = 0;
+    /** Whether what runs now belongs to the session transaction (holdSession). */
+    let sessionHeld = false;
+    /** Whether the last statement that ran in it was one that ends it. */
+    let sessionEnding = false;
     /** While runQuietly runs: the transaction state it found ({ open }), else null. */
     let quiet = null;
     const backing = watchLockRefusals(opened, () => {
@@ -1234,6 +1256,19 @@ export function createShimDatabase(config = {}, deps = {}) {
         // A read run quietly that failed with the transaction as it found it
         // rolled nothing back (runQuietly).
         if (quiet === null || opened.inTransaction !== quiet.open) unsettleProbeAnswers();
+    }, () => {
+        if (opened.inTransaction !== true) failuresOutsideTransaction += 1;
+    }, (sql) => {
+        if (!sessionHeld) return;
+        const text = stripLeadingTrivia(sql);
+        if (opened.inTransaction === true) {
+            sessionEnding = SESSION_END_SQL.test(text);
+        } else if (sessionEnding) {
+            // Ended by the worker or the console's user: what follows is no part of it.
+            sessionHeld = false;
+        } else if (!WITHOUT_SESSION_SQL.test(text)) {
+            throw new Error('SQLite took the unsaved changes back, so this change was not made.');
+        }
     });
 
     let closed = false;
@@ -2059,6 +2094,27 @@ export function createShimDatabase(config = {}, deps = {}) {
         get inTransaction() {
             assertOpen();
             return backing.inTransaction === true;
+        },
+
+        /**
+         * While held, nothing is written with no transaction open. SQLite can
+         * take the session's back at a failure that is caught on purpose (the
+         * column probe's, a clean-up's), and a statement that ran after it
+         * would be in the file at once, before any Save. Not part of the
+         * sql.js surface.
+         */
+        holdSession(held) {
+            sessionHeld = held;
+            sessionEnding = false;
+        },
+
+        /**
+         * How many calls have failed on this connection with no transaction
+         * open behind them: what tells SQLite's own end of a transaction from
+         * one that was asked for (worker/kept-changes.js). Not part of the sql.js surface.
+         */
+        get failuresOutsideTransaction() {
+            return failuresOutsideTransaction;
         },
 
         /** True for a connection opened read-only or escalated by enforceReadOnly(). */

@@ -136,6 +136,9 @@ function entryBody(kind, width, extra) {
   };
 }
 
+/** The catalog's columns but the id, as the copy beside the connection keeps them (keepEntry). */
+const KEPT_CATALOG_COLUMNS = ['kind', 'tbl', 'bytes', 'meta'];
+
 /** A cells-js entry's own table, after its name (keepJsCells). */
 const JS_CELLS_BODY = 'seq INTEGER PRIMARY KEY, cell TEXT NOT NULL)';
 
@@ -1416,6 +1419,23 @@ export function createEngineHistory(env) {
     return { rows, packed, insert: 'INSERT INTO ' + table + '(' + columns.join(', ') + ') ' + source + ' FROM pragma.jsonb_each(?1)' };
   }
 
+  /** Where an entry's rows stand: its shape's shared store, or (shape null) a table of its own of this body; their columns, and their order. */
+  function entryLayout(kind, meta) {
+    if (kind === 'cells-js') return { shape: null, columns: ['seq', 'cell'], body: JS_CELLS_BODY, key: 'seq' };
+    const { columns, own } = entryBody(kind, meta.width, kind === 'cells' ? meta.moves : meta.columns.length);
+    return {
+      shape: shapeOfEntry(kind, meta), columns, body: own,
+      key: kind === 'cells' ? columns.slice(0, meta.width + 1).join(', ') : 'seq'
+    };
+  }
+
+  /** The columns in groups of at most as many as sqlite_explorer_keep_rows takes (src/runtime/query-plan.c KEEP_MAX_COLUMNS). */
+  function keptParts(columns) {
+    const parts = [];
+    for (let start = 0; start < columns.length; start += 900) parts.push(columns.slice(start, start + 900));
+    return parts;
+  }
+
   /**
    * The history of those of `ids` this connection holds, read for restoreCarried
    * to write again after a ROLLBACK took it back, or null when it is too much to
@@ -1438,13 +1458,10 @@ export function createEngineHistory(env) {
       const own = [];
       for (const id of held) {
         const { kind, meta } = catalogEntry(st, id);
-        const columns = kind === 'cells-js' ? ['seq', 'cell']
-          : entryBody(kind, meta.width, kind === 'cells' ? meta.moves : meta.columns.length).columns;
+        const { shape, columns, body } = entryLayout(kind, meta);
         steps += meta.n * columns.length * (16 + columns.length);
-        const shape = kind === 'cells-js' ? null : shapeOfEntry(kind, meta);
         if (shape === null) {
-          own.push([id, columns, kind === 'cells-js' ? JS_CELLS_BODY
-            : entryBody(kind, meta.width, kind === 'cells' ? meta.moves : meta.columns.length).own]);
+          own.push([id, columns, body]);
         } else if (!carried.shapes.includes(shape)) {
           carried.shapes.push(shape);
         }
@@ -1465,9 +1482,9 @@ export function createEngineHistory(env) {
     }
   }
 
-  /** Writes what carryEntries read, all of it or nothing. */
-  function restoreCarried(carried) {
-    if (carried.parts.length === 0) return;
+  /** Writes what carryEntries read and then what `more` writes, all of it or nothing. */
+  function restoreCarried(carried, more = null) {
+    if (carried.parts.length === 0 && more === null) return;
     withSavepoint('sp_history_carry', 'restoreCarried', (st) => {
       ensureTemp(st);
       for (const shape of carried.shapes) ensureTemp(st, shape);
@@ -1476,6 +1493,72 @@ export function createEngineHistory(env) {
         st.run(insert, [packed]);
         if (env.changes() !== rows) throw new Error('The undo history was not written again whole');
       }
+      more?.();
+    });
+  }
+
+  /**
+   * Copies an entry, its catalog row and its rows, out of TEMP into the copy
+   * beside the connection, whole or not at all, and answers its charged bytes.
+   * A failure there ends no transaction here.
+   */
+  function keepEntry(id, token) {
+    assertHistoryId(id);
+    const st = env.statements();
+    let begun = false;
+    try {
+      assertTempUntouched(st, false);
+      const entry = catalogEntry(st, id);
+      if (entry === null) throw new HistoryEntryGoneError(describe(id)?.table, describe(id)?.kind === 'rows' ? 'rows' : 'cells');
+      const { shape, columns, key } = entryLayout(entry.kind, entry.meta);
+      const keep = (part, names, from, rows) => {
+        const kept = st.rows('SELECT sqlite_explorer_keep_rows(?1, ?2, ' + part + ', ' + names.join(', ') + ') FROM ' + from, [token, id])[0][0];
+        if (Number(kept) !== rows) throw new Error('History entry ' + id + ' does not hold what its catalog row says');
+      };
+      st.rows("SELECT sqlite_explorer_keep_begin(?1, 'e')", [token]);
+      begun = true;
+      keep(0, KEPT_CATALOG_COLUMNS, HISTORY_CATALOG + ' WHERE id = ?2', 1);
+      keptParts(columns).forEach((names, index) => keep(index + 1, names, '(SELECT ' + names.join(', ') + ' FROM ' +
+        (shape === null ? entryTable(id) : shape.store + ' WHERE id = ?2') + ' ORDER BY ' + key + ')', entry.meta.n));
+      st.rows('SELECT sqlite_explorer_keep_commit(?1)', [token]);
+      begun = false;
+      return entry.meta.bytes;
+    } finally {
+      // A rollback that fails leaves the copy begun: every later copy is then refused.
+      try {
+        if (begun) st.rows('SELECT sqlite_explorer_keep_rollback(?1)', [token]);
+      } finally {
+        st.free();
+      }
+    }
+  }
+
+  /**
+   * Writes an entry keepEntry copied into TEMP again, whole or not at all, in
+   * the caller's transaction. What the copy gives is held to what an entry in
+   * TEMP is: its catalog row by catalogEntry, its rows by their count and the
+   * tables of its shape.
+   */
+  function restoreKept(id, token) {
+    assertHistoryId(id);
+    const value = (part, row, column) => 'sqlite_explorer_keep_value(?1, ?2, ' + part + ', ' + row + ', ' + column + ')';
+    withSavepoint('sp_history_kept', 'restoreKept', (st) => {
+      ensureTemp(st);
+      st.run('INSERT INTO ' + HISTORY_CATALOG + '(id, ' + KEPT_CATALOG_COLUMNS.join(', ') + ') SELECT ?2, ' +
+        KEPT_CATALOG_COLUMNS.map((_, column) => value(0, 0, column)).join(', '), [token, id]);
+      const { kind, table, meta } = catalogEntry(st, id);
+      const { shape, columns, body } = entryLayout(kind, meta);
+      if (shape === null) {
+        st.run('CREATE TEMP TABLE "__sqlx_h' + id + '"(' + body, []);
+      } else {
+        ensureTemp(st, shape);
+        st.run(shape.clearStored, [id]);
+      }
+      st.run('INSERT INTO ' + (shape === null ? entryTable(id) + '(' : shape.store + '(id, ') + columns.join(', ') +
+        ') WITH RECURSIVE r(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM r WHERE i < ?3 - 1) SELECT ' + (shape === null ? '' : '?2, ') +
+        keptParts(columns).flatMap((names, index) => names.map((_, column) => value(index + 1, 'i', column))).join(', ') + ' FROM r', [token, id, meta.n]);
+      if (env.changes() !== meta.n) throw new Error('The undo history was not written again whole');
+      if (!named.has(id)) named.set(id, { kind: kind === 'rows' ? 'rows' : 'cells', table, columns: meta.columns ?? [] });
     });
   }
 
@@ -1880,6 +1963,8 @@ export function createEngineHistory(env) {
     heldEntries,
     carryEntries,
     restoreCarried,
+    keepEntry,
+    restoreKept,
     settleDrops,
     reset,
     /** The table an entry's catalog row names, or null when its history is gone. */

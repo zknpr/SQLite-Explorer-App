@@ -8,7 +8,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   edits pending until Save; natively in one session transaction, which a change's own frame
   asks the sidecar to open when none is open (`inSession`, `native-host.js` `dispatchFrame`), so a
   console ROLLBACK, Stop and discard or a Save's COMMIT queued ahead of it cannot put it on the file
-  before Save, and a console frame opens one the same way (`runConsoleInFrame`; the page always asks, since it takes the
+  before Save. While such a frame, a console run or a restore is served, the connection refuses every statement that
+  writes once the transaction is gone and no statement asked for that (`sqljs-shim.js` `holdSession`): SQLite can end
+  it at a failure that is caught on purpose (the column probe's, a clean-up's), and what ran after it would be on the
+  file at once. For the same reason a console frame opens one the same way (`runConsoleInFrame`; the page always asks, since it takes the
   session for open until a Save's COMMIT is answered) and commits only a transaction that holds nothing unsaved: the one it
   began, or one a script left open after it had ended the session itself. A script that ends the
   session itself (its `COMMIT`, `END` or `ROLLBACK`) has it opened again before its next change (`worker.js`
@@ -51,11 +54,12 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   SQLite refuses its writes (`readRefusingWritesAsync`). Nor does a statement the console explains, which never
   runs. Every other statement counts before it compiles (`runConsole`), also one that changed no row, a pragma
   that only reads and a typed `EXPLAIN`. It is ended by `ROLLBACK`, never `COMMIT`. TEMP goes back with it, so the history of the
-  entries made in it, which a redo needs, is read before, checked value by value against what stands there
-  (`engine-history.js` `carryEntries`), and written again after (`restoreCarried`), under no more than a read
-  lock while it runs (SQLite takes one for `json_each`). A history past `MAX_CARRIED_BYTES` (1 MiB) or
-  `MAX_CARRIED_STEPS` (about 1,600 cells, or 70 rows of 50 columns), or one that would not come back exactly,
-  leaves the transaction open and other programs locked out, as an unsaved change does. A history that cannot
+  entries made in it, which a redo needs, is written again after, under no more than a read lock while that runs
+  (SQLite takes one for `json_each`): from the copy beside the connection (Kept changes, below), up to 64 MiB
+  (`MAX_KEPT_HISTORY_BYTES`), or, for an entry the copy lacks, as it was read before, checked value by value against
+  what stands there (`engine-history.js` `carryEntries`, `restoreCarried`). A history past the 64 MiB, one the copy
+  lacks past `MAX_CARRIED_BYTES` (1 MiB) or `MAX_CARRIED_STEPS` (about 1,600 cells, or 70 rows of 50 columns), or one
+  that would not come back exactly, leaves the transaction open and other programs locked out, as an unsaved change does. A history that cannot
   be written again is lost whole, and the answer says so (`historyLost`), on which the host forgets what could
   be redone. The answer's `nativeSession` tells the host that no transaction is open. A change whose failure ended the
   transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). The host has
@@ -72,7 +76,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   A plain read that meets such a failure takes the unsaved changes with it too, and no change and no Save says so: a
   grid page, a count, an export (its answer goes to the shell), a key-order read between frames, a read whose answer
   came too late. So the sidecar counts the transactions that ended without a frame that may end one
-  (`native-host.js` `noteLostSession`), and every answer after the first carries the count (`sessionsLost`), a packed
+  (`native-host.js` `noteLostSession`; a change that succeeded leaves its transaction open or says that it ended it,
+  and a read of `runQuery` ends none, so a loss behind their answers is counted too), and every answer after the first carries the count (`sessionsLost`), a packed
   page and an answer in pieces included (one that only the count would push over the frame limit goes without it, and
   the next one says it: `onlyLostSessionsOver`). The host compares it with what it knows before it settles the call
   (`desktop-host.js` `noteLostSessions`), or a change made next would be recorded beside the lost ones and the Save
@@ -82,7 +87,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   answer may never arrive. A console run may end the transaction itself, so its frame counts only an end no statement of
   it asked for (a failed or an explained statement, a run refused before its first). A statement can lose it as it
   compiles, before it runs: a virtual table is opened then and reads its own tables (`trackConsoleTransaction`
-  `settle`). The transaction a cell read session's own savepoint began holds no change, so its end is no loss
+  `settle`). It can also go around a statement that succeeded, at a read of the run's own: the run then says
+  `rolledBackBy: 'error'` and that it changed nothing. The transaction a cell read session's own savepoint began holds no change, so its end is no loss
   (`readBeganSession`); one that ends while the session only sits inside the unsaved changes' transaction is.
   A `COMMIT` sent before the host knew fails. One not sent yet is refused too: a Save waits for what was asked for
   before it, and with the changes lost meanwhile nothing would be unsaved and it would answer "Saved". So a loss leaves
@@ -494,6 +500,39 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   (FULL, NOMEM) would make SQLite roll back the transaction of the statement that asked.
   `scripts/test-runtime-sanitizers.mjs` fuzzes them on the native engine's SQLite, with ten injected
   defects; the extension stays loaded (`SQLITE_OK_LOAD_PERMANENTLY`), since the copy outlives a connection.
+
+- **What is kept** (`worker/kept-changes.js`). Each change that succeeds in the session transaction (an edit, a
+  delete, an insert, an import, an undo, a redo) is put on a list in its order, and the history entry it made, or the
+  older one it undid or did again, is copied from TEMP into that database after the answer is sent and before the next
+  frame (`dispatchFrame`), so the page does not wait for it. The list ends at the first thing that cannot be replayed,
+  the barrier, and nothing after it is ever listed: `console` (a console run with a statement that is no read),
+  `schema`, `view`, `pragma` (one the file stores), `size` (the 256 MiB, 100,000 operations, or a value too large for
+  the history) or `unknown` (an entry SQLite took back before it was copied, any other message). A method that failed
+  and left the schema as it was sets none. An entry the page let go of stays in the copy. The list and the copy are
+  given up by a COMMIT that succeeded and by the user's own discard (a console `ROLLBACK`, Stop and discard, Refresh
+  From Disk, a reopen), by nothing else. SQLite ending the transaction is told from both by a statement that failed and
+  left none open (`failuresOutsideTransaction`); an end with no such failure gives the list up, with a line on stderr.
+- **`restoreUnsavedChanges`** (no argument, never `inSession`) begins a deferred transaction, writes the entries back
+  into TEMP, held to what an entry in TEMP is (`restoreKept`: `validMeta`, the row counts, the shape's tables), and runs
+  the list through the worker's own undo and redo, which write only where the recorded value still stands. So another
+  program's later writes elsewhere stay, and one to the same cell refuses the whole. An entry the page no longer holds
+  is dropped again once it is replayed. What comes back is a state the transaction had, all of the list or nothing,
+  and is as unsaved as it was: only a Save writes it, and the next loss can be put back again. Its answer (always with
+  `open`, whether a transaction is open behind it):
+  - `{state: 'restored', restored, of, stoppedBy, applied, redoable}`: how many operations of how many, the barrier
+    that stopped it or null, and the ids of the entries now applied and now undone that the page still holds.
+  - `{state: 'refused', code, message, of}`: nothing was changed, no transaction is open and the copy is kept, so it can
+    be asked for again. `conflict` (another program changed what it would write, or a constraint), `unreadable` (the
+    file cannot be read or is locked, or SQLite took this transaction back too), `full`, `failed`. A loss inside a
+    restore is this refusal and is not counted in `sessionsLost`.
+  - `{state: 'nothing'}`: nothing was lost, or the user gave it up. `{state: 'lost', of}`: what was lost is given up.
+  - `{state: 'standing', lost}`: a transaction is open. `lost` is what a loss before it cost, said once: a change made
+    before the restore is asked for starts a new list, since what was lost and what came after it were never one state.
+    A page asks for the restore before it sends any other change.
+  The WebAssembly engine has no session and answers `nothing`. The native lane's `kept-changes` cases hold the rules
+  and compare random runs with a twin that never loses its transaction (`native-kept-random.mjs`; the losses come from
+  `native-losing-bundle.mjs`, a full disk from a small disk image on macOS); `native-image-host-check.mjs` puts one change
+  back on every system.
 
 ## The sidecar's bytecode image
 

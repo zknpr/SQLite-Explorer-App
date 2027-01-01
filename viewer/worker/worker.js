@@ -285,6 +285,7 @@ import { encodeRowIds, HISTORY_VALUE_TAG, pushKeyMemberValue } from '../src/core
 import { RowsChangedError, ShownRowsNeededError } from '../src/core/rows-changed.ts';
 import { assertShownRowsRequest, differencesFromShown } from '../src/core/shown-rows.ts';
 import { assertHistoryId, createEngineHistory, hasNumericAffinity, HistoryEntryGoneError, negativeZeroSql } from './engine-history.js';
+import { createKeptChanges, MAX_KEPT_HISTORY_BYTES } from './kept-changes.js';
 
 // ============================================================================
 // Configuration
@@ -1709,7 +1710,7 @@ async function closeCellReadSession(sessionId) {
 function assertCellReadSessionAllowsMethod(targetMethod) {
   if (
     activeCellReadSession &&
-    !['readCellChunk', 'closeCellReadSession', 'initializeDatabase', 'startKeyOrderRead'].includes(targetMethod)
+    !['readCellChunk', 'closeCellReadSession', 'initializeDatabase', 'startKeyOrderRead', 'restoreUnsavedChanges'].includes(targetMethod)
   ) {
     throw new Error('A cell read snapshot is active; close it before another database operation');
   }
@@ -1847,6 +1848,7 @@ async function initializeDatabase(filename, config) {
   // A new connection keeps only the image it is opened from, and only if asked.
   if (!import.meta.env.DESKTOP_NATIVE_ENGINE) fileImage = null;
   // Close existing database
+  keptChanges?.emptied();
   closeActiveCellReadSession();
   if (db) {
     db.close();
@@ -1948,6 +1950,7 @@ async function initializeDatabase(filename, config) {
   db.run('PRAGMA foreign_keys = ON');
   // A new connection holds none of the old one's history (engine-history.js).
   engineHistory.reset();
+  keptChanges?.opened();
   // The native engine's TEMP tables otherwise spill to an unlinked file in
   // TMPDIR; they hold the undo history (prior values included), which is kept
   // in memory as the WebAssembly engine keeps it (sql.js's filesystem is
@@ -3171,16 +3174,18 @@ function trackConsoleTransaction(countersAtStart, startsAtFile) {
       }
       if (ended) {
         const committed = succeeded && (keyword === 'COMMIT' || keyword === 'END' || keyword === 'RELEASE');
+        // Also behind a statement that succeeded: a failure around it that is caught on purpose (a column probe's).
+        const byError = !committed && !(succeeded && keyword === 'ROLLBACK');
         if (!committed) atFile = transactionBeganAtFile && succeeded && keyword === 'ROLLBACK';
         transactionBeganAtFile = false;
         if (committed) kept = kept || pending;
-        else if (!succeeded && pending && !startLive) state.later = true;
+        else if (byError && pending && !startLive) state.later = true;
         pending = autoVacuumInDoubt = false;
         made.length = 0;
         if (startLive) {
           startLive = false;
           state.ended = committed ? 'commit' : 'rollback';
-          state.byError = !succeeded;
+          state.byError = byError;
           state.toFile = !committed && atFile;
         }
       } else if (rollbackTo) {
@@ -4174,8 +4179,12 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     }
     // A failed statement may have rolled the transaction back with it.
     keyOrderConsoleDrops += 1;
-    const metadata = { ...mutationMetadataAfterFailure(), ...consoleMutation(consoleTransaction) };
-    const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
+    const counted = mutationMetadataAfterFailure();
+    const markGone = consoleRunRolledBack(mark);
+    // Again behind the last read: a failure there takes the transaction as one of the script's does.
+    consoleTransaction.settle();
+    const metadata = { ...counted, ...consoleMutation(consoleTransaction) };
+    const rollback = consoleRollbackAnswer(consoleTransaction.state, markGone);
     const rolledBackLater = import.meta.env.DESKTOP_NATIVE_ENGINE && consoleTransaction.state.later;
     settleHistoryDrops('runConsole');
     return fitConsoleAnswer({
@@ -4202,9 +4211,12 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   // pragma is left alone), so they are still the database's. Where they could
   // not be read, they are read again, and a run they still cannot be read
   // after answers as the failure path does: its statements ran.
+  const counted = mutationMetadataAfterFailure(consoleTransaction.lastCounters);
+  const markGone = consoleRunRolledBack(mark);
+  // Behind every read of the run's own: a failure there takes the transaction as one of the script's does.
   consoleTransaction.settle();
-  const metadata = { ...mutationMetadataAfterFailure(consoleTransaction.lastCounters), ...consoleMutation(consoleTransaction) };
-  const rollback = consoleRollbackAnswer(consoleTransaction.state, consoleRunRolledBack(mark));
+  const metadata = { ...counted, ...consoleMutation(consoleTransaction) };
+  const rollback = consoleRollbackAnswer(consoleTransaction.state, markGone);
   settleHistoryDrops('runConsole');
   const notice = consoleNotice(untimedWriteNotice(untimedPastDeadlineMs), ignoredForeignKeysNotice(ignoredForeignKeys));
   return fitConsoleAnswer({ results, statementsSkipped, ...metadata, ...notice, ...rollback });
@@ -9583,7 +9595,7 @@ const SCHEMA_STABLE_METHODS = new Set([
   // around them: none changes a schema, a pragma or a TEMP object a fact reads.
   // The handlers themselves, not their names: a Set of method names in the
   // native bundle is a transfer list to scripts/build-viewer.mjs's pin.
-  updateCellBatch, deleteRows, insertRowWithHistory, undoHistoryEntry, redoHistoryEntry,
+  updateCellBatch, deleteRows, insertRowWithHistory, undoHistoryEntry, redoHistoryEntry, restoreUnsavedChanges,
   dropHistoryEntries, historyEntriesHeld, getCellMetadata, fetchTableData, fetchTableCount,
   getTableInfo, ping, startKeyOrderRead,
   // An export reads, in a savepoint it releases or rolls back; its own
@@ -9612,11 +9624,26 @@ const RECORDED_WRITE_METHODS = new Set([
 const COUNTED_IN_HISTORY = new Set([
   updateCellBatch, deleteRows, insertRowWithHistory, importRows, undoHistoryEntry, redoHistoryEntry,
   // These write nothing to the file: the history's own TEMP rows at most.
-  dropHistoryEntries, historyEntriesHeld, getCellMetadata, fetchTableData, fetchTableCount, fetchSchema,
+  restoreUnsavedChanges, dropHistoryEntries, historyEntriesHeld, getCellMetadata, fetchTableData, fetchTableCount, fetchSchema,
   getTableInfo, ping, startKeyOrderRead, exportTable, exportDatabase, openCellReadSession, readCellChunk,
   closeCellReadSession, getPragmas, getViewDefinition, getImportTarget, findDependentIndexes, executeReadQuery,
   runConsole
 ]);
+/**
+ * What a message leaves in the open transaction that the kept changes cannot
+ * replay (kept-changes.js), by the reason a restore gives for stopping there.
+ * Every other method outside COUNTED_IN_HISTORY is 'unknown'.
+ */
+const KEPT_CHANGE_BARRIERS = new Map([
+  [deleteColumns, 'schema'], [addColumn, 'schema'], [createTable, 'schema'],
+  [createView, 'view'], [editView, 'view'], [dropView, 'view'], [undoModification, 'view'], [redoModification, 'view'],
+  // A try of a view, in a savepoint that is rolled back: nothing, where the schema is as it was.
+  [validateViewDefinition, 'view'], [previewViewDefinition, 'view'],
+  // Writes a value over one too large for the history.
+  [replaceOversizedCell, 'size']
+]);
+/** The pragmas of setPragma that are the connection's alone: a ROLLBACK leaves them, and a replay needs none again. */
+const CONNECTION_PRAGMAS = new Set(['foreign_keys', 'synchronous', 'cache_size', 'locking_mode']);
 const countsInHistory = (handler, payload) => COUNTED_IN_HISTORY.has(handler)
   || (handler === runQuery && (payload[0] === 'BEGIN' || payload[0] === 'COMMIT'
     || (typeof payload[0] === 'string' && isReadStatement(payload[0]))));
@@ -11392,6 +11419,7 @@ function endEmptyTransaction() {
     return false;
   }
   if (keyOrder !== null) keepKeyOrderFrom(keyOrder, false);
+  keptChanges?.heldNothing();
   settleHistoryDrops('endEmptyTransaction');
   return true;
 }
@@ -11402,6 +11430,7 @@ if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
   self.__sqliteExplorerEndConsoleTransaction = (by) => {
     try {
       endUnusedTransaction((sql) => db.run(sql), () => connectionInTransaction() !== false, by);
+      keptChanges.heldNothing();
     } catch (error) {
       // Rolled back, with what the run did in TEMP.
       keyOrderEpoch += 1;
@@ -11418,9 +11447,10 @@ if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
  * other programs from writing, and after a refused Save under a rollback
  * journal from reading, with nothing for the user to save. By ROLLBACK, never
  * COMMIT: the file is as it was saved. TEMP goes back with it, so the history of
- * the entries made in the transaction, which a redo needs, is read before and
- * written again after, under no more than a read lock on the file while it runs
- * (SQLite takes one for json_each, and to read a schema again).
+ * the entries made in the transaction, which a redo needs, is written again
+ * after: from the copy beside the connection (kept-changes.js), or, for one that
+ * is not in it, as it was read before. That runs under no more than a read lock on
+ * the file (SQLite takes one for json_each, and to read a schema again).
  *
  * Answers null when the transaction stays open, also where that history is too
  * large to carry or would not come back exactly. Else what the answer tells the
@@ -11431,21 +11461,24 @@ if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
 function endUndoneTransaction() {
   if (connectionInTransaction() !== true || activeCellReadSession || transactionHistory.unknown
     || transactionHistory.applied.size > 0) return null;
-  let carried;
+  const { kept, bytes, others } = keptChanges.sortEntries(transactionHistory.made);
+  if (bytes > MAX_KEPT_HISTORY_BYTES) return null;
+  let carried = others.length === 0 ? engineHistory.carryEntries([]) : undefined;
   try {
-    carried = engineHistory.carryEntries([...transactionHistory.made]);
+    carried ??= engineHistory.carryEntries(others);
     if (carried === null) return null;
     db.run('ROLLBACK');
   } catch (error) {
     console.warn('[Worker] Could not end the undone session transaction:', getErrorMessage(error));
     // SQLite ends a transaction itself with some failures (no memory).
     if (connectionInTransaction() !== false) return null;
-    if (carried === undefined) return { open: false, historyLost: true };
   }
+  keptChanges.heldNothing();
+  if (carried === undefined) return { open: false, historyLost: true };
   // The dispatcher drops the key order, as wherever a transaction ends so: a scan read rows in it that are gone.
   settleHistoryDrops('endUndoneTransaction');
   try {
-    engineHistory.restoreCarried(carried);
+    engineHistory.restoreCarried(carried, kept.length === 0 ? null : () => kept.forEach(keptChanges.restoreEntry));
   } catch (error) {
     console.warn('[Worker] Could not keep the history of the undone changes:', getErrorMessage(error));
     return { open: false, historyLost: true };
@@ -11817,6 +11850,128 @@ async function dropHistoryEntries(ids) {
   return { dropped: ids.length };
 }
 
+/** What keeps the unsaved changes beside the connection (kept-changes.js), on the native engine alone. */
+const keptChanges = !import.meta.env.DESKTOP_NATIVE_ENGINE ? null : createKeptChanges({
+  history: engineHistory,
+  // Read without the shim's column probe, which reads the file's schema version: behind a Save's answer another
+  // program writes, and a lock of ours would refuse it.
+  callKept: (name, token) => readFirstColumnValues('SELECT sqlite_explorer_keep_' + name + '(?1)', [token])[0],
+  inTransaction() {
+    try {
+      return connectionInTransaction();
+    } catch {
+      // Closed by a clean-up that failed.
+      return null;
+    }
+  },
+  failures: () => Number(db?.failuresOutsideTransaction ?? 0),
+  begin() {
+    settleHistoryDrops('restoreUnsavedChanges');
+    db.run('BEGIN');
+    db.holdSession(true);
+    forgetTransactionState();
+  },
+  rollBack() {
+    // As wherever a transaction is taken back: what was read in it may be gone.
+    schemaFactsEpoch += 1;
+    keyOrderEpoch += 1;
+    try {
+      if (connectionInTransaction() === true) db.run('ROLLBACK');
+    } catch (error) {
+      console.error('[Worker] Could not take a part of a restore back:', getErrorMessage(error));
+      // A Save would write that part.
+      self.__sqliteExplorerCannotRollBack();
+    }
+    settleHistoryDrops('restoreUnsavedChanges');
+  },
+  replay: (id, phase) => replayHistoryEntry(id, phase),
+  refusalOf(error, open) {
+    const code = sqliteCodeOf(error);
+    if (code === 13) return 'full';
+    if (code === 19) return 'conflict';
+    // Closed, locked, or taken back at a failure that was caught on purpose: what was compared after it was the file as it is.
+    if (open === null || [5, 6, 10, 14].includes(code) || (!open && !(code > 1))) return 'unreadable';
+    return ['RowHistoryConflictError', 'CellHistoryConflictError'].includes(error?.name) ? 'conflict' : 'failed';
+  },
+  messageOf: (error) => getErrorMessage(__desktopNativeNameFailure(error)),
+  warn: (text) => console.warn('[Worker] ' + text)
+});
+if (import.meta.env.DESKTOP_NATIVE_ENGINE) self.__sqliteExplorerKeptChanges = keptChanges;
+
+/**
+ * Puts the unsaved changes back after SQLite took the session transaction back
+ * (kept-changes.js restore, which says what the answer is), in a session
+ * transaction that stays open behind them. Takes nothing: what is written
+ * comes from the engine's own history. The WebAssembly engine has no session.
+ */
+async function restoreUnsavedChanges(...given) {
+  if (given.length > 0) throw new Error('restoreUnsavedChanges takes no argument');
+  if (!import.meta.env.DESKTOP_NATIVE_ENGINE) return { state: 'nothing' };
+  if (!db) throw new Error('No database initialized');
+  // A cell read session begun since the loss holds a transaction of its own.
+  if (activeCellReadSession?.beganTransaction === true) closeActiveCellReadSession();
+  // One that holds nothing stands in no change's way.
+  endEmptyTransaction();
+  const { answer, operations } = await keptChanges.restore().finally(() => db?.holdSession(false));
+  if (operations?.length > 0) {
+    transactionHoldsWork = true;
+    for (const [id, operation] of operations) {
+      if (operation === 'done') transactionHistory.made.add(id);
+      countInHistory(id, operation === 'undone' ? -1 : 1);
+    }
+    // Everything in it was undone: nothing to keep a transaction open for.
+    endUndoneTransaction();
+  }
+  return { ...answer, open: connectionInTransaction() === true };
+}
+
+/** Tells the kept changes what a message left in the open transaction, or that it ended it. */
+function noteForKeptChanges(handler, payload, succeeded, result, schemaBefore, consoleWrote) {
+  const open = connectionInTransaction() === true;
+  if (handler === runQuery) {
+    const [sql] = payload;
+    if (sql === 'COMMIT' ? succeeded && !open : sql === 'ROLLBACK' && !open) keptChanges.emptied();
+    else if (!countsInHistory(handler, payload) && sql !== 'ROLLBACK') keptChanges.noteBarrier('unknown', succeeded);
+  } else if (handler === runConsole) {
+    // A forced stop is the user's word that the unsaved changes go (native-host.js answerConsoleStop).
+    if (result?.committed === true || (result?.rolledBackTo === 'transaction'
+      && (result.rolledBackBy !== 'error' || engineConsoleStop?.()?.discards === true))) keptChanges.emptied();
+    if (consoleWrote) {
+      // A failed statement took the transaction with it: those before it in the run went too.
+      keptChanges.noteBarrier('console', result?.rolledBackBy === 'error' ? result.multiStatement === true : result?.mutated !== false);
+    }
+  } else if (handler === setPragma) {
+    if (payload[0] === 'temp_store') {
+      if (succeeded) keptChanges.emptied();
+    } else if (!CONNECTION_PRAGMAS.has(payload[0])) {
+      keptChanges.noteBarrier('pragma', succeeded);
+    }
+  } else if (handler === dropHistoryEntries) {
+    // A failed one too: the page has let go of them, and the history drops them later (settleHistoryDrops).
+    if (Array.isArray(payload[0])) keptChanges.noteDropped(payload[0]);
+  } else if (handler === undoHistoryEntry || handler === redoHistoryEntry) {
+    if (succeeded) keptChanges.note(payload[0], handler === undoHistoryEntry ? 'undone' : 'redone');
+  } else if (handler === updateCellBatch || handler === deleteRows || handler === insertRowWithHistory || handler === importRows) {
+    // An edit of no cell changes nothing and has no entry.
+    if (!succeeded || (handler === updateCellBatch && payload[1]?.n === 0)) return;
+    if (Number.isSafeInteger(result?.history?.id)) keptChanges.note(result.history.id, 'done');
+    else keptChanges.noteBarrier('unknown', true);
+  } else if (!countsInHistory(handler, payload) && handler !== initializeDatabase) {
+    // Each of these changes the schema or nothing, in a savepoint it takes back when it fails.
+    if (schemaBefore !== null && schemaBefore === mainSchemaCookieOrNull()) return;
+    keptChanges.noteBarrier(KEPT_CHANGE_BARRIERS.get(handler) ?? 'unknown', succeeded);
+  }
+}
+
+/** readMainSchemaCookie, or null where it cannot be read. */
+function mainSchemaCookieOrNull() {
+  try {
+    return readMainSchemaCookie();
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Add a column to a table.
  *
@@ -11928,6 +12083,7 @@ const methods = {
   redoHistoryEntry,
   dropHistoryEntries,
   historyEntriesHeld,
+  restoreUnsavedChanges,
   updateCellBatch,
   addColumn,
   ping,
@@ -12071,6 +12227,20 @@ self.onmessage = async (event) => {
   if (!openAtStart) forgetTransactionState();
   if (handler === runConsole || handler === setPragma) transactionMayHoldMore = true;
   if (!countsInHistory(handler, payload)) transactionHistory.unknown = true;
+  const unknownAtStart = transactionHistory.unknown;
+  let schemaBefore = null;
+  if (import.meta.env.DESKTOP_NATIVE_ENGINE) {
+    // Whether a console run does more than read shows in the same flag (runConsole).
+    if (handler === runConsole) transactionHistory.unknown = false;
+    else if (openAtStart && KEPT_CHANGE_BARRIERS.has(handler) && handler !== replaceOversizedCell) schemaBefore = mainSchemaCookieOrNull();
+  }
+  const noteKept = (succeeded, result) => {
+    const consoleWrote = handler === runConsole && transactionHistory.unknown;
+    if (handler === runConsole) transactionHistory.unknown ||= unknownAtStart;
+    if (openAtStart || handler === runConsole || handler === runQuery || handler === setPragma) {
+      noteForKeptChanges(handler, payload, succeeded, result, schemaBefore, consoleWrote);
+    }
+  };
   try {
     // A read of the key order between requests stops for this one
     // (holdKeyOrderBackground; released in the finally below); natively
@@ -12097,6 +12267,7 @@ self.onmessage = async (event) => {
       transactionHoldsWork = result?.pendingAtEnd === true
         || (transactionHoldsWork && result?.committed !== true && result?.rolledBackTo !== 'transaction');
     }
+    if (import.meta.env.DESKTOP_NATIVE_ENGINE) noteKept(true, result);
 
     const response = {
       channel: 'rpc',
@@ -12134,6 +12305,7 @@ self.onmessage = async (event) => {
     schemaFactsEpoch += 1;
     keyOrderEpoch += 1;
     keyOrderAfterFailure(keyOrderAtEntry, handler, payload, caught, openAtStart);
+    if (import.meta.env.DESKTOP_NATIVE_ENGINE) noteKept(false);
     // The native engine reports running out of heap as a thrown null; the
     // sidecar names it (core/native/native-host.js nameEngineFailure).
     let error = caught;

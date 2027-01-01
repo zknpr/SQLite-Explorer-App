@@ -25,7 +25,9 @@
  *      adds a few system variables back), "--unbound"; binds it with the
  *      shell's bind frame to a database in that folder, and requires the init
  *      ping and initializeDatabase answered and NOTHING on stderr: no fallback
- *      line, so the image is what ran;
+ *      line, so the image is what ran. The same sidecar then loses an unsaved row
+ *      to a statement that rolls its transaction back and puts it back from the
+ *      copy the runtime's reader keeps (worker/kept-changes.js);
  *   3. with the image-only switch set and no arguments, requires the worker's
  *      usage exit (2) and no loader line: the image's own code ran;
  *   4. with one byte of the image changed, requires exactly one loader line
@@ -146,9 +148,9 @@ try {
       }
     });
     const frame = (value) => { const body = Buffer.from(JSON.stringify(value), 'utf8'); const head = Buffer.alloc(4); head.writeUInt32BE(body.length); return Buffer.concat([head, body]); };
-    const invoke = (id, targetMethod, payload) => new Promise((done) => {
+    const invoke = (id, targetMethod, payload, more = {}) => new Promise((done) => {
       waiting.set(id, done);
-      child.stdin.write(frame({ channel: 'rpc', content: { kind: 'invoke', messageId: id, targetMethod, payload } }));
+      child.stdin.write(frame({ channel: 'rpc', content: { kind: 'invoke', messageId: id, targetMethod, payload, ...more } }));
       setTimeout(done, 20000);
     });
     child.on('error', (error) => resolve({ error: error.message, stderr }));
@@ -159,18 +161,27 @@ try {
       await invoke('__shell_init_ping', 'ping', []);
       await invoke('init', 'initializeDatabase', [path.basename(dbPath), { path: dbPath, readOnlyMode: false, queryTimeout: 30000 }]);
       await invoke('read', 'executeReadQuery', ['SELECT v FROM t']);
+      await invoke('insert', 'insertRowWithHistory', ['t', { v: 'KEPT' }], { inSession: true });
+      await invoke('lose', 'runConsole', ["INSERT OR ROLLBACK INTO t(rowid, v) VALUES (1, 'again')", { nativeSession: { begin: true } }]);
+      await invoke('restore', 'restoreUnsavedChanges', []);
+      await invoke('kept', 'executeReadQuery', ['SELECT v FROM t ORDER BY rowid']);
       child.stdin.end();
     })();
   });
   // The ping is answered by the worker's own code, so by whatever the loader ran.
   const pinged = (run) => run.answers?.get('__shell_init_ping')?.success === true && run.code === 0;
   const opened = (run) => run.answers?.get('init')?.success === true && run.answers?.get('read')?.data?.rows?.[0]?.[0] === 'READ';
+  const restored = (run) => JSON.stringify([run.answers?.get('insert')?.success, run.answers?.get('lose')?.sessionsLost, run.answers?.get('restore')?.data,
+    run.answers?.get('kept')?.data?.rows]) === JSON.stringify([true, 1, { state: 'restored', restored: 1, of: 1, stoppedBy: null, applied: [1], redoable: [], open: true },
+    [['READ'], ['KEPT']]]);
   const lines = (text) => String(text).split(/\r?\n/).filter(Boolean);
   const show = (run) => JSON.stringify({ code: run.code, error: run.error, stderr: lines(run.stderr), init: run.answers?.get('init') }).slice(0, 600);
 
   const shipped = await bound(shellEnv);
   report(pinged(shipped) && lines(shipped.stderr).length === 0, 'loader/as-the-shell-starts-it/runs-the-image-with-nothing-on-stderr', show(shipped));
   report(opened(shipped), 'loader/as-the-shell-starts-it/opens-and-reads-the-bound-database', show(shipped));
+  report(restored(shipped), 'loader/as-the-shell-starts-it/puts-back-an-unsaved-change-that-was-lost',
+    JSON.stringify(['insert', 'lose', 'restore', 'kept'].map((id) => shipped.answers?.get(id) ?? null)).slice(0, 900));
 
   const usage = spawnSync(binary, ['run', script], { cwd: folder, env: { ...shellEnv, [IMAGE_ONLY_SWITCH]: '1' }, encoding: 'utf8', windowsHide: true, timeout: 90000 });
   const usageLines = lines(usage.stderr);

@@ -1025,6 +1025,15 @@ const SWEEP = [
             `${detail(invalid)} ${detail(notAList)} ${detail(tooMany)}`);
     }],
 
+    ['restoreUnsavedChanges', async ({ s, check }) => {
+        // With nothing lost there is nothing to put back; what a loss brings back is native-kept-changes.mjs's.
+        const nothing = await s.invoke('restoreUnsavedChanges', []);
+        check(body(nothing).success === true && ['nothing', 'standing'].includes(body(nothing).data?.state),
+            'sweep/restoreUnsavedChanges/happy-says-that-nothing-was-lost', detail(nothing));
+        const given = await s.invoke('restoreUnsavedChanges', [1]);
+        check(failed(given, /restoreUnsavedChanges takes no argument/), 'sweep/restoreUnsavedChanges/error-it-takes-nothing', detail(given));
+    }],
+
     ['dropHistoryEntries', async ({ s, check, state }) => {
         const dropped = await s.invoke('dropHistoryEntries', [[state.historyId]]);
         // A dropped entry is gone: its undo is a conflict, the cells untouched.

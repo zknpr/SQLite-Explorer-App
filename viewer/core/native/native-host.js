@@ -841,6 +841,8 @@ let readBeganSession = false;
  * page's word, __sqliteExplorerAnswerKeyOrderIntent) asks it nothing.
  */
 let frameEndsSession = 'unserved';
+/** A runQuery of the page's that ends no transaction, so one that is gone behind it is lost. */
+const READ_SQL = /^\s*(?:SELECT|VALUES|PRAGMA|EXPLAIN)\b/i;
 /**
  * Whether a transaction is open; null where the connection cannot say, closed
  * by the worker or held by a read that did not stop. It refuses the question
@@ -854,6 +856,8 @@ function sessionIsOpen() {
   }
 }
 function noteLostSession() {
+  // What puts the changes back (worker/kept-changes.js) tells a loss by its own rule.
+  globalThis.__sqliteExplorerKeptChanges?.settle();
   if (!sessionWasOpen || activeDb === null || sessionIsOpen() !== false) return;
   if (!readBeganSession) sessionsLost += 1;
   sessionWasOpen = false;
@@ -879,6 +883,8 @@ const withSessionState = (message) => {
   const kind = message?.channel === 'rpc' ? message.content?.kind : undefined;
   if (kind !== 'response' && kind !== 'transfer') return message;
   const refused = message.content.success === false;
+  // A session change leaves the transaction open, or says that it ended it (worker.js endUndoneTransaction).
+  if (!refused && servesSessionChange && message.content.nativeSession?.open !== false) frameEndsSession = 'never';
   if (frameEndsSession === 'never' || (refused && frameEndsSession === 'answered')) noteLostSession();
   let nativeSession;
   if (refused && refusalNamesSession) {
@@ -1422,6 +1428,7 @@ function rollbackReplySavepoint(startedTxn) {
  * when the write went back to its reply savepoint (rollbackReplySavepoint).
  */
 function discardParkedWrite(startedTxn, why) {
+  globalThis.__sqliteExplorerKeptChanges?.takenBack();
   try {
     return rollbackReplySavepoint(startedTxn);
   } catch (error) {
@@ -1438,6 +1445,8 @@ function discardParkedWrite(startedTxn, why) {
   }
   tjs.exit(EXIT_TRANSPORT_FATAL);
 }
+/** A restore that stopped part way and could not be taken back (worker.js keptChanges): the same end, before a Save could write the part. */
+globalThis.__sqliteExplorerCannotRollBack = () => tjs.exit(EXIT_TRANSPORT_FATAL);
 
 /** End the open transfer without completing it: free it, and take a parked write back. */
 function abandonOpenTransfer() {
@@ -1784,9 +1793,11 @@ async function runConsoleInFrame(content) {
   try {
     if (session?.begin === true && !activeDb.inTransaction) {
       activeDb.run('BEGIN');
+      sessionWasOpen = true;
       globalThis.__sqliteExplorerTransactionBegan?.();
       began = true;
     }
+    if (activeDb.inTransaction) activeDb.holdSession(true);
     // The run's stop channel for the worker (consoleStop), for exactly as long as it runs.
     activeConsoleRun = consoleRuns.get(messageId) ?? null;
     try {
@@ -1925,13 +1936,19 @@ async function dispatchFrame(event) {
     if (content?.kind === 'invoke' && content.targetMethod === 'startKeyOrderRead' && content.inSession !== undefined) {
       throw new Error('startKeyOrderRead never runs in the session transaction');
     }
+    // It begins the transaction itself, and says so when one stands.
+    if (content?.kind === 'invoke' && content.targetMethod === 'restoreUnsavedChanges' && content.inSession !== undefined) {
+      throw new Error('restoreUnsavedChanges begins its own session transaction');
+    }
     servesSessionChange = activeDb !== null && content?.kind === 'invoke' && content.inSession === true;
     refusalNamesSession = servesSessionChange || (activeDb !== null && content?.kind === 'invoke'
       && content.targetMethod === 'runQuery' && content.payload?.[0] === 'COMMIT');
     if (content?.kind === 'invoke') {
       // A console run may end it itself: runConsoleInFrame tells that from a loss.
-      if (content.targetMethod === 'runConsole' || content.targetMethod === 'initializeDatabase') frameEndsSession = 'always';
-      else if (servesSessionChange || content.targetMethod === 'runQuery') frameEndsSession = 'answered';
+      // A restore that fails ends its own, and its answer says so.
+      if (content.targetMethod === 'runConsole' || content.targetMethod === 'initializeDatabase'
+        || content.targetMethod === 'restoreUnsavedChanges') frameEndsSession = 'always';
+      else if (servesSessionChange || (content.targetMethod === 'runQuery' && !READ_SQL.test(content.payload?.[0]))) frameEndsSession = 'answered';
     }
     // A change the page runs inside its session transaction (desktop-host.js
     // callMutationGuarded) opens one when none is open, here in its own frame:
@@ -1944,6 +1961,7 @@ async function dispatchFrame(event) {
       sessionWasOpen = true;
       globalThis.__sqliteExplorerTransactionBegan?.();
     }
+    if (servesSessionChange && !activeDb.isReadOnly) activeDb.holdSession(true);
     if (content?.kind === 'invoke' && content.targetMethod === 'exportDatabase') {
       await handleExportDatabase(content.messageId);
       return;
@@ -1972,11 +1990,19 @@ async function dispatchFrame(event) {
   } catch (error) {
     sendGuarded(frameErrorResponse(nameEngineFailure(error), messageIdOf(envelope)));
   } finally {
+    activeDb?.holdSession(false);
     // An export's answer goes to the shell: what it lost is told by the next one.
     if (frameEndsSession === 'never') noteLostSession();
     sessionWasOpen = sessionIsOpen() ?? sessionWasOpen;
     readBeganSession = sessionWasOpen && globalThis.__sqliteExplorerReadBeganTransaction?.() === true;
     frameEndsSession = 'unserved';
+    const keptChanges = globalThis.__sqliteExplorerKeptChanges;
+    if (keptChanges?.frameEnded(openTransfer?.kind === 'reply') === true) {
+      // Copied behind the answer, which the page then does not wait for, and before the next frame.
+      await transport.flush();
+      keptChanges.keep();
+      noteLostSession();
+    }
   }
 }
 
@@ -1992,7 +2018,7 @@ async function dispatchFrame(event) {
  * forgotten when its dispatch ends. A stop naming any other id finds nothing
  * and answers 'idle': a stop that arrives after its run ended cannot touch
  * the run after it, whose id is another.
- * @type {Map<string, { controller: AbortController, statement: number, stopped: boolean }>}
+ * @type {Map<string, { controller: AbortController, statement: number, stopped: boolean, forced: boolean }>}
  */
 const consoleRuns = new Map();
 /** The run whose runConsole the worker is executing (runConsoleInFrame), or the count it reads (dispatchFrame). */
@@ -2005,6 +2031,8 @@ function consoleStop() {
   return {
     signal: run.controller.signal,
     get stopped() { return run.stopped; },
+    /** The user gave the unsaved changes up for it. */
+    get discards() { return run.forced; },
     pending() { return run.stopped; },
     publish(statementClass) { run.statement = statementClass; },
     poll() { return run.stopped; }
@@ -2041,6 +2069,7 @@ function answerConsoleStop(envelope) {
   if (run !== undefined) {
     const decision = run.stopped ? 'stop' : decideConsoleStop(force ? STOP_FORCE : STOP_IF_SAFE, run.statement);
     if (decision === 'stop') stopConsoleRun(run);
+    if (force) run.forced = true;
     outcome = decision === 'stop' ? 'stopped' : 'confirm';
   }
   sendGuarded({ channel: 'shell', content: { kind: 'stop-console-result', messageId, outcome } });
@@ -2063,7 +2092,7 @@ function noteConsoleRun(envelope) {
   const content = envelope?.channel === 'rpc' ? envelope.content : undefined;
   if (content?.kind !== 'invoke' || (content.targetMethod !== 'runConsole' && !yieldsToAStop(content)) || !isWorkerMessageId(content.messageId)
     || consoleRuns.has(content.messageId)) return null;
-  consoleRuns.set(content.messageId, { controller: new AbortController(), statement: STATEMENT_NONE, stopped: false });
+  consoleRuns.set(content.messageId, { controller: new AbortController(), statement: STATEMENT_NONE, stopped: false, forced: false });
   return content.messageId;
 }
 

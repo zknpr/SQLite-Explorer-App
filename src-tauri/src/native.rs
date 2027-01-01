@@ -379,7 +379,7 @@ fn message_key_of(id: &serde_json::Value) -> Option<MessageKey> {
 /// assembled by the sidecar. Methods NOT in this list are refused, not forwarded:
 /// a method added to the worker must be re-audited here before the shell will
 /// carry it (drift fails loud instead of silently widening the boundary).
-const KNOWN_METHODS: [&str; 43] = [
+const KNOWN_METHODS: [&str; 44] = [
     "initializeDatabase",
     "runQuery",
     "runConsole",
@@ -504,6 +504,12 @@ const KNOWN_METHODS: [&str; 43] = [
     // never inSession and never in pieces (check_key_order_intent_payload).
     // It runs no statement, changes no session state and answers at once. No path.
     "startKeyOrderRead",
+    // Puts the unsaved changes back after SQLite took the session transaction
+    // back (viewer/worker/kept-changes.js), from the sidecar's own copy of its
+    // history. An empty payload and never inSession (check_restore_payload):
+    // the page names no value, id, table or path. The answer carries counts,
+    // a reason, a refusal's sentence and entry ids.
+    "restoreUnsavedChanges",
 ];
 
 /// Transport methods native-host.js serves BEFORE the worker's dispatch table
@@ -711,6 +717,19 @@ fn check_key_order_intent_payload(
     }
 }
 
+/// `restoreUnsavedChanges` takes nothing: what it writes is the sidecar's own
+/// history, so the page names no value, id or table, and its payload is exactly
+/// []. It begins the session transaction itself, so it never asks for one
+/// (`inSession`).
+fn check_restore_payload(content: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    let empty = content.get("payload").and_then(|p| p.as_array()).is_some_and(|args| args.is_empty());
+    if empty && !content.contains_key("inSession") {
+        Ok(())
+    } else {
+        Err("ERR_NATIVE_ENVELOPE_MALFORMED: restoreUnsavedChanges takes an empty payload and begins its own session transaction".into())
+    }
+}
+
 /// What `undoModification` and `redoModification` still replay: a view's
 /// history entry (its definitions before and after, SQL text the worker
 /// compares with sqlite_schema before it writes). Cell and row history is the
@@ -884,6 +903,7 @@ pub(crate) fn gate_envelope(envelope_json: &str, bound_path: &str) -> Result<Mes
         "dropHistoryEntries" | "historyEntriesHeld" => check_history_payload(method, content.get("payload"))?,
         "undoModification" | "redoModification" => check_view_history_payload(method, content.get("payload"))?,
         "startKeyOrderRead" => check_key_order_intent_payload(content)?,
+        "restoreUnsavedChanges" => check_restore_payload(content)?,
         "updateCellBatch" | "deleteRows" | "replaceOversizedCell" => {
             check_shown_rows_payload(method, content.get("payload"))?
         }
@@ -8270,7 +8290,7 @@ mod tests {
             assert!(gate_envelope(&envelope, BOUND).is_ok(), "{method}");
         }
         // The audited list includes the 1.8 bounded read-query method.
-        assert_eq!(KNOWN_METHODS.len(), 43);
+        assert_eq!(KNOWN_METHODS.len(), 44);
 
         // Unknown methods are refused, not forwarded (drift fails loud).
         let err = gate_envelope(&invoke("openArbitraryFile", serde_json::json!([])), BOUND)
@@ -8391,7 +8411,7 @@ mod tests {
         assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED"), "no payload: {err}");
         // A transport method, not a worker one: the drift pin's list is unchanged.
         assert!(!KNOWN_METHODS.contains(&"nativeTransfer"));
-        assert_eq!(KNOWN_METHODS.len(), 43);
+        assert_eq!(KNOWN_METHODS.len(), 44);
     }
 
     /// Push envelopes encoded by the viewer's page codec itself
@@ -8618,6 +8638,26 @@ mod tests {
         let err = gate_envelope(&invoke_with("startKeyOrderRead", transfer), BOUND).unwrap_err();
         assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED") && err.contains("cannot take its payload in pieces"), "{err}");
         assert!(KNOWN_METHODS.contains(&"startKeyOrderRead"));
+    }
+
+    #[test]
+    fn the_gate_admits_a_restore_with_an_empty_payload_and_nothing_else() {
+        use serde_json::json;
+        assert!(gate_envelope(&invoke("restoreUnsavedChanges", json!([])), BOUND).is_ok());
+        for payload in [json!([1]), json!([[1, 2]]), json!([null]), json!([{}]), json!(["t"]), json!({}), json!(null), json!("")] {
+            let err = gate_envelope(&invoke("restoreUnsavedChanges", payload.clone()), BOUND).unwrap_err();
+            assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED"), "{payload}: {err}");
+        }
+        let err = gate_envelope(&invoke_with("restoreUnsavedChanges", json!({})), BOUND).unwrap_err();
+        assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED"), "no payload: {err}");
+        for in_session in [json!(true), json!(false), json!(null)] {
+            let fields = json!({ "payload": [], "inSession": in_session });
+            let err = gate_envelope(&invoke_with("restoreUnsavedChanges", fields), BOUND).unwrap_err();
+            assert!(err.contains("ERR_NATIVE_ENVELOPE_MALFORMED"), "inSession {in_session}: {err}");
+        }
+        let transfer = json!({ "payloadTransfer": { "id": "t", "length": 10, "parts": 1 } });
+        let err = gate_envelope(&invoke_with("restoreUnsavedChanges", transfer), BOUND).unwrap_err();
+        assert!(err.contains("ERR_NATIVE"), "{err}");
     }
 
     #[test]
