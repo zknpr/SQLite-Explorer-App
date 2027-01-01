@@ -513,7 +513,14 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   start and cannot be read later refuses each answer as `ERR_NATIVE_FILE_UNCHECKED` without
   retiring anything (a write applied before such an answer is reported as failed and stays in
   the session's transaction): the system changed under a running session, and admitting
-  answers unread would switch the audit off for it. A sidecar holding
+  answers unread would switch the audit off for it. A descriptor whose volume was unmounted
+  under it reaches no file any more, also once the volume is back, and is not among the files
+  held: macOS says ENOENT of it, while a deleted file that is still open answers (both
+  measured). A held file on the database's own volume whose names cannot be looked up because
+  that volume does not answer (`drive_is_silent`, `Foreign::unanswered`: EIO, ESTALE, a
+  timeout; no other failure) refuses the answer as `ERR_NATIVE_FILE_UNCHECKED` and stops
+  nothing; at a close that sidecar is killed like any that holds a foreign file
+  (`the_audit_stops_no_sidecar_for_a_drive_that_does_not_answer`). A sidecar holding
   anything else is KILLED, not shut down (on stdin EOF it closes its connection, and SQLite's
   close of a WAL connection checkpoints the `-wal` it holds into the database file and
   deletes the log by name: from SQLite's source), and the answer is refused with
@@ -539,7 +546,35 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   (a folder that cannot be searched for now) says nothing of the file: the call is refused as
   `ERR_NATIVE_FILE_UNREACHABLE`, the sidecar never sees it, and nothing is retired, so the session
   keeps its unsaved edits and the next call looks again
-  (`a_file_that_cannot_be_looked_at_refuses_the_call_and_keeps_the_session`). The page takes it as a call
+  (`a_file_that_cannot_be_looked_at_refuses_the_call_and_keeps_the_session`).
+  **A name that is not found says that the file is gone only while the folder it was opened in is
+  still at its path** (`FolderMark`, pinned at the open by the lookup that pins the file;
+  `FolderMark::judge`). With that folder gone or another one there, the drive was pulled out, the
+  share is away or the folder was moved, and nobody knows about the file:
+  - the file deleted, moved or replaced in its folder: changed;
+  - the folder gone, or another one at its path without that name (the mount point an unmount
+    leaves empty): unreachable, and the calls go on once the folder is back;
+  - another file under the name, whichever folder is there: changed
+    (`a_file_whose_folder_is_away_is_not_gone`).
+
+  So a folder the user renames, moves or deletes is unreachable too: its unsaved edits stay in the
+  session and can be saved once it is put back under its name. Before, each of these retired the
+  database with its edits. A database whose drive is mounted at another path is unreachable at the
+  old one: nothing follows the drive there.
+  Device and inode tell two files apart only while both volumes are there. Once one is unmounted
+  macOS gives its device number to the next, and a stick or an image attached in its place had the
+  device and inode numbers of the file and of its folder on HFS+, APFS, exFAT and FAT (4 of 4,
+  measured). So the mark also holds the volume's UUID (`folder::Folder::volume`; for a share, its
+  type and what it is mounted from). The shell's descriptor on the folder dies with the volume; the
+  next look then holds the folder anew, and only if it is the same one on the same volume
+  (`FolderPin::held`), else the file has changed
+  (`live_a_drive_pulled_out_is_away_until_the_same_one_is_back`, with disk images). A volume that
+  gives no UUID (UDF) has changed once it was away, and a block-for-block copy of a drive cannot be
+  told from it. On Linux the held descriptor keeps the device number from another volume, so a
+  drive that comes back does so under another number, or its FAT inode numbers are new, and its file
+  is told as changed (from the kernel's rules, not measured). On Windows the identity holds the volume's
+  serial number, and the folder's is pinned beside the file's. Not measured: SMB and NFS shares
+  that go away on macOS, and a drive pulled out on Windows or Linux. The page takes it as a call
   that did not run (`fileUnreachable`): it asks the engine nothing about it, and an auto-commit that
   meets it leaves the change unsaved with a notice. A Refresh From Disk that meets it leaves the
   database as it was, or, when its `ROLLBACK` went through first, reloads it as a retired one, which it
@@ -591,11 +626,18 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   program that opened the file sharing it with no one) is that program's hold, in the words
   of `held_open_error`, and any other failure is `ERR_FILE_UNCHECKED`, since the advice to
   reload would drop the edits for a file nobody changed. On Windows a network share that
-  cannot be reached is one of those, though Rust calls it `NotFound` (`gone`). That holds for every look of a save:
+  cannot be reached is one of those, though Rust calls it `NotFound` (`gone`): only
+  ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND can mean a file that is gone, and then, as on
+  every system and for the native engine, the folder decides: the record holds the one the file
+  was in (`GenerationRecord::folder`, `judged`), and with that gone or replaced the save is
+  `ERR_FILE_UNCHECKED` and goes through once it is back
+  (`a_save_whose_folder_is_away_does_not_call_the_file_changed`,
+  `a_windows_drive_or_share_that_is_away_does_not_say_the_file_is_gone`, which lists Microsoft's
+  codes). That holds for every look of a save:
   the generation, the bytes behind times that moved, and the one for a write lock right before
   the rename. The log check that comes before that one has its own words
   (`ERR_DATABASE_LOG_UNCHECKED`). A look that fails right after a save (`record_written`) records the file as the
-  write left it, and the next save goes by its bytes. `database_unchanged` answers false
+  write left it, where the record before had it if the path cannot be resolved by then, and the next save goes by its bytes. `database_unchanged` answers false
   for one, and the page's read then says why
   (`a_save_that_cannot_look_at_the_file_does_not_call_it_changed`,
   `a_save_names_a_program_that_shares_the_file_with_no_one` on Windows). A WAL writer

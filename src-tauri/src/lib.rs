@@ -1545,6 +1545,8 @@ pub(crate) struct GenerationRecord {
     generation: WasmGeneration,
     /// The canonical path of the file it describes.
     file: PathBuf,
+    /// The folder that path had it in, where it could be told (`native::FolderMark`).
+    folder: Option<native::FolderMark>,
     read_as: Option<String>,
     digest: Option<ContentDigest>,
     /// Whether another write could still be given this generation's write time when it was
@@ -1773,6 +1775,15 @@ fn unlooked_error(path: &Path, error: &std::io::Error) -> String {
     }
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     format!("ERR_FILE_UNCHECKED: SQLite Explorer could not look at \"{name}\" ({error}), so it {UNCHECKED_BEFORE_SAVE}")
+}
+
+/// `error`, a failed look at the file at `path`, judged by the folder its record has it in
+/// (`native::FolderMark::judge`); as it is where no record tells the folder.
+fn judged(recorded: Option<&GenerationRecord>, path: &Path, error: std::io::Error) -> std::io::Error {
+    match recorded.and_then(|recorded| Some((recorded.folder.as_ref()?, recorded.file.parent()?))) {
+        Some((mark, folder)) => mark.judge(folder, path, error),
+        None => error,
+    }
 }
 
 /// Whether a failed look at a name says that nothing is there (`gone`).
@@ -2234,26 +2245,27 @@ fn agrees_to_discard(app: &AppHandle, window: Option<&tauri::Window>, text: &str
 /// refuses.
 #[cfg(test)]
 fn record_generation(state: &WindowState, path: &Path, generation: Option<WasmGeneration>) {
-    record(state, path, path, |file| {
-        generation.map(|generation| GenerationRecord { generation, file, read_as: None, digest: None, tick_open: false })
+    record(state, path, path, |file, folder| {
+        generation.map(|generation| GenerationRecord { generation, file, folder, read_as: None, digest: None, tick_open: false })
     });
 }
 
 /// Records what this window's own write left at `path` (a Save, a Save As that adopts
 /// it): the generation there now, as no read's, and the digest of the bytes it wrote. A file
 /// the stat cannot describe (another program has it already) is recorded as the write
-/// `published` it, to be checked by its bytes; without that, or for a path that cannot be
-/// resolved any more (raced by a delete), the record goes, and the next in-place save fails
-/// closed. A file that is not as the write `published` it (another program wrote it since the
+/// `published` it, to be checked by its bytes, and where the earlier record has it when the
+/// path cannot be resolved (its drive was pulled out right after); without either the record
+/// goes, and the next in-place save fails closed. A file that is not as the write `published` it (another program wrote it since the
 /// rename; the folder moved while it was written, and another file took its path; a volume
 /// that gives a file a new number or moves its times) counts only while it holds those bytes.
 fn record_written(state: &WindowState, path: &Path, written: &[u8], published: Published) {
     let taken = SystemTime::now();
     let there = WasmGeneration::of_path(path).ok();
-    record(state, path, path, |file| {
+    record(state, path, path, |file, folder| {
         there.or(published).map(|generation| GenerationRecord {
             generation,
             file,
+            folder,
             read_as: None,
             digest: (generation.len == written.len() as u64).then(|| content_digest(written)),
             tick_open: there.is_none()
@@ -2276,10 +2288,11 @@ fn record_read(
     taken: SystemTime,
     bytes: &[u8],
 ) {
-    record(state, path, opened, |file| {
+    record(state, path, opened, |file, folder| {
         Some(GenerationRecord {
             generation,
             file,
+            folder,
             read_as: Some(requested.to_string()),
             digest: Some(content_digest(bytes)),
             tick_open: generation.tick_open_at(taken),
@@ -2345,17 +2358,29 @@ fn holds_recorded_bytes(state: &WindowState, path: &Path, recorded: &GenerationR
 /// Puts what `entry` makes for the file `at` leads to in place of `path`'s record. That file
 /// is now the one read or written last under this spelling: its records under others are no
 /// longer a read's answer (`GenerationRecord::read_as`), and hold for a save as before.
-fn record(state: &WindowState, path: &Path, at: &Path, entry: impl FnOnce(PathBuf) -> Option<GenerationRecord>) {
-    let file = match fs::canonicalize(at) {
-        Ok(file) => file,
-        // The next in-place save then says why it is refused (`assert_generation_current`).
-        Err(e) => {
-            eprintln!("no generation recorded for {}: {e}", path.display());
-            state.generations.lock().unwrap().remove(path);
-            return;
+/// With the folder the file is in now; where the path cannot be resolved, both as the record
+/// that is there has them.
+fn record(
+    state: &WindowState,
+    path: &Path,
+    at: &Path,
+    entry: impl FnOnce(PathBuf, Option<native::FolderMark>) -> Option<GenerationRecord>,
+) {
+    let (file, folder) = match fs::canonicalize(at) {
+        Ok(file) => {
+            let folder = file.parent().and_then(|folder| native::FolderMark::look(folder).ok());
+            (file, folder)
         }
+        Err(e) => match state.generations.lock().unwrap().remove(path) {
+            Some(earlier) => (earlier.file, earlier.folder),
+            // The next in-place save then says why it is refused (`assert_generation_current`).
+            None => {
+                eprintln!("no generation recorded for {}: {e}", path.display());
+                return;
+            }
+        },
     };
-    let entry = entry(file.clone());
+    let entry = entry(file.clone(), folder);
     let mut generations = state.generations.lock().unwrap();
     generations.values_mut().filter(|other| other.file == file).for_each(|other| other.read_as = None);
     match entry {
@@ -2377,18 +2402,21 @@ fn assert_generation_current(state: &WindowState, path: &Path) -> Result<(), Str
 /// `assert_generation_current`, answering the recorded file, which the rename that follows has to
 /// find in the folder it writes in (`assert_replaces`).
 fn recorded_generation(state: &WindowState, path: &Path) -> Result<WasmGeneration, String> {
+    let recorded = state.generations.lock().unwrap().get(path).cloned();
     // A file gone from its name has changed; one whose location the volume will not
     // give is not known to have, and is said as that.
     let canonical = match fs::canonicalize(path) {
         Ok(canonical) => canonical,
-        // Gone from its name, or the link there now points to nothing.
-        Err(e) if says_gone(&e) && is_link(path).unwrap_or_else(|e| says_gone(&e)) => return Err(file_changed_error()),
+        // Gone from its name, or the link there now points to nothing: gone only while the
+        // folder that had it is there (a drive pulled out takes that along).
+        Err(e) if says_gone(&e) && is_link(path).unwrap_or_else(|e| says_gone(&e)) => {
+            return Err(unlooked_error(path, &judged(recorded.as_ref(), path, e)))
+        }
         // Reached mid-session (the read refuses such a file), with edits in hand.
         Err(e) => {
             return Err(unresolvable_sentence(path, &e, UNCHECKED_BEFORE_SAVE))
         }
     };
-    let recorded = state.generations.lock().unwrap().get(path).cloned();
     let Some(recorded) = recorded else {
         // No record means this window never read the file (or the record was dropped
         // after an unverifiable write): an in-place save cannot prove it is unchanged.
@@ -2402,7 +2430,7 @@ fn recorded_generation(state: &WindowState, path: &Path) -> Result<WasmGeneratio
     let unchanged = recorded.file == canonical
         && WasmGeneration::opened(path)
             .and_then(|(_, current)| still_recorded(state, path, &recorded, &current))
-            .map_err(|e| unlooked_error(path, &e))?;
+            .map_err(|e| unlooked_error(path, &judged(Some(&recorded), path, e)))?;
     if unchanged { Ok(recorded.generation) } else { Err(file_changed_error()) }
 }
 
@@ -3087,7 +3115,7 @@ pub(crate) fn snapshot_refusal(path: &Path) -> Option<String> {
 /// a program wrote and goes on to write is in the file that was there: its COMMIT succeeds
 /// and nobody finds the rows. A volume that answers no lock query cannot run such a
 /// connection (`wal_connection_holds`).
-fn write_lock_refusal(path: &Path) -> Option<String> {
+fn write_lock_refusal(state: &WindowState, path: &Path) -> Option<String> {
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     match regular_read_options().open(path) {
         Ok(main) => write_lock_held(&main).then(|| {
@@ -3097,7 +3125,10 @@ fn write_lock_refusal(path: &Path) -> Option<String> {
                  has finished, or use File > Export Database to save them to a different file."
             )
         }),
-        Err(e) => Some(unlooked_error(path, &e)),
+        Err(e) => {
+            let recorded = state.generations.lock().unwrap().get(path).cloned();
+            Some(unlooked_error(path, &judged(recorded.as_ref(), path, e)))
+        }
     }
 }
 
@@ -3109,7 +3140,7 @@ fn write_lock_refusal(path: &Path) -> Option<String> {
 /// for one that wrote to the file and committed. These go by the path; that the recorded file is
 /// the one at the name in the folder written in is `assert_replaces`'s, after them.
 fn write_over_database(state: &WindowState, path: &Path, bytes: &[u8]) -> Result<Published, String> {
-    let ready = || match snapshot_refusal(path).or_else(|| write_lock_refusal(path)) {
+    let ready = || match snapshot_refusal(path).or_else(|| write_lock_refusal(state, path)) {
         Some(refusal) => Err(refusal),
         None => recorded_generation(state, path),
     };
@@ -11495,7 +11526,7 @@ mod tests {
         // comes first and has words of its own, and the one at the locks.
         let refused = write_over_database(&state, &db, b"SQLite format 3\0next").unwrap_err();
         assert!(!refused.contains("changed on disk") && !refused.contains("Reload"), "{refused}");
-        assert_eq!(write_lock_refusal(&db), assert_generation_current(&state, &db).err());
+        assert_eq!(write_lock_refusal(&state, &db), assert_generation_current(&state, &db).err());
         // Nor the read of the bytes behind a generation whose times moved.
         let recorded = state.generations.lock().unwrap()[&db].clone();
         assert!(holds_recorded_bytes(&state, &db, &recorded).is_err());
@@ -11515,6 +11546,78 @@ mod tests {
         fs::remove_file(&db).unwrap();
         assert!(assert_generation_current(&state, &db).unwrap_err().starts_with("ERR_FILE_CHANGED: The database file changed on disk"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file whose folder is away (its drive pulled out, the folder moved) is not called
+    /// changed either, whose way out drops the edits: the save says that it could not look, and
+    /// goes through once the folder is back. So does the save after one whose folder went away
+    /// right behind it, by the bytes it wrote.
+    #[test]
+    fn a_save_whose_folder_is_away_does_not_call_the_file_changed() {
+        let dir = scratch_dir("folder-away");
+        let (folder, away) = (dir.join("drive"), dir.join("away"));
+        fs::create_dir(&folder).unwrap();
+        let db = folder.join("x.db");
+        fs::write(&db, b"SQLite format 3\0mine").unwrap();
+        let state = WindowState::default();
+        record_written(&state, &db, b"SQLite format 3\0mine", None);
+        let code = |refusal: Result<(), String>| refusal.unwrap_err().split(':').next().unwrap().to_string();
+
+        fs::rename(&folder, &away).unwrap();
+        assert_eq!(code(assert_generation_current(&state, &db)), "ERR_FILE_UNCHECKED", "the folder is gone");
+        assert!(write_lock_refusal(&state, &db).unwrap().starts_with("ERR_FILE_UNCHECKED: "));
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(code(assert_generation_current(&state, &db)), "ERR_FILE_UNCHECKED", "an empty folder in its place");
+        fs::write(&db, b"SQLite format 3\0mine").unwrap();
+        assert_eq!(code(assert_generation_current(&state, &db)), "ERR_FILE_CHANGED", "another file under the name");
+        fs::remove_dir_all(&folder).unwrap();
+        fs::rename(&away, &folder).unwrap();
+        assert_eq!(assert_generation_current(&state, &db), Ok(()), "back");
+
+        let published = write_published(&db, b"SQLite format 3\0saved").unwrap();
+        fs::rename(&folder, &away).unwrap();
+        record_written(&state, &db, b"SQLite format 3\0saved", published);
+        assert_eq!(code(assert_generation_current(&state, &db)), "ERR_FILE_UNCHECKED", "gone right after the save");
+        fs::rename(&away, &folder).unwrap();
+        assert_eq!(assert_generation_current(&state, &db), Ok(()), "the save after it");
+
+        fs::remove_file(&db).unwrap();
+        assert_eq!(code(assert_generation_current(&state, &db)), "ERR_FILE_CHANGED", "deleted from its folder");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Only ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND can say on Windows that a file is
+    /// gone, and then the folder it was in decides (`native::FolderMark::judge`). Everything a
+    /// drive that was removed, a share that was disconnected or a server that does not answer
+    /// gives says nothing of the file, whatever kind Rust makes of it. The codes and their
+    /// names are those of Microsoft's "System Error Codes" pages (0-499, 1000-1299, 1300-1699);
+    /// one that is not listed is no "gone" either.
+    #[test]
+    fn a_windows_drive_or_share_that_is_away_does_not_say_the_file_is_gone() {
+        use std::io::ErrorKind::{NotFound, Other, TimedOut};
+        for (code, name) in [
+            (15, "ERROR_INVALID_DRIVE"), (20, "ERROR_BAD_UNIT"), (21, "ERROR_NOT_READY"), (23, "ERROR_CRC"),
+            (31, "ERROR_GEN_FAILURE"), (34, "ERROR_WRONG_DISK"), (51, "ERROR_REM_NOT_LIST"), (53, "ERROR_BAD_NETPATH"),
+            (54, "ERROR_NETWORK_BUSY"), (55, "ERROR_DEV_NOT_EXIST"), (57, "ERROR_ADAP_HDW_ERR"), (58, "ERROR_BAD_NET_RESP"),
+            (59, "ERROR_UNEXP_NET_ERR"), (64, "ERROR_NETNAME_DELETED"), (67, "ERROR_BAD_NET_NAME"), (121, "ERROR_SEM_TIMEOUT"),
+            (1005, "ERROR_UNRECOGNIZED_VOLUME"), (1006, "ERROR_FILE_INVALID"), (1110, "ERROR_MEDIA_CHANGED"),
+            (1112, "ERROR_NO_MEDIA_IN_DRIVE"), (1117, "ERROR_IO_DEVICE"), (1167, "ERROR_DEVICE_NOT_CONNECTED"),
+            (1201, "ERROR_CONNECTION_UNAVAIL"), (1203, "ERROR_NO_NET_OR_BAD_PATH"), (1231, "ERROR_NETWORK_UNREACHABLE"),
+            (1232, "ERROR_HOST_UNREACHABLE"), (1236, "ERROR_CONNECTION_ABORTED"), (1617, "ERROR_DEVICE_REMOVED"),
+            (424242, "a number nobody documents"),
+        ] {
+            for kind in [NotFound, Other, TimedOut] {
+                assert!(!gone(kind, Some(code), true), "{name} ({code}) as {kind:?}");
+            }
+            if cfg!(windows) {
+                let error = std::io::Error::from_raw_os_error(code);
+                assert!(!says_gone(&error), "{name} ({code}): {error:?}");
+                assert!(unlooked_error(Path::new("/data/x.db"), &error).starts_with("ERR_FILE_UNCHECKED: "), "{name} ({code})");
+            }
+        }
+        for (code, name) in [(2, "ERROR_FILE_NOT_FOUND"), (3, "ERROR_PATH_NOT_FOUND")] {
+            assert!(gone(NotFound, Some(code), true), "{name}: the folder decides");
+        }
     }
 
     /// What a save says of a look at its file that failed, by the failure alone: the case only

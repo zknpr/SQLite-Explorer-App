@@ -16,6 +16,9 @@
   mark the database as edited when it is as saved again, also where changes were made in between. Before,
   every such `ROLLBACK` did. It still does where changes were already unsaved at the `BEGIN`, after a Save
   in between, for a `ROLLBACK TO` a savepoint, and with `PRAGMA journal_mode = OFF`.
+- When the folder of an open database is renamed or moved, or its drive goes away, the app no longer says
+  that the file was deleted and no longer gives up its unsaved changes. It says that it cannot reach the
+  file. Once a renamed or moved folder is back in its place, work goes on.
 
 ## 0.5.4
 

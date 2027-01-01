@@ -1038,10 +1038,9 @@ pub(crate) struct SidecarCore {
     /// `open_inner`, the sole production constructor, always pins one (a
     /// source-pinned test holds that).
     identity: Option<FileIdentity>,
-    /// The folder `admit_file` found the file in, held (`FolderPin`), where it could be:
-    /// the audit looks for the database's own logs through it (`own_log`). Always `None`
-    /// on Windows, which keeps the file's handle instead (`SidecarHandle::_pin_hold`).
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// The folder `admit_file` found the file in (`FolderPin`), where it could be told: a
+    /// file missing from its name is gone only while that folder is there (`look_at_file`),
+    /// and on Unix the audit looks for the database's own logs through it (`own_log`).
     folder: Option<Arc<FolderPin>>,
     /// The sidecar's process, for the audit of the files it holds
     /// (`assert_holds_only_its_files`). `None` for the test fakes, which run none.
@@ -1175,24 +1174,32 @@ impl SidecarCore {
     /// (`FolderPin`), without following a link at the name; where no folder is held,
     /// beside the bound path, following no link anywhere on it (`unlinked_stat`). The
     /// sidecar names them after the folder's identity where it can, so through the held
-    /// folder they are found wherever that folder is now. `None` when no regular file is
-    /// there.
+    /// folder they are found wherever that folder is now. `Ok(None)` when no regular file is
+    /// there, and when it cannot be told; an error only when it is the drive that does not
+    /// answer (`drive_is_silent`, a held folder that is dead and not back).
     #[cfg(unix)]
-    fn own_log(&self, suffix: &str) -> Option<FileIdentity> {
-        match &self.folder {
+    fn own_log(&self, suffix: &str) -> io::Result<Option<FileIdentity>> {
+        let found = match &self.folder {
             Some(pin) => {
                 let mut name = pin.name.clone();
                 name.push(suffix);
-                let st = pin.folder.stat(&name, false).ok()?;
-                // As held_regular_files and MetadataExt::dev read them.
-                #[allow(clippy::unnecessary_cast)]
-                let identity = FileIdentity { dev: st.st_dev as u64, ino: u128::from(st.st_ino) };
-                (st.st_mode & libc::S_IFMT == libc::S_IFREG).then_some(identity)
+                let folder = pin.held(Path::new(&self.bound_path))?;
+                match folder.stat(&name, false) {
+                    // As held_regular_files and MetadataExt::dev read them.
+                    #[allow(clippy::unnecessary_cast)]
+                    Ok(st) => Ok((st.st_mode & libc::S_IFMT == libc::S_IFREG)
+                        .then_some(FileIdentity { dev: st.st_dev as u64, ino: u128::from(st.st_ino) })),
+                    // The folder died between the two calls.
+                    Err(e) if folder.status().is_err() => return Err(e),
+                    Err(e) => Err(e),
+                }
             }
-            None => match unlinked_stat(Path::new(&format!("{}{suffix}", self.bound_path))) {
-                Ok(Some(found)) if found.is_file => Some(found.identity),
-                _ => None,
-            },
+            None => unlinked_stat(Path::new(&format!("{}{suffix}", self.bound_path)))
+                .map(|found| found.filter(|found| found.is_file).map(|found| found.identity)),
+        };
+        match found {
+            Err(e) if drive_is_silent(&e) => Err(e),
+            found => Ok(found.ok().flatten()),
         }
     }
 
@@ -1204,7 +1211,8 @@ impl SidecarCore {
         self.folder.as_ref().is_some_and(|pin| {
             let mut name = pin.name.clone();
             name.push(suffix);
-            pin.folder.has_only_a_short_name_more(&name, (log.dev as libc::dev_t, log.ino as libc::ino_t))
+            pin.held(Path::new(&self.bound_path))
+                .is_ok_and(|folder| folder.has_only_a_short_name_more(&name, (log.dev as libc::dev_t, log.ino as libc::ino_t)))
         })
     }
 
@@ -2221,7 +2229,7 @@ pub(crate) fn launch_sidecar(
     identity: FileIdentity,
     folder: Option<Arc<FolderPin>>,
 ) -> Result<(Arc<SidecarCore>, Arc<Mutex<Child>>), String> {
-    let child = spawn_sidecar(paths, bound_path, read_only, &identity, folder.as_deref().map(|pin| &pin.identity))?;
+    let child = spawn_sidecar(paths, bound_path, read_only, &identity, folder.as_deref().and_then(FolderPin::for_sidecar))?;
     let (core, child) = wire_child(child, bound_path, Some(identity), folder)?;
     handshake(core, child)
 }
@@ -2260,7 +2268,7 @@ fn bind_spare(
     identity: FileIdentity,
     folder: Option<Arc<FolderPin>>,
 ) -> Result<(Arc<SidecarCore>, Arc<Mutex<Child>>), String> {
-    let frame = bind_frame(bound_path, read_only, &identity, folder.as_deref().map(|pin| &pin.identity));
+    let frame = bind_frame(bound_path, read_only, &identity, folder.as_deref().and_then(FolderPin::for_sidecar));
     let (core, child) = wire_child(child, bound_path, Some(identity), folder)?;
     if let Err(e) = core.send_unanswered(&frame) {
         let status = wait_or_kill(&child, SHUTDOWN_WAIT, true);
@@ -2453,8 +2461,8 @@ pub(crate) fn assert_not_relinked(
 
 /// What `admit_file` admitted: the pin, and on Windows the handle it was taken
 /// from, which the open keeps for as long as the sidecar is registered
-/// (`SidecarHandle::_pin_hold`); on Unix the folder the file was found in, when it
-/// could be held (`FolderPin`).
+/// (`SidecarHandle::_pin_hold`); the folder the file was found in, when it could be
+/// told, on Unix held (`FolderPin`).
 #[derive(Debug)]
 pub(crate) struct Admitted {
     pub(crate) identity: FileIdentity,
@@ -2462,24 +2470,150 @@ pub(crate) struct Admitted {
     pub(crate) folder: Option<Arc<FolderPin>>,
 }
 
-/// The folder `admit_file` found the database in, held by a descriptor that only
-/// searches it (`crate::folder::Folder::open_unlinked`), with the file's name in it.
-/// Its identity goes to the sidecar (`--folder=`, the bind's `folder`), which opens
-/// the database through the folder named by it where the system names folders so
+/// What tells the folder a database was opened in from any other that stands at its path
+/// later. A name that is not found says that the file is gone only while this folder is
+/// there; with a drive pulled out, a share that is away or a folder that was moved, nobody
+/// knows about the file, and its unsaved changes must not be given up for it (`judge`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FolderMark {
+    identity: FileIdentity,
+    /// macOS: the volume it is on (`crate::folder::Folder::volume`). On Windows the
+    /// identity holds the volume's serial number; on Linux the descriptor the shell holds
+    /// (`FolderPin`) keeps the device number from another volume.
+    #[cfg(target_os = "macos")]
+    volume: Option<String>,
+}
+
+impl FolderMark {
+    /// The folder at `path` now.
+    pub(crate) fn look(path: &Path) -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let folder = crate::folder::Folder::open_unlinked(path)?;
+            Self::of(&folder.ok_or_else(|| io::Error::other("a link stands on the way to it"))?)
+        }
+        // Following a link: what it leads to is this folder only with its identity.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(path)?;
+            Ok(Self { identity: FileIdentity { dev: meta.dev(), ino: u128::from(meta.ino()) } })
+        }
+        #[cfg(windows)]
+        entry_identity(path).map(|(dev, ino)| Self { identity: FileIdentity { dev, ino } })
+    }
+
+    #[cfg(unix)]
+    fn of(folder: &crate::folder::Folder) -> io::Result<Self> {
+        let st = folder.status()?;
+        Ok(Self {
+            // As held_regular_files and MetadataExt::dev read them: the device widened by
+            // sign extension on macOS.
+            #[allow(clippy::unnecessary_cast)]
+            identity: FileIdentity { dev: st.st_dev as u64, ino: u128::from(st.st_ino) },
+            #[cfg(target_os = "macos")]
+            volume: folder.volume(),
+        })
+    }
+
+    /// `error`, a failed look at `file`, as it is when it says that the file is gone
+    /// (`crate::says_gone`) and this folder, which it was opened in, is still at `folder`;
+    /// else one that does not say so. The folder is looked at on both sides of a second look
+    /// at the file, so a drive that goes or comes back meanwhile decides nothing.
+    pub(crate) fn judge(&self, folder: &Path, file: &Path, error: io::Error) -> io::Error {
+        if !crate::says_gone(&error) {
+            return error;
+        }
+        let there = || match Self::look(folder) {
+            Ok(now) if now == *self => Ok(()),
+            Ok(_) => Err(io::Error::other("another folder is where the one it was opened in was")),
+            Err(e) => Err(io::Error::other(format!("the folder it was opened in is not there: {e}"))),
+        };
+        let missing = || match fs::metadata(file) {
+            Err(e) if crate::says_gone(&e) => Ok(()),
+            _ => Err(io::Error::other("it was not there, and is again")),
+        };
+        there().and_then(|()| missing()).and_then(|()| there()).err().unwrap_or(error)
+    }
+}
+
+/// The folder `admit_file` found the database in (`FolderMark`). On Unix it is held by a
+/// descriptor that only searches it (`crate::folder::Folder::open_unlinked`), with the
+/// file's name in it. Its identity goes to the sidecar (`--folder=`, the bind's `folder`),
+/// which opens the database through the folder named by it where the system names folders so
 /// (native-host.js `databaseOpenPath`); the shell looks for the database's own logs
 /// through the descriptor (`SidecarCore::own_log`), wherever the folder is now.
 pub(crate) struct FolderPin {
-    identity: FileIdentity,
+    mark: FolderMark,
     #[cfg(unix)]
-    folder: crate::folder::Folder,
+    folder: Mutex<Arc<crate::folder::Folder>>,
     #[cfg(unix)]
     name: std::ffi::OsString,
 }
 
+impl FolderPin {
+    /// The identity the sidecar is handed: none on Windows, where it holds the file's own
+    /// handle from the open on.
+    fn for_sidecar(&self) -> Option<&FileIdentity> {
+        cfg!(unix).then_some(&self.mark.identity)
+    }
+
+    /// The held folder. Every descriptor on a volume dies with it when its drive is pulled
+    /// out (measured on macOS: `fstat` answers EBADF, and goes on to after the drive is
+    /// back). Then the folder in which `file`'s path has it now is held in its place, if it
+    /// is the same folder of the same volume; `InvalidData` if it is another.
+    #[cfg(unix)]
+    fn held(&self, file: &Path) -> io::Result<Arc<crate::folder::Folder>> {
+        let mut held = self.folder.lock().unwrap();
+        if held.status().is_ok() {
+            return Ok(Arc::clone(&held));
+        }
+        let linked = || io::Error::new(io::ErrorKind::InvalidData, "a link stands where its folder was");
+        let back = crate::folder::Folder::open_unlinked(file.parent().unwrap_or(file))?.ok_or_else(linked)?;
+        let mark = FolderMark::of(&back)?;
+        // Nothing tells a volume without a mark from the next one with its numbers.
+        #[cfg(target_os = "macos")]
+        let told = mark.volume.is_some();
+        #[cfg(not(target_os = "macos"))]
+        let told = true;
+        if mark != self.mark || !told {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "its drive went away, and the one there now is not known to be the same"));
+        }
+        *held = Arc::new(back);
+        Ok(Arc::clone(&held))
+    }
+
+    /// Whether `file`, just found with the identity it was opened with, is on the volume it
+    /// was opened on: the folder is held from the open on, or is the same one again (`held`).
+    fn confirm(&self, file: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        match self.held(file) {
+            Err(e) if e.kind() != io::ErrorKind::InvalidData => return Err(io::Error::other(e)),
+            held => drop(held?),
+        }
+        #[cfg(windows)]
+        let _ = file;
+        Ok(())
+    }
+}
+
 impl std::fmt::Debug for FolderPin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FolderPin").field("identity", &self.identity).finish_non_exhaustive()
+        f.debug_struct("FolderPin").field("mark", &self.mark).finish_non_exhaustive()
     }
+}
+
+/// Whether a failed lookup says that the drive or the server behind it does not answer, and
+/// so nothing of the name.
+#[cfg(unix)]
+fn drive_is_silent(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EIO | libc::ENXIO | libc::ENODEV | libc::ESTALE | libc::ETIMEDOUT | libc::EHOSTDOWN | libc::EHOSTUNREACH
+                | libc::ENETDOWN | libc::ENETUNREACH | libc::ENOTCONN | libc::ECONNABORTED | libc::ECONNRESET
+        )
+    )
 }
 
 /// Admits the file at `bound` for a native open: it must be a regular file
@@ -2539,7 +2673,9 @@ pub(crate) fn admit_file(bound: &Path, max_bytes: Option<u64>, picked: Option<Fi
         let links = crate::windows_file_info::links(&file).map_err(not_allowed)?;
         assert_not_relinked(bound, picked, identity, links)?;
         crate::assert_within_size_limit(meta.len(), max_bytes)?;
-        Ok(Admitted { identity, hold: Some(file), folder: None })
+        // The handle keeps the file from being renamed, and so its folder from being renamed.
+        let folder = bound.parent().and_then(|folder| FolderMark::look(folder).ok()).map(|mark| Arc::new(FolderPin { mark }));
+        Ok(Admitted { identity, hold: Some(file), folder })
     }
     #[cfg(unix)]
     {
@@ -2586,7 +2722,6 @@ fn unlinked_in_folder(path: &Path) -> io::Result<Option<(Unlinked, FolderPin)>> 
     if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
         return Ok(None);
     }
-    let folder_st = folder.status()?;
     // As held_regular_files and MetadataExt::dev read them: the device widened by sign
     // extension on macOS.
     #[allow(clippy::unnecessary_cast)]
@@ -2598,7 +2733,7 @@ fn unlinked_in_folder(path: &Path) -> io::Result<Option<(Unlinked, FolderPin)>> 
         links: u64::from(st.st_nlink),
         identity: identity(&st),
     };
-    let pin = FolderPin { identity: identity(&folder_st), folder, name: name.to_os_string() };
+    let pin = FolderPin { mark: FolderMark::of(&folder)?, folder: Mutex::new(Arc::new(folder)), name: name.to_os_string() };
     Ok(Some((found, pin)))
 }
 
@@ -2687,15 +2822,24 @@ fn file_changed_error(bound: &str, detail: &str) -> String {
 
 /// Fails when `bound_path` no longer names the file the sidecar opened, or
 /// nobody can tell. A bounded local `stat` per envelope; orders of magnitude
-/// under the RPC it guards.
+/// under the RPC it guards. A name that is not found is judged by the folder the file was
+/// opened in (`FolderMark::judge`), and a file found with the identity it was opened with is
+/// taken for it only on the volume it was opened on (`FolderPin::confirm`).
 fn look_at_file(core: &SidecarCore) -> io::Result<()> {
     let Some(opened) = core.identity else {
         return Ok(()); // unpinned: test fakes only (see SidecarCore::identity)
     };
-    if FileIdentity::look(Path::new(&core.bound_path))? == opened {
-        return Ok(());
+    let bound = Path::new(&core.bound_path);
+    match FileIdentity::look(bound) {
+        Ok(found) if found != opened => {
+            Err(io::Error::new(io::ErrorKind::InvalidData, "device/inode differ from the file opened"))
+        }
+        Ok(_) => core.folder.as_ref().map_or(Ok(()), |folder| folder.confirm(bound)),
+        Err(e) => Err(match (&core.folder, bound.parent()) {
+            (Some(pin), Some(folder)) => pin.mark.judge(folder, bound, e),
+            _ => e,
+        }),
     }
-    Err(io::Error::new(io::ErrorKind::InvalidData, "device/inode differ from the file opened"))
 }
 
 /// The pre-check of every envelope, so the sidecar never executes against an
@@ -2719,16 +2863,17 @@ fn assert_file_current(core: &SidecarCore) -> Result<(), String> {
     }
 }
 
-/// Whether a failed look says that the file is gone from its name, or that something else
-/// is in its place. Any other failure says nothing of the file.
+/// Whether a failed look (`look_at_file`) says that the file is gone from its name, or that
+/// something else is in its place. Any other failure says nothing of the file.
 fn says_changed(error: &io::Error) -> bool {
     crate::says_gone(error) || error.kind() == io::ErrorKind::InvalidData
 }
 
 /// Why an envelope is not sent when the look at its file failed with `error`. Only on a
 /// file that has changed (`says_changed`) does the page retire the database, its unsaved
-/// edits with it. After any other failure (a folder whose permissions were taken away)
-/// the session stays as it is, and the next call looks again. The WebAssembly save makes
+/// edits with it. After any other failure (a drive that was pulled out, a folder that was
+/// moved or whose permissions were taken away) the session stays as it is, and the next
+/// call looks again. The WebAssembly save makes
 /// the same difference (`crate::unlooked_error`).
 fn unsent_error(bound: &str, error: &io::Error) -> String {
     if says_changed(error) {
@@ -2798,7 +2943,9 @@ struct SidecarProcess {
 /// policy tightened), and admitting answers unread would let that change switch the audit
 /// off for it. The session stays in the sidecar, its unsaved edits in its transaction, and
 /// answers pass again once the list reads; a write applied before such an answer is
-/// reported as failed although it stays in that transaction.
+/// reported as failed although it stays in that transaction. So does one that holds a file
+/// on the database's own volume while that volume answers no lookup (`Foreign::unanswered`).
+/// A descriptor that died with its volume reaches no file, and is not among those held.
 fn assert_holds_only_its_files(core: &SidecarCore) -> Result<(), String> {
     let (Some(process), Some(pinned)) = (core.process.as_ref(), core.identity) else {
         return Ok(()); // the test fakes: no process, no pin
@@ -2809,20 +2956,35 @@ fn assert_holds_only_its_files(core: &SidecarCore) -> Result<(), String> {
     let Some(foreign) = confirmed_foreign_file(core, process, pinned)? else {
         return Ok(());
     };
+    if let Some(why) = foreign.unanswered {
+        return Err(format!(
+            "ERR_NATIVE_FILE_UNCHECKED: cannot tell which files the engine for {} holds: its drive does not answer ({why})",
+            core.bound_path
+        ));
+    }
     let error = format!(
         "ERR_NATIVE_FILE_CHANGED: the database file at {} was reached through a link while the engine was using it: \
-         the engine held {foreign}, and was stopped",
-        core.bound_path
+         the engine held {}, and was stopped",
+        core.bound_path, foreign.file
     );
     kill_now(&process.child);
     core.fail_all(&error);
     Err(error)
 }
 
+/// What a sidecar holds that the audit does not admit.
+#[derive(Debug, PartialEq)]
+struct Foreign {
+    file: String,
+    /// Why nobody can tell whose file it is, if so: it is on the volume of the database (or
+    /// of a running export's folder), which answered no lookup of the names it could have.
+    unanswered: Option<String>,
+}
+
 /// `foreign_held_file`, looked at again when the first look finds something: the second
 /// look is for a file the sidecar opened or closed between the list and the lookups (a
 /// journal deleted by name at a commit while its descriptor was still listed).
-fn confirmed_foreign_file(core: &SidecarCore, process: &SidecarProcess, pinned: FileIdentity) -> Result<Option<String>, String> {
+fn confirmed_foreign_file(core: &SidecarCore, process: &SidecarProcess, pinned: FileIdentity) -> Result<Option<Foreign>, String> {
     if foreign_held_file(core, process, pinned)?.is_none() {
         return Ok(None);
     }
@@ -2889,7 +3051,7 @@ fn inherited_files(_pid: u32) -> Result<Vec<FileIdentity>, String> {
 /// The first file the sidecar holds that `assert_holds_only_its_files` does not admit,
 /// described; `None` when there is none, or the process is gone.
 #[cfg(unix)]
-fn foreign_held_file(core: &SidecarCore, process: &SidecarProcess, pinned: FileIdentity) -> Result<Option<String>, String> {
+fn foreign_held_file(core: &SidecarCore, process: &SidecarProcess, pinned: FileIdentity) -> Result<Option<Foreign>, String> {
     let bound = &core.bound_path;
     let mut own_logs = core.own_logs.lock().unwrap();
     let held = held_regular_files(process.pid).map_err(|e| {
@@ -2918,11 +3080,17 @@ fn foreign_held_file(core: &SidecarCore, process: &SidecarProcess, pinned: FileI
     // own name each time: a commit into one no other program can find would be lost. The
     // likelier first: a rollback write transaction holds one, a WAL database two.
     let suffixes = if left.len() == 1 { ["-journal", "-wal", "-shm"] } else { ["-wal", "-shm", "-journal"] };
+    // The volume that answered no lookup, and why.
+    let mut silent: Option<(u64, String)> = None;
     for suffix in suffixes {
         if !left.iter().any(|file| matches!(file.links, 1 | 2) || own_logs.contains(&(suffix, file.identity))) {
             continue;
         }
-        if let Some(log) = core.own_log(suffix) {
+        let own_log = core.own_log(suffix).unwrap_or_else(|e| {
+            silent = Some((pinned.dev, e.to_string()));
+            None
+        });
+        if let Some(log) = own_log {
             let known = own_logs.contains(&(suffix, log));
             let before = left.len();
             left.retain(|file| {
@@ -2941,16 +3109,19 @@ fn foreign_held_file(core: &SidecarCore, process: &SidecarProcess, pinned: FileI
         let staged = core.staged_files();
         left.retain(|file| !(file.links == 1 && staged.contains(&file.identity)));
     }
-    Ok(left.first().map(|file| {
-        format!(
+    // One on another volume is foreign whatever this one answers.
+    let unanswered = silent.filter(|(dev, _)| left.iter().all(|file| file.identity.dev == *dev)).map(|(_, why)| why);
+    Ok(left.first().map(|file| Foreign {
+        file: format!(
             "a file that is not this database's own -wal, -shm or journal (device {}, inode {}, {} names)",
             file.identity.dev as i64, file.identity.ino, file.links
-        )
+        ),
+        unanswered,
     }))
 }
 
 #[cfg(windows)]
-fn foreign_held_file(_core: &SidecarCore, _process: &SidecarProcess, _pinned: FileIdentity) -> Result<Option<String>, String> {
+fn foreign_held_file(_core: &SidecarCore, _process: &SidecarProcess, _pinned: FileIdentity) -> Result<Option<Foreign>, String> {
     Ok(None)
 }
 
@@ -3010,6 +3181,9 @@ fn held_regular_files(pid: u32) -> Result<Option<Vec<HeldFile>>, String> {
             let e = io::Error::last_os_error();
             match e.raw_os_error() {
                 Some(libc::EBADF) => continue, // closed since it was listed
+                // Its volume was unmounted under it: it reaches no file any more, also once the
+                // volume is back. A deleted file that is still open answers (both measured).
+                Some(libc::ENOENT) => continue,
                 Some(libc::ESRCH) => return Ok(None),
                 _ => return Err(format!("proc_pidfdinfo({}): {e}", fd.proc_fd)),
             }
@@ -4234,10 +4408,11 @@ fn shutdown_handle(handle: SidecarHandle, reason: &str) {
     // close, was never audited, and a clean close could checkpoint such a log. An export
     // in flight holds its own files, which the audit admits: a tab closed during an
     // export shuts its sidecar down as it always did. Looked at twice, as after an
-    // answer, so a journal deleted between the list and the lookups is not foreign.
+    // answer, so a journal deleted between the list and the lookups is not foreign. One that
+    // nobody can look for (`Foreign::unanswered`) ends the same way.
     if let (Some(process), Some(pinned)) = (handle.core.process.as_ref(), handle.core.identity) {
         if let Ok(Some(foreign)) = confirmed_foreign_file(&handle.core, process, pinned) {
-            eprintln!("[native] a sidecar closing with {foreign} is killed, not shut down");
+            eprintln!("[native] a sidecar closing with {} is killed, not shut down", foreign.file);
             kill_now(&handle.child);
         }
     }
@@ -4439,7 +4614,7 @@ pub(crate) fn try_fake_entry_claimed(
     bound: &str,
     native_hold: Option<NativeHold>,
 ) -> Result<FakeEntry, String> {
-    try_fake_entry_with(manager, bound, native_hold, None)
+    try_fake_entry_with(manager, bound, native_hold, None, None)
 }
 
 /// `try_fake_entry` PINNED to a real file's identity, so the replacement gate
@@ -4450,7 +4625,8 @@ pub(crate) fn try_fake_entry_pinned(
     bound: &str,
     identity: FileIdentity,
 ) -> Result<FakeEntry, String> {
-    try_fake_entry_with(manager, bound, None, Some(identity))
+    let folder = admit_file(Path::new(bound), None, None).expect("admitted").folder;
+    try_fake_entry_with(manager, bound, None, Some(identity), folder)
 }
 
 #[cfg(test)]
@@ -4472,9 +4648,10 @@ fn try_fake_entry_with(
     bound: &str,
     native_hold: Option<NativeHold>,
     identity: Option<FileIdentity>,
+    folder: Option<Arc<FolderPin>>,
 ) -> Result<FakeEntry, String> {
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAP);
-    let core = Arc::new(SidecarCore::new(bound.to_string(), identity, None, tx));
+    let core = Arc::new(SidecarCore::new(bound.to_string(), identity, folder, tx));
     let child = placeholder_child();
     let id = register_sidecar(
         manager,
@@ -9740,6 +9917,77 @@ mod tests {
         let refused = rpc_inner(&manager, &id, &commit).unwrap_err();
         assert!(refused.starts_with("ERR_NATIVE_FILE_CHANGED: "), "{refused}");
         assert!(rx.try_recv().is_err());
+
+        close_all_inner(&manager, "test over");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file is gone only while the folder it was opened in is there. With the folder gone,
+    /// or another one at its path (a mount point left empty), as after a drive was pulled out
+    /// or the folder moved, nothing is sent and nothing is given up, and the calls go on once
+    /// the folder is back; another file under the name has changed, whichever folder it is in.
+    #[test]
+    fn a_file_whose_folder_is_away_is_not_gone() {
+        let dir = fs::canonicalize(scratch("folder-away")).unwrap();
+        let (folder, away) = (dir.join("drive"), dir.join("away"));
+        let bound = folder.join("bound.db");
+        fs::create_dir(&folder).unwrap();
+        fs::write(&bound, b"SQLite format 3\0").unwrap();
+        let manager = NativeSidecar::default();
+        let identity = FileIdentity::of(&bound).unwrap();
+        let (id, core, rx) = try_fake_entry_pinned(&manager, bound.to_str().unwrap(), identity).expect("register");
+        assert!(core.folder.is_some(), "the folder is pinned with the file");
+        let commit = invoke("runQuery", serde_json::json!(["COMMIT"]));
+        let refused = |why: &str| {
+            let refused = rpc_inner(&manager, &id, &commit).unwrap_err();
+            let code = refused.split(':').next().unwrap().to_string();
+            assert!(code == "ERR_NATIVE_FILE_CHANGED" || refused.contains("Unsaved changes are kept"), "{why}: {refused}");
+            assert!(rx.try_recv().is_err(), "{why}: nothing is sent");
+            code
+        };
+
+        fs::rename(&folder, &away).unwrap();
+        assert_eq!(refused("the folder is gone"), "ERR_NATIVE_FILE_UNREACHABLE");
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(refused("an empty folder in its place"), "ERR_NATIVE_FILE_UNREACHABLE");
+        fs::write(&bound, b"SQLite format 3\0").unwrap();
+        assert_eq!(refused("another folder with another file"), "ERR_NATIVE_FILE_CHANGED");
+        fs::remove_dir_all(&folder).unwrap();
+        fs::rename(&away, &folder).unwrap();
+        assert!(look_at_file(&core).is_ok(), "the folder is back with its file");
+
+        // It goes while a COMMIT runs: the answer stands, and the next call is the refused one.
+        let parked = dir.join("parked");
+        fs::rename(&bound, &parked).unwrap();
+        assert_eq!(refused("the file moved out of its folder"), "ERR_NATIVE_FILE_CHANGED");
+        fs::rename(&parked, &bound).unwrap();
+        let replacement = folder.join("new.db");
+        fs::write(&replacement, b"SQLite format 3\0other").unwrap();
+        fs::rename(&bound, &parked).unwrap();
+        fs::rename(&replacement, &bound).unwrap();
+        assert_eq!(refused("another file at the name"), "ERR_NATIVE_FILE_CHANGED");
+        fs::rename(&parked, &bound).unwrap();
+        let (moved, frames) = std::sync::mpsc::channel();
+        let answering = {
+            let (core, folder, away) = (Arc::clone(&core), folder.clone(), away.clone());
+            std::thread::spawn(move || {
+                let frame = rx.recv().expect("a frame must be enqueued");
+                fs::rename(&folder, &away).unwrap();
+                moved.send(frame).unwrap();
+                answer_once(core, frames).join().expect("responder thread");
+                rx
+            })
+        };
+        let answer = rpc_inner(&manager, &id, &commit).expect("the answer stands");
+        assert!(answer.contains("\"success\":true"), "{answer}");
+        let rx = answering.join().expect("answering thread");
+        let after = rpc_inner(&manager, &id, &commit).unwrap_err();
+        assert!(after.starts_with("ERR_NATIVE_FILE_UNREACHABLE: "), "{after}");
+        fs::rename(&away, &folder).unwrap();
+        fs::remove_file(&bound).unwrap();
+        let after = rpc_inner(&manager, &id, &commit).unwrap_err();
+        assert!(after.starts_with("ERR_NATIVE_FILE_CHANGED: "), "deleted from its folder: {after}");
+        assert!(rx.try_recv().is_err(), "nothing is sent");
 
         close_all_inner(&manager, "test over");
         fs::remove_dir_all(&dir).unwrap();
@@ -15166,7 +15414,7 @@ mod tests {
             self.run(&format!("exec {fd}<&-"));
         }
 
-        fn foreign(&self) -> Option<String> {
+        fn foreign(&self) -> Option<Foreign> {
             foreign_held_file(&self.core, self.core.process.as_ref().unwrap(), self.core.identity.unwrap()).expect("listed")
         }
 
@@ -15257,6 +15505,161 @@ mod tests {
             session.end();
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A held file whose own names cannot be looked up, because its drive does not answer, is
+    /// not called another database's: the answer is refused as unchecked and the sidecar goes
+    /// on. One on another volume is foreign all the same, and so is one whose lookup fails for
+    /// any other reason.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_audit_stops_no_sidecar_for_a_drive_that_does_not_answer() {
+        let dir = fs::canonicalize(scratch("silent-drive")).unwrap();
+        let db = dir.join("x.db");
+        fs::write(&db, b"").unwrap();
+        let wal = dir.join("x.db-wal");
+        fs::write(&wal, b"log").unwrap();
+        let silent = |yes: bool| crate::folder::SILENT.with(|silent| silent.set(yes));
+        let mut session = HoldingShell::start(&db);
+        session.core.folder = Some(Arc::new(unlinked_in_folder(&db).unwrap().expect("the folder is held").1));
+        session.open(&wal);
+        assert_eq!(session.foreign(), None, "its own log");
+
+        silent(true);
+        let held = session.foreign().expect("nobody can tell whose it is");
+        assert!(held.unanswered.is_some(), "{held:?}");
+        let refused = assert_holds_only_its_files(&session.core).unwrap_err();
+        assert!(refused.starts_with("ERR_NATIVE_FILE_UNCHECKED: ") && refused.contains("does not answer"), "{refused}");
+        session.run(":");
+        let pinned = session.core.identity.unwrap();
+        let elsewhere = FileIdentity { dev: pinned.dev ^ 1, ..pinned };
+        let process = session.core.process.as_ref().unwrap();
+        let held = foreign_held_file(&session.core, process, elsewhere).unwrap().expect("on another volume than the database");
+        assert_eq!(held.unanswered, None);
+        silent(false);
+        assert_eq!(session.foreign(), None, "the drive answers again");
+        session.end();
+        fs::remove_dir_all(&dir).unwrap();
+
+        let silent = |code: i32| drive_is_silent(&io::Error::from_raw_os_error(code));
+        for code in [libc::EIO, libc::ENXIO, libc::ENODEV, libc::ESTALE, libc::ETIMEDOUT, libc::EHOSTDOWN, libc::ENOTCONN] {
+            assert!(silent(code), "{code}");
+        }
+        for code in [libc::ENOENT, libc::EACCES, libc::EPERM, libc::ELOOP, libc::ENOTDIR, libc::EBADF, libc::ENAMETOOLONG] {
+            assert!(!silent(code), "{code}: no reason to let a file pass unnamed");
+        }
+    }
+
+    /// A disk image a test attaches and pulls out. Detached when it goes, whatever happened.
+    #[cfg(target_os = "macos")]
+    struct Drive {
+        image: PathBuf,
+        mount: Option<PathBuf>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drive {
+        fn create(image: PathBuf, file_system: &str) -> Drive {
+            let made = Command::new("hdiutil")
+                .args(["create", "-quiet", "-size", "40m", "-fs", file_system, "-volname", "sqlxdrive"])
+                .arg(&image)
+                .status()
+                .unwrap();
+            assert!(made.success(), "hdiutil create {file_system}");
+            Drive { image, mount: None }
+        }
+
+        fn attach(&mut self, mount: &Path) {
+            fs::create_dir_all(mount).unwrap();
+            let attached = Command::new("hdiutil")
+                .args(["attach", "-quiet", "-nobrowse", "-noautofsck", "-noautoopen", "-mountpoint"])
+                .arg(mount)
+                .arg(&self.image)
+                .status()
+                .unwrap();
+            self.mount = Some(mount.to_path_buf());
+            assert!(attached.success(), "hdiutil attach");
+        }
+
+        /// Forced, with files open on it.
+        fn pull(&mut self) {
+            if let Some(mount) = self.mount.take() {
+                let detached = Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(mount).status().unwrap();
+                assert!(detached.success() || std::thread::panicking(), "hdiutil detach");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Drive {
+        fn drop(&mut self) {
+            self.pull();
+        }
+    }
+
+    /// A drive pulled out with a database of it open, its journal as well, on each file system
+    /// a stick has: the file is away, not gone, and the audit finds no fault with descriptors
+    /// that died. Once the drive is back the file is the same one, the folder is held anew, so
+    /// that the journal the engine opens then is found as its own, and another database's log
+    /// is still none. Attached elsewhere, the drive is still away. Another drive in its place,
+    /// with a file of the same name, has changed the file, also where the system gives it the
+    /// numbers the first one had.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs hdiutil; run: cargo test --lib -- --ignored"]
+    fn live_a_drive_pulled_out_is_away_until_the_same_one_is_back() {
+        let dir = fs::canonicalize(scratch("live-drive")).unwrap();
+        let mount = dir.join("mount");
+        let db = mount.join("x.db");
+        let fill = |db: &Path| {
+            fs::write(db, b"SQLite format 3\0").unwrap();
+            fs::write(db.with_extension("db-journal"), b"journal").unwrap();
+            fs::write(db.with_extension("other"), b"another database's").unwrap();
+        };
+        let mut same_numbers = 0;
+        for file_system in ["HFS+", "APFS", "ExFAT", "MS-DOS"] {
+            let mut drive = Drive::create(dir.join(format!("{file_system}.dmg").replace('+', "")), file_system);
+            let mut twin = Drive::create(dir.join(format!("{file_system}-twin.dmg").replace('+', "")), file_system);
+            drive.attach(&mount);
+            fill(&db);
+            let mut session = HoldingShell::start(&db);
+            session.core.folder = admitted_folder(db.to_str().unwrap());
+            session.open(&db);
+            session.open(&db.with_extension("db-journal"));
+            let looked = |session: &HoldingShell| look_at_file(&session.core).map_err(|e| (says_changed(&e), e.to_string()));
+            assert_eq!((looked(&session), session.foreign()), (Ok(()), None), "{file_system}: control");
+
+            drive.pull();
+            for there in [true, false] {
+                let (changed, why) = looked(&session).unwrap_err();
+                assert!(!changed, "{file_system}, a mount point left empty {there}: {why}");
+                assert_eq!(session.foreign(), None, "{file_system}: dead descriptors reach no file");
+                if there {
+                    fs::remove_dir(&mount).unwrap();
+                }
+            }
+            drive.attach(&dir.join("elsewhere"));
+            assert!(!looked(&session).unwrap_err().0, "{file_system}: attached elsewhere");
+            drive.pull();
+            twin.attach(&mount);
+            fill(&db);
+            same_numbers += usize::from(FileIdentity::of(&db).ok() == session.core.identity);
+            assert!(looked(&session).unwrap_err().0, "{file_system}: another drive's file");
+            twin.pull();
+
+            drive.attach(&mount);
+            assert_eq!(looked(&session), Ok(()), "{file_system}: back");
+            session.open(&db);
+            session.open(&db.with_extension("db-journal"));
+            assert_eq!(session.foreign(), None, "{file_system}: its own journal, found in the folder held anew");
+            session.open(&db.with_extension("other"));
+            assert!(session.foreign().is_some_and(|held| held.unanswered.is_none()), "{file_system}: still foreign");
+            drive.pull();
+            session.end();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(same_numbers > 0, "no twin had its drive's numbers: the volume was never what told them apart");
+        eprintln!("[live drive] {same_numbers} of 4 twins had the numbers of the drive's file");
     }
 
     /// An NTFS volume can keep an 8.3 short name beside a log's own, and ntfs-3g counts it
