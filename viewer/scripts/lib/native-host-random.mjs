@@ -32,7 +32,7 @@ const SCHEMA = "CREATE TABLE a(id INTEGER PRIMARY KEY, v, w TEXT); CREATE TABLE 
     "INSERT INTO a VALUES (1, 'one', 'w1'), (2, 2, 'w2'), (3, 3.25, NULL), (4, x'00ff', 'w4'), (5, NULL, 'w5'), (6, 6, '');" +
     "INSERT INTO k VALUES ('a', 1, 'x'), ('a', 2, 'y'), ('b', 1, NULL); INSERT INTO q VALUES (1, 'A'), (2, 'B'), (3, 'C'); INSERT INTO theirs VALUES (1, 0);";
 /** What a call fails with for a loss or for changes that are held, and not for what it asked. */
-const FOR_A_LOSS = /disk I\/O error|disk is full|unable to open database file|took it back|has to wait for the unsaved changes|lost meanwhile|was not saved|no transaction is active|The request did not run/;
+const FOR_A_LOSS = /disk I\/O error|disk is full|unable to open database file|took it back|has to wait for the unsaved changes|lost meanwhile|was not saved|no transaction is active|The request did not run|The file cannot be read right now/;
 const NOTHING_LEFT = /were discarded|Committing the changes failed/;
 const FORGOTTEN = /undo history was cleared/;
 /** The engine's calls that one operation of the page comes down to. */
@@ -85,7 +85,7 @@ async function openSide(binary, file, { script, intercept, tell = () => {} } = {
 /** One random run. Answers what it did; throws, naming the step, where subject and twin differ. */
 export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mount = null, trace = null }) {
     const { below, chance, pick } = generator(seed);
-    const counts = { operations: 0, losses: 0, back: 0, partly: 0, gone: 0, late: 0, held: 0, conflicts: 0, full: 0, saves: 0, discards: 0, together: 0, inRestore: 0 };
+    const counts = { operations: 0, losses: 0, back: 0, partly: 0, gone: 0, late: 0, held: 0, conflicts: 0, full: 0, saves: 0, discards: 0, together: 0, inRestore: 0, cut: 0, pastCut: 0 };
     const fresh = path.join(scratch, 'host-' + seed + '.db');
     const made = [];
     const remove = (file) => { for (const suffix of ['', '-wal', '-shm', '-journal']) fs.rmSync(file + suffix, { force: true }); };
@@ -112,8 +112,9 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
     let begun = 0;
     /** After a loss the page may have less to redo than the twin. */
     let redoLess = false;
-    /** The change that is gone had cut entries off from redo: one undone before them may be offered now (undo-history.ts followPartialRestore). */
-    let redoCut = false;
+    // Entries that had been undone and cut from redo before a partial restore.
+    const cut = new Set();
+    const retained = items => items.filter(item => !item.counts || !cut.has(item.target ?? item));
     const events = [];
 
     // ---- the subject, and what goes wrong in it -----------------------------
@@ -144,7 +145,7 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                 // The host does not listen for one there (followPart): the next answer tells it.
                 if (method !== 'historyEntriesHeld') heard = content.sessionsLost ?? heard;
                 if (method === 'initializeDatabase') heard = 0;
-                if (CHANGES.has(method)) events.push({ kind: 'change', method, content, lossy });
+                if (CHANGES.has(method)) events.push({ kind: 'change', method, content, lossy, id: payload?.[0] });
                 else if (method === 'runQuery' && payload[0] === 'COMMIT' && content.success) events.push({ kind: 'committed' });
                 else if (method === 'runQuery' && payload[0] === 'ROLLBACK') events.push({ kind: 'given up' });
                 return text;
@@ -217,14 +218,38 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
     let twin = null;
     let twinHas = [];
     let twins = 0;
+    let playing;
+    async function recordTwinId(json, send) {
+        const item = playing;
+        if (!item?.counts || item.step || !item.sends.test(JSON.parse(json).content.targetMethod)) return send();
+        const answer = await send();
+        const id = JSON.parse(answer).content.data?.history?.id;
+        if (Number.isSafeInteger(id)) item.twinId = id;
+        return answer;
+    }
+    // An Undo queued beside the partial restore can get its turn before the
+    // comparison. The twin still offers the entry the page has let go of.
+    // Ask its engine for the preceding entry, chosen from the operation list.
+    async function stepPastCut(item) {
+        const id = item.target.twinId;
+        if (!Number.isSafeInteger(id)) fail('no twin entry for ' + item.target.name);
+        const { content } = JSON.parse(await twin.sidecar().rpc(JSON.stringify({ channel: 'rpc', content: {
+            kind: 'invoke', messageId: 'lane_step_' + (++armings), inSession: true,
+            targetMethod: item.redo ? 'redoHistoryEntry' : 'undoHistoryEntry', payload: [id]
+        } })));
+        if (!content.success) throw new Error(content.errorMessage);
+        return content.data;
+    }
     async function syncTwin() {
-        if (twin === null || twinHas.some((item, at) => item !== list[at])) {
+        const plan = retained(list);
+        if (twin === null || twinHas.some((item, at) => item !== plan[at])) {
             await twin?.close();
-            twin = await openSide(binary, copyTo(path.join(scratch, 'host-' + seed + '-twin-' + (++twins) + '.db')));
+            twin = await openSide(binary, copyTo(path.join(scratch, 'host-' + seed + '-twin-' + (++twins) + '.db')), { intercept: recordTwinId });
             twinHas = [];
         }
-        for (const item of list.slice(twinHas.length)) {
-            const outcome = await item.run(twin).then(value => item.brief?.(value) ?? 'ok', messageOf);
+        for (const item of plan.slice(twinHas.length)) {
+            playing = item;
+            const outcome = await (item.pastCut ? stepPastCut(item) : item.run(twin)).then(value => item.brief?.(value) ?? 'ok', messageOf);
             twinHas.push(item);
             if (JSON.stringify(outcome) !== JSON.stringify(item.outcome ?? 'ok')) {
                 fail('the twin answers "' + item.name + '" otherwise', JSON.stringify(outcome) + ', the subject ' + JSON.stringify(item.outcome ?? 'ok'));
@@ -263,9 +288,9 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
     function history(items) {
         const done = [];
         let undone = [];
-        for (const item of items) {
+        for (const item of retained(items)) {
             if (item.forgets) { done.length = 0; undone = []; }
-            if (!item.counts) continue;
+            if (!item.counts || (item.target ?? item).noHandle) continue;
             if (item.redo) done.push(undone.pop());
             else if (item.step) undone.push(done.pop());
             else { done.push(item); undone = []; }
@@ -327,8 +352,7 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                     noneBack ||= answer.state === 'restored' && answer.restored === 0;
                     late ||= answer.state === 'standing' || answer.state === 'lost' || (answer.state === 'nothing' && endedByARun());
                     // Nothing was unsaved, and what had been undone went with a loss nobody is told of.
-                    if (answer.state !== 'restored' || answer.restored < answer.of) redoLess = true;
-                    if (answer.redoable?.length > 0 && answer.restored < answer.of) redoCut = true;
+                    if (answer.state !== 'restored') redoLess = true;
                     // What stands behind a loss comes after the word of it ('lost').
                     if (answer.state !== 'standing') standing();
                     // What changed nothing and could not be replayed is behind the restored ones no more.
@@ -336,6 +360,15 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                     break;
                 case 'held': held = event.notice; break;
                 case 'released': held = null; break;
+                case 'given up':
+                    // Everything was undone, so the host rolled a partial replay
+                    // back. An unsaved view has no TEMP entry to keep for redo.
+                    if (answer?.state === 'restored' && answer.restored < answer.of) {
+                        for (const item of history(list).undone) {
+                            if (item?.stops === 'view' && list.indexOf(item) >= begun) cut.add(item);
+                        }
+                    }
+                    break;
                 case 'lost': gone(true); if (answer?.state === 'standing') standing(); break;
                 case 'part': {
                     const { n, why } = reach();
@@ -346,14 +379,25 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                     const gap = stoppedBy === 'unknown' && restored === all - 1 && restored <= n;
                     if (!gap) same([restored, stoppedBy], [n, why], 'how many changes the user is told of');
                     const before = history(list);
-                    const had = new Set([...before.done, ...before.undone]);
+                    // A saved entry cut from redo is still held for a rollback.
+                    const had = new Set([...before.done, ...before.undone, ...history(list.slice(0, saved)).done]);
                     let kept = 0;
                     list = list.filter((item, at) => at < begun || (kept < restored && (!item.counts || ++kept <= restored)));
-                    redoLess = true;
+                    redoLess = false;
                     counts.partly++;
-                    // One that was undone, cut off from redo, and is applied again has no entry any more: undo goes past it.
                     const still = history(list);
-                    noEntry = still.done.some(item => !had.has(item));
+                    // Omit an undone edit and its matching steps together. Its
+                    // effect cancels, and an earlier saved undo may be offered.
+                    for (const item of still.undone) if (!had.has(item)) {
+                        trace?.('      cut from redo', item.name);
+                        cut.add(item);
+                        counts.cut++;
+                    }
+                    for (const item of still.done) if (!had.has(item)) {
+                        trace?.('      applied without a handle', item.name);
+                        item.noHandle = true;
+                        noEntry = true;
+                    }
                     break;
                 }
                 case 'committed': standing(); add({ ...SAVE }); counts.saves++; break;
@@ -369,9 +413,18 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                     }
                     item.refused = null;
                     standing();
+                    if (item.step) {
+                        const { done, undone } = history(list);
+                        item.target = (item.redo ? undone : done).at(-1);
+                        if (noEntry && item.target?.id !== undefined && list.slice(begun).some(change => change.noHandle)) {
+                            same(event.id, item.target.id, 'the step past an entry without a handle');
+                            item.pastCut = true;
+                            counts.pastCut++;
+                        }
+                    } else item.id = event.content.data?.history?.id;
                     item.lostAt = list.length;
                     // The transaction of a refused change could not be ended: the history may go, and nothing with it.
-                    if (!event.lossy && !event.content.success && event.content.nativeSession?.open === false
+                    if (event.method !== 'runConsole' && !event.lossy && !event.content.success && event.content.nativeSession?.open === false
                         && !event.content.nativeSession.heldNothing) noEntry = true;
                     if (event.lossy) behindLoss = { item, content: event.content, method: event.method };
                     else engineTook(item, event.content, event.method);
@@ -441,7 +494,7 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
         // A view's history is its definitions, which a restore does not replay.
         if (/^(un|re)doModification$/.test(method)) item.stops = 'view';
         add(item);
-        if (item.counts && !item.step) redoLess = redoCut = false;
+        if (item.counts && !item.step) redoLess = false;
         // Nothing is in effect any more: the engine ended the transaction.
         if (success && nativeSession?.open === false) begun = list.length;
         // The engine could not keep what a redo needs (docs/internals/engines.md, historyLost).
@@ -526,7 +579,7 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
             let at = below(weight);
             const [, make] = OPERATIONS.find(([n]) => (at -= n) < 0);
             const item = await make();
-            if (item !== null && !(item.redo && redoCut)) return item;
+            if (item !== null) return item;
         }
     }
 
@@ -609,6 +662,9 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
             if (lossesSoFar() === losses && round > 0) break;
         }
         quiet = true;
+        // A retry can arm a later failure even when it had nothing to restore.
+        // The last page and both table dumps must all succeed without injection.
+        await alone(() => arm('off:0'));
         await subject.page();
         quiet = false;
         follow();
@@ -676,7 +732,7 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
         }
         // What undo and redo do from here to both ends, and what a Save then writes.
         for (const method of ['triggerUndo', 'triggerRedo']) {
-            for (let n = 1; !(redoCut && method === 'triggerRedo'); n++) {
+            for (let n = 1; ; n++) {
                 step = method + ' ' + n + ' at the end';
                 answer = null;
                 noneBack = late = false;
@@ -736,9 +792,9 @@ export async function runHostRandomCases({ binary, scratch, note }) {
         }
     };
     await check('random runs of the host against a twin that loses nothing', async (one) => {
-        let seed = 0;
-        await Promise.all([1, 2, 3, 4].map(async () => { while (seed < 24) await one(++seed, null); }));
-    }, { losses: 100, back: 40, partly: 4, gone: 10, held: 8, saves: 100 });
+        const seeds = [...Array.from({ length: 24 }, (_, i) => i + 1), 67, 271, 5631, 5653, 5896, 5994, 6045, 6642, 7808];
+        await Promise.all([1, 2, 3, 4].map(async () => { while (seeds.length) await one(seeds.shift(), null); }));
+    }, { losses: 100, back: 40, partly: 4, gone: 10, held: 8, saves: 100, cut: 1 });
     if (process.platform !== 'darwin') return 1;
     await check('random runs on a disk that is full now and then', (one) => onSmallDisk(scratch, async (mount) => {
         for (let seed = 1; seed <= 6; seed++) await one(seed, mount);
