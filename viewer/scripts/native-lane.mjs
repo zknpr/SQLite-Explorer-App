@@ -68,6 +68,7 @@ import { runRefusedChangeCases } from './lib/native-refused-change.mjs';
 import { runIdleLockCases } from './lib/native-idle-lock.mjs';
 import { runLostSessionCases } from './lib/native-lost-session.mjs';
 import { runKeptChangesCases } from './lib/native-kept-changes.mjs';
+import { runHostRandomCases } from './lib/native-host-random.mjs';
 import { IMAGE_ONLY_SWITCH } from './lib/native-image.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -184,6 +185,7 @@ let refusedChangeChecks = 0;
 let idleLockChecks = 0;
 let lostSessionChecks = 0;
 let keptChangesChecks = 0;
+let hostRandomChecks = 0;
 const note = (ok, label, detail) => {
     if (!ok) failures += 1;
     console.log(`${ok ? '  ok  ' : ' FAIL '} ${label}${detail ? ` -- ${detail}` : ''}`);
@@ -281,6 +283,7 @@ try {
         idleLockChecks = await runIdleLockCases({ binary, scratch, note });
         lostSessionChecks = await runLostSessionCases({ binary, scratch, note });
         keptChangesChecks = await runKeptChangesCases({ binary, scratch, note });
+        hostRandomChecks = await runHostRandomCases({ binary, scratch, note });
 
         console.log(
             `\n${failures === 0 ? 'native lane PASSED' : `native lane FAILED (${failures} check(s))`}` +
@@ -291,7 +294,7 @@ try {
             `${writeOrderChecks} history write-order checks, ${lifetimeChecks} history lifetime checks, ${zeroSignChecks} history zero-sign checks, ` +
             `${jsonShadowChecks} history json-shadow checks, ${importChecks} import checks, ${keyTwinChecks} key-order checks, ` +
             `${tableReadChecks} table-read checks, ${changedCellChecks} changed-cell checks, ${refusedChangeChecks} refused-change checks, ` +
-            `${idleLockChecks} idle-lock checks, ${lostSessionChecks} lost-session checks, ${keptChangesChecks} kept-changes checks`
+            `${idleLockChecks} idle-lock checks, ${lostSessionChecks} lost-session checks, ${keptChangesChecks} kept-changes checks, ${hostRandomChecks} host-random checks`
         );
         if (failures > 0) process.exitCode = 1;
     }

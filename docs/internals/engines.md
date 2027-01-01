@@ -537,7 +537,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   got in so saved none of them. Where nothing was unsaved and only a part of what had been undone again is back, all of
   it is given up and nobody is told: what was made before the last Save can still be undone. The shell's own
   exports answer the page with no count, so the host asks (`ping`) before one, in its turn, and after one that failed
-  (`exportInTurn`). The native lane's `lost-session` cases hold this.
+  (`exportInTurn`). The native lane's `lost-session` cases hold this, and its `host-random` runs
+  (`native-host-random.mjs`) compare the host over a sidecar that loses its transaction at random calls, inside a
+  restore too, with one that never does: what the user is told, sees, can undo and finds in the file.
 - **`restoreUnsavedChanges`** (no argument, never `inSession`) begins a deferred transaction, writes the entries back
   into TEMP, held to what an entry in TEMP is (`restoreKept`: `validMeta`, the row counts, the shape's tables), and runs
   the list through the worker's own undo and redo, which write only where the recorded value still stands. So another
