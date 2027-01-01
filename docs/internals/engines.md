@@ -65,7 +65,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   transaction, where they are not put back, says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). The host has
   the page loaded again before it answers, which closes the dialogs, so the page says it in a message that stays,
   with what was typed in the dialog (`unsaved-notice.js` `showChangeFailed`). A change whose answer was lost
-  (`ERR_MUTATION_OUTCOME_UNKNOWN`) may have been made, so that message does not call it failed. A statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
+  (`ERR_MUTATION_OUTCOME_UNKNOWN`) may have been made, so that message does not call it failed. When the host
+  still needs to know whether a transaction is open, it asks once (`probeTxnOpen`). A native `ping` carries
+  `nativeSession.open` from SQLite in the same frame and leaves the transaction alone. An edit may be in line
+  behind it. A statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
   refuses its writes and rolls it back at the `COMMIT`: with unsaved changes, that statement's error
   says so (`damageWarning`). A console SELECT still reads the changes, which is why the native column
   probe goes on answering "no columns" there. A Save whose transaction ended
@@ -258,7 +261,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   sets something), as do a console statement that fails or ends its transaction other than by a commit,
   another program's schema change (`schema_version`), and any
   failure but three (`worker.js` `keyOrderAfterFailure`): the host's deferred `BEGIN` refused inside
-  a transaction (the probe's, or `ensureSessionTxn`'s for a change or a console run outside its
+  a transaction (`ensureSessionTxn` for a change or a console run outside its
   frame), a Save's `COMMIT` that another program's lock refused, and a
   write refused at statement level (a SQLite code in `STATEMENT_LEVEL_CODES`:
   NOT NULL, an unknown column, `query_only`, another program's lock) whose reply savepoint the sidecar then rolls back

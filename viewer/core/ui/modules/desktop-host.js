@@ -1442,7 +1442,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         }
     }
 
-    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, unsaved, beforeSend, lockWait, sessionProbe } = {}) {
+    function callWorker(entry, method, args, { maxBinaryBytes, maxAggregateBytes, transfer, undoBudgeted, nativePage, nativeContent, onMessageId, inSession, unsaved, beforeSend, lockWait } = {}) {
         // A retired connection answers every call with the reason it was
         // retired (the VS Code host rethrows its invalidated error the same
         // way) — never "closed", which would read as a host bug.
@@ -1560,7 +1560,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         const waiting = entry.held?.code === 'unreadable' || entry.retryOpen === 'restore';
                         // Only the sidecar's refusal before dispatch proves the call never ran.
                         // A waiting Save stops on recovery. A step belongs to its original history.
-                        if (!repeated && !sessionProbe && content?.kind === 'response' && content.success === false
+                        if (!repeated && content?.kind === 'response' && content.success === false
                             && content.error?.code === NATIVE_SESSION_LOST_BEFORE_CALL
                             && (kept === 'all' || kept === 'nothing') && !entry.retryOpen && !entry.held
                             && lockWait !== false && (!REPLAYS.has(method) || tracker === entry.tracker)
@@ -1782,39 +1782,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     // any other statement's errors.
     const BEGIN_ALREADY_IN_TXN = /within a transaction|SQL logic error/i;
 
-    /**
-     * Asks the engine whether a transaction is open, via a bare deferred
-     * BEGIN (SQLite has no SQL-level autocommit introspection). BEGIN success
-     * means autocommit was active; the empty probe transaction is closed
-     * straight back out (a deferred BEGIN acquires no locks and wrote
-     * nothing, so that COMMIT cannot fail for busy/IO reasons). The nesting
-     * refusal means a transaction is open — and the failed BEGIN changed no
-     * state. Anything else (transport, sidecar death) propagates.
-     */
+    /** Read SQLite's transaction state in one frame. A change can arrive at any time beside this check. */
     async function probeTxnOpen(entry) {
-        let heard;
-        // A restore answers the question itself. Repeating the probe's COMMIT
-        // would write the restored changes to disk without a Save.
-        const probe = { sessionProbe: true, nativeContent: (content) => { heard = content; } };
-        try {
-            await callWorker(entry, 'runQuery', ['BEGIN'], probe);
-        } catch (error) {
-            if (heard?.kept !== undefined) return heard.nativeSession.open;
-            if (!BEGIN_ALREADY_IN_TXN.test(error?.message ?? '')) throw error;
-            return true;
-        }
-        if (heard?.kept !== undefined) return heard.nativeSession.open;
-        try {
-            await callWorker(entry, 'runQuery', ['COMMIT'], probe);
-        } catch (error) {
-            if (heard?.kept !== undefined) return heard.nativeSession.open;
-            // Unreachable for an empty deferred transaction short of a dying
-            // engine — but if it happens, a transaction IS now open: record
-            // that truthfully before propagating.
-            entry.nativeTxnOpen = true;
-            throw error;
-        }
-        return heard?.kept !== undefined && heard.nativeSession.open;
+        let session;
+        await callWorker(entry, 'ping', [], { nativeContent: (content) => { session = content.nativeSession; } });
+        if (!isNativeSessionState(session)) throw new Error('The database did not say whether a transaction was open.');
+        return session.open;
     }
 
     /**
@@ -2998,9 +2971,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // A sidecar that is gone took the session transaction with it:
             // retire rather than keep pending edits that no longer exist.
             if (await retireIfSessionEnded(entry, probeError, issuedTo) !== probeError) return error;
-            // Otherwise unclassifiable (the probe's own COMMIT failed, which
-            // already re-marked the flag true). Keep the pending state; the
-            // next probe path re-derives the flag.
+            // Keep the flag as it is until the next check can ask the engine.
             console.warn('Post-mutation-failure txn probe failed:', probeError);
             return error;
         }

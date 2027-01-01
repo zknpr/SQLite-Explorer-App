@@ -12413,6 +12413,10 @@ self.onmessage = async (event) => {
       const nativeSession = endUndoneTransaction();
       if (nativeSession !== null) response.content.nativeSession = nativeSession;
     }
+    if (import.meta.env.DESKTOP_NATIVE_ENGINE && handler === ping) {
+      const open = connectionInTransaction();
+      if (open !== null) response.content.nativeSession = { open };
+    }
     // A merged database image is already a dedicated Uint8Array from sql.js.
     // Transfer its buffer so the page does not retain a second structured-
     // clone copy before constructing the download Blob.

@@ -317,6 +317,21 @@ const CASES = [
         }
     },
     {
+        name: 'an edit during the check after a console timeout stays unsaved until Save',
+        async run({ host, edit, losing, page, codes, atCheck }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            let second;
+            atCheck(() => { second = edit(2, 'second'); });
+            const run = await losing('runConsole', () => host.invoke('runConsole', ['ROLLBACK', {}])
+                .then(() => 'ok', error => error.message));
+            refusedFor(run, /no usable answer/, 'the console');
+            same(await second, 'ok', 'the edit during the check');
+            same([codes(), await page(), host.hasUnsavedChanges()], ['a b c', 'a second c', true], 'before Save');
+            await host.saveToDisk();
+            same([codes(), host.hasUnsavedChanges()], ['a second c', false], 'after Save');
+        }
+    },
+    {
         name: 'closing a value beside an unsaved edit while the file cannot be read loses nothing',
         async run({ host, edit, call, failing, page, codes, told }) {
             await host.invoke('runConsole', ['PRAGMA cache_size = 10', {}]);
@@ -550,12 +565,22 @@ export async function runLostSessionCases({ binary, scratch, note, only }) {
         const dbPath = path.join(scratch, `lost-session-${index}.db`);
         const other = new DatabaseSync(dbPath, { timeout: 0 });
         let lost = null;
+        let atCheck = null;
         const refused = [];
         const { bridge, sidecars } = makeLaneBridge(binary, {
             maxUndoMemory: 52428800,
             ...(losing ? { script: losingBundle(scratch) } : {}),
             // The shell gives up on a call the sidecar still serves: the answer is dropped.
             intercept: async (json, send) => {
+                if (atCheck) {
+                    const { targetMethod, payload } = JSON.parse(json).content;
+                    if (targetMethod === 'ping' || (targetMethod === 'runQuery' && payload[0] === 'BEGIN')) {
+                        atCheck();
+                        atCheck = null;
+                        // Queue the edit while the host is still awaiting the answer.
+                        await new Promise(resolve => setImmediate(resolve));
+                    }
+                }
                 const answer = await send();
                 if (JSON.parse(answer).content.error?.code === 'ERR_NATIVE_SESSION_LOST_BEFORE_CALL') refused.push(JSON.parse(json).content.targetMethod);
                 if (lost !== null && JSON.parse(json).content.targetMethod === lost) throw new Error(`ERR_NATIVE_RPC_TIMEOUT: ${lost}`);
@@ -579,6 +604,7 @@ export async function runLostSessionCases({ binary, scratch, note, only }) {
             same(await page(), 'a b c', 'the first page');
             await run({
                 host, call, page, told, partly, other, refused,
+                atCheck: (action) => { atCheck = action; },
                 // Only the shell gets this answer. Nothing on the page sees the loss yet.
                 async loseByExport() {
                     const side = [...sidecars.values()].at(-1);

@@ -487,26 +487,24 @@ test('a console run whose answer was lost: what the probe brings back is not sav
     throw new Error('ERR_NATIVE_RPC_TIMEOUT: no answer');
   };
   await assert.rejects(host.invoke('runConsole', ["UPDATE t SET v = 'x'", {}]));
-  assert.deepEqual([order().slice(-2), engine.saved, host.hasUnsavedChanges()], [['BEGIN', 'restoreUnsavedChanges'], [], true]);
+  assert.deepEqual([order().slice(-2), engine.saved, host.hasUnsavedChanges()], [['ping', 'restoreUnsavedChanges'], [], true]);
 });
 
-for (const statement of ['BEGIN', 'COMMIT']) {
-  test(`a refusal before the call answers the probe's ${statement} without retiring the database or saving`, async () => {
-    const { host, edit, bridge, failNext, engine, order } = await keepingSession();
-    await edit('one');
-    const { nativeRpc } = bridge;
-    bridge.nativeRpc = async (dbId: string, json: string) => {
-      if (JSON.parse(json).content.targetMethod !== 'runConsole') return nativeRpc(dbId, json);
-      engine.open = false;
-      failNext(statement, notStarted);
-      throw new Error('ERR_NATIVE_RPC_TIMEOUT: no answer');
-    };
-    await assert.rejects(host.invoke('runConsole', ["UPDATE t SET v = 'x'", {}]));
-    assert.deepEqual([order().slice(-2), engine.saved, host.hasUnsavedChanges()], [[statement, 'restoreUnsavedChanges'], [], true]);
-    await host.saveToDisk();
-    assert.deepEqual(engine.saved, [1]);
-  });
-}
+test('a console timeout followed by a held restore keeps the database open without a probe transaction', async () => {
+  const { host, edit, bridge, lose, answers, engine, order } = await keepingSession();
+  await edit('one');
+  const { nativeRpc } = bridge;
+  bridge.nativeRpc = async (dbId: string, json: string) => {
+    if (JSON.parse(json).content.targetMethod !== 'runConsole') return nativeRpc(dbId, json);
+    lose();
+    throw new Error('ERR_NATIVE_RPC_TIMEOUT: no answer');
+  };
+  answers.push(refused('unreadable'), part(1, 1, { stoppedBy: null }));
+  await assert.rejects(host.invoke('runConsole', ["UPDATE t SET v = 'x'", {}]), /no usable answer/);
+  assert.deepEqual([order().slice(-2), engine.saved, host.hasUnsavedChanges()], [['ping', 'restoreUnsavedChanges'], [], true]);
+  await host.saveToDisk();
+  assert.deepEqual(engine.saved, [1]);
+});
 
 test('a table export asks for a loss first, and is made with the changes back in', async () => {
   const { host, edit, lose, bridge, order, engine } = await keepingSession();
