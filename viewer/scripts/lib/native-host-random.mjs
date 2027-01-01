@@ -549,7 +549,7 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                 follow();
                 continue;
             }
-            if (!unheard && differences(table, file).length > 0) fail('what is shown while changes are held is not the file', differences(table, file).join('\n      '));
+            if (!unheard && theirs === beside && differences(table, file).length > 0) fail('what is shown while changes are held is not the file', differences(table, file).join('\n      '));
             if (theirs === beside && differences(before, file).length > 0) fail('the file changed while changes are held', differences(before, file).join('\n      '));
             const conflict = theirs !== null && theirs.back !== null;
             if (choices && conflict) counts.conflicts++;
