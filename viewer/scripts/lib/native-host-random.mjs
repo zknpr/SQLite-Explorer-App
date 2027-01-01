@@ -120,10 +120,18 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
     /** What another connection wrote between the loss and its restore: {sql, back}; `back` null where nothing of the session's is in its way. */
     let theirs = null;
     let filler = null;
-    let loseAnswer = false;
     let quiet = false;
     /** The lost sessions its answers have told of. */
     let heard = 0;
+    // The test talks straight to the sidecar to inspect a held database.
+    // A restore can run at a page's request or on a timer. Keep its writes
+    // and injected error together, entirely before or after that inspection.
+    let inspecting = Promise.resolve();
+    function alone(run) {
+        const next = inspecting.then(run);
+        inspecting = next.then(() => {}, () => {});
+        return next;
+    }
     const subject = await openSide(binary, copyTo(path.join(mount ?? scratch, 'host-' + seed + '-subject.db')), {
         script: losingBundle(scratch),
         tell: (kind, notice) => events.push({ kind, notice }),
@@ -141,17 +149,19 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                 else if (method === 'runQuery' && payload[0] === 'ROLLBACK') events.push({ kind: 'given up' });
                 return text;
             }
-            if (theirs === null && filler === null && !quiet && chance(0.3)) await writeBeside();
-            if (!quiet && chance(0.3)) {
-                await arm('any:' + (2 + below(80)));
-                counts.inRestore++;
-            }
-            const answer = await send();
-            heard = JSON.parse(answer).content.sessionsLost ?? heard;
-            const dropped = !quiet && chance(0.1);
-            events.push({ kind: 'answer', data: { ...JSON.parse(answer).content.data, dropped } });
-            if (dropped) throw new Error('ERR_NATIVE_RPC_TIMEOUT: restoreUnsavedChanges');
-            return answer;
+            return alone(async () => {
+                if (theirs === null && filler === null && !quiet && chance(0.3)) await writeBeside();
+                if (!quiet && chance(0.3)) {
+                    await arm('any:' + (2 + below(80)));
+                    counts.inRestore++;
+                }
+                const answer = await send();
+                heard = JSON.parse(answer).content.sessionsLost ?? heard;
+                const dropped = !quiet && chance(0.1);
+                events.push({ kind: 'answer', data: { ...JSON.parse(answer).content.data, dropped } });
+                if (dropped) throw new Error('ERR_NATIVE_RPC_TIMEOUT: restoreUnsavedChanges');
+                return answer;
+            });
         }
     });
     const quoted = (value) => (value === null ? 'NULL' : value instanceof Uint8Array ? "x'" + Buffer.from(value).toString('hex') + "'"
@@ -526,8 +536,7 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
             if (tries > 12) fail('the changes stay held', held.text);
             counts.held++;
             const { choices } = held;
-            const before = await subject.inFile();
-            const beside = theirs;
+            const { before, beside } = await alone(async () => ({ before: await subject.inFile(), beside: theirs }));
             same([subject.unsaved(), subject.host.listDatabases().some(({ isDirty }) => isDirty)], [true, true], 'Edited while changes are held');
             // Without a choice it is tried again by itself, maybe now.
             for (const method of choices ? ['triggerUndo', 'insertRow', 'exportTable'] : []) {
@@ -535,28 +544,17 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                 const said = await subject.host.invoke(method, args).then(({ performed }) => (performed === false ? 'has to wait for the unsaved changes' : 'ok'), messageOf);
                 if (!/has to wait for the unsaved changes/.test(said)) fail('changes are held, and ' + method + ' is answered', said);
             }
-            await arm('off:0');
-            // A try by itself may be out: it can lose the transaction again, or have the changes back before the host knows.
-            let table;
-            try {
-                table = await shown();
-            } catch (error) {
-                if (!FOR_A_LOSS.test(messageOf(error))) throw error;
+            const sample = await alone(async () => {
+                await arm('off:0');
                 follow();
-                continue;
-            }
-            const file = await subject.inFile();
-            follow();
-            // The try by itself may have come in between.
-            if (held === null) break;
+                if (held === null) return null;
+                return { table: await shown(), file: await subject.inFile() };
+            });
+            if (sample === null) break;
+            const { table, file } = sample;
             // Back, and its answer was lost: asked again, it says so.
             const unheard = answer?.dropped && ['restored', 'standing'].includes(answer.state);
-            if (!unheard && !choices && tries < 3 && differences(table, file).length > 0) {
-                await new Promise(resolve => setTimeout(resolve, 100));
-                follow();
-                continue;
-            }
-            if (!unheard && theirs === beside && differences(table, file).length > 0) fail('what is shown while changes are held is not the file', differences(table, file).join('\n      '));
+            if (!unheard && differences(table, file).length > 0) fail('what is shown while changes are held is not the file', differences(table, file).join('\n      '));
             if (theirs === beside && differences(before, file).length > 0) fail('the file changed while changes are held', differences(before, file).join('\n      '));
             const conflict = theirs !== null && theirs.back !== null;
             if (choices && conflict) counts.conflicts++;
@@ -603,7 +601,7 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
         for (let round = 0; ; round++) {
             const losses = lossesSoFar();
             quiet = round > 2;
-            await arm('off:0');
+            await alone(() => arm('off:0'));
             await subject.page().catch(error => { if (!FOR_A_LOSS.test(messageOf(error))) throw error; });
             follow();
             await settleHeld();
