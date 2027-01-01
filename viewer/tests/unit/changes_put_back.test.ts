@@ -886,6 +886,22 @@ test('Discard opens the bound file again when there is no connection for a rollb
   assert.equal((await undo(host)).performed, false);
 });
 
+test('Discard checks the file after a rollback on the old connection, even if the rollback succeeded', async () => {
+  const { host, edit, lose, answers, order } = await keepingSession();
+  await edit('saved');
+  await host.saveToDisk();
+  await edit('discard');
+  answers.push(unavailable, { state: 'nothing', open: false, reopened: 1 });
+  lose();
+  await assert.rejects(read(host), /file cannot be read/);
+  assert.deepEqual(await host.discardHeldChanges(host.activeDatabaseId()), { discarded: true });
+  await read(host);
+  assert.deepEqual(order().slice(order().indexOf('ROLLBACK')).filter(name => name !== 'dropHistoryEntries'),
+    ['ROLLBACK', 'restoreUnsavedChanges', 'getTableInfo']);
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.equal((await undo(host)).performed, false);
+});
+
 test('a refused Discard keeps the changes until the bound file can be opened', async () => {
   const { host, edit, lose, answers, engine, told } = await keepingSession();
   await edit('one');

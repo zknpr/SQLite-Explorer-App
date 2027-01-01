@@ -618,7 +618,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     to the file. The host then names the interruption, including in the console.
   - With nothing unsaved an unreadable file needs no notice about changes and no timer. A refusal leaves the tab
     waiting. Its next ordinary call first asks for the restore again (`retryOpening`). Discard on a tab with held
-    changes tries a rollback. When there is no connection for it, Discard opens the bound file again.
+    changes tries a rollback. When there is no connection for it, Discard opens the bound file again. A rollback
+    can succeed on an unreadable file, so the next call still checks the connection through a restore. The rollback
+    has already emptied the copy.
   - A console run or a change of the schema that failed as the file went stops the restore like one that succeeded,
     since nothing could take back what it had done. A transaction the sidecar gives up because a write in it cannot
     be taken back alone (`discardParkedWrite`) is put back like one SQLite took (`sessionGoes`).

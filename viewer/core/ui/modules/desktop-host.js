@@ -2302,6 +2302,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     await reinitializeOrClose(entry, { path: entry.nativeBoundPath, readOnlyMode: false });
                 }
             }
+            // The shell may have refused the restore before the sidecar could
+            // replace a dead handle. Even that handle can roll back from cache.
+            if (entry.held?.code === 'unreadable') entry.retryOpen = 'restore';
             releaseHeld(entry);
             entry.nativeTxnOpen = false;
             if (entry.reopened.awaitingHistory) {
