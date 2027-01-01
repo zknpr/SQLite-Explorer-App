@@ -577,6 +577,35 @@ test('no answer to the restore while the sidecar lives: held, and tried again', 
   assert.deepEqual([told('changesHeld').at(-1)!.held, host.hasUnsavedChanges(), told('changesLost')], [false, true, []]);
 });
 
+for (const held of [false, true]) test('a sidecar that ends in the middle of a restore' + (held ? ' of changes that are held' : '') + ': they are lost, and every call says so', async () => {
+  const { host, edit, failNext, bridge, answers, told, engine } = await keepingSession();
+  await edit('one');
+  const { nativeRpc } = bridge;
+  let ended = !held;
+  bridge.nativeRpc = async (dbId: string, json: string) => {
+    if (ended && JSON.parse(json).content.targetMethod === 'restoreUnsavedChanges') throw new Error('ERR_NATIVE_SIDECAR_EXITED: the sidecar ended');
+    return nativeRpc(dbId, json);
+  };
+  failNext('getTableInfo');
+  if (held) answers.push(refused('conflict'));
+  const loads = told('refreshContent').length;
+  const first = read(host);
+  if (held) {
+    await assert.rejects(first, /disk I\/O error/);
+    ended = true;
+    await host.tryHeldChanges(host.activeDatabaseId());
+    assert.deepEqual(told('changesHeld').at(-1), { dbId: host.activeDatabaseId(), name: 'a.db', held: false, back: false });
+  } else {
+    await assert.rejects(first, /stopped .* Changes that were not saved are lost/);
+  }
+  await settled();
+  assert.ok(told('refreshContent').length > loads, 'the page is loaded again, and its first read says it');
+  assert.equal(host.hasUnsavedChanges(), false);
+  await assert.rejects(read(host), /stopped .* Changes that were not saved are lost/);
+  assert.match((await host.saveToDisk() as Content).message, /stopped .* Changes that were not saved are lost/);
+  assert.deepEqual(engine.saved, []);
+});
+
 test('Auto-Commit: a change whose Save failed and could not be put back is held, and the change is answered as made', async () => {
   const { host, edit, failNext, answers, told } = await keepingSession({}, { instantCommit: 'always' });
   failNext('COMMIT', OPEN);
