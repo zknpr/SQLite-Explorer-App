@@ -283,7 +283,7 @@ test('an answer that got lost had said what is gone: the next one tells the user
     await edit('one');
     answers.push(() => { throw new Error('ERR_NATIVE_RPC_TIMEOUT: restoreUnsavedChanges'); }, { ...part(1, 1, { stoppedBy: null }), said: 1, before: [before] });
     lose();
-    await read(host);
+    await assert.rejects(read(host), /file cannot be read/);
     assert.equal(told('changesHeld').length, 1);
     await host.tryHeldChanges(host.activeDatabaseId());
     assert.deepEqual({
@@ -343,11 +343,11 @@ test('nothing was unsaved, and what is back would be: it is taken back, and what
     await undo(host);
     answers.push(answer, part(1, 3, { stoppedBy: 'view' }), part(1, 1));
     lose();
-    await read(host);
     if (answer.code === 'unreadable') {
+      await assert.rejects(read(host), /file cannot be read/);
       assert.equal(order().includes('ROLLBACK'), false);
-      await read(host);
     }
+    await read(host);
     await settled();
     assert.equal(order().includes('ROLLBACK'), true);
     assert.deepEqual([host.hasUnsavedChanges(), told('changesLost'), told('changesPartlyBack'), told('changesHeld')], [false, [], [], []]);
@@ -845,7 +845,7 @@ test('a restore the shell cannot confirm keeps the edits until the next confirme
   await edit('one');
   answers.push(unavailable, part(1, 1, { reopened: 1 }));
   lose();
-  await read(host);
+  await assert.rejects(read(host), /file cannot be read/);
   assert.deepEqual([host.hasUnsavedChanges(), told('changesHeld').at(-1)?.choices, engine.saved], [true, false, []]);
   assert.equal((await host.saveToDisk()).success, true);
   assert.deepEqual([host.hasUnsavedChanges(), told('changesHeld').at(-1)?.held, engine.saved], [false, false, [1]]);
@@ -871,7 +871,7 @@ test('Discard opens the bound file again when there is no connection for a rollb
   await edit('one');
   answers.push(refused('unreadable'));
   lose();
-  await read(host);
+  await assert.rejects(read(host), /file cannot be read/);
   const { nativeRpc } = bridge;
   bridge.nativeRpc = async (id: string, json: string) => {
     const reply = JSON.parse(await nativeRpc(id, json));
@@ -891,7 +891,7 @@ test('a refused Discard keeps the changes until the bound file can be opened', a
   await edit('one');
   answers.push(refused('unreadable'));
   lose();
-  await read(host);
+  await assert.rejects(read(host), /file cannot be read/);
   engine.before = ({ targetMethod, payload }) => {
     if (targetMethod === 'initializeDatabase' || payload[0] === 'ROLLBACK') unavailable();
   };
@@ -986,6 +986,33 @@ test('the console names a lost handle only when the file had to be opened again'
     } else assert.match(run.error, /malformed/);
     assert.equal(order().filter(word => word === 'runConsole').length, 1);
   }
+});
+
+test('a page from before the restore is read from what actually came back, also on the original connection', async () => {
+  for (const reopened of [0, 1]) {
+    const { host, edit, lose, answers, bridge, told } = await keepingSession();
+    let pages = 0;
+    bridge.nativeReadPage = async (id: string, json: string) => {
+      const answer = JSON.parse(await bridge.nativeRpc(id, json));
+      answer.content.data = { headers: ['v'], rows: [[++pages === 1 ? 'before' : 'after']] };
+      return new TextEncoder().encode(JSON.stringify(answer));
+    };
+    await edit('one');
+    await edit('two');
+    answers.push(part(1, 2, { reopened }));
+    lose();
+    const page = await host.invoke('fetchTableData', ['t', { columns: ['v'], limit: 1, offset: 0 }]) as any;
+    assert.deepEqual([page.rows, pages, told('changesPartlyBack').length], [[['after']], 2, 1]);
+  }
+});
+
+test('a second interruption cannot return a page from before that restore', async () => {
+  const { host, edit, lose, answers, order, engine } = await keepingSession();
+  await edit('one');
+  answers.push(part(1, 1, { reopened: 1 }), part(1, 1, { reopened: 2 }));
+  engine.before = ({ targetMethod }) => { if (targetMethod === 'getTableInfo') lose(); };
+  await assert.rejects(read(host), /Try again/);
+  assert.deepEqual(order().slice(-4), ['getTableInfo', 'restoreUnsavedChanges', 'getTableInfo', 'restoreUnsavedChanges']);
 });
 
 test('the packed page route also reads again on the replacement connection', async () => {

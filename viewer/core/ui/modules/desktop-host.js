@@ -245,7 +245,7 @@ const READ_AGAIN = new Set([
     'executeReadQuery', 'getViewDefinition', 'validateViewDefinition', 'previewViewDefinition', 'findDependentIndexes', 'getImportTarget'
 ]);
 const FILE_NOT_READY = 'The file cannot be read right now. Try again when it is available.';
-const OLD_HANDLE_ERROR = /database disk image is malformed|SQLITE_CORRUPT|No database initialized/i;
+const OLD_HANDLE_ERROR = /database disk image is malformed|SQLITE_CORRUPT|No database initialized|Cell containment requires a positive column count, got 0/i;
 /** The calls that undo or redo: what they write is a step of a history, and nothing without it. */
 const REPLAYS = new Set(['undoHistoryEntry', 'redoHistoryEntry', 'undoModification', 'redoModification']);
 /** The failure of a change SQLite took back before it was answered as made (putBack), in the words of sqljs-shim.js. */
@@ -1567,15 +1567,14 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                             && (method !== 'runConsole' || (consoleRun?.messageId === messageId && !consoleRun.stopRequested))) {
                             return exchange().then(reply => receive(reply, true));
                         }
-                        if (content?.success === false && (reopened || waiting)) {
-                            // The error came from the old handle. Never repeat a change that may have run.
-                            if (reopened && !repeated && READ_AGAIN.has(method)) return exchange().then(reply => receive(reply, true));
-                            if (waiting && kept === 'held' && READ_AGAIN.has(method)) {
-                                // Even a missing column list can be the result of the interrupted read.
-                                content.errorMessage = FILE_NOT_READY;
-                            } else if (OLD_HANDLE_ERROR.test(content.errorMessage)) {
-                                content.errorMessage = waiting ? FILE_NOT_READY : inSession ? CHANGE_NOT_KEPT : 'The file was reopened. Try again.';
-                            }
+                        // Even a successful read came before the restore. It may show
+                        // too much from cache, or too little after SQLite rolled back.
+                        // The restore closes a cell session begun since the loss too.
+                        if (kept && content?.kind === 'response' && READ_AGAIN.has(method) && (reopened || content.success === true)) {
+                            if (!repeated && !waiting) return exchange().then(reply => receive(reply, true));
+                            Object.assign(content, { success: false, data: undefined, errorMessage: FILE_NOT_READY });
+                        } else if (content?.success === false && (reopened || waiting) && OLD_HANDLE_ERROR.test(content.errorMessage)) {
+                            content.errorMessage = waiting ? FILE_NOT_READY : inSession ? CHANGE_NOT_KEPT : 'The file was reopened. Try again.';
                         } else if (method === 'runConsole' && (reopened || waiting) && OLD_HANDLE_ERROR.test(content?.data?.error)) {
                             content.data.error = waiting ? FILE_NOT_READY : 'The file was reopened during the run.';
                         }

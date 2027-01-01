@@ -79,6 +79,25 @@ const CASES = [
             same(codes(), 'first second c', 'the file');
         }
     },
+    ...['page', 'cell'].map(read => ({
+        name: 'the first ' + read + ' read after an interrupted copy sees the restored rows',
+        losing: true,
+        async run({ host, edit, page, partly, codes, loseNext }) {
+            same(await edit(1, 'first'), 'ok', 'the first edit');
+            await loseNext('keep');
+            same(await edit(2, 'second'), 'ok', 'the second edit');
+            if (read === 'cell') {
+                const { sessionId } = await host.invoke('openCellReadSession', [{ table: 't', rowId: 1, column: 'code' }]);
+                const { bytes } = await host.invoke('readCellChunk', [sessionId, 0, 100]);
+                await host.invoke('closeCellReadSession', [sessionId]);
+                same(new TextDecoder().decode(bytes), 'first', 'the cell');
+            }
+            same([await page(), codes()], ['first b c', 'a b c'], 'what is shown and the file');
+            same(partly.map(({ restored, of, stoppedBy }) => [restored, of, stoppedBy]), [[1, 2, 'unknown']], 'the notice');
+            await host.saveToDisk();
+            same(codes(), 'first b c', 'after Save');
+        }
+    })),
     {
         name: 'a Save whose COMMIT fails: not saved, still there, and the next Save writes it',
         losing: true,

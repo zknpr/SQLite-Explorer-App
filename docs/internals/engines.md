@@ -610,11 +610,12 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     entries before changing the history. On success `followPartialRestore` keeps only those ids, also when everything
     is back. An undone saved entry still counts towards Edited. Until Save, `revertToCheckpoint` clears the whole
     history because the transaction also holds those entries. Discard before a successful restore clears it too.
-  - When the file was opened again, the host sends a failed read that can start afresh (`READ_AGAIN`) once more in
-    the same turn. It follows another loss on that answer too. A chunk of a value belongs to the old snapshot, and
+  - A read that reported a loss may have answered from the cache or from the file before the changes came back.
+    The host sends a successful read that can start afresh (`READ_AGAIN`) once more in the same turn, and a failed
+    one too when the file was opened again. It follows another loss on that answer too. While the file is unavailable
+    or after a second interruption it refuses the stale answer. A chunk of a value belongs to the old snapshot, and
     no write or console statement that may have run is repeated. A failure of the old handle can look like damage
-    to the file. The host then names the interruption, including in the console. If that read leaves changes
-    held for an unreadable file, the user hears that it is unavailable even if a part of the read came from cache.
+    to the file. The host then names the interruption, including in the console.
   - With nothing unsaved an unreadable file needs no notice about changes and no timer. A refusal leaves the tab
     waiting. Its next ordinary call first asks for the restore again (`retryOpening`). Discard on a tab with held
     changes tries a rollback. When there is no connection for it, Discard opens the bound file again.
