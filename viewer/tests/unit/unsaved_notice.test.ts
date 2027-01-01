@@ -95,6 +95,40 @@ test('a Save that waits for another program has a line that can cancel it, and s
   assert.deepEqual([status(), element.hidden], ['a.db could not be saved: disk I/O error', true]);
 });
 
+test('unsaved changes that are kept but not in the database have a line, with choices where nothing ends it by itself', async () => {
+  const asked: string[] = [];
+  let back = false;
+  notice.onHeldChanges({ tryAgain: async (dbId: string) => { asked.push('again ' + dbId); return back; }, discard: async (dbId: string) => { asked.push('discard ' + dbId); } });
+  notice.syncChangeNotSaved(list(['a', true, true]));
+  const held = (text: string, choices: boolean) => notice.showChangesHeld({ dbId: 'a', name: 'a.db', held: true, text, choices });
+  const status = () => dom.getElementById('statusText')!.textContent;
+  held('The file cannot be read.', false);
+  assert.deepEqual([element.textContent, element.hidden, element.children.length, element.className], ['The file cannot be read.', false, 0, 'unsaved-notice']);
+  held('Another program changed it.', true);
+  const [text, again, discard] = element.children;
+  assert.deepEqual([text.textContent, again.textContent, discard.textContent], ['Another program changed it.', 'Try again', 'Discard changes']);
+  // How a Save ended that was out then does not take the line away.
+  notice.showSaveProgress({ dbId: 'a', name: 'a.db', state: 'failed', reason: 'disk I/O error' });
+  notice.syncChangeNotSaved(list(['a', true, true]));
+  assert.equal(element.children[1], again);
+  dom.dispatchClick(again);
+  await Promise.resolve();
+  assert.equal(status(), 'Not possible yet');
+  back = true;
+  dom.dispatchClick(discard);
+  assert.deepEqual(asked, ['again a', 'discard a']);
+  notice.showChangesHeld({ dbId: 'a', name: 'a.db', held: false, back: true });
+  assert.deepEqual([element.hidden, element.children.length, status()], [true, 0, 'The unsaved changes to a.db are back. They are still unsaved.']);
+});
+
+test('a waiting Save that an error ended says to save again', () => {
+  notice.syncChangeNotSaved(list(['a', true, true]));
+  notice.showSaveProgress({ dbId: 'a', name: 'a.db', state: 'waiting' });
+  notice.showSaveProgress({ dbId: 'a', name: 'a.db', state: 'stopped' });
+  assert.deepEqual([element.textContent, element.children.length],
+    ['a.db is not saved: an error ended the wait for the other program. Your changes are still there. Save again.', 0]);
+});
+
 test('unsaved changes SQLite took back are named in a message that stays', async () => {
   (await import(modalsModulePath)).initModals();
   const dialog = dom.createElement('div');
@@ -110,8 +144,8 @@ test('unsaved changes SQLite took back are named in a message that stays', async
   }
   dom.body.appendChild(dialog);
   const text = (node: any): string => node.textContent + node.children.map(text).join('');
-  const told = async (loss: object) => {
-    void notice.showChangesLost(loss);
+  const told = async (loss: object, show = notice.showChangesLost) => {
+    void show(loss);
     await new Promise(resolve => setTimeout(resolve, 0));
     assert.equal(dialog.classList.contains('hidden'), false);
     const said = [text(dialog.children[0]), ...dialog.children[1].children.map(text)];
@@ -126,6 +160,15 @@ test('unsaved changes SQLite took back are named in a message that stays', async
   ]);
   assert.equal((await told({ dbId: 'a', name: 'a.db' }))[1],
     'The unsaved changes to "a.db" are lost. After an error, SQLite took back everything since the last Save.');
+  assert.deepEqual(await told({ dbId: 'a', name: 'a.db', restored: 2, of: 5, stoppedBy: 'console' }, notice.showChangesPartlyBack), [
+    'Some unsaved changes lost',
+    'After an error, only the first 2 of 5 unsaved changes to "a.db" could be put back. They are still unsaved.',
+    'The next one was a statement run in the SQL console, which cannot be put back. It and everything after it are lost.',
+    'The table and the undo history show what is left.'
+  ]);
+  const [, one, why] = await told({ dbId: 'a', name: 'a.db', restored: 1, of: 2, stoppedBy: null }, notice.showChangesPartlyBack);
+  assert.deepEqual([one, why], ['After an error, only the first of 2 unsaved changes to "a.db" could be put back. It is still unsaved.',
+    'The next one could not be kept a second time. It and everything after it are lost.']);
 });
 
 test('the page hands the host\'s notice and its databases to the line, which the template holds hidden', () => {
@@ -134,6 +177,9 @@ test('the page hands the host\'s notice and its databases to the line, which the
   const viewer = read('desktop-viewer.js');
   assert.match(viewer, /changeNotSaved\(notice\) \{ showChangeNotSaved\(notice\); \}/);
   assert.match(viewer, /changesLost\(notice\) \{ void showChangesLost\(notice\); \}/);
+  assert.match(viewer, /changesPartlyBack\(notice\) \{ void showChangesPartlyBack\(notice\); \}/);
+  assert.match(viewer, /changesHeld\(notice\) \{ showChangesHeld\(notice\); \}/);
+  assert.match(viewer, /onHeldChanges\(\{ tryAgain: host\.tryHeldChanges, discard: host\.discardHeldChanges \}\);/);
   assert.match(viewer, /saveProgress\(progress\) \{ showSaveProgress\(progress\); \}/);
   assert.match(viewer, /onCancelSave\(host\.cancelSave\);/);
   // Asked before an open cell is stored: what is lost while that runs refuses the Save.

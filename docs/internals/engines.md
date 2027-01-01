@@ -62,7 +62,7 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   that would not come back exactly, leaves the transaction open and other programs locked out, as an unsaved change does. A history that cannot
   be written again is lost whole, and the answer says so (`historyLost`), on which the host forgets what could
   be redone. The answer's `nativeSession` tells the host that no transaction is open. A change whose failure ended the
-  transaction says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). The host has
+  transaction, where they are not put back, says that the unsaved changes before it were discarded with it (`unsavedDiscarded`). The host has
   the page loaded again before it answers, which closes the dialogs, so the page says it in a message that stays,
   with what was typed in the dialog (`unsaved-notice.js` `showChangeFailed`). A change whose answer was lost
   (`ERR_MUTATION_OUTCOME_UNKNOWN`) may have been made, so that message does not call it failed. A statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
@@ -80,19 +80,17 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   and a read of `runQuery` ends none, so a loss behind their answers is counted too), and every answer after the first carries the count (`sessionsLost`), a packed
   page and an answer in pieces included (one that only the count would push over the frame limit goes without it, and
   the next one says it: `onlyLostSessionsOver`). The host compares it with what it knows before it settles the call
-  (`desktop-host.js` `noteLostSessions`), or a change made next would be recorded beside the lost ones and the Save
-  after it, which commits only that one, would say that all are saved. It clears the history, ends a waiting Save, loads
-  the table again and tells the user in a message that stays (`changesLost`). An answer that names its own loss is left
-  to its caller: a refusal, and a console run's (`rolledBackBy: 'error'`), which is counted all the same, since that
-  answer may never arrive. A console run may end the transaction itself, so its frame counts only an end no statement of
+  (`desktop-host.js` `hearOfLoss`), or a change made next would be recorded beside the lost ones and the Save
+  after it, which commits only that one, would say that all are saved. This is the one way a loss is noticed, also where
+  the answer names its own, and what the host does then is below (The host and a lost session). A console run may end the transaction itself, so its frame counts only an end no statement of
   it asked for (a failed or an explained statement, a run refused before its first). A statement can lose it as it
   compiles, before it runs: a virtual table is opened then and reads its own tables (`trackConsoleTransaction`
   `settle`). It can also go around a statement that succeeded, at a read of the run's own: the run then says
   `rolledBackBy: 'error'` and that it changed nothing. The transaction a cell read session's own savepoint began holds no change, so its end is no loss
   (`readBeganSession`); one that ends while the session only sits inside the unsaved changes' transaction is.
   A `COMMIT` sent before the host knew fails. One not sent yet is refused too: a Save waits for what was asked for
-  before it, and with the changes lost meanwhile nothing would be unsaved and it would answer "Saved". So a loss leaves
-  its error on the database (`noteLoss`, `commitEndedTransaction`), and a Save, or the Save before an export, compares
+  before it, and with the changes lost meanwhile nothing would be unsaved and it would answer "Saved". So a loss that
+  was not put back, or only in part, leaves its error on the database (`noteLoss`, `putBack`, `commitEndedTransaction`), and a Save, or the Save before an export, compares
   it with the one it found as it was asked for (`saveToDisk` `loss`, `saveAsked`). The table counts as loaded again only
   when the page says so (`reloadGrid`). Until then, the wait for that answer included, a Save says that the changes are
   gone, whether a read, a change that failed, a console run or its `ROLLBACK` took them (`reloadWithout`,
@@ -416,8 +414,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   transaction open, a file the shell would not write, `keptPending`) does not make it a failure, or the user
   would make it again: the title, the tab and the shell say unsaved, and a line of its own in the footer names
   the reason until that database has nothing unsaved (`changeNotSaved`, `unsaved-notice.js`). The next change or Save
-  writes both. One that another program's lock refused waits for that program, as above. The change is refused only where it may be lost: a COMMIT that ended the transaction, a
-  database that is gone.
+  writes both. One that another program's lock refused waits for that program, as above. A COMMIT that failed and ended
+  the transaction is such a refusal too once the changes are put back, or held (The host and a lost session). The change is
+  refused only where it may be lost: they were not put back, or only in part, or the database is gone.
 - **A change of rows is held against what their page showed (native).** Another program can commit while a
   page is on screen, and a row's identity can then name another row: `VACUUM` gives the rows of a table
   with no key and no index new rowids, and a deleted last rowid is given out again. So every page answer
@@ -514,6 +513,28 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   given up by a COMMIT that succeeded and by the user's own discard (a console `ROLLBACK`, Stop and discard, Refresh
   From Disk, a reopen), by nothing else. SQLite ending the transaction is told from both by a statement that failed and
   left none open (`failuresOutsideTransaction`); an end with no such failure gives the list up, with a line on stderr.
+- **The host and a lost session** (`desktop-host.js` `hearOfLoss`, `putBack`). In the turn of the call whose answer
+  counted the loss, before that call settles and before the next one is sent, the host asks for
+  `restoreUnsavedChanges`, since a change that came first would have them given up. Then:
+  - All are back: nobody is told. What failed fails with its own error, a change that failed is not recorded, an undo or
+    redo that failed can be made again, a Save that failed says that the changes are still there and is not repeated by
+    itself, and the page is loaded again. A `COMMIT` sent behind a loss fails with no transaction open and is sent once
+    more. A change answered as made that went with the loss fails (`CHANGE_NOT_KEPT`).
+  - Only the first of them are back (`stoppedBy`): the undo history follows (`followPartialRestore`), a Save asked for
+    before is refused, and a message that stays says how many are left and why (`changesPartlyBack`).
+  - Refused, or no answer from a sidecar that lives: they are held (`holdChanges`). The page shows the file without them
+    and says so below the table (`changesHeld`), and the history stays as it is, so the tab, the title, Close, Quit, an
+    update and the shell still see unsaved changes. Whatever would change, save or export the file is refused at its turn
+    (`ANSWERED_WHILE_HELD` is what is not). `unreadable` is tried again every 2 seconds, after a minute every 10, and when a page of
+    the table is read; the other refusals have the buttons Try again and Discard changes. A Save tries first. What gives
+    them up, in the engine too: Discard changes and Refresh From Disk (`ROLLBACK`, `initializeDatabase`), and a close.
+  - `lost`, `standing`, `nothing` with changes unsaved, an answer that is not understood, or a sidecar without the
+    method: told as a loss (`noteLostSession`). The history is cleared, a waiting Save ends, the table is loaded again and a message that stays
+    says it (`changesLost`); an answer that names its own loss is left to its caller. A sidecar that ended retires the
+    database, as ever.
+  A change may get in before the count of a loss that came between two frames arrives (`standing`). The shell's own
+  exports answer the page with no count, so the host asks (`ping`) before one, in its turn, and after one that failed
+  (`exportInTurn`). The native lane's `lost-session` cases hold this.
 - **`restoreUnsavedChanges`** (no argument, never `inSession`) begins a deferred transaction, writes the entries back
   into TEMP, held to what an entry in TEMP is (`restoreKept`: `validMeta`, the row counts, the shape's tables), and runs
   the list through the worker's own undo and redo, which write only where the recorded value still stands. So another

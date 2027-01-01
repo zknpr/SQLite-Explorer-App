@@ -1,0 +1,480 @@
+/**
+ * What the desktop host does once SQLite took the unsaved changes back: it has
+ * the sidecar put them back before anything else of that database is sent, and
+ * follows the answer (desktop-host.js putBack). The sidecar's side is the native
+ * lane's (scripts/lib/native-kept-changes.mjs), and so is a comparison of both
+ * together with a database that loses nothing (native-host-random.mjs). Every
+ * place a loss is noticed in is here once.
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { openSession } from './helpers/native-session-fake';
+
+type Content = Record<string, any>;
+const OPEN = { nativeSession: { open: false } };
+
+/**
+ * openSession whose sidecar keeps the unsaved changes as the real one does:
+ * `answers` is what the next restores answer (the last one goes on), by default
+ * that everything is back. `failNext` has a call fail and take them along.
+ */
+async function keepingSession(options: Record<string, unknown> = {}, settings: Record<string, unknown> = {}) {
+  const session = await openSession(options, settings);
+  const { engine, bridge } = session;
+  const answers: Array<Content | (() => Content)> = [];
+  let lost = 0;
+  let kept: string[] = [];
+  let ids: number[] = [];
+  let failing: string | null = null;
+  let more: Content = {};
+  const lose = () => { if (engine.pending.length > 0) kept = engine.pending.splice(0); engine.open = false; lost += 1; };
+  const { nativeRpc } = bridge;
+  bridge.nativeRpc = async (dbId: string, json: string) => {
+    const { content } = JSON.parse(json);
+    const reply = (fields: Content) => JSON.stringify({ channel: 'rpc', content: {
+      kind: 'response', messageId: content.messageId, ...fields, ...(lost > 0 ? { sessionsLost: lost } : {})
+    } });
+    if (content.targetMethod === 'restoreUnsavedChanges') {
+      engine.sent.push(content);
+      await engine.before?.(content);
+      const planned = answers.length > 1 ? answers.shift() : answers[0];
+      const answer: Content = typeof planned === 'function' ? planned() : planned
+        ?? { state: 'restored', restored: kept.length, of: kept.length, own: 0, stoppedBy: null, applied: ids, redoable: [], others: 0, open: kept.length > 0 };
+      if (answer.state === 'restored') { engine.pending.push(...kept.slice(0, answer.restored)); engine.open = answer.open; }
+      return reply({ success: true, data: answer });
+    }
+    if (content.targetMethod === 'historyEntriesHeld') {
+      engine.sent.push(content);
+      const restored: Content = [...answers].reverse().find(answer => typeof answer === 'object' && answer.state === 'restored') as Content ?? { applied: ids, redoable: [] };
+      return reply({ success: true, data: { held: content.payload[0].filter((id: number) => [...restored.applied, ...restored.redoable].includes(id)) } });
+    }
+    if (content.targetMethod === failing || (content.targetMethod === 'runQuery' && content.payload[0] === failing)) {
+      failing = null;
+      engine.sent.push(content);
+      await engine.before?.(content);
+      lose();
+      return reply({ success: false, errorMessage: 'disk I/O error', ...more });
+    }
+    const answer = JSON.parse(await nativeRpc(dbId, json)).content;
+    if (answer.data?.history) ids.push(answer.data.history.id);
+    return reply(answer);
+  };
+  const order = () => engine.sent.map(({ targetMethod, payload }) => (targetMethod === 'runQuery' ? payload[0] : targetMethod));
+  return {
+    ...session, answers, lose, order,
+    failNext: (what: string, fields: Content = {}) => { failing = what; more = fields; },
+    told: (name: string) => session.told.filter(([method]) => method === name).map(([, notice]) => notice)
+  };
+}
+const read = (host: any) => host.invoke('getTableInfo', ['t']);
+const settled = () => new Promise(resolve => setTimeout(resolve, 5));
+const undo = (host: any) => host.invoke('triggerUndo', []) as Promise<any>;
+const redo = (host: any) => host.invoke('triggerRedo', []) as Promise<any>;
+const part = (restored: number, of: number, more: Content = {}) => ({
+  state: 'restored', restored, of, own: 0, stoppedBy: 'console', applied: Array.from({ length: restored }, (_, index) => index + 1), redoable: [], others: 0, open: true, ...more
+});
+const refused = (code: string, more: Content = {}) => ({ state: 'refused', code, message: 'why', of: 1, own: 0, open: false, ...more });
+
+test('a read that fails: the changes are back before the next call, nothing of a loss is told, and the page is loaded again', async () => {
+  const { host, edit, failNext, told, order, engine, titles } = await keepingSession();
+  await edit('one');
+  const loads = told('refreshContent').length;
+  failNext('getTableInfo');
+  const [failed] = await Promise.allSettled([read(host), edit('two')]);
+  assert.match(String((failed as PromiseRejectedResult).reason), /disk I\/O error/);
+  assert.deepEqual(order().slice(-3), ['getTableInfo', 'restoreUnsavedChanges', 'updateCellBatch']);
+  await settled();
+  assert.deepEqual([told('changesLost'), told('changesPartlyBack'), told('changesHeld')], [[], [], []]);
+  assert.equal(told('refreshContent').length, loads + 1);
+  assert.match(titles.at(-1)!, /Edited/);
+  await host.saveToDisk();
+  assert.deepEqual(engine.saved, [2], 'both changes are saved');
+  assert.deepEqual([(await undo(host)).performed, (await undo(host)).performed, (await undo(host)).performed], [true, true, false]);
+});
+
+test('the sidecar is asked for them with no argument and outside the session', async () => {
+  const { host, edit, failNext, engine } = await keepingSession();
+  await edit('one');
+  failNext('getTableInfo');
+  await assert.rejects(read(host));
+  const asked = engine.sent.filter(content => content.targetMethod === 'restoreUnsavedChanges');
+  assert.deepEqual(asked.map(({ payload, inSession }) => [payload, inSession]), [[[], undefined]]);
+});
+
+test('a page load that fails again and again is tried once more, not for ever', async () => {
+  const { host, edit, bridge, lose, told, order } = await keepingSession();
+  await edit('one');
+  const { nativeRpc } = bridge;
+  let lost = 0;
+  bridge.nativeRpc = async (dbId: string, json: string) => {
+    const answer = JSON.parse(await nativeRpc(dbId, json));
+    if (JSON.parse(json).content.targetMethod === 'getTableInfo') {
+      lose();
+      Object.assign(answer.content, { success: false, errorMessage: 'disk I/O error', sessionsLost: ++lost });
+    }
+    return JSON.stringify(answer);
+  };
+  host.setWebviewMethods({ refreshContent: async () => { await read(host).catch(() => {}); return { success: false }; } } as any);
+  await assert.rejects(read(host));
+  await settled();
+  assert.equal(order().filter(method => method === 'getTableInfo').length, 2);
+  assert.equal(host.hasUnsavedChanges(), true);
+  assert.deepEqual(told('changesLost'), []);
+});
+
+test('a change that fails says its own error, and the changes before it stay with their undo', async () => {
+  const { host, edit, failNext, told, engine, answers } = await keepingSession();
+  await edit('one');
+  failNext('updateCellBatch', OPEN);
+  // What the failed change had done before it failed is not missed.
+  answers.push(part(1, 2, { own: 1, stoppedBy: 'unknown' }));
+  await assert.rejects(edit('two'), (error: Error) => error.message === 'disk I/O error');
+  assert.deepEqual([told('changesLost'), told('changesPartlyBack'), host.hasUnsavedChanges()], [[], [], true]);
+  await host.saveToDisk();
+  assert.deepEqual(engine.saved, [1]);
+  assert.deepEqual([(await undo(host)).performed, (await undo(host)).performed], [true, false]);
+});
+
+test('a change answered as made that went before its answer did is no change', async () => {
+  const { host, edit, bridge, answers, lose } = await keepingSession();
+  await edit('one');
+  const { nativeRpc } = bridge;
+  bridge.nativeRpc = async (dbId: string, json: string) => {
+    const answer = JSON.parse(await nativeRpc(dbId, json));
+    if (JSON.parse(json).content.targetMethod !== 'updateCellBatch') return JSON.stringify(answer);
+    lose();
+    return JSON.stringify({ ...answer, content: { ...answer.content, sessionsLost: 1 } });
+  };
+  answers.push(part(1, 2, { own: 1, stoppedBy: 'unknown' }));
+  await assert.rejects(edit('two'), /The change could not be made/);
+  assert.deepEqual([(await undo(host)).performed, (await undo(host)).performed], [true, false]);
+});
+
+test('an undo or a redo that fails is still there to be made', async () => {
+  const { host, edit, failNext, told } = await keepingSession();
+  await edit('one');
+  await edit('two');
+  failNext('undoHistoryEntry', OPEN);
+  await assert.rejects(undo(host), (error: Error) => error.message === 'disk I/O error');
+  assert.equal((await undo(host)).performed, true);
+  failNext('redoHistoryEntry', OPEN);
+  await assert.rejects(redo(host), (error: Error) => error.message === 'disk I/O error');
+  assert.equal((await redo(host)).performed, true);
+  assert.deepEqual([(await redo(host)).performed, host.hasUnsavedChanges(), told('changesLost')], [false, true, []]);
+});
+
+test('a Save that fails stays a failed Save, and says that the changes are still there', async () => {
+  const { host, edit, failNext, engine, told } = await keepingSession();
+  await edit('one');
+  failNext('COMMIT', OPEN);
+  await assert.rejects(host.saveToDisk(), (error: Error) => error.message === 'a.db was not saved: disk I/O error. Your changes are still there, unsaved.');
+  assert.deepEqual([host.hasUnsavedChanges(), told('changesLost'), engine.saved], [true, [], []]);
+  await host.saveToDisk();
+  assert.deepEqual([host.hasUnsavedChanges(), engine.saved], [false, [1]]);
+});
+
+test('a Save that finds them gone saves them once they are back', async () => {
+  const { host, edit, lose, engine, bridge, order } = await keepingSession();
+  await edit('one');
+  const { nativeRpc } = bridge;
+  bridge.nativeRpc = async (dbId: string, json: string) => {
+    const { content } = JSON.parse(json);
+    if (content.payload?.[0] === 'COMMIT' && !engine.open) {
+      engine.sent.push(content);
+      return JSON.stringify({ channel: 'rpc', content: { kind: 'response', messageId: content.messageId, success: false, errorMessage: 'cannot commit - no transaction is active', sessionsLost: 1, ...OPEN } });
+    }
+    return nativeRpc(dbId, json);
+  };
+  lose();
+  await host.saveToDisk();
+  assert.deepEqual([engine.saved, host.hasUnsavedChanges(), order().slice(-3)], [[1], false, ['COMMIT', 'restoreUnsavedChanges', 'COMMIT']]);
+});
+
+test('Auto-Commit: a change whose own Save failed is kept as unsaved, and the next one saves both', async () => {
+  const { host, edit, failNext, engine, told } = await keepingSession({}, { instantCommit: 'always' });
+  failNext('COMMIT', OPEN);
+  await edit('one');
+  assert.deepEqual(told('changeNotSaved'), [{ dbId: host.activeDatabaseId(), name: 'a.db', reason: 'disk I/O error' }]);
+  assert.deepEqual([host.hasUnsavedChanges(), engine.saved], [true, []]);
+  await edit('two');
+  assert.deepEqual([host.hasUnsavedChanges(), engine.saved], [false, [2]]);
+});
+
+test('a Save that waits for another program ends, and says that it is to be asked for again', async () => {
+  const { host, edit, engine, failNext, states } = await keepingSession();
+  await edit('one');
+  engine.locked = true;
+  assert.equal((await host.saveToDisk(null, undefined, { waitForLock: true }) as any).reason, 'waiting');
+  failNext('getTableInfo');
+  await assert.rejects(read(host));
+  engine.locked = false;
+  await new Promise(resolve => setTimeout(resolve, 800));
+  assert.deepEqual([states(), engine.saved, host.hasUnsavedChanges()], [['waiting', 'stopped'], [], true]);
+});
+
+test('a console run that took them along changed nothing, and they are there', async () => {
+  const { host, edit, bridge, lose, answers, told, engine } = await keepingSession();
+  await edit('one');
+  const { nativeRpc } = bridge;
+  let failing = true;
+  bridge.nativeRpc = async (dbId: string, json: string) => {
+    const answer = JSON.parse(await nativeRpc(dbId, json));
+    if (JSON.parse(json).content.targetMethod !== 'runConsole' || !failing) return JSON.stringify(answer);
+    failing = false;
+    engine.pending.splice(1);
+    lose();
+    Object.assign(answer.content, { sessionsLost: 1, ...OPEN });
+    Object.assign(answer.content.data, { error: 'disk I/O error', multiStatement: true, mutated: false, rolledBack: true, rolledBackTo: 'transaction', rolledBackBy: 'error' });
+    return JSON.stringify(answer);
+  };
+  answers.push(part(1, 2, { own: 1 }));
+  const run = await host.invoke('runConsole', ["UPDATE t SET v = 'x'; SELECT * FROM big", {}]) as Content;
+  assert.deepEqual([run.error, run.multiStatement, run.notice],
+    ['disk I/O error', false, 'This run changed nothing. The unsaved changes made before it are still there.']);
+  assert.deepEqual([host.hasUnsavedChanges(), told('changesLost'), told('changesPartlyBack')], [true, [], []]);
+  assert.equal((await undo(host)).performed, true, 'no barrier stands in the way');
+});
+
+test('a console run whose answer was lost: what the probe brings back is not saved by it', async () => {
+  const { host, edit, bridge, lose, engine, order } = await keepingSession();
+  await edit('one');
+  const { nativeRpc } = bridge;
+  bridge.nativeRpc = async (dbId: string, json: string) => {
+    if (JSON.parse(json).content.targetMethod !== 'runConsole') return nativeRpc(dbId, json);
+    lose();
+    throw new Error('ERR_NATIVE_RPC_TIMEOUT: no answer');
+  };
+  await assert.rejects(host.invoke('runConsole', ["UPDATE t SET v = 'x'", {}]));
+  assert.deepEqual([order().slice(-2), engine.saved, host.hasUnsavedChanges()], [['BEGIN', 'restoreUnsavedChanges'], [], true]);
+});
+
+test('a table export asks for a loss first, and is made with the changes back in', async () => {
+  const { host, edit, lose, bridge, order, engine } = await keepingSession();
+  await edit('one');
+  lose();
+  let exported: string[] | null = null;
+  bridge.nativeExportTable = async () => { exported = [...engine.pending]; return { success: true, savedAs: 't.csv' }; };
+  await host.invoke('exportTable', [{ table: 't' }, ['v'], {}, null, null]);
+  assert.deepEqual([exported, order().slice(-2)], [['edit'], ['ping', 'restoreUnsavedChanges']]);
+  bridge.nativeExportTable = async () => { lose(); throw new Error('ERR_NATIVE_EXPORT_FAILED: disk I/O error'); };
+  await assert.rejects(host.invoke('exportTable', [{ table: 't' }, ['v'], {}, null, null]), /disk I\/O error/);
+  assert.deepEqual([engine.pending, host.hasUnsavedChanges()], [['edit'], true], 'and behind one that failed');
+});
+
+test('only the first of them come back: told how many and why, and the undo history is theirs', async () => {
+  const { host, edit, failNext, told, answers, engine } = await keepingSession();
+  for (const value of ['one', 'two', 'three']) await edit(value);
+  failNext('getTableInfo');
+  answers.push(part(2, 4));
+  const [, save] = await Promise.allSettled([read(host), host.saveToDisk()]);
+  assert.match(String((save as PromiseRejectedResult).reason), /a\.db was not saved: only 2 of its 4 unsaved changes are still there/);
+  assert.deepEqual(told('changesPartlyBack'), [{ dbId: host.activeDatabaseId(), name: 'a.db', restored: 2, of: 4, stoppedBy: 'console' }]);
+  assert.deepEqual([told('changesLost'), engine.saved, host.hasUnsavedChanges()], [[], [], true]);
+  assert.deepEqual([(await undo(host)).performed, (await undo(host)).performed, (await undo(host)).performed], [true, true, false]);
+  assert.equal(host.hasUnsavedChanges(), false);
+  await redo(host);
+  await host.saveToDisk();
+  assert.equal(engine.saved.length, 1, 'a Save asked for since is a Save');
+});
+
+test('an undo asked for while a read loses some of them is not sent for an entry that may be gone', async () => {
+  const { host, edit, failNext, answers, order } = await keepingSession();
+  for (const value of ['one', 'two']) await edit(value);
+  failNext('getTableInfo');
+  answers.push(part(1, 2));
+  const [, undone] = await Promise.allSettled([read(host), undo(host)]);
+  assert.match(String((undone as PromiseRejectedResult).reason), /Nothing was undone/);
+  assert.equal(order().includes('undoHistoryEntry'), false);
+  assert.deepEqual([(await undo(host)).performed, (await undo(host)).performed], [true, false]);
+});
+
+for (const [name, answer] of Object.entries({
+  'an answer that they are gone': { state: 'lost', of: 1, open: false },
+  'an answer that a change came first': { state: 'standing', lost: 1, open: true },
+  'an answer that nothing was lost': { state: 'nothing', open: false },
+  'none of them back': part(0, 2, { open: false }),
+  'an answer that they are back with nothing unsaved there': part(1, 1, { open: false }),
+  'an answer that says something else': { state: 'maybe' },
+  'an answer without its counts': { state: 'restored', open: true }
+})) {
+  test(`${name} is told as a loss`, async () => {
+    const { host, edit, failNext, told, answers } = await keepingSession();
+    await edit('one');
+    failNext('getTableInfo');
+    answers.push(answer);
+    await assert.rejects(read(host));
+    assert.deepEqual([told('changesLost').map(loss => loss.reason), host.hasUnsavedChanges()], [['disk I/O error'], false]);
+  });
+}
+
+test('with nothing unsaved nothing is told, and the saved changes can still be undone', async () => {
+  const { host, edit, failNext, told, answers, order } = await keepingSession();
+  await edit('one');
+  await host.saveToDisk();
+  failNext('updateCellBatch', OPEN);
+  answers.push({ state: 'nothing', open: false });
+  await assert.rejects(edit('two'), (error: Error) => error.message === 'disk I/O error');
+  assert.deepEqual([told('changesLost'), host.hasUnsavedChanges()], [[], false]);
+  assert.equal((await undo(host)).performed, true);
+  assert.equal(order().filter(method => method === 'COMMIT').length, 1);
+});
+
+test('held: nothing changes, saves or exports the file, and it is still said to be edited', async () => {
+  const { host, edit, failNext, answers, told, engine, titles, order } = await keepingSession();
+  await edit('one');
+  failNext('getTableInfo');
+  answers.push(refused('conflict'));
+  await assert.rejects(read(host), /disk I\/O error/);
+  const why = /wait for the unsaved changes to a\.db.*another program has changed the same data.*Try again or Discard changes/;
+  const before = order().length;
+  await assert.rejects(edit('two'), why);
+  await assert.rejects(undo(host), why);
+  await assert.rejects(host.invoke('runConsole', ['SELECT 1', {}]), why);
+  await assert.rejects(host.invoke('setPragma', ['foreign_keys', 1]), why);
+  await assert.rejects(host.invoke('createTable', ['n', [{ name: 'x', type: 'TEXT' }]]), why);
+  await assert.rejects(host.invoke('exportTable', [{ table: 't' }, ['v'], {}, null, null]), why);
+  await assert.rejects(host.invoke('exportDb', ['copy.db']), why);
+  await assert.rejects(host.invoke('openCellEditor', [{ table: 't' }, 1, 'v', {}, { download: true }]), why);
+  assert.equal(order().length, before, 'nothing was sent');
+  await assert.rejects(host.saveToDisk(), /a\.db was not saved\. The unsaved changes are kept: another program/);
+  assert.deepEqual([order().slice(before), engine.saved], [['restoreUnsavedChanges'], []], 'a Save tries them first');
+  await read(host);
+  assert.deepEqual([host.hasUnsavedChanges(), host.listDatabases()[0].isDirty, /Edited/.test(titles.at(-1)!)], [true, true, true]);
+  const line = told('changesHeld')[0];
+  assert.deepEqual([line.held, line.choices, told('changesLost')], [true, true, []]);
+  assert.match(line.text, /The unsaved changes to a\.db are not in what is shown\./);
+  // The other program put its value back.
+  answers.splice(0);
+  await host.saveToDisk();
+  assert.deepEqual([engine.saved, host.hasUnsavedChanges(), told('changesHeld').at(-1)!.held], [[1], false, false]);
+});
+
+test('held: a change that waited behind the loss is not made on the file without them', async () => {
+  const { host, edit, failNext, answers, order } = await keepingSession();
+  await edit('one');
+  failNext('getTableInfo');
+  answers.push(refused('full'));
+  const [, change] = await Promise.allSettled([read(host), edit('two')]);
+  assert.match(String((change as PromiseRejectedResult).reason), /no room for them on the disk/);
+  assert.equal(order().at(-1), 'restoreUnsavedChanges');
+});
+
+test('held: Try again puts them back, with their undo', async () => {
+  const { host, edit, failNext, answers, told, engine } = await keepingSession();
+  await edit('one');
+  await edit('two');
+  await undo(host);
+  failNext('getTableInfo');
+  answers.push(refused('failed'));
+  await assert.rejects(read(host));
+  const id = host.activeDatabaseId();
+  await host.tryHeldChanges(id);
+  assert.equal(told('changesHeld').at(-1)!.held, true);
+  answers.splice(0);
+  await host.tryHeldChanges(id);
+  await settled();
+  assert.deepEqual([told('changesHeld').at(-1)!.held, engine.open, host.hasUnsavedChanges()], [false, true, true]);
+  assert.deepEqual([(await redo(host)).performed, (await undo(host)).performed, (await undo(host)).performed], [true, true, true]);
+});
+
+test('held: Discard changes asks, and gives them up in the engine too', async () => {
+  let confirm = false;
+  const asked: any[] = [];
+  const { host, edit, failNext, answers, order, told } = await keepingSession({ confirmAction: async (question: any) => { asked.push(question); return confirm; } });
+  await edit('one');
+  await host.saveToDisk();
+  await edit('two');
+  failNext('getTableInfo');
+  answers.push(refused('conflict'));
+  await assert.rejects(read(host));
+  const id = host.activeDatabaseId();
+  assert.deepEqual(await host.discardHeldChanges(id), { discarded: false });
+  assert.equal(host.hasUnsavedChanges(), true);
+  confirm = true;
+  assert.deepEqual(await host.discardHeldChanges(id), { discarded: true });
+  assert.deepEqual([asked.length, order().includes('ROLLBACK'), host.hasUnsavedChanges(), told('changesHeld').at(-1)!.held], [2, true, false, false]);
+  await edit('three');
+  assert.deepEqual([(await undo(host)).performed, (await undo(host)).performed, (await undo(host)).performed], [true, true, false], 'the saved change is still there to undo');
+});
+
+test('held: Refresh From Disk discards them as it discards any, and a close ends the tries', async () => {
+  const { host, edit, failNext, answers, told, order } = await keepingSession();
+  for (const end of [() => host.refreshFromDisk(), () => host.closeDatabase(host.activeDatabaseId()!)]) {
+    await edit('one');
+    failNext('getTableInfo');
+    answers.splice(0, answers.length, refused('unreadable'));
+    await assert.rejects(read(host));
+    assert.equal(host.hasUnsavedChanges(), true);
+    await end();
+    assert.deepEqual([host.hasUnsavedChanges(), told('changesHeld').at(-1)!.held], [false, false]);
+  }
+  assert.equal(order().filter(method => method === 'initializeDatabase').length, 2);
+});
+
+test('held while the file cannot be read: tried again by itself, every 2 s and after a minute every 10 s, and when the user looks', async (t) => {
+  const { host, edit, failNext, answers, told, order } = await keepingSession();
+  await edit('one');
+  const real = setTimeout;
+  const pause = () => new Promise(resolve => real(resolve, 2));
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  failNext('getTableInfo');
+  answers.push(refused('unreadable'));
+  await assert.rejects(read(host));
+  const tries = () => order().filter(method => method === 'restoreUnsavedChanges').length;
+  const pass = async (ms: number) => { t.mock.timers.tick(ms); await pause(); };
+  assert.deepEqual([tries(), told('changesHeld')[0].choices], [1, false]);
+  await pass(1900);
+  assert.equal(tries(), 1);
+  await pass(100);
+  assert.equal(tries(), 2);
+  for (let second = 0; second < 58; second += 2) await pass(2000);
+  const afterMinute = tries();
+  assert.equal(afterMinute, 31);
+  await pass(8000);
+  assert.equal(tries(), afterMinute);
+  await pass(2000);
+  assert.equal(tries(), afterMinute + 1);
+  // Loading the table asks at once.
+  await host.invoke('fetchTableData', ['t', {}]).catch(() => {});
+  assert.equal(tries(), afterMinute + 2);
+  answers.splice(0);
+  await pass(10000);
+  assert.deepEqual([tries(), told('changesHeld').at(-1)!.held], [afterMinute + 3, false]);
+  await pass(60000);
+  assert.equal(tries(), afterMinute + 3, 'and then no more');
+});
+
+test('no answer to the restore while the sidecar lives: held, and tried again', async () => {
+  const { host, edit, failNext, bridge, told } = await keepingSession();
+  await edit('one');
+  const { nativeRpc } = bridge;
+  let silent = true;
+  bridge.nativeRpc = async (dbId: string, json: string) => {
+    const answer = await nativeRpc(dbId, json);
+    if (silent && JSON.parse(json).content.targetMethod === 'restoreUnsavedChanges') { silent = false; throw new Error('ERR_NATIVE_RPC_TIMEOUT: no answer'); }
+    return answer;
+  };
+  failNext('getTableInfo');
+  await assert.rejects(read(host));
+  assert.deepEqual([told('changesHeld').at(-1)!.held, host.hasUnsavedChanges()], [true, true]);
+  await host.tryHeldChanges(host.activeDatabaseId());
+  assert.deepEqual([told('changesHeld').at(-1)!.held, host.hasUnsavedChanges(), told('changesLost')], [false, true, []]);
+});
+
+test('Auto-Commit: a change whose Save failed and could not be put back is held, and the change is answered as made', async () => {
+  const { host, edit, failNext, answers, told } = await keepingSession({}, { instantCommit: 'always' });
+  failNext('COMMIT', OPEN);
+  answers.push(refused('full'));
+  await edit('one');
+  assert.deepEqual([told('changeNotSaved'), told('changesHeld').length, host.hasUnsavedChanges()], [[], 1, true]);
+});
+
+test('held changes that are given up by the engine after all are told as lost', async () => {
+  const { host, edit, failNext, answers, told } = await keepingSession();
+  await edit('one');
+  failNext('getTableInfo');
+  answers.push(refused('conflict'), { state: 'lost', of: 1, open: false });
+  await assert.rejects(read(host));
+  await assert.rejects(host.saveToDisk(), /were discarded/);
+  assert.deepEqual([told('changesLost').length, host.hasUnsavedChanges(), told('changesHeld').at(-1)!.held], [1, false, false]);
+});

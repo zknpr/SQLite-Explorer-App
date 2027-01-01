@@ -49,8 +49,15 @@ const SHELL_METHODS = new Set([
     'validateViewDefinition', 'previewViewDefinition', 'createView', 'editView', 'dropView',
     'undoModification', 'redoModification', 'undoHistoryEntry', 'redoHistoryEntry', 'dropHistoryEntries',
     'historyEntriesHeld', 'updateCellBatch', 'addColumn', 'ping', 'refreshFile', 'startKeyOrderRead',
-    'nativeTransfer'
+    'restoreUnsavedChanges', 'nativeTransfer'
 ]);
+
+/** The shell's gate on restoreUnsavedChanges (src-tauri/src/native.rs check_restore_payload): it takes nothing, and begins its own session transaction. */
+function checkRestore(content) {
+    if (!Array.isArray(content.payload) || content.payload.length !== 0 || 'inSession' in content || 'lockWait' in content || 'payloadTransfer' in content) {
+        throw new Error('ERR_NATIVE_ENVELOPE_MALFORMED: restoreUnsavedChanges takes an empty payload and begins its own session transaction');
+    }
+}
 
 /**
  * The shell's gate on startKeyOrderRead (src-tauri/src/native.rs
@@ -124,8 +131,8 @@ function assertWellFormedStrings(value, where) {
 }
 
 /** One sidecar behind the shell's rules; `rpc` takes and returns envelope JSON verbatim. */
-function startShellSidecar(binary, dbPath, mode) {
-    const child = spawn(binary, ['run', SIDECAR_LOADER, ...boundArguments(dbPath, mode)], {
+function startShellSidecar(binary, dbPath, mode, script = SIDECAR_LOADER) {
+    const child = spawn(binary, ['run', script, ...boundArguments(dbPath, mode)], {
         cwd: path.dirname(BUNDLE_PATH),
         env: imageOnlyEnv(),
         stdio: ['pipe', 'pipe', 'pipe']
@@ -236,6 +243,13 @@ function startShellSidecar(binary, dbPath, mode) {
                     return Promise.reject(error);
                 }
             }
+            if (content.targetMethod === 'restoreUnsavedChanges') {
+                try {
+                    checkRestore(content);
+                } catch (error) {
+                    return Promise.reject(error);
+                }
+            }
             if (content.targetMethod === 'startKeyOrderRead') {
                 try {
                     checkKeyOrderIntent(content);
@@ -254,6 +268,25 @@ function startShellSidecar(binary, dbPath, mode) {
                 pending.set(content.messageId, {
                     resolve: (text) => { clearTimeout(timer); resolve(text); },
                     reject: (error) => { clearTimeout(timer); reject(error); }
+                });
+                const header = Buffer.alloc(4);
+                header.writeUInt32BE(bytes.length, 0);
+                child.stdin.write(Buffer.concat([header, bytes]));
+            });
+        },
+        /** native_export_table without its dialog: one shell-built frame, the sidecar writes to `tempPath`. */
+        exportTable(args, tempPath) {
+            if (exit !== null) return Promise.reject(new Error('ERR_NATIVE_SIDECAR_EXITED: the sidecar is gone'));
+            const messageId = `__shell_export_${stopSequence++}`;
+            const bytes = Buffer.from(JSON.stringify({ channel: 'shell', content: { kind: 'export', messageId, method: 'exportTable', tempPath, args } }), 'utf8');
+            return new Promise((resolve, reject) => {
+                pending.set(messageId, {
+                    resolve: (text) => {
+                        const { success, error } = JSON.parse(text).content;
+                        if (success === true) resolve(tempPath);
+                        else reject(new Error(`ERR_NATIVE_EXPORT_FAILED: ${error?.message}`));
+                    },
+                    reject
                 });
                 const header = Buffer.alloc(4);
                 header.writeUInt32BE(bytes.length, 0);
@@ -307,8 +340,8 @@ function startShellSidecar(binary, dbPath, mode) {
     };
 }
 
-/** The bridge members the host uses, over real sidecars. `intercept` sees every native_rpc. */
-export function makeLaneBridge(binary, { maxUndoMemory, intercept, queryTimeout }) {
+/** The bridge members the host uses, over real sidecars. `intercept` sees every native_rpc; `script` runs in place of the shipped loader. */
+export function makeLaneBridge(binary, { maxUndoMemory, intercept, queryTimeout, script, settings = {} }) {
     const sidecars = new Map();
     // A closed sidecar leaves the map at once, before its process has exited
     // (rolled its session back and released its locks): these settle then.
@@ -321,7 +354,7 @@ export function makeLaneBridge(binary, { maxUndoMemory, intercept, queryTimeout 
             nativeAvailable: async () => true,
             nativeOpen: async (dbPath, readOnly) => {
                 const dbId = `db_${sequence++}`;
-                sidecars.set(dbId, startShellSidecar(binary, dbPath, readOnly ? 'ro' : 'rw'));
+                sidecars.set(dbId, startShellSidecar(binary, dbPath, readOnly ? 'ro' : 'rw', script));
                 return { dbId, boundPath: dbPath };
             },
             nativeRpc: async (dbId, json) => {
@@ -342,7 +375,7 @@ export function makeLaneBridge(binary, { maxUndoMemory, intercept, queryTimeout 
                 exits.push(exited);
                 await exited;
             },
-            loadSettings: async () => ({ maxUndoMemory, ...(queryTimeout === undefined ? {} : { queryTimeout }) }),
+            loadSettings: async () => ({ ...settings, maxUndoMemory, ...(queryTimeout === undefined ? {} : { queryTimeout }) }),
             saveSettings: async () => {},
             setTitle: async () => {},
             setUnsavedState: async () => {},

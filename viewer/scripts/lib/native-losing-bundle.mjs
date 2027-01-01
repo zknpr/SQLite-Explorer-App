@@ -6,7 +6,8 @@
  *
  * A read asks for it: SELECT 'lose:<what>:<n>', where the n-th call from there
  * on that <what> counts is the one that fails. any: every call; keep: those
- * that copy a history entry; commit: a COMMIT; off: none.
+ * that copy a history entry; commit: a COMMIT; page: those that read a page of
+ * the table big; off: none.
  * slow: nothing fails, the next copy of an entry takes <n> ms longer.
  */
 import fs from 'node:fs';
@@ -19,14 +20,14 @@ const PREFIX = `import { Database as LaneDatabase } from 'tjs:sqlite';
   let left = 0;
   const { prepare, exec, allAsync } = LaneDatabase.prototype;
   const arm = (sql) => {
-    const asked = /'lose:(any|keep|commit|slow|off):([0-9]+)'/.exec(String(sql));
+    const asked = /'lose:(any|keep|commit|page|slow|off):([0-9]+)'/.exec(String(sql));
     if (asked) { what = asked[1]; left = Number(asked[2]); }
     return asked !== null;
   };
   const meet = (db, sql) => {
     // query_only is a flag of the connection: no file is read for it, and a connection that could not set it is disabled.
     if (what === 'off' || /query_only/.test(String(sql)) || (/^(keep|slow)$/.test(what) && !/sqlite_explorer_keep_begin/.test(String(sql)))
-      || (what === 'commit' && String(sql) !== 'COMMIT')) return;
+      || (what === 'commit' && String(sql) !== 'COMMIT') || (what === 'page' && !/"big"[^]* LIMIT /.test(String(sql)))) return;
     if (what === 'slow') {
       what = 'off';
       for (const end = performance.now() + left; performance.now() < end;);

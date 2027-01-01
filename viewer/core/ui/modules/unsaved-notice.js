@@ -1,26 +1,33 @@
 /**
  * The footer's line for changes that are not in the file yet though they were
  * to be saved (desktop only): one Auto-Commit could not save, and a Save that
- * waits for another program. A place of its own, since the answer to the change
- * itself is told in the status line right after it. A database's line stays
- * until nothing in it is unsaved.
+ * waits for another program. And for unsaved changes that are kept but not in
+ * the database (desktop-host.js holdChanges). A place of its own, since the
+ * answer to the change itself is told in the status line right after it. A
+ * database's line stays until nothing in it is unsaved.
  */
 import { updateStatus } from './ui.js';
 import { nameParts, showNotice } from './modals.js';
 import { getErrorMessage } from './utils.js';
 import { toldPart } from './edit.js';
 
-/** dbId -> { dbId, text, waiting }; `waiting`: the line offers to cancel the Save. */
+/** dbId -> { dbId, text, waiting, held, buttons }; `waiting`: a Save waits; `held`: the changes are not in the database; buttons: [label, run(dbId)]. */
 const notices = new Map();
 /** The open databases as last told, for which one is in front. */
 let databases = [];
 /** The notice the line shows, or null. */
 let shown = null;
 let cancelSave = () => {};
+let heldChanges = { tryAgain: async () => true, discard: async () => {} };
 
 /** `cancel(dbId)` ends the Save of a database that waits (host.cancelSave). */
 export function onCancelSave(cancel) {
     cancelSave = cancel;
+}
+
+/** `tryAgain(dbId)` and `discard(dbId)`: what the line of changes that are held offers (host.tryHeldChanges, host.discardHeldChanges). */
+export function onHeldChanges({ tryAgain, discard }) {
+    heldChanges = { tryAgain, discard };
 }
 
 /** The change is in the database and unsaved; only its Save was refused, for `reason`. */
@@ -30,7 +37,7 @@ export function showChangeNotSaved({ dbId, name, reason }) {
 
 /**
  * SQLite took back what was not saved, in a read that failed or behind it
- * (desktop-host.js noteLostSessions). A message that stays: nothing the user
+ * (desktop-host.js dropLostChanges). A message that stays: nothing the user
  * did failed, and the grid already shows the file again. `reason`: the error of
  * the statement that failed, where it is known.
  */
@@ -44,6 +51,54 @@ export function showChangesLost({ name, reason }) {
             'The file holds what was last saved. The undo history was cleared.'
         ]
     }).catch(err => console.error('The lost changes could not be named:', err));
+}
+
+/** What ended the changes that could be put back (worker/kept-changes.js barriers), in words that begin the sentence. */
+const STOPPED_BY = {
+    console: 'The next one was a statement run in the SQL console, which cannot be put back',
+    schema: 'The next one was a change to the tables or their columns, which cannot be put back',
+    view: 'The next one was a change to a view, which cannot be put back',
+    pragma: 'The next one was a setting of the database, which cannot be put back',
+    size: 'The next one was too large to be kept a second time',
+    unknown: 'The next one could not be kept a second time'
+};
+
+/** After an error only the first of the unsaved changes are back (desktop-host.js putBack). A message that stays, as for changes that are lost. */
+export function showChangesPartlyBack({ name, restored, of, stoppedBy }) {
+    return showNotice({
+        title: 'Some unsaved changes lost',
+        message: [
+            ['After an error, only the first ', ...(restored === 1 ? [] : [String(restored), ' ']), 'of ', String(of), ' unsaved changes to "', ...nameParts([name]),
+                `" could be put back. ${restored === 1 ? 'It is' : 'They are'} still unsaved.`],
+            `${STOPPED_BY[stoppedBy] ?? STOPPED_BY.unknown}. It and everything after it are lost.`,
+            'The table and the undo history show what is left.'
+        ]
+    }).catch(err => console.error('The lost changes could not be named:', err));
+}
+
+/**
+ * The line of a database whose unsaved changes are kept, but not in what the
+ * table shows; `text` says why. With `choices` nothing ends that by itself, and
+ * the line offers to try again or to give them up. `held` false: it is over,
+ * and `back` where they are in the database again.
+ */
+export function showChangesHeld({ dbId, name, held, text, choices, back }) {
+    if (held) {
+        setNotice(dbId, text, { held: true, buttons: choices ? [['Try again', tryHeldAgain], ['Discard changes', discardHeld]] : [] });
+        return;
+    }
+    if (notices.get(dbId)?.held) notices.delete(dbId);
+    render();
+    if (back) updateStatus(`The unsaved changes to ${name} are back. They are still unsaved.`);
+}
+
+const heldFailed = (err) => updateStatus(`That did not work: ${getErrorMessage(err)}`);
+function tryHeldAgain(dbId) {
+    updateStatus('Trying again');
+    heldChanges.tryAgain(dbId).then(back => { if (!back) updateStatus('Not possible yet'); }, heldFailed);
+}
+function discardHeld(dbId) {
+    heldChanges.discard(dbId).catch(heldFailed);
 }
 
 /** The host's error for a change whose answer was lost: it may have been made, and is kept as unsaved (desktop-host.js MutationOutcomeUnknownError). */
@@ -84,14 +139,18 @@ export function showChangeFailed(database, [words, target], err, typed = [], { s
 /** Where a Save stands that another program's lock refused (saveProgress in desktop-host.d.ts). */
 export function showSaveProgress({ dbId, name, state, reason }) {
     if (state === 'waiting') {
-        setNotice(dbId, `Waiting to save ${name}: another program is using it. It is saved as soon as that program is done.`, true);
+        setNotice(dbId, `Waiting to save ${name}: another program is using it. It is saved as soon as that program is done.`, { waiting: true, buttons: [['Cancel Save', cancelSave]] });
+        return;
+    }
+    if (state === 'stopped') {
+        setNotice(dbId, `${name} is not saved: an error ended the wait for the other program. Your changes are still there. Save again.`);
         return;
     }
     if (state === 'changed') {
         setNotice(dbId, `${name} is not saved: it was changed while the Save waited for another program. Save again to write everything: other programs cannot read it until then.`);
         return;
     }
-    notices.delete(dbId);
+    if (!notices.get(dbId)?.held) notices.delete(dbId);
     render();
     if (state === 'saved') updateStatus(`Saved ${name}`);
     else if (state === 'cancelled') updateStatus(`Save cancelled. Save or undo to unlock ${name} for other programs.`);
@@ -108,8 +167,8 @@ export function syncChangeNotSaved(list) {
     render();
 }
 
-function setNotice(dbId, text, waiting = false) {
-    if (notices.get(dbId)?.text !== text) notices.set(dbId, { dbId, text, waiting });
+function setNotice(dbId, text, { waiting = false, held = false, buttons = [] } = {}) {
+    if (notices.get(dbId)?.text !== text) notices.set(dbId, { dbId, text, waiting, held, buttons });
     render();
 }
 
@@ -124,13 +183,15 @@ function render() {
     element.textContent = notice?.text ?? '';
     element.hidden = notice === null;
     element.className = notice?.waiting ? 'unsaved-notice waiting' : 'unsaved-notice';
-    if (!notice?.waiting) return;
+    if (!notice?.buttons.length) return;
     const text = document.createElement('span');
     text.textContent = notice.text;
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'btn-secondary';
-    button.textContent = 'Cancel Save';
-    button.addEventListener('click', () => cancelSave(notice.dbId));
-    element.replaceChildren(text, button);
+    element.replaceChildren(text, ...notice.buttons.map(([label, run]) => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn-secondary';
+        button.textContent = label;
+        button.addEventListener('click', () => run(notice.dbId));
+        return button;
+    }));
 }

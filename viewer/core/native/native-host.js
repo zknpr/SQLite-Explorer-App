@@ -821,7 +821,7 @@ let servesSessionChange = false;
  * that failed is not enough: it can come too late to be taken, a key-order read
  * between frames has none, and an export's goes to the shell. So this only
  * grows, and every answer after the first loss carries it (`sessionsLost`):
- * the page compares it with what it knows (desktop-host.js noteLostSessions).
+ * the page compares it with what it knows (desktop-host.js hearOfLoss).
  */
 let sessionsLost = 0;
 /** Whether a transaction was open when the last frame ended, or since this one began it. */

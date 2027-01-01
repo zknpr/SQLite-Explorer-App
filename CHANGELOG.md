@@ -16,6 +16,15 @@
   mark the database as edited when it is as saved again, also where changes were made in between. Before,
   every such `ROLLBACK` did. It still does where changes were already unsaved at the `BEGIN`, after a Save
   in between, for a `ROLLBACK TO` a savepoint, and with `PRAGMA journal_mode = OFF`.
+- On the native engine, unsaved changes are now put back when SQLite takes them back after an error, such
+  as a file that cannot be read or a full disk. They stay unsaved, with their undo history, and a failed
+  Save can be repeated. Before, such an error cost every change since the last Save. While the file cannot
+  be read, or where another program has changed the same data, the app keeps them, says so below the table
+  and refuses further changes, Saves and exports until they are back or you choose Discard changes. A write
+  in the SQL console, a change to tables, columns or views, and unsaved changes of more than 256 MB in all
+  are not put back, nor is anything made after them: a message then says how many changes are left.
+- On the native engine, when SQLite takes the unsaved changes back in the middle of a change, the rest of
+  that change no longer runs. Before, it could be written to the file without a Save.
 
 ## 0.5.4
 
