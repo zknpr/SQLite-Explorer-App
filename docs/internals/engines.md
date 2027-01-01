@@ -613,7 +613,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   - When the file was opened again, the host sends a failed read that can start afresh (`READ_AGAIN`) once more in
     the same turn. It follows another loss on that answer too. A chunk of a value belongs to the old snapshot, and
     no write or console statement that may have run is repeated. A failure of the old handle can look like damage
-    to the file. The host then names the interruption, including in the console.
+    to the file. The host then names the interruption, including in the console. If that read leaves changes
+    held for an unreadable file, the user hears that it is unavailable even if a part of the read came from cache.
   - With nothing unsaved an unreadable file needs no notice about changes and no timer. A refusal leaves the tab
     waiting. Its next ordinary call first asks for the restore again (`retryOpening`). Discard on a tab with held
     changes tries a rollback. When there is no connection for it, Discard opens the bound file again.

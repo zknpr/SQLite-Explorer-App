@@ -903,6 +903,17 @@ test('a refused Discard keeps the changes until the bound file can be opened', a
   assert.deepEqual([host.hasUnsavedChanges(), told('changesHeld').at(-1)?.held], [false, false]);
 });
 
+test('a page that loses the file while reading its columns tells the user to wait for the file', async () => {
+  const { host, edit, failNext, answers, told } = await keepingSession();
+  await edit('one');
+  answers.push(refused('unreadable'), part(1, 1, { reopened: 1 }));
+  failNext('fetchTableData', { errorMessage: 'Cell containment requires a positive column count, got 0' });
+  await assert.rejects(host.invoke('fetchTableData', ['t', { columns: ['v'], limit: 1, offset: 0 }]), /file cannot be read right now/);
+  assert.equal(told('changesHeld').at(-1)?.held, true);
+  assert.equal(await host.tryHeldChanges(host.activeDatabaseId()), true);
+  assert.equal(host.hasUnsavedChanges(), true);
+});
+
 test('a failed read is sent once more on a replacement connection before a queued edit', async () => {
   const { host, edit, failNext, answers, order, told } = await keepingSession();
   await edit('one');

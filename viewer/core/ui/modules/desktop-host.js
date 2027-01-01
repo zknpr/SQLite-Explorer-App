@@ -1570,7 +1570,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         if (content?.success === false && (reopened || waiting)) {
                             // The error came from the old handle. Never repeat a change that may have run.
                             if (reopened && !repeated && READ_AGAIN.has(method)) return exchange().then(reply => receive(reply, true));
-                            if (OLD_HANDLE_ERROR.test(content.errorMessage)) {
+                            if (waiting && kept === 'held' && READ_AGAIN.has(method)) {
+                                // Even a missing column list can be the result of the interrupted read.
+                                content.errorMessage = FILE_NOT_READY;
+                            } else if (OLD_HANDLE_ERROR.test(content.errorMessage)) {
                                 content.errorMessage = waiting ? FILE_NOT_READY : inSession ? CHANGE_NOT_KEPT : 'The file was reopened. Try again.';
                             }
                         } else if (method === 'runConsole' && (reopened || waiting) && OLD_HANDLE_ERROR.test(content?.data?.error)) {
