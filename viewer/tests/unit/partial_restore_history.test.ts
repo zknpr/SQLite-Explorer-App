@@ -110,3 +110,35 @@ test('where the engine could not say what it holds, saved entries stay', () => {
     tracker.followPartialRestore({ held: null, applied: new Set(), redoable: new Set([2]), others: 0, open: true });
     assert.deepEqual(offers(tracker), { unsaved: 1, undo: [1], redo: [2] });
 });
+
+test('a new connection keeps only the entries its restore names, including a saved change now undone', () => {
+    const { tracker } = replayed([['edit']]);
+    tracker.record({ label: 'a view', modificationType: 'view_create' });
+    tracker.record({ label: 'a barrier', undoPolicy: 'barrier' });
+    tracker.record(entryOf(2));
+    void tracker.createCheckpoint();
+    tracker.stepBack();
+    tracker.followPartialRestore({
+        held: new Set([1, 2]), applied: new Set(), redoable: new Set([2]), others: 0, open: true, reopened: true
+    });
+    assert.deepEqual(names(tracker.allEntries()), [2]);
+    assert.deepEqual(offers(tracker), { unsaved: 1, redo: [2], undo: [] });
+    assert.equal(tracker.stepForward()?.history.id, 2);
+    assert.equal(tracker.hasUncommittedChanges(), false);
+});
+
+test('until the next Save a rollback on a new connection takes even the history of earlier saved changes', () => {
+    for (const save of [false, true]) {
+        const { tracker } = replayed([['edit'], ['save'], ['undo']]);
+        tracker.followPartialRestore({
+            held: null, applied: new Set(), redoable: new Set([1]), others: 0, open: true, reopened: true
+        });
+        if (save) {
+            tracker.stepForward();
+            void tracker.createCheckpoint();
+            tracker.stepBack();
+        }
+        tracker.revertToCheckpoint();
+        assert.deepEqual(offers(tracker), { unsaved: 0, redo: [], undo: save ? [1] : [] });
+    }
+});

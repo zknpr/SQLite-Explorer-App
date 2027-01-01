@@ -652,3 +652,63 @@ test('held changes that are given up by the engine after all are told as lost', 
   await assert.rejects(host.saveToDisk(), /were discarded/);
   assert.deepEqual([told('changesLost').length, host.hasUnsavedChanges(), told('changesHeld').at(-1)!.held], [1, false, false]);
 });
+
+test('after the file was opened again, only the changes put back can be undone', async () => {
+  for (const state of ['all', 'part', 'nothing']) {
+    const { host, edit, lose, answers, engine, told } = await keepingSession();
+    await edit('saved');
+    await host.saveToDisk();
+    const before = (await host.invoke('initialize', []) as any).connectionGeneration;
+    if (state !== 'nothing') await edit('kept');
+    if (state === 'part') await edit('gone');
+    answers.push(state === 'nothing' ? { state, open: false, reopened: 1 }
+      : part(1, state === 'part' ? 2 : 1, { applied: [2], reopened: 1 }));
+    lose();
+    await read(host);
+    const after = (await host.invoke('initialize', []) as any).connectionGeneration;
+    assert.equal(after, before + 1, state);
+    assert.deepEqual([host.hasUnsavedChanges(), told('changesPartlyBack').length], [state !== 'nothing', Number(state === 'part')]);
+    if (state !== 'nothing') assert.equal((await undo(host)).performed, true);
+    assert.deepEqual(await undo(host), { performed: false, reason: 'empty' }, state);
+    assert.deepEqual(engine.sent.filter(c => c.targetMethod === 'undoHistoryEntry').map(c => c.payload[0]), state === 'nothing' ? [] : [2]);
+  }
+});
+
+test('a refused restore on a new connection waits for its list of changes, then follows it just once', async () => {
+  const { host, edit, lose, answers, engine } = await keepingSession();
+  await edit('saved');
+  await host.saveToDisk();
+  await edit('kept');
+  answers.push(refused('conflict', { reopened: 1 }), part(1, 1, { applied: [2], reopened: 1 }));
+  lose();
+  await read(host);
+  await host.tryHeldChanges(host.activeDatabaseId());
+  await host.saveToDisk();
+  await edit('next');
+  answers.splice(0, answers.length, part(1, 1, { applied: [3], reopened: 1 }));
+  lose();
+  await read(host);
+  assert.deepEqual([(await undo(host)).performed, (await undo(host)).performed, (await undo(host)).performed], [true, true, false]);
+  assert.deepEqual(engine.sent.filter(c => c.targetMethod === 'undoHistoryEntry').map(c => c.payload[0]), [3, 2]);
+});
+
+test('discard after a refusal on a new connection has no earlier undo history', async () => {
+  const { host, edit, lose, answers } = await keepingSession();
+  await edit('saved');
+  await host.saveToDisk();
+  await edit('kept');
+  answers.push(refused('conflict', { reopened: 1 }));
+  lose();
+  await read(host);
+  assert.deepEqual(await host.discardHeldChanges(host.activeDatabaseId()), { discarded: true });
+  assert.deepEqual(await undo(host), { performed: false, reason: 'empty' });
+});
+
+test('a change answered as made on a new connection is counted only by its caller', async () => {
+  const { host, edit, failNext, answers } = await keepingSession();
+  await edit('first');
+  failNext('updateCellBatch', { success: true, errorMessage: undefined, data: { history: { id: 2, bytes: 10, cells: 1, rows: 1 }, moved: [] } });
+  answers.push(part(2, 2, { reopened: 1, stoppedBy: null }));
+  await edit('second');
+  assert.deepEqual([(await undo(host)).performed, (await undo(host)).performed, host.hasUnsavedChanges()], [true, true, false]);
+});

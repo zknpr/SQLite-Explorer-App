@@ -222,6 +222,9 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
   private revertOnRestoreSizes: number[] = [];
 
   private checkpointIndex: number = 0;
+  // On a replacement connection even a saved entry's TEMP rows were made
+  // inside the restore transaction. Its position still matters for Edited.
+  private checkpointHistoryGone = false;
   private maxEntries: number;
   private maxMemory: number;
   private currentSize: number = 0;
@@ -572,6 +575,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    * Mark current position as checkpoint (saved state).
    */
   async createCheckpoint(): Promise<void> {
+    this.checkpointHistoryGone = false;
     this.checkpointIndex = this.timeline.length;
     this.uncommittedEntriesEvicted = 0;
     this.currentSize -= this.revertOnRestoreSizes.reduce((a, b) => a + b, 0);
@@ -601,6 +605,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     this.revertOnRestore = [];
     this.revertOnRestoreSizes = [];
     this.checkpointIndex = 0;
+    this.checkpointHistoryGone = false;
     this.currentSize = 0;
     this.historyRecordingBlockedByBarrierLimit = false;
     this.uncommittedEntriesEvicted = 0;
@@ -647,6 +652,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    * they stay counted as unsaved.
    */
   createCheckpointAt(position: number): void {
+    this.checkpointHistoryGone = false;
     const relativePosition = position - this.timelineOffset;
     this.checkpointIndex = Math.max(0, Math.min(this.timeline.length, relativePosition));
     this.uncommittedEntriesEvicted = Math.max(0, -relativePosition);
@@ -760,6 +766,10 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    * entries discarded instead of kept for redo, the evicted ones with them.
    */
   revertToCheckpoint(): void {
+    if (this.checkpointHistoryGone) {
+      this.resetToCleanState();
+      return;
+    }
     this.rollbackToCheckpoint();
     this.uncommittedEntriesEvicted = 0;
     const discarded = this.futureStack;
@@ -771,8 +781,8 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
   }
 
   /**
-   * The engine lost the changes made since the checkpoint and put only the
-   * first of them back (the desktop's restoreUnsavedChanges): the history goes
+   * The engine put changes back on a new connection or put only the first
+   * of them back (the desktop's restoreUnsavedChanges). The history goes
    * to where it stood behind the last one that is back. Entries leave it, none
    * comes in, and what was undone by then can be redone as it could then.
    *
@@ -783,12 +793,13 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
    * `others`: how many entries the history had let go of are not as the file has
    * them; `open`: whether anything unsaved stands at all.
    */
-  followPartialRestore({ held, applied, redoable, others, open }: {
+  followPartialRestore({ held, applied, redoable, others, open, reopened = false }: {
     held: ReadonlySet<number> | null;
     applied: ReadonlySet<number>;
     redoable: ReadonlySet<number>;
     others: number;
     open: boolean;
+    reopened?: boolean;
   }): void {
     type Item = { entry: T; size: number; saved: boolean; undone: boolean };
     const items = (entries: T[], sizes: number[], saved: boolean, undone: boolean): Item[] =>
@@ -806,7 +817,8 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     const gone: Item[] = [];
     let kept = known.filter((item) => {
       const id = idOf(item);
-      const stays = id === undefined ? item.saved
+      const stays = reopened ? id !== undefined && (applied.has(id) || redoable.has(id))
+        : id === undefined ? item.saved
         : held !== null ? held.has(id) : item.saved || applied.has(id) || redoable.has(id);
       if (!stays) gone.push(item);
       else if (id === undefined || applied.has(id)) item.undone = false;
@@ -832,6 +844,7 @@ export class ModificationTracker<T extends LabeledModification = LabeledModifica
     this.revertOnRestore = reverted.map(item => item.entry);
     this.revertOnRestoreSizes = reverted.map(item => item.size);
     this.checkpointIndex = kept.filter(item => item.saved).length;
+    if (reopened) this.checkpointHistoryGone = true;
     this.currentSize = [...timeline, ...future, ...reverted].reduce((sum, item) => sum + item.size, 0);
     // Changes that are back and that no entry here stands for.
     const ids = new Set(known.map(idOf));

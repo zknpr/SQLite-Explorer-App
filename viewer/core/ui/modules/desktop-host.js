@@ -631,6 +631,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             loss: null,
             // Native: the transactions this sidecar said SQLite ended by itself (hearOfLoss).
             lostSessions: { nativeDbId: null, count: 0 },
+            // A restore can open the same file again before it can put the changes back.
+            reopened: { count: 0, awaitingHistory: false },
             // Native: the unsaved changes are kept beside the database and could not be
             // put back yet: why, and the next try (holdChanges), or null.
             held: null,
@@ -681,7 +683,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     /** What an engine and its open session give an entry (createEntry, initializeWorkerDatabase); the rest is the tab's own. */
     const ENGINE_SESSION_FIELDS = ['engine', 'worker', 'sharedWords', 'nativeDbId', 'nativeBoundPath', 'canonicalPath',
         'connectionInfo', 'leftNativeForTables', 'copyOfLocked', 'moduleCandidates', 'queryTimeoutMs', 'rowPageTables',
-        'cellReadSessionOpen', 'nativeTxnOpen', 'sessionBegin', 'failedCommit', 'lostSessions'];
+        'cellReadSessionOpen', 'nativeTxnOpen', 'sessionBegin', 'failedCommit', 'lostSessions', 'reopened'];
 
     const hasNativeBridge = () =>
         typeof bridge.nativeAvailable === 'function'
@@ -1661,6 +1663,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // the engine did not say.
         entry.moduleCandidates = Number.isSafeInteger(result?.moduleCandidates) && result.moduleCandidates >= 0 ? result.moduleCandidates : null;
         entry.connectionGeneration += 1;
+        entry.reopened = { count: 0, awaitingHistory: false };
         // A new connection tries packed native pages again (fetchTableData).
         entry.rowPageTables = undefined;
         // A new connection holds none of the old one's history.
@@ -1907,9 +1910,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             answer = isShellError(failure, 'ERR_NATIVE_METHOD_UNLISTED') ? null
                 : { state: 'refused', code: 'unreadable', message: errorText(failure), of: 0, own: 0, open: false };
         }
-        answer = withUnheard(entry, nativeDbId, answer);
         // Closed or retired meanwhile, which told the user what it had to.
         if (!runsOn(entry, nativeDbId)) return 'gone';
+        if (Number.isSafeInteger(answer?.reopened) && answer.reopened > entry.reopened.count) {
+            entry.reopened = { count: answer.reopened, awaitingHistory: true };
+            entry.connectionGeneration += 1;
+            entry.rowPageTables = undefined;
+            entry.cellReadSessionOpen = false;
+        }
+        answer = withUnheard(entry, nativeDbId, answer);
         if (answer?.state === 'standing' && answer.open && REPLAYS.has(method)) {
             // An undo or redo of a history that goes with the loss: standing alone it would be a change nobody knows of.
             await callInTurn(entry, nativeDbId, 'runQuery', ['ROLLBACK'])
@@ -1963,13 +1972,21 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         if (kept === 'lost') {
             if (content !== null) noteLostSession(entry, content, method, unsaved, raised);
             else dropLostChanges(entry, had);
+            if (entry.reopened.awaitingHistory && !had) replaceTracker(entry, { dropOld: false });
+            entry.reopened.awaitingHistory = false;
             say();
             return kept;
         }
-        if (kept === 'part') {
-            await followPart(entry, nativeDbId, answer);
+        const reopened = entry.reopened.awaitingHistory;
+        if (reopened && kept === 'nothing') {
+            replaceTracker(entry, { dropOld: false });
+        } else if (kept === 'part' || reopened) {
+            // A successful edit is recorded by its caller after this turn.
+            const recording = kept === 'all' && content?.success ? content.data?.history?.id : undefined;
+            await followPart(entry, nativeDbId, answer, recording);
             if (!runsOn(entry, nativeDbId)) return 'gone';
         }
+        entry.reopened.awaitingHistory = false;
         entry.nativeTxnOpen = answer.open;
         if (kept === 'part') {
             const of = answer.of - (failed ? answer.own : 0);
@@ -1981,7 +1998,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         } else {
             // It does not go on by itself: the user looks at what is there first.
             if (endSaveWait(entry)) tellSave(entry, 'stopped');
-            void showAgain(entry, wasHeld ? undefined : NOTHING_CHANGED);
+            void showAgain(entry, wasHeld || reopened ? undefined : NOTHING_CHANGED);
         }
         updateTitle();
         return kept;
@@ -2035,8 +2052,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     /** Has the undo history stand where the engine stopped (undo-history.ts followPartialRestore). In a native turn. */
-    async function followPart(entry, nativeDbId, { applied, redoable, others, open }) {
-        const ids = entry.tracker.allEntries().map(modification => modification?.history?.id).filter(Number.isSafeInteger);
+    async function followPart(entry, nativeDbId, { applied, redoable, others, open }, recording) {
+        // A new connection started empty. Only the restore's entries exist on it.
+        const reopened = entry.reopened.awaitingHistory;
+        const ids = reopened ? [] : entry.tracker.allEntries().map(modification => modification?.history?.id).filter(Number.isSafeInteger);
         let held = new Set();
         try {
             for (let start = 0; start < ids.length; start += 4096) {
@@ -2052,7 +2071,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         entry.step?.back();
         // A history of its own, by which a Save or a step that is out sees that it is not the one it began with.
         entry.tracker = Object.assign(newTracker(entry), entry.tracker);
-        entry.tracker.followPartialRestore({ held, applied: new Set(applied), redoable: new Set(redoable), others, open });
+        const back = new Set(applied);
+        back.delete(recording);
+        entry.tracker.followPartialRestore({ held, applied: back, redoable: new Set(redoable), others, open, reopened });
+        entry.reopened.awaitingHistory = false;
     }
 
     /**
@@ -2208,7 +2230,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             }
             releaseHeld(entry);
             entry.nativeTxnOpen = false;
-            entry.tracker.revertToCheckpoint();
+            if (entry.reopened.awaitingHistory) {
+                replaceTracker(entry, { dropOld: false });
+                entry.reopened.awaitingHistory = false;
+            } else entry.tracker.revertToCheckpoint();
             updateTitle();
             await refreshUi(entry);
             return { discarded: true };

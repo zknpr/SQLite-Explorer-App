@@ -598,6 +598,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     (`applied`, `redoable`), and until the next Save they are part of the transaction: a `ROLLBACK` takes them too.
     `reopened` in every answer of `restoreUnsavedChanges`, a refusal too, says how often the file was opened again since
     the host opened the database, once it was: a count, so an answer that was lost is made up for by the next.
+    The host advances the connection generation on each new count. Even after a refusal it waits for the list of
+    entries before changing the history. On success `followPartialRestore` keeps only those ids, also when everything
+    is back. An undone saved entry still counts towards Edited. Until Save, `revertToCheckpoint` clears the whole
+    history because the transaction also holds those entries. Discard before a successful restore clears it too.
   - A console run or a change of the schema that failed as the file went stops the restore like one that succeeded,
     since nothing could take back what it had done. A transaction the sidecar gives up because a write in it cannot
     be taken back alone (`discardParkedWrite`) is put back like one SQLite took (`sessionGoes`).
