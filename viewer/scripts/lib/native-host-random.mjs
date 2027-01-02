@@ -24,6 +24,7 @@ import { encodePrimaryKeyRecordId } from '../../src/core/row-identity.ts';
 import { dump, generator } from './native-kept-random.mjs';
 import { makeLaneBridge, scratchWorker } from './native-large-value-lane.mjs';
 import { losingBundle } from './native-losing-bundle.mjs';
+import { runHostDriveCase } from './native-host-drive.mjs';
 
 const EDIT_LIMIT = 16 * 1048576;
 const KEY = [{ identifier: 'k1', declaredType: 'TEXT', position: 1 }, { identifier: 'k2', declaredType: 'INTEGER', position: 2 }];
@@ -362,10 +363,10 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                 case 'released': held = null; break;
                 case 'given up':
                     // Everything was undone, so the host rolled a partial replay
-                    // back. An unsaved view has no TEMP entry to keep for redo.
+                    // back. The entries made inside that transaction went with it.
                     if (answer?.state === 'restored' && answer.restored < answer.of) {
                         for (const item of history(list).undone) {
-                            if (item?.stops === 'view' && list.indexOf(item) >= begun) cut.add(item);
+                            if (list.indexOf(item) >= begun) cut.add(item);
                         }
                     }
                     break;
@@ -776,14 +777,14 @@ async function onSmallDisk(scratch, run) {
     }
 }
 
-/** The runs of the native lane: 24 seeds, and on macOS six more on a disk that is full now and then. Answers the number of checks. */
+/** The native lane's fixed seeds, on macOS also on a small disk. Answers the number of checks. */
 export async function runHostRandomCases({ binary, scratch, note }) {
-    const check = async (name, run, least) => {
+    const check = async (name, run, least, runCase = runHostRandomCase) => {
         const label = 'host-random/' + name;
         try {
             const sum = {};
-            await run(async (seed, mount) => {
-                for (const [what, count] of Object.entries(await runHostRandomCase({ binary, scratch, seed, steps: 30, mount }))) sum[what] = (sum[what] ?? 0) + count;
+            await run(async (seed, options) => {
+                for (const [what, count] of Object.entries(await runCase({ binary, scratch, seed, steps: 30, ...options }))) sum[what] = (sum[what] ?? 0) + count;
             });
             for (const [what, count] of Object.entries(least)) if (!(sum[what] >= count)) throw new Error('too little happened: ' + JSON.stringify(sum));
             note(true, label, JSON.stringify(sum));
@@ -791,13 +792,22 @@ export async function runHostRandomCases({ binary, scratch, note }) {
             note(false, label, String(error?.message ?? error));
         }
     };
+    const first = n => Array.from({ length: n }, (_, i) => i + 1);
+    async function batch(seeds, one) {
+        const results = await Promise.allSettled(first(4).map(async () => { while (seeds.length) await one(seeds.shift()); }));
+        for (const result of results) if (result.status === 'rejected') throw result.reason;
+    }
     await check('random runs of the host against a twin that loses nothing', async (one) => {
-        const seeds = [...Array.from({ length: 24 }, (_, i) => i + 1), 67, 271, 5631, 5653, 5896, 5994, 6045, 6642, 7808];
-        await Promise.all([1, 2, 3, 4].map(async () => { while (seeds.length) await one(seeds.shift(), null); }));
+        await batch([...first(24), 67, 271, 5631, 5653, 5896, 5994, 6045, 6342, 6642, 7808], one);
     }, { losses: 100, back: 40, partly: 4, gone: 10, held: 8, saves: 100, cut: 1 });
-    if (process.platform !== 'darwin') return 1;
+    await check('the file goes away during a read, a change or a Save', async one => {
+        await batch([...first(32), 37, 89, 97, 225, 282, 1158], one);
+        for (const seed of [12, 23]) await one(seed, { shellRefusal: true });
+        await one(12, { tabs: true });
+    }, { clean: 4, auto: 4, waiting: 4, two: 3, discard: 1, close: 1, refresh: 1, retry: 1, shell: 2 }, runHostDriveCase);
+    if (process.platform !== 'darwin') return 2;
     await check('random runs on a disk that is full now and then', (one) => onSmallDisk(scratch, async (mount) => {
-        for (let seed = 1; seed <= 6; seed++) await one(seed, mount);
+        for (let seed = 1; seed <= 6; seed++) await one(seed, { mount });
     }), { full: 30, back: 10 });
-    return 2;
+    return 3;
 }

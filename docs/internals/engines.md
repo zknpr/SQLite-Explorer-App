@@ -632,7 +632,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
 
   The native lane's `file-away` cases hold this: the same rules with a file that goes at any call
   (`native-losing-bundle.mjs` `die`, `die-cached`), the `opened-file` checks and the method sweep on the connection opened again, random
-  runs against a twin whose file always answers, and the disk images. Through the shell:
+  runs against a twin whose file always answers, and the disk images. `native-host-drive.mjs` compares the page and
+  the independently read file with what the user asked for and was told, also across two tabs and a waiting Save.
+  Through the shell:
   `live_unsaved_changes_are_put_back_once_their_drive_is_back`.
 
 ## The sidecar's bytecode image
