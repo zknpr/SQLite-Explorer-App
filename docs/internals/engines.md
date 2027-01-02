@@ -68,7 +68,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   (`ERR_MUTATION_OUTCOME_UNKNOWN`) may have been made, so that message does not call it failed. When the host
   still needs to know whether a transaction is open, it asks once (`probeTxnOpen`). A native `ping` carries
   `nativeSession.open` from SQLite in the same frame and leaves the transaction alone. An edit may be in line
-  behind it. A statement that meets a damaged page (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
+  behind it. A read ahead of the check may be the first to report a loss. Until the answer, even a first change
+  or console run with no reply can be among the changes to keep (`checkingChanges`). If the restore has to wait,
+  the tab stays marked Edited and the history stops at that change. A statement that meets a damaged page
+  (`SQLITE_CORRUPT`) keeps the transaction open, but SQLite then
   refuses its writes and rolls it back at the `COMMIT`: with unsaved changes, that statement's error
   says so (`damageWarning`). A console SELECT still reads the changes, which is why the native column
   probe goes on answering "no columns" there. A Save whose transaction ended

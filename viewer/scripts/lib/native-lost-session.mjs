@@ -268,6 +268,56 @@ const CASES = [
             same([codes(), host.hasUnsavedChanges()], ['first two c', false], 'the file');
         }
     },
+    ...['no interruption', 'restored', 'held at the check', 'held at the read', 'held while away', 'held for a conflict', 'console held while away'].map(what => ({
+        name: 'the first edit without an answer, ' + what,
+        losing: true,
+        async run({ host, edit, bridge, codes, page, held, loseNext, other, told, call }) {
+            const { nativeRpc } = bridge;
+            const consoleRun = what.startsWith('console');
+            const away = what.endsWith('while away');
+            const waiting = what.includes('held');
+            const conflict = what === 'held for a conflict';
+            let first = true;
+            let read;
+            let back = false;
+            bridge.nativeRpc = async (id, json) => {
+                const { targetMethod, payload } = JSON.parse(json).content;
+                if (first && targetMethod === (consoleRun ? 'runConsole' : 'updateCellBatch')) {
+                    first = false;
+                    await nativeRpc(id, json);
+                    if (what !== 'no interruption') {
+                        await loseNext('page');
+                        read = host.invoke('fetchTableData', BIG_PAGE).then(() => 'ok', error => error.message);
+                    }
+                    throw new Error('ERR_NATIVE_RPC_TIMEOUT: no edit answer');
+                }
+                if (targetMethod === 'fetchTableData' && payload[0] === 'big' && what !== 'held at the read' && !away) {
+                    await nativeRpc(id, json);
+                    throw new Error('ERR_NATIVE_RPC_TIMEOUT: no page answer');
+                }
+                if (!back && (targetMethod === 'restoreUnsavedChanges' || (away && !first && targetMethod === 'ping'))) {
+                    if (conflict) other.exec("UPDATE t SET code = 'theirs' WHERE id = 1");
+                    else if (waiting) throw new Error('ERR_NATIVE_FILE_UNREACHABLE: file away');
+                }
+                return nativeRpc(id, json);
+            };
+            const result = consoleRun ? await call('runConsole', "UPDATE t SET code = 'first' WHERE id = 1", {}) : await edit(1, 'first');
+            await read;
+            back = true;
+            same([held(), host.hasUnsavedChanges(), told, codes()], [waiting, true, [], conflict ? 'theirs b c' : 'a b c'], 'after the edit');
+            refusedFor(result, /no usable answer/, 'the edit');
+            if (conflict) other.exec("UPDATE t SET code = 'a' WHERE id = 1");
+            if (waiting) await host.tryHeldChanges(host.activeDatabaseId());
+            if (consoleRun) {
+                same([await page(), host.hasUnsavedChanges(), held(), codes(), told.length], ['a b c', false, false, 'a b c', 1], 'the run cannot be put back');
+                return;
+            }
+            same([await page(), host.hasUnsavedChanges(), held(), codes()], ['first b c', true, false, 'a b c'], 'still unsaved');
+            same(await edit(3, 'last'), 'ok', 'another edit');
+            await host.saveToDisk();
+            same([codes(), host.hasUnsavedChanges()], ['first b last', false], 'after Save');
+        }
+    })),
     ...['close', 'file check', 'edit'].map(what => ({
         name: 'the edit and its undo history after a missed answer to the ' + what,
         async run({ host, edit, bridge, call, codes, page }) {

@@ -642,6 +642,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             reopened: { count: 0, awaitingHistory: false },
             // A restore or Refresh still to confirm, or a file the shell could not reach.
             retryOpen: null,
+            // Changes that got no answer, while the host asks whether they could still be pending.
+            checkingChanges: 0,
             // Native: the unsaved changes are kept beside the database and could not be
             // put back yet: why, and the next try (holdChanges), or null.
             held: null,
@@ -1834,10 +1836,20 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     // any other statement's errors.
     const BEGIN_ALREADY_IN_TXN = /within a transaction|SQL logic error/i;
 
-    /** Read SQLite's transaction state in one frame. A change can arrive at any time beside this check. */
-    async function probeTxnOpen(entry) {
+    /** A read queued before this ping may report a loss first. Until the
+     * answer, recovery has to account for a change the history cannot see yet. */
+    async function probeTxnOpen(entry, unansweredChange = false) {
         let session;
-        await callWorker(entry, 'ping', [], { nativeContent: (content) => { session = content.nativeSession; } });
+        if (unansweredChange) entry.checkingChanges++;
+        try {
+            await callWorker(entry, 'ping', [], { nativeContent: (content) => { session = content.nativeSession; } });
+        } catch (error) {
+            // A restore already holds the possible change. The file may still be away.
+            if (unansweredChange && entry.held && !entry.invalidatedError) return false;
+            throw error;
+        } finally {
+            if (unansweredChange) entry.checkingChanges--;
+        }
         if (!isNativeSessionState(session)) throw new Error('The database did not say whether a transaction was open.');
         return session.open;
     }
@@ -2074,7 +2086,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const had = unsaved ?? entry.step?.unsaved ?? entry.tracker.hasUncommittedChanges();
         const failed = entry.held ? entry.held.failed
             : content !== null && (content.success === false || (method === 'runConsole' && content.data?.rolledBackBy === 'error'));
-        if (!had && !answersChange(content, method) && answer?.state === 'refused' && answer.code === 'unreadable') {
+        const clean = !had && !entry.checkingChanges && !answersChange(content, method);
+        if (clean && answer?.state === 'refused' && answer.code === 'unreadable') {
             // There may be no connection for a ROLLBACK and no further loss to hear about.
             entry.retryOpen = 'restore';
             entry.nativeTxnOpen = false;
@@ -2086,7 +2099,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             return 'nothing';
         }
         entry.retryOpen = null;
-        if (!had && !answersChange(content, method) && (answer?.state === 'refused' || (answer?.state === 'restored' && keptBy(answer, had, failed) !== 'all'))) {
+        if (clean && (answer?.state === 'refused' || (answer?.state === 'restored' && keptBy(answer, had, failed) !== 'all'))) {
             // Only changes that were all undone: not worth waiting for, and with a part of them back there would be
             // something unsaved. What was made before the last Save can be undone as before.
             if (!await rollBackUntracked(entry, nativeDbId)) return 'gone';
@@ -3059,7 +3072,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const issuedTo = entry.nativeDbId;
         let open;
         try {
-            open = isNativeSessionState(session) ? session.open : await probeTxnOpen(entry);
+            open = isNativeSessionState(session) ? session.open : await probeTxnOpen(entry, unknown);
         } catch (probeError) {
             if (unknown) return retireUnanswered(entry, probeError, issuedTo);
             // A sidecar that is gone took the session transaction with it:
@@ -3738,7 +3751,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     async function recordUnknownConsoleRun(entry, error, issuedTo) {
         let keptOpen;
         try {
-            keptOpen = await probeTxnOpen(entry);
+            keptOpen = await probeTxnOpen(entry, true);
         } catch (probeError) {
             throw await retireUnanswered(entry, probeError, issuedTo);
         }

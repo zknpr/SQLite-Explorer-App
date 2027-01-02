@@ -543,6 +543,36 @@ test('a console run whose answer was lost: what the probe brings back is not sav
   assert.deepEqual([order().slice(-2), engine.saved, host.hasUnsavedChanges()], [['ping', 'restoreUnsavedChanges'], [], true]);
 });
 
+for (const method of ['updateCellBatch', 'runConsole']) {
+  for (const reason of ['unreadable', 'conflict']) {
+    test('a first unanswered ' + method + ' stays unsaved when the restore says ' + reason, async () => {
+      const { host, edit, bridge, lose, answers, engine, told, order } = await keepingSession();
+      const { nativeRpc } = bridge;
+      bridge.nativeRpc = async (id: string, json: string) => {
+        const answer = await nativeRpc(id, json);
+        if (JSON.parse(json).content.targetMethod !== method) return answer;
+        lose();
+        throw new Error('ERR_NATIVE_RPC_TIMEOUT: no answer');
+      };
+      const consoleRun = method === 'runConsole';
+      answers.push(refused(reason), consoleRun ? part(0, 1, { open: false }) : part(1, 1, { stoppedBy: null }));
+      const pending = consoleRun ? host.invoke('runConsole', ["UPDATE t SET v = 'x'", {}]) : edit('one');
+      await assert.rejects(pending, /no usable answer/);
+      assert.deepEqual([host.hasUnsavedChanges(), told('changesHeld').at(-1)?.held, order().includes('ROLLBACK')], [true, true, false]);
+      assert.equal(host.hasUnsavedWork(host.activeDatabaseId()!), true);
+      await host.tryHeldChanges(host.activeDatabaseId());
+      if (consoleRun) {
+        assert.deepEqual([host.hasUnsavedChanges(), engine.saved, told('changesLost').length], [false, [], 1]);
+        return;
+      }
+      assert.deepEqual([host.hasUnsavedChanges(), engine.saved, told('changesHeld').at(-1)?.back], [true, [], true]);
+      assert.equal((await undo(host)).reason, 'barrier');
+      await host.saveToDisk();
+      assert.deepEqual([engine.saved, host.hasUnsavedChanges()], [[1], false]);
+    });
+  }
+}
+
 test('a console timeout followed by a held restore keeps the database open without a probe transaction', async () => {
   const { host, edit, bridge, lose, answers, engine, order } = await keepingSession();
   await edit('one');
