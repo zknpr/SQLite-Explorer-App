@@ -850,7 +850,9 @@ const CASES = [
         async run({ host, edit, failing, page, codes, told }) {
             same(await edit(1, 'first'), 'ok', 'the edit');
             const run = await failing(() => host.invoke('runConsole', ['SELECT v FROM big WHERE id > 300', { maxRows: 50 }]));
-            refusedFor(JSON.stringify(run), /disk I\/O error.*This run changed nothing\. The unsaved changes are kept/, 'the query');
+            refusedFor(run.error ?? 'ok', /disk I\/O error/, 'the query');
+            same(run.notice, 'This run changed nothing. The unsaved changes are on hold because the file cannot be read right now. '
+                + 'SQLite Explorer will try again automatically.', 'the notice');
             same([host.hasUnsavedChanges(), told.length, await page()], [true, 0, 'first b c'], 'after it');
             same(await edit(2, 'second'), 'ok', 'an edit after it');
             await host.saveToDisk();
