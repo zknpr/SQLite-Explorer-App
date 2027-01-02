@@ -352,9 +352,9 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
         list = list.slice(0, at);
         const { n } = reach();
         const all = unsavedItems().length;
-        // A change that came before the restore was asked for: what was lost stays lost (standing).
+        // Even a later change cannot excuse a missing recoverable prefix.
         if (late) counts.late++;
-        else if (n > 0 && !(all === 1 && noneBack)) fail('told as lost, and ' + n + ' could be put back', JSON.stringify(answer));
+        if (n > 0 && !(all === 1 && noneBack)) fail('told as lost, and ' + n + ' could be put back', JSON.stringify(answer));
         counts.gone++;
         backToSave(forget);
         for (const item of flying) item.lostAt = Math.min(item.lostAt ?? 0, list.length);
@@ -507,7 +507,7 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
     /** Whether the run behind the loss was a COMMIT or ROLLBACK of its own: it came before the restore, as another change can. */
     const endedByARun = () => {
         const run = behindLoss?.item.console ? behindLoss.content.data : undefined;
-        return run?.committed === true || run?.rolledBackTo === 'transaction';
+        return run?.committed === true || (run?.rolledBackTo === 'transaction' && run.rolledBackBy !== 'error');
     };
     /** The engine's answer to what `item` asked. A failure for a loss left nothing. */
     function engineTook(item, { success, errorMessage, data, nativeSession }, method) {
@@ -809,7 +809,9 @@ export async function runHostRandomCases({ binary, scratch, note }) {
         try {
             const sum = {};
             await run(async (seed, options) => {
-                for (const [what, count] of Object.entries(await runCase({ binary, scratch, seed, steps: 30, ...options }))) sum[what] = (sum[what] ?? 0) + count;
+                const counts = await runCase({ binary, scratch, seed, steps: 30, ...options });
+                if (counts.late > 0) throw new Error('seed ' + seed + ': a change came before a pending restore');
+                for (const [what, count] of Object.entries(counts)) sum[what] = (sum[what] ?? 0) + count;
             });
             for (const [what, count] of Object.entries(least)) if (!(sum[what] >= count)) throw new Error('too little happened: ' + JSON.stringify(sum));
             note(true, label, JSON.stringify(sum));
@@ -825,7 +827,7 @@ export async function runHostRandomCases({ binary, scratch, note }) {
     await check('random runs of the host against a twin that loses nothing', async (one) => {
         await batch([...first(24), 67, 271, 5631, 5653, 5896, 5994, 6045, 6342, 6642, 7808, 8209, 8284, 8405],
             seed => one(seed, { steps: seed === 8209 ? 60 : 30 }));
-        await batch([8496, 8593, 8663, 8771, 8921], seed => one(seed, { steps: 80 }));
+        await batch([8496, 8593, 8663, 8771, 8921, 9150], seed => one(seed, { steps: 80 }));
     }, { losses: 100, back: 40, partly: 4, gone: 10, held: 8, saves: 100, cut: 1 });
     await check('the file goes away during a read, a change or a Save', async one => {
         await batch([...first(32), 37, 89, 97, 225, 282, 1158], one);
