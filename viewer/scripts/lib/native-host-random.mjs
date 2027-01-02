@@ -115,7 +115,21 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
     let redoLess = false;
     // Entries that had been undone and cut from redo before a partial restore.
     const cut = new Set();
-    const retained = items => items.filter(item => !item.counts || !cut.has(item.target ?? item));
+    function retained(items) {
+        if (cut.size === 0) return items;
+        const absent = new Set();
+        return items.filter(item => {
+            const entry = item.target ?? item;
+            if (item.counts && cut.has(entry)) {
+                if (item.step && !item.redo) absent.delete(entry);
+                else absent.add(entry);
+                return false;
+            }
+            // A refused edit was checked when it ran. Between an omitted
+            // delete and its undo, for instance, the row would now exist.
+            return !(absent.size > 0 && item.failedEdit && item.compared);
+        });
+    }
     const events = [];
 
     // ---- the subject, and what goes wrong in it -----------------------------
@@ -255,6 +269,7 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
             if (JSON.stringify(outcome) !== JSON.stringify(item.outcome ?? 'ok')) {
                 fail('the twin answers "' + item.name + '" otherwise', JSON.stringify(outcome) + ', the subject ' + JSON.stringify(item.outcome ?? 'ok'));
             }
+            item.compared = true;
         }
     }
 
@@ -373,8 +388,11 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                     if (answer.state !== 'restored') redoLess = true;
                     // What stands behind a loss comes after the word of it ('lost').
                     if (answer.state !== 'standing') standing();
-                    // What changed nothing and could not be replayed is behind the restored ones no more.
-                    if (answer.state === 'restored' && answer.restored === answer.of) for (const item of list.slice(begun)) if (!item.counts) item.stops = null;
+                    // A second loss can restore all of a shorter list before
+                    // the host has heard what stopped the first restore.
+                    if (answer.state === 'restored' && answer.restored === answer.of && answer.of === unsavedItems().length) {
+                        for (const item of list.slice(begun)) if (!item.counts) item.stops = null;
+                    }
                     break;
                 case 'held': held = event.notice; break;
                 case 'released': held = null; break;
@@ -496,6 +514,7 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
         if (FOR_A_LOSS.test(errorMessage ?? data?.error ?? nativeSession?.commitError?.message ?? '') || data?.rolledBackBy === 'error') return;
         item.made = true;
         const made = success && data?.error === undefined;
+        item.failedEdit = !made && !item.console && !item.step;
         // A statement that failed in the console may have written all the same.
         Object.assign(item, made ? item.effect(item.console ? data : { performed: true }) : { stops: item.console && item.effect({}).stops });
         // A view's history is its definitions, which a restore does not replay.
@@ -806,6 +825,7 @@ export async function runHostRandomCases({ binary, scratch, note }) {
     await check('random runs of the host against a twin that loses nothing', async (one) => {
         await batch([...first(24), 67, 271, 5631, 5653, 5896, 5994, 6045, 6342, 6642, 7808, 8209, 8284, 8405],
             seed => one(seed, { steps: seed === 8209 ? 60 : 30 }));
+        await batch([8593, 8663, 8771, 8921], seed => one(seed, { steps: 80 }));
     }, { losses: 100, back: 40, partly: 4, gone: 10, held: 8, saves: 100, cut: 1 });
     await check('the file goes away during a read, a change or a Save', async one => {
         await batch([...first(32), 37, 89, 97, 225, 282, 1158], one);
