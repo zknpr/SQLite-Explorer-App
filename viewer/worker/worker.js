@@ -12063,22 +12063,28 @@ const timesOpenedAgain = () => (openedAgain === 0 ? {} : { reopened: openedAgain
 /** Tells the kept changes what a message left in the open transaction, or that it ended it. */
 function noteForKeptChanges(handler, payload, succeeded, result, schemaBefore, consoleWrote) {
   const open = connectionInTransaction() === true;
+  // An error in autocommit (even one SQLite reports during a successful
+  // query) does not mean there was a session transaction to put back.
   if (handler === runQuery) {
     const [sql] = payload;
     if (sql === 'COMMIT' ? succeeded && !open : sql === 'ROLLBACK' && !open) keptChanges.emptied();
-    else if (!countsInHistory(handler, payload) && sql !== 'ROLLBACK') keptChanges.noteBarrier('unknown', succeeded);
+    else if (open && !countsInHistory(handler, payload) && sql !== 'ROLLBACK') keptChanges.noteBarrier('unknown', succeeded);
   } else if (handler === runConsole) {
     // A forced stop is the user's word that the unsaved changes go (native-host.js answerConsoleStop).
     if (result?.committed === true || (result?.rolledBackTo === 'transaction'
-      && (result.rolledBackBy !== 'error' || engineConsoleStop?.()?.discards === true))) keptChanges.emptied();
-    if (consoleWrote) {
+      && (result.rolledBackBy !== 'error' || engineConsoleStop?.()?.discards === true))) {
+      keptChanges.emptied();
+      // The run can open a new transaction after the user's COMMIT or ROLLBACK.
+      if (!open) return;
+    }
+    if (consoleWrote && (open || result?.rolledBackBy === 'error')) {
       // A failed statement took the transaction with it: those before it in the run went too.
       keptChanges.noteBarrier('console', result?.rolledBackBy === 'error' ? result.multiStatement === true : result?.mutated !== false);
     }
   } else if (handler === setPragma) {
     if (payload[0] === 'temp_store') {
       if (succeeded) keptChanges.emptied();
-    } else if (!CONNECTION_PRAGMAS.has(payload[0])) {
+    } else if (open && !CONNECTION_PRAGMAS.has(payload[0])) {
       keptChanges.noteBarrier('pragma', succeeded);
     }
   } else if (handler === dropHistoryEntries) {

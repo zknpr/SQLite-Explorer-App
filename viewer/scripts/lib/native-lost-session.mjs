@@ -614,6 +614,29 @@ const CASES = [
             same(codes(), 'a b c', 'the file');
         }
     },
+    ...['standalone', 'COMMIT', 'ROLLBACK', 'new transaction'].map(how => ({
+        name: 'export after a completed write, ' + how,
+        async run({ host, call, bridge, side, dbPath, codes, told, held, partly }) {
+            const csv = dbPath + '.csv';
+            const pending = how === 'new transaction';
+            const saved = how === 'COMMIT' || pending;
+            if (how === 'standalone') {
+                const seed = "CREATE TABLE u(n); WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i<10) INSERT INTO u SELECT i FROM s";
+                same(await call('runQuery', seed), 'ok', 'the standalone query');
+            } else {
+                const end = pending ? "COMMIT; UPDATE t SET code = 'two' WHERE id = 2" : how;
+                const run = await host.invoke('runConsole', ["UPDATE t SET code = 'first' WHERE id = 1; " + end + "; SELECT * FROM absent", {}]);
+                refusedFor(run.error, /no such table/, 'the last statement');
+            }
+            bridge.nativeExportTable = async (_id, json) => {
+                await side.exportTable(JSON.parse(json), csv);
+                return { success: true, savedAs: 't.csv' };
+            };
+            same([codes(), host.hasUnsavedChanges(), told, partly, held()], [saved ? 'first b c' : 'a b c', pending, [], [], false], 'before export');
+            same(await call('exportTable', { table: 't' }, [], null, null, { format: 'csv', header: false }), 'ok', 'the export');
+            same(readFileSync(csv, 'utf8').trim().split(/\r?\n/), [saved ? '1,first' : '1,a', pending ? '2,two' : '2,b', '3,c'], 'the CSV');
+        }
+    })),
     {
         name: 'the shell waits to export a table while changes are held for a conflict',
         async run({ host, edit, loseByExport, other, page, held, side, dbPath }) {

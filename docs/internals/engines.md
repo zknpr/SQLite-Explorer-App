@@ -528,7 +528,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   and left the schema as it was sets none. An entry the page let go of stays in the copy. The list and the copy are
   given up by a COMMIT that succeeded and by the user's own discard (a console `ROLLBACK`, Stop and discard, Refresh
   From Disk, a reopen), by nothing else. SQLite ending the transaction is told from both by a statement that failed and
-  left none open (`failuresOutsideTransaction`); an end with no such failure gives the list up, with a line on stderr.
+  left none open (`failuresOutsideTransaction`). An end with no such failure gives the list up, with a line on stderr.
+  Outside a transaction an error alone creates no entry. After a console COMMIT or ROLLBACK only a new open
+  transaction can leave changes to keep, even when a later statement of the same run fails.
 - **The host and a lost session** (`desktop-host.js` `hearOfLoss`, `putBack`). In the turn of the call whose answer
   counted the loss, before that call settles and before the next one is sent, the host asks for
   `restoreUnsavedChanges`. The loss can come between frames or the answer carrying the count can go missing.
