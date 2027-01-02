@@ -93,6 +93,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   compiles, before it runs: a virtual table is opened then and reads its own tables (`trackConsoleTransaction`
   `settle`). It can also go around a statement that succeeded, at a read of the run's own, including its
   last check of the console mark and the history it dropped. Only after these reads does the run answer.
+  Between statements the native worker stops as soon as the transaction disappears without an explicit
+  end (`assertContinues`). It checks before a statement can write, including a pragma that acts while it
+  compiles. Only after a deliberate end can a later write begin a new transaction in the same run.
   It reports an error and says `rolledBackBy: 'error'` for the first transaction, or `rolledBackLater` for
   changes after the run's own COMMIT or ROLLBACK. The transaction a cell read session's own savepoint began holds no change, so its end is no loss
   (`readBeganSession`); one that ends while the session only sits inside the unsaved changes' transaction is.

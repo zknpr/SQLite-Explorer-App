@@ -7,7 +7,9 @@
  * A read asks for it: SELECT 'lose:<what>:<n>', where the n-th call from there
  * on that <what> counts is the one that fails. any: every call; keep: those
  * that copy a history entry; drops: those that check dropped history;
- * mark: a console run's last check of its mark; vacuum: a read of auto_vacuum;
+ * mark: a console run's last check of its mark; counters, lines: the console's
+ * mutation counters and its bounded reads; pages: the console's page count;
+ * vacuum: a read of auto_vacuum;
  * commit: a COMMIT; page: those that read a page of
  * the table big; header: only a direct read of the file fails; off: none.
  * slow: nothing fails, the next copy of an entry takes <n> ms longer.
@@ -36,7 +38,7 @@ const PREFIX = String.raw`import { Database as LaneDatabase } from 'tjs:sqlite';
   const needsFile = (sql) => /\bmain\b/i.test(sql) || !/^\s*(?:BEGIN|ROLLBACK|SAVEPOINT|RELEASE|PRAGMA)\b|sqlite_explorer_keep_|\btemp\b/i.test(sql);
   const { prepare, exec, allAsync } = LaneDatabase.prototype;
   const arm = (sql) => {
-    const asked = /'lose:(any|keep|drops|mark|vacuum|commit|page|slow|off|die|die-cached|header):([0-9]+)'/.exec(String(sql));
+    const asked = /'lose:(any|keep|drops|mark|counters|lines|pages|vacuum|commit|page|slow|off|die|die-cached|header):([0-9]+)'/.exec(String(sql));
     if (asked) { what = asked[1]; left = Number(asked[2]); }
     return asked !== null;
   };
@@ -52,6 +54,9 @@ const PREFIX = String.raw`import { Database as LaneDatabase } from 'tjs:sqlite';
     if (what === 'off' || what === 'header' || /query_only/.test(String(sql)) || String(sql) === 'ROLLBACK' || (/^(keep|slow)$/.test(what) && !/sqlite_explorer_keep_begin/.test(String(sql)))
       || (what === 'drops' && !/^SELECT id FROM temp\."__sqlx_history" WHERE id IN/.test(String(sql)))
       || (what === 'mark' && !/^DELETE FROM temp\."__sqlx_console_mark"/.test(String(sql)))
+      || (what === 'counters' && !(db.inTransaction && /^SELECT total_changes\(\) \|\|/.test(String(sql))))
+      || (what === 'lines' && !/^WITH "__sqlx_console_rows"/.test(String(sql)))
+      || (what === 'pages' && !/^PRAGMA main\.page_count$/i.test(String(sql)))
       || (what === 'vacuum' && !/^PRAGMA auto_vacuum$/i.test(String(sql)))
       || (what === 'commit' && String(sql) !== 'COMMIT') || (what === 'page' && !/"big"[^]* LIMIT /.test(String(sql)))) return;
     if (what === 'slow') {

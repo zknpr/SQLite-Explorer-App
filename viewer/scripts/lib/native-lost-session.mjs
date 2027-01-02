@@ -647,6 +647,44 @@ const CASES = [
             same([codes(), host.hasUnsavedChanges()], [expected, false], 'after Save');
         }
     })),
+    ...['', 'COMMIT', 'ROLLBACK'].flatMap(end => ['counters', 'lines', 'uninterrupted'].map(at => ({
+        name: 'two console writes with a read between them, ' + (end || 'session') + ', ' + at,
+        losing: true,
+        async run({ host, edit, page, codes, told, partly, held }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            const sql = (end ? end + '; ' : '') +
+                "UPDATE t SET code = 'two' WHERE id = 2" + (at === 'uninterrupted' ? '' : " AND 'lose:" + at + ":1' <> ''") +
+                "; SELECT * FROM t; UPDATE t SET code = 'third' WHERE id = 3";
+            const run = await host.invoke('runConsole', [sql, {}]);
+            const both = at === 'uninterrupted';
+            const expected = (end === 'ROLLBACK' ? 'a' : 'first') + (both ? ' two third' : ' b c');
+            same([await page(), codes(), host.hasUnsavedChanges()], [expected, end === 'COMMIT' ? 'first b c' : 'a b c', both || !end],
+                'the page and file before Save');
+            same([run.committed, run.pendingAtEnd, !!run.error], [end === 'COMMIT', both, !both], 'the console result');
+            if (!both) refusedFor(run.notice ?? 'ok', end ? /rolled back what the run changed after/ : /This run changed nothing/, 'the notice');
+            same([told, partly, held()], [[], [], false], 'no other loss');
+            await host.saveToDisk();
+            same([codes(), host.hasUnsavedChanges()], [expected, false], 'after Save');
+        }
+    }))),
+    ...['counters', 'pages', 'uninterrupted'].map(at => ({
+        name: 'a console change of the file header waits for Save, ' + at,
+        losing: true,
+        async run({ host, other, edit, page, codes, told, partly, held, loseNext }) {
+            const version = () => other.prepare('PRAGMA user_version').get().user_version;
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            const changed = at === 'uninterrupted';
+            // The first two calls prepare and read the baseline counters.
+            if (!changed) await loseNext(at, at === 'counters' ? 3 : 1);
+            const run = await host.invoke('runConsole', ['PRAGMA user_version = 77', {}]);
+            same([version(), codes(), await page(), host.hasUnsavedChanges()], [0, 'a b c', 'first b c', true], 'before Save');
+            same([!!run.error, run.mutated], [!changed, changed], 'the console result');
+            if (!changed) refusedFor(run.notice ?? 'ok', /This run changed nothing/, 'the notice');
+            same([told, partly, held()], [[], [], false], 'no other loss');
+            await host.saveToDisk();
+            same([version(), codes(), host.hasUnsavedChanges()], [changed ? 77 : 0, 'first b c', false], 'after Save');
+        }
+    })),
     ...['before', 'after', 'autocommit', 'uninterrupted'].map(when => ({
         name: 'reading the setting of auto_vacuum, ' + when,
         losing: true,

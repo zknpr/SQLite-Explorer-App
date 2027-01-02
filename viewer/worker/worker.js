@@ -3157,6 +3157,7 @@ function readOnlyConsoleRefusal(keyword, compiled = false) {
  */
 const CONSOLE_MARK_TABLE = 'temp."__sqlx_console_mark"';
 let consoleMarkRun = 0;
+const CONSOLE_ROLLBACK = 'SQLite rolled back the transaction during the run.';
 /**
  * What a console run did, statement by statement: to the transaction open
  * when it started, and to the database. connectionInTransaction runs no
@@ -3195,6 +3196,7 @@ function trackConsoleTransaction(countersAtStart, startsAtFile) {
   const atStart = connectionInTransaction();
   let startLive = atStart === true;
   let inTxn = atStart;
+  let interrupted = false;
   // Savepoints this run made and still holds, oldest first, each with the
   // pending state it was made in (SQLite names compare ASCII-case-
   // insensitively, the most recent of a name first).
@@ -3227,6 +3229,11 @@ function trackConsoleTransaction(countersAtStart, startsAtFile) {
     /** The counters after the run's own write between two statements (its mark), which is no statement's change. */
     rebase(now) { counters = now; },
     get pendingAtEnd() { return pending && connectionInTransaction() === true; },
+    // A read of our own can fail and take the transaction with it. Only a
+    // deliberate end lets the script continue in another transaction.
+    assertContinues() {
+      if (interrupted || (inTxn === true && connectionInTransaction() === false)) throw new Error(CONSOLE_ROLLBACK);
+    },
     /**
      * Before the PRAGMA at `from` compiles, which is where some act: the value
      * that shows a change of the file's header (headerMeasure). A semicolon in
@@ -3297,6 +3304,7 @@ function trackConsoleTransaction(countersAtStart, startsAtFile) {
         const committed = succeeded && (keyword === 'COMMIT' || keyword === 'END' || keyword === 'RELEASE');
         // Also behind a statement that succeeded: a failure around it that is caught on purpose (a column probe's).
         const byError = !committed && !(succeeded && keyword === 'ROLLBACK');
+        if (byError) interrupted = true;
         if (!committed) atFile = transactionBeganAtFile && succeeded && keyword === 'ROLLBACK';
         transactionBeganAtFile = false;
         if (committed) kept = kept || pending;
@@ -3879,6 +3887,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   const openSessionAgain = (text) => {
     if (!import.meta.env.DESKTOP_NATIVE_ENGINE || consoleTransaction.state.ended === null
       || connectionInTransaction() !== false || !belongsInSession(stripSqlComments(text))) return;
+    consoleTransaction.assertContinues();
     runForSession('BEGIN');
     openedForStatement = true;
   };
@@ -4005,6 +4014,8 @@ async function runConsole(sql, options = {}, cancellationFlag) {
             + 'while compiling the statement. Run the PRAGMA without EXPLAIN to change it.'
           );
         }
+        // Check before prepare as well as step. A pragma can act during either.
+        if (import.meta.env.DESKTOP_NATIVE_ENGINE && mayWrite) consoleTransaction.assertContinues();
         const step = iterator.next();
         if (step.done) break;
         const statement = step.value;
@@ -4025,6 +4036,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           // step that produced a row proves the statement HAS columns, and the
           // DML branch below would have stepped anyway.
           let headers = statement.getColumnNames();
+          if (import.meta.env.DESKTOP_NATIVE_ENGINE && !read) consoleTransaction.assertContinues();
           let probed = false;
           let hasRow = false;
           if (headers.length === 0) {
@@ -4188,6 +4200,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
           // RAISE(ROLLBACK)), which can bring back rows a key-order read never saw.
           if (openBefore && connectionInTransaction() === false && !commitsWhatItEnds) keyOrderConsoleDrops += 1;
           currentStatementText = null;
+          if (import.meta.env.DESKTOP_NATIVE_ENGINE) consoleTransaction.assertContinues();
           endUnusedSession('COMMIT');
         } finally {
           // iterateStatements()'s own next() frees the previous statement
@@ -4342,7 +4355,7 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   const rollback = consoleRollbackAnswer(consoleTransaction.state, markGone);
   const { byError, later } = consoleTransaction.state;
   const failure = import.meta.env.DESKTOP_NATIVE_ENGINE && (byError || later)
-    ? { error: dropError || 'SQLite rolled back the transaction during the run.', ...(later ? { rolledBackLater: true } : {}) }
+    ? { error: dropError || CONSOLE_ROLLBACK, ...(later ? { rolledBackLater: true } : {}) }
     : {};
   const notice = consoleNotice(untimedWriteNotice(untimedPastDeadlineMs), ignoredForeignKeysNotice(ignoredForeignKeys));
   return fitConsoleAnswer({ results, statementsSkipped, ...metadata, ...notice, ...rollback, ...failure });
