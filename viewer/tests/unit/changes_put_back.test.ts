@@ -735,7 +735,7 @@ for (const held of [false, true]) test('a sidecar that ends in the middle of a r
   if (held) {
     await assert.rejects(first, /disk I\/O error/);
     ended = true;
-    await host.tryHeldChanges(host.activeDatabaseId());
+    await assert.rejects(host.tryHeldChanges(host.activeDatabaseId()), /stopped .* Changes that were not saved are lost/);
     assert.deepEqual(told('changesHeld').at(-1), { dbId: host.activeDatabaseId(), name: 'a.db', held: false, back: false });
   } else {
     await assert.rejects(first, /stopped .* Changes that were not saved are lost/);
@@ -747,6 +747,29 @@ for (const held of [false, true]) test('a sidecar that ends in the middle of a r
   assert.match((await host.saveToDisk() as Content).message, /stopped .* Changes that were not saved are lost/);
   assert.deepEqual(engine.saved, []);
 });
+
+for (const action of ['Save', 'Try again']) {
+  for (const end of ['replaced', 'stopped', 'closed']) {
+    test(action + ' on held changes reports a database ' + end + ' during the restore', async () => {
+      const { host, edit, failNext, answers, engine } = await keepingSession();
+      await edit('one');
+      failNext('getTableInfo');
+      answers.push(refused('conflict'));
+      await assert.rejects(read(host), /disk I\/O error/);
+      const id = host.activeDatabaseId()!;
+      engine.before = async ({ targetMethod }) => {
+        if (targetMethod !== 'restoreUnsavedChanges') return;
+        if (end === 'closed') {
+          await host.closeDatabase(id);
+          return;
+        }
+        throw new Error(end === 'replaced' ? 'ERR_NATIVE_FILE_CHANGED: another file' : 'ERR_NATIVE_SIDECAR_EXITED: ended');
+      };
+      await assert.rejects(action === 'Save' ? host.saveToDisk() : host.tryHeldChanges(id), new RegExp(end));
+      assert.deepEqual(engine.saved, []);
+    });
+  }
+}
 
 test('Auto-Commit: a change whose Save failed and could not be put back is held, and the change is answered as made', async () => {
   const { host, edit, failNext, answers, told } = await keepingSession({}, { instantCommit: 'always' });

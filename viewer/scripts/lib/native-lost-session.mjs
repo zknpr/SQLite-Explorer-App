@@ -79,6 +79,30 @@ const CASES = [
             same(codes(), 'first second c', 'the file');
         }
     },
+    ...['back', 'away', 'replaced', 'stopped'].map(end => ({
+        name: 'Save while waiting for changes and the file or its engine is ' + end,
+        async run({ host, edit, bridge, other, codes, held }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            const { nativeRpc } = bridge;
+            let restores = 0;
+            bridge.nativeRpc = async (id, json) => {
+                if (JSON.parse(json).content.targetMethod === 'restoreUnsavedChanges') {
+                    if (++restores === 1) other.exec("UPDATE t SET code = 'theirs' WHERE id = 1");
+                    else if (end === 'back') other.exec("UPDATE t SET code = 'a' WHERE id = 1");
+                    else if (end === 'away') throw new Error('ERR_NATIVE_FILE_UNREACHABLE: file away');
+                    else if (end === 'replaced') throw new Error('ERR_NATIVE_FILE_CHANGED: another file');
+                    else throw new Error('ERR_NATIVE_SIDECAR_EXITED: ended');
+                }
+                return nativeRpc(id, json);
+            };
+            await host.invoke('runConsole', ["INSERT OR ROLLBACK INTO t VALUES (2, 'x')", {}]);
+            same([held(), host.hasUnsavedChanges(), codes()], [true, true, 'theirs b c'], 'a conflict');
+            const result = await host.saveToDisk().then(answer => answer.success, error => error.message);
+            if (end === 'back') same(result, true, 'Save');
+            else refusedFor(result, end === 'away' ? /cannot be read/ : new RegExp(end), 'Save');
+            same(codes(), end === 'back' ? 'first b c' : 'theirs b c', 'the file');
+        }
+    })),
     {
         name: 'the file answers again on the same connection, with the entire transaction intact',
         losing: true,

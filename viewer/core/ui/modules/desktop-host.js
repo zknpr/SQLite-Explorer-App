@@ -2271,7 +2271,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         if (held === null) return Promise.resolve('all');
         clearTimeout(held.timer);
         held.timer = null;
-        held.trying ??= runNativeTurn(entry, 'restoreUnsavedChanges', (nativeDbId) => (entry.held === held ? putBack(entry, nativeDbId) : 'gone'))
+        held.trying ??= runNativeTurn(entry, 'restoreUnsavedChanges', async (nativeDbId) => {
+            const kept = entry.held === held ? await putBack(entry, nativeDbId) : 'gone';
+            // Retirement releases the hold and clears the history too. A Save
+            // waiting for this answer must still hear why the session ended.
+            if (entry.invalidatedError) throw entry.invalidatedError;
+            if (!runsOn(entry, nativeDbId)) throw closedEntryError(entry, 'Restore unsaved changes');
+            if (kept === 'gone') throw new Error('The database changed while its unsaved changes were being restored. Try again.');
+            return kept;
+        })
             .finally(() => {
                 held.trying = null;
                 if (entry.held === held) waitForHeld(entry);
@@ -6026,8 +6034,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         /** Asks for the unsaved changes of `dbId` again that could not be put back (holdChanges); answers whether that is over. */
         async tryHeldChanges(dbId) {
             const entry = databases.get(dbId);
-            if (entry?.held) await tryHeld(entry);
-            return !entry?.held;
+            if (!entry) return false;
+            if (entry.invalidatedError) throw entry.invalidatedError;
+            if (entry.held) await tryHeld(entry);
+            return !entry.held;
         },
         /** Gives them up, once the user has said so again. */
         async discardHeldChanges(dbId) {
