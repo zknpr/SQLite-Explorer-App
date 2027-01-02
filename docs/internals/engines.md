@@ -555,8 +555,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     itself, and the page is loaded again. A change answered as made that went with the loss fails (`CHANGE_NOT_KEPT`).
   - Only the first of them are back (`stoppedBy`): the undo history follows (`followPartialRestore`), a Save asked for
     before is refused, and a message that stays says how many are left and why (`changesPartlyBack`).
-  - Refused, or no answer from a sidecar that lives: they are held (`holdChanges`). The page shows the file without them
-    and says so below the table (`changesHeld`), and the history stays as it is, so the tab, the title, Close, Quit, an
+  - Refused, or no answer from a sidecar that lives: they are held (`holdChanges`). A refusal leaves the file without them.
+    A missing reply can leave all or some already visible, even if the shell cannot send the next try.
+    Until it hears back the line below the table (`changesHeld`) says they may be missing.
+    The history stays as it is, so the tab, the title, Close, Quit, an
     update and the shell still see unsaved changes. Whatever would change, save or export the file is refused at its turn
     (`ANSWERED_WHILE_HELD` is what is not). `unreadable` is tried again every 2 seconds, after a minute every 10, and when a page of
     the table is read; the other refusals have the buttons Try again and Discard changes. A Save tries first. What gives

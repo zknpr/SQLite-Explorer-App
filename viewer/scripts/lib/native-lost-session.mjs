@@ -182,6 +182,25 @@ const CASES = [
             same(rollbacks, end.startsWith('away') ? 2 : 1, 'attempts');
         }
     })),
+    ...[false, true].map(partial => ({
+        name: 'the notice before confirmation of a ' + (partial ? 'partial' : 'full') + ' restore',
+        async run({ host, edit, losing, page, codes, heldNotice, partly }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            if (partial) await host.invoke('runConsole', ["UPDATE t SET code = 'second' WHERE id = 2", {}]);
+            await losing('restoreUnsavedChanges', async () => {
+                await host.invoke('runConsole', ["INSERT OR ROLLBACK INTO t VALUES (2, 'x')", {}]);
+                same([await page(), codes(), host.hasUnsavedChanges()], ['first b c', 'a b c', true], 'while waiting');
+                const { text, held, choices } = heldNotice();
+                same([held, choices, text.includes('may be missing from the table')], [true, false, true], text);
+                same(partly, [], 'still waiting for the answer');
+            });
+            await host.tryHeldChanges(host.activeDatabaseId());
+            same([heldNotice().held, heldNotice().back, host.hasUnsavedChanges()], [false, !partial, true], 'confirmed');
+            same(partly.map(({ restored, of }) => [restored, of]), partial ? [[1, 2]] : [], 'the notice');
+            await host.saveToDisk();
+            same(codes(), 'first b c', 'the file');
+        }
+    })),
     ...['back', 'away', 'replaced', 'stopped'].map(end => ({
         name: 'Save while waiting for changes and the file or its engine is ' + end,
         async run({ host, edit, bridge, other, codes, held }) {
@@ -1179,14 +1198,14 @@ export async function runLostSessionCases({ binary, scratch, note, only }) {
         const told = [];
         const partly = [];
         const progress = [];
-        let holding = false;
+        let heldNotice = { held: false };
         try {
             other.exec(TABLES);
             if (rollbackJournal) other.exec('PRAGMA journal_mode = DELETE');
             await host.start();
             host.setWebviewMethods({ refreshContent: async () => ({ success: true }), changesLost: async (notice) => { told.push(notice); },
                 saveProgress: async (notice) => { progress.push(notice.state); },
-                changesPartlyBack: async (notice) => { partly.push(notice); }, changesHeld: async (notice) => { holding = notice.held; } });
+                changesPartlyBack: async (notice) => { partly.push(notice); }, changesHeld: async (notice) => { heldNotice = notice; } });
             await host.openFromShellPath(dbPath);
             if ((await host.invoke('initialize', []))?.engine !== 'native') throw new Error('not opened natively');
             const call = (method, ...args) => host.invoke(method, args).then(() => 'ok', error => String(error?.message ?? error));
@@ -1203,7 +1222,8 @@ export async function runLostSessionCases({ binary, scratch, note, only }) {
                     const result = await withoutLog(dbPath, () => side.exportTable(args, dbPath + '.csv').then(() => 'ok', error => error.message));
                     refusedFor(result, /disk I\/O error/, 'the export');
                 },
-                held: () => holding,
+                held: () => heldNotice.held,
+                heldNotice: () => heldNotice,
                 /** The next call on the connection fails and takes the transaction (native-losing-bundle.mjs). */
                 loseNext: (what = 'page', at = 1) => [...sidecars.values()].at(-1).rpc(JSON.stringify({ channel: 'rpc', content: {
                     kind: 'invoke', messageId: 'lane_arm', targetMethod: 'runQuery', payload: [`SELECT 'lose:${what}:${at}'`]

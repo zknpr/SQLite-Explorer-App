@@ -1636,7 +1636,21 @@ try {
             + 'another program has changed the same data in the file. Choose Try again or Discard changes below the table.');
         assert.deepEqual(await notice.locator('button').allInnerTexts(), ['Try again', 'Discard changes']);
         assert.match(await title(), /Edited/);
+        const checkChoices = async () => {
+            const [retry, discard] = await notice.locator('button').evaluateAll(buttons => buttons.map(button => {
+                const { top, bottom, left, right } = button.getBoundingClientRect();
+                return { top, bottom, left, right };
+            }));
+            assert.equal(retry.top, discard.top, 'the two choices stay together when the message wraps');
+            assert.ok(retry.right <= discard.left && discard.right <= shown.viewportSize().width && discard.bottom <= shown.viewportSize().height);
+        };
+        await checkChoices();
         await shown.screenshot({ path: join(evidence, '10-changes-kept.png') });
+        const size = shown.viewportSize();
+        await shown.setViewportSize({ width: 800, height: 500 });
+        await checkChoices();
+        await shown.screenshot({ path: join(evidence, '10-changes-kept-small.png') });
+        await shown.setViewportSize(size);
         await set({ says: { restoreUnsavedChanges: [{ success: true, data: back }] } });
         // The page loads the table again at the same time, whose own line may follow at once.
         await shown.evaluate(() => {

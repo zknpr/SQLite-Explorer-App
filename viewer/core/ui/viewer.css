@@ -1105,12 +1105,19 @@ button.section-title:focus-visible,
     overflow-wrap: anywhere;
 }
 
+/* Wrap the message without separating Try again and Discard changes. */
+.unsaved-notice:not([hidden]) {
+    display: flex;
+    align-items: center;
+}
+
 /* A Save that waits for another program: nothing is wrong yet. */
 .unsaved-notice.waiting {
     color: var(--text-primary);
 }
 
 .unsaved-notice .btn-secondary {
+    flex: none;
     margin-left: 8px;
     padding: 1px 8px;
     font-size: 12px;

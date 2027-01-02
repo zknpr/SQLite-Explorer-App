@@ -77,8 +77,8 @@ export function showChangesPartlyBack({ name, restored, of, stoppedBy }) {
 }
 
 /**
- * The line of a database whose unsaved changes are kept, but not in what the
- * table shows; `text` says why. With `choices` nothing ends that by itself, and
+ * The line of a database waiting for a restore or its confirmation.
+ * `text` says why. With `choices` nothing ends that by itself, and
  * the line offers to try again or to give them up. `held` false: it is over,
  * and `back` where they are in the database again.
  */

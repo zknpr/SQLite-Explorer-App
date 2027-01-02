@@ -2057,9 +2057,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     : { state: 'refused', code: 'failed', message: back.errorMessage, of: 0, own: 0, open: false };
         } catch (error) {
             const failure = nativeCallFailed(entry, nativeDbId, 'restoreUnsavedChanges', error);
-            // No answer, and the sidecar may have them back: it says the same again when it is asked again.
+            // The sidecar may already have restored some or all of them.
+            // A later refusal before dispatch leaves that answer unknown.
+            const unconfirmed = !isShellError(failure, 'ERR_NATIVE_FILE_UNREACHABLE') || entry.held?.unconfirmed === true;
             answer = isShellError(failure, 'ERR_NATIVE_METHOD_UNLISTED') ? null
-                : { state: 'refused', code: 'unreadable', message: errorText(failure), of: 0, own: 0, open: false };
+                : { state: 'refused', code: 'unreadable', unconfirmed, message: errorText(failure), of: 0, own: 0, open: false };
         }
         // Closed or retired meanwhile, which told the user what it had to.
         if (!runsOn(entry, nativeDbId)) return 'gone';
@@ -2294,21 +2296,23 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
 
     /**
      * The unsaved changes could not be put back: the sidecar keeps them, and the
-     * database in front of the user is the file without them. The history, and
+     * database in front of the user is the file without them, unless only
+     * the reply went missing. The history, and
      * with it every mark and question of unsaved changes, stays as it is. Until
      * they are back or given up nothing may change, save or export the file
      * (runNativeTurn). `failed`: whether the call that lost them had failed (keptBy).
      */
-    function holdChanges(entry, { code, message }, failed) {
+    function holdChanges(entry, { code, message, unconfirmed = false }, failed) {
         entry.nativeTxnOpen = false;
         const first = entry.held === null;
         entry.held ??= { since: Date.now(), timer: null, trying: null, failed };
-        Object.assign(entry.held, { code, message });
+        Object.assign(entry.held, { code, message, unconfirmed });
         if (endSaveWait(entry)) tellSave(entry, 'ended');
         entry.saveLine = null;
         notifyWebview('changesHeld', [{
             dbId: entry.dbId, name: entry.currentName, held: true,
-            text: `The unsaved changes to ${entry.currentName} are not in what is shown. ${whyHeld(entry, 'They')}`,
+            text: code === 'unreadable' ? whyHeld(entry, `The unsaved changes to ${entry.currentName}`)
+                : `The unsaved changes to ${entry.currentName} are not in what is shown. ${whyHeld(entry, 'They')}`,
             // One the file's return ends by itself needs no answer.
             choices: code !== 'unreadable'
         }]).catch(notifyError => console.warn('changesHeld notification failed:', notifyError));
@@ -2320,9 +2324,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     /** Why the changes are not back, and what to do. */
-    function whyHeld({ held: { code, message } }, they = 'The unsaved changes') {
+    function whyHeld({ held: { code, message, unconfirmed } }, they = 'The unsaved changes') {
         switch (code) {
-            case 'unreadable': return `${they} are kept: the file cannot be read right now. They come back by themselves as soon as it can be.`;
+            case 'unreadable': return unconfirmed
+                ? `${they} may be missing from the table. SQLite Explorer will check again automatically.`
+                : `${they} are on hold because the file cannot be read right now. SQLite Explorer will try again automatically.`;
             case 'conflict': return `${they} are kept: another program has changed the same data in the file. Choose Try again or Discard changes below the table.`;
             case 'full': return `${they} are kept: there is no room for them on the disk. Make room, then choose Try again below the table, or Discard changes.`;
             default: return `${they} are kept, but could not be put back (${String(message).replace(/[.\s]+$/, '')}). Choose Try again or Discard changes below the table.`;

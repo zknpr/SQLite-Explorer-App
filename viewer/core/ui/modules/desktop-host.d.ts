@@ -329,9 +329,9 @@ export interface DesktopHost {
      * - `changesPartlyBack({ dbId, name, restored, of, stoppedBy })` — SQLite ended
      *   the session by itself, and only the first `restored` of `of` unsaved
      *   changes could be put back: the next one, `stoppedBy`, could not.
-     * - `changesHeld({ dbId, name, held, text, choices, back })` — the unsaved
-     *   changes are kept but not in the database, which shows the file without
-     *   them, for the reason in `text`. With `choices` only the user can end it
+     * - `changesHeld({ dbId, name, held, text, choices, back })` — the restore
+     *   was refused or has yet to be confirmed, as explained in `text`. Some
+     *   edits can already be visible. With `choices` only the user can end it
      *   (host.tryHeldChanges, host.discardHeldChanges). `held` false: it is over,
      *   and `back` says that they are in the database again.
      * - `saveProgress({ dbId, name, state, reason? })` — where a Save stands that

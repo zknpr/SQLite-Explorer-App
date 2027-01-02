@@ -841,6 +841,7 @@ test('held while the file cannot be read: tried again by itself, every 2 s and a
   const tries = () => order().filter(method => method === 'restoreUnsavedChanges').length;
   const pass = async (ms: number) => { t.mock.timers.tick(ms); await pause(); };
   assert.deepEqual([tries(), told('changesHeld')[0].choices], [1, false]);
+  assert.match(told('changesHeld')[0].text, /a\.db are on hold because the file cannot be read right now/);
   await pass(1900);
   assert.equal(tries(), 1);
   await pass(100);
@@ -875,6 +876,17 @@ test('no answer to the restore while the sidecar lives: held, and tried again', 
   failNext('getTableInfo');
   await assert.rejects(read(host));
   assert.deepEqual([told('changesHeld').at(-1)!.held, host.hasUnsavedChanges()], [true, true]);
+  const notice = told('changesHeld').at(-1)!.text;
+  assert.match(notice, /a\.db may be missing from the table/);
+  assert.doesNotMatch(notice, /cannot be read|are not in what is shown/);
+  await assert.rejects(edit('two'), /may be missing from the table/);
+  bridge.nativeRpc = async (id: string, json: string) => {
+    if (JSON.parse(json).content.targetMethod === 'restoreUnsavedChanges') throw new Error('ERR_NATIVE_FILE_UNREACHABLE: file away');
+    return nativeRpc(id, json);
+  };
+  await assert.rejects(host.saveToDisk(), /may be missing from the table/);
+  assert.equal(told('changesHeld').at(-1)!.text, notice);
+  bridge.nativeRpc = nativeRpc;
   await host.tryHeldChanges(host.activeDatabaseId());
   assert.deepEqual([told('changesHeld').at(-1)!.held, host.hasUnsavedChanges(), told('changesLost')], [false, true, []]);
 });
