@@ -561,7 +561,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     (`ANSWERED_WHILE_HELD` is what is not). `unreadable` is tried again every 2 seconds, after a minute every 10, and when a page of
     the table is read; the other refusals have the buttons Try again and Discard changes. A Save tries first. What gives
     them up, in the engine too: Discard changes and Refresh From Disk (`ROLLBACK`, `initializeDatabase`), and a close.
-    If the database closes or the shell retires it during a retry, Try again and Save both fail. Closing the
+    If a read ahead of that retry already put the same changes back in full, the retry accepts its result
+    while that transaction remains open and no further loss was reported. If the database closes or the
+    shell retires it during a retry, Try again and Save both fail. Closing the
     connection clears the hold and the history even when the file contains none of those edits.
   - `lost`, `standing`, `nothing` with changes unsaved, an answer that is not understood, or a sidecar without the
     method: told as a loss (`noteLostSession`). The history is cleared, a waiting Save ends, the table is loaded again and a message that stays

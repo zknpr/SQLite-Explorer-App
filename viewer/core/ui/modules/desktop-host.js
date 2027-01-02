@@ -2355,6 +2355,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         clearTimeout(held.timer);
         held.timer = null;
         held.trying ??= runNativeTurn(entry, 'restoreUnsavedChanges', async (nativeDbId) => {
+            // A read ahead of this turn can hear of another rollback and
+            // restore this very hold. Only that open transaction counts.
+            if (entry.held === null && held.restored === entry.lostSessions && entry.nativeTxnOpen) return 'all';
             const kept = entry.held === held ? await putBack(entry, nativeDbId) : 'gone';
             // Retirement releases the hold and clears the history too. A Save
             // waiting for this answer must still hear why the session ended.
@@ -2374,6 +2377,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     function releaseHeld(entry, back = false) {
         if (entry.held === null) return;
         clearTimeout(entry.held.timer);
+        if (back) entry.held.restored = entry.lostSessions;
         entry.held = null;
         notifyWebview('changesHeld', [{ dbId: entry.dbId, name: entry.currentName, held: false, back }])
             .catch(notifyError => console.warn('changesHeld notification failed:', notifyError));

@@ -909,6 +909,40 @@ for (const held of [false, true]) test('a sidecar that ends in the middle of a r
 });
 
 for (const action of ['Save', 'Try again']) {
+  for (const [result, amount] of [['all', 'both'], ['part', 'one'], ['lost', 'neither']]) {
+    test(action + ' on two held edits follows a read that restored ' + amount, async () => {
+      const { host, edit, failNext, answers, engine, order, told } = await keepingSession();
+      await edit('one');
+      await edit('two');
+      failNext('getTableInfo');
+      answers.push(refused('unreadable'));
+      await assert.rejects(read(host), /disk I\/O error/);
+      answers.splice(0);
+      if (result === 'part') answers.push(part(1, 2));
+      if (result === 'lost') answers.push({ state: 'lost', of: 2, open: false });
+      let queued: Promise<unknown> | undefined;
+      engine.before = ({ targetMethod }) => {
+        if (targetMethod === 'restoreUnsavedChanges' && !queued) {
+          queued = action === 'Save' ? host.saveToDisk() : host.tryHeldChanges(host.activeDatabaseId());
+        }
+      };
+      failNext('getTableInfo');
+      await assert.rejects(read(host), /disk I\/O error/);
+      assert.ok(queued);
+      if (result === 'all') {
+        const answer = await queued;
+        assert.equal(action === 'Save' ? (answer as Content).success : answer, true);
+      } else {
+        await assert.rejects(queued, /changed while|were discarded|was not saved/);
+        assert.equal(told(result === 'part' ? 'changesPartlyBack' : 'changesLost').length, 1);
+      }
+      const saved = action === 'Save' && result === 'all';
+      assert.equal(order().filter(name => name === 'restoreUnsavedChanges').length, 2);
+      assert.equal(engine.pending.length, result === 'all' ? 2 : result === 'part' ? 1 : 0);
+      assert.deepEqual(engine.saved, saved ? [2] : []);
+      assert.equal(host.hasUnsavedChanges(), !saved && result !== 'lost');
+    });
+  }
   for (const end of ['replaced', 'stopped', 'closed']) {
     test(action + ' on held changes reports a database ' + end + ' during the restore', async () => {
       const { host, edit, failNext, answers, engine } = await keepingSession();
@@ -930,6 +964,31 @@ for (const action of ['Save', 'Try again']) {
     });
   }
 }
+
+test('Try again cannot use an earlier full restore after a second loss', async () => {
+  const { host, edit, failNext, answers, engine, told } = await keepingSession();
+  await edit('one');
+  await edit('two');
+  failNext('getTableInfo');
+  answers.push(refused('unreadable'), part(2, 2, { stoppedBy: null }), part(1, 2));
+  await assert.rejects(read(host), /disk I\/O error/);
+  let again: Promise<unknown> | undefined;
+  let second: Promise<unknown> | undefined;
+  engine.before = ({ targetMethod }) => {
+    if (targetMethod === 'restoreUnsavedChanges' && !again) {
+      failNext('getTableInfo');
+      second = assert.rejects(read(host), /disk I\/O error/);
+      again = host.tryHeldChanges(host.activeDatabaseId());
+    }
+  };
+  failNext('getTableInfo');
+  await assert.rejects(read(host), /disk I\/O error/);
+  assert.ok(again && second);
+  await second;
+  await assert.rejects(again, /changed while/);
+  assert.equal(told('changesPartlyBack').length, 1);
+  assert.deepEqual(engine.pending, ['edit']);
+});
 
 test('Auto-Commit: a change whose Save failed and could not be put back is held, and the change is answered as made', async () => {
   const { host, edit, failNext, answers, told } = await keepingSession({}, { instantCommit: 'always' });
