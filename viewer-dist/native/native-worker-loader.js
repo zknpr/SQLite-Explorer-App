@@ -2,8 +2,8 @@
 // Runs the worker from native-worker-desktop.bytecode if it is the image the build made, else from native-worker-desktop.js.
 import { createHash } from 'tjs:hashing';
 
-const IMAGE_BYTES = 549773;
-const IMAGE_SHA512 = '0d224bd438cc76bae0915a7c7de43918817e694bd0dd6d779a9d4a872e9dfb54f3cb766f91eb137f1c557a080148b475a7dd4738c975646a0d180016c1469a0c';
+const IMAGE_BYTES = 549805;
+const IMAGE_SHA512 = '3b6ebf0d03cae79b3bca2ea959f45fa52837e1ffb4f77543bd342ad195cd1648d9e57cd0ec76aaf0e0fa01ddc0b8f6e46f55000c50f3b60f43c2bf91253d6832';
 
 async function readImage() {
     const here = import.meta.dirname;

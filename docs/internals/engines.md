@@ -545,7 +545,12 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   With a sidecar that still lets a change through before the restore (`standing`), the earlier changes are
   told as lost and the new one stays, but an undo or redo is taken back with its history. Where nothing
   was unsaved and only a part of what had been undone again is back, all of
-  it is given up and nobody is told: what was made before the last Save can still be undone. The shell's own
+  it is given up and nobody is told: what was made before the last Save can still be undone.
+  Whenever a transaction has to be taken back because the history cannot represent it, the host requires
+  confirmation (`rollBackUntracked`). It can repeat a rollback once in the same turn if the shell refused
+  it before sending. If SQLite already ended the transaction the refusal carries `nativeSession.open` as
+  false. Otherwise a refusal or a missing reply retires the connection and the page offers Reload Database.
+  The shell's own
   exports answer the page with no count, so the host asks (`ping`) before one, in its turn, and after one that failed
   (`exportInTurn`). The native lane's `lost-session` cases hold this, and its `host-random` runs
   (`native-host-random.mjs`) compare the host over a sidecar that loses its transaction at random calls, inside a

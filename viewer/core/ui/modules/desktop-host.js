@@ -1911,8 +1911,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             console.warn('Following a lost session failed:', error);
             if (!runsOn(entry, nativeDbId)) return;
             // Nothing may stand in the engine that the history does not know.
-            await callInTurn(entry, nativeDbId, 'runQuery', ['ROLLBACK'])
-                .catch(rollbackError => console.warn('Giving up the unsaved changes failed:', rollbackError));
+            if (!await rollBackUntracked(entry, nativeDbId)) return;
             dropLostChanges(entry, unsaved);
         });
     }
@@ -1947,6 +1946,38 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             throw noteLostAnswer(new Error(`Native RPC response for ${method} did not settle its own call`));
         }
         return content;
+    }
+
+    /**
+     * The history cannot represent what is open. Only a confirmed rollback
+     * lets us keep this session. A refusal before dispatch can be tried once
+     * in the same turn, while nothing else can start another transaction.
+     */
+    async function rollBackUntracked(entry, nativeDbId) {
+        let cause;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            let reply;
+            try {
+                reply = await callInTurn(entry, nativeDbId, 'runQuery', ['ROLLBACK']);
+            } catch (error) {
+                if (attempt === 0 && runsOn(entry, nativeDbId) && isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE')) continue;
+                cause = nativeCallFailed(entry, nativeDbId, 'runQuery', error);
+                break;
+            }
+            if (!runsOn(entry, nativeDbId)) return false;
+            countLosses(entry, nativeDbId, reply);
+            if (reply.success === true && reply.nativeSession?.open !== true) return true;
+            if (reply.nativeSession?.open === false && /no transaction is active/i.test(reply.errorMessage)) return true;
+            cause = new Error(reply.errorMessage || 'The transaction is still open.');
+            break;
+        }
+        if (runsOn(entry, nativeDbId)) {
+            const stopped = new NativeEngineStoppedError(new Error('The rollback could not be confirmed.', { cause }));
+            entry.retirement = retireEntry(entry, stopped).catch(error => {
+                console.warn('Closing a database after an unconfirmed rollback failed:', error);
+            });
+        }
+        return false;
     }
 
     /**
@@ -1990,10 +2021,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         answer = withUnheard(entry, nativeDbId, answer);
         if (answer?.state === 'standing' && answer.open && REPLAYS.has(method)) {
             // An undo or redo of a history that goes with the loss: standing alone it would be a change nobody knows of.
-            await callInTurn(entry, nativeDbId, 'runQuery', ['ROLLBACK'])
-                .catch(error => console.warn('Taking back an undo or redo behind a loss failed:', error));
+            if (!await rollBackUntracked(entry, nativeDbId)) return 'gone';
             answer = { state: 'lost', of: answer.lost, open: false };
-            if (!runsOn(entry, nativeDbId)) return 'gone';
         }
         if (madeAndGone(content, method, answer)) {
             if (method === 'runConsole') {
@@ -2021,8 +2050,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         if (!had && !answersChange(content, method) && (answer?.state === 'refused' || (answer?.state === 'restored' && keptBy(answer, had, failed) !== 'all'))) {
             // Only changes that were all undone: not worth waiting for, and with a part of them back there would be
             // something unsaved. What was made before the last Save can be undone as before.
-            await callInTurn(entry, nativeDbId, 'runQuery', ['ROLLBACK'])
-                .catch(error => console.warn('Giving up undone changes failed:', error));
+            if (!await rollBackUntracked(entry, nativeDbId)) return 'gone';
             answer = { state: 'restored', restored: 0, of: 0, own: 0, stoppedBy: null, applied: [], redoable: [], others: 0, open: false };
             if (runsOn(entry, nativeDbId)) await followPart(entry, nativeDbId, answer);
             if (!runsOn(entry, nativeDbId)) return 'gone';
@@ -2045,9 +2073,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         if (kept === 'lost' && wasHeld && answer?.open) {
             // A change came in before the restore that was asked for first, whose answer was lost: the history has no
             // entry for what stands there, and the user is about to be told that nothing does.
-            await callInTurn(entry, nativeDbId, 'runQuery', ['ROLLBACK'])
-                .catch(error => console.warn('Giving up what stands beside the history failed:', error));
-            if (!runsOn(entry, nativeDbId)) return 'gone';
+            if (!await rollBackUntracked(entry, nativeDbId)) return 'gone';
         }
         releaseHeld(entry, kept === 'all');
         if (kept === 'lost') {

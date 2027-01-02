@@ -324,6 +324,33 @@ test('an undo that got in before the restore goes with the history it was of', a
   assert.deepEqual([order().filter(sent => sent === 'ROLLBACK').length, told('changesLost').length, host.hasUnsavedChanges()], [1, 1, false]);
 });
 
+for (const held of [false, true]) test('an unconfirmed rollback of a change outside the history ends its session' + (held ? ' on retry' : ''), async () => {
+  const { host, edit, failNext, answers, engine, bridge } = await keepingSession();
+  await edit('one');
+  const { nativeRpc } = bridge;
+  bridge.nativeRpc = async (id: string, json: string) => {
+    const { content } = JSON.parse(json);
+    if (content.targetMethod === 'runQuery' && content.payload[0] === 'ROLLBACK') {
+      return JSON.stringify({ channel: 'rpc', content: { kind: 'response', messageId: content.messageId,
+        success: false, errorMessage: 'disk I/O error', nativeSession: { open: true } } });
+    }
+    return nativeRpc(id, json);
+  };
+  if (held) {
+    answers.push(refused('conflict'), { state: 'standing', lost: 1, open: true });
+    failNext('getTableInfo');
+    await assert.rejects(read(host), /disk I\/O error/);
+    await assert.rejects(host.tryHeldChanges(host.activeDatabaseId()), /Reload Database/);
+  } else {
+    answers.push({ state: 'standing', lost: 1, open: true });
+    failNext('undoHistoryEntry', { success: true, errorMessage: undefined, data: { performed: true } });
+    await assert.rejects(undo(host), /Reload Database/);
+  }
+  await assert.rejects(edit('two'), /Reload Database/);
+  assert.equal((await host.saveToDisk() as Content).success, false);
+  assert.deepEqual(engine.saved, []);
+});
+
 test('the first change, made and kept, whose restore is not answered: it is waited for, not given up', async () => {
   const { host, edit, failNext, answers, told, order } = await keepingSession();
   answers.push(() => { throw new Error('ERR_NATIVE_RPC_TIMEOUT: restoreUnsavedChanges'); }, part(1, 1, { stoppedBy: null }));

@@ -2076,7 +2076,7 @@ async function dispatchFrame(event) {
     }
     servesSessionChange = activeDb !== null && content?.kind === 'invoke' && content.inSession === true;
     refusalNamesSession = servesSessionChange || (activeDb !== null && content?.kind === 'invoke'
-      && content.targetMethod === 'runQuery' && content.payload?.[0] === 'COMMIT');
+      && content.targetMethod === 'runQuery' && (content.payload?.[0] === 'COMMIT' || content.payload?.[0] === 'ROLLBACK'));
     if (content?.kind === 'invoke') {
       // A console run may end it itself: runConsoleInFrame tells that from a loss.
       // A restore that fails ends its own, and its answer says so.

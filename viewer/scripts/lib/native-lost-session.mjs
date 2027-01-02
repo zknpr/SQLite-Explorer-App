@@ -79,6 +79,51 @@ const CASES = [
             same(codes(), 'first second c', 'the file');
         }
     },
+    ...['ok', 'already closed', 'away once', 'away', 'refused', 'unanswered'].map(end => ({
+        name: 'the rollback of an undone edit after a partial restore is ' + end,
+        async run({ host, edit, bridge, page, codes, other }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            await host.invoke('runConsole', ["UPDATE t SET code = 'unused' WHERE 0", {}]);
+            same((await host.invoke('triggerUndo', [])).performed, true, 'Undo');
+            same([await page(), host.hasUnsavedChanges()], ['a b c', false], 'before the loss');
+            const { nativeRpc } = bridge;
+            let rollbacks = 0;
+            bridge.nativeRpc = async (id, json) => {
+                const { targetMethod, payload, messageId } = JSON.parse(json).content;
+                if (end === 'already closed' && targetMethod === 'restoreUnsavedChanges') {
+                    other.exec("UPDATE t SET code = 'theirs' WHERE id = 1");
+                }
+                if (targetMethod === 'runQuery' && payload[0] === 'ROLLBACK') {
+                    rollbacks++;
+                    if (end === 'away' || (end === 'away once' && rollbacks === 1)) throw new Error('ERR_NATIVE_FILE_UNREACHABLE: file away');
+                    if (end === 'refused') return JSON.stringify({ channel: 'rpc', content: {
+                        kind: 'response', messageId, success: false, errorMessage: 'disk I/O error', nativeSession: { open: true }
+                    } });
+                    if (end === 'unanswered') {
+                        await nativeRpc(id, json);
+                        throw new Error('ERR_NATIVE_RPC_TIMEOUT: no answer');
+                    }
+                }
+                return nativeRpc(id, json);
+            };
+            const run = await host.invoke('runConsole', ["INSERT OR ROLLBACK INTO t VALUES (2, 'x')", {}])
+                .then(() => 'ok', error => error.message);
+            const first = end === 'already closed' ? 'theirs' : 'a';
+            same(codes(), first + ' b c', 'the file after the loss');
+            if (end === 'ok' || end === 'already closed' || end === 'away once') {
+                same([run, await page(), host.hasUnsavedChanges()], ['ok', first + ' b c', false], 'after the rollback');
+                same(await edit(3, 'last'), 'ok', 'another edit');
+                same((await host.saveToDisk()).success, true, 'Save');
+                same(codes(), first + ' b last', 'only the new edit');
+            } else {
+                refusedFor(run, /Reload Database/, 'the interrupted run');
+                refusedFor(await edit(3, 'last'), /Reload Database/, 'another edit');
+                same((await host.saveToDisk()).success, false, 'Save');
+                same(codes(), 'a b c', 'the file');
+            }
+            same(rollbacks, end.startsWith('away') ? 2 : 1, 'attempts');
+        }
+    })),
     ...['back', 'away', 'replaced', 'stopped'].map(end => ({
         name: 'Save while waiting for changes and the file or its engine is ' + end,
         async run({ host, edit, bridge, other, codes, held }) {
