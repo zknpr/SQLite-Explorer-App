@@ -424,7 +424,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   page is on screen, and a row's identity can then name another row: `VACUUM` gives the rows of a table
   with no key and no index new rowids, and a deleted last rowid is given out again. So every page answer
   carries the version of the file its rows were read under (`worker.js` `fileVersion`: `data_version`, with
-  a tag of the connection), and a delete, a batch edit and an edit of one cell carry it back (`page`,
+  a tag of the sidecar and the number of the connection, new even on a reopen of the same file), and a
+  delete, a batch edit and an edit of one cell carry it back (`page`,
   `src/core/shown-rows.ts`). The engine compares it first in the change's own savepoint, where its snapshot
   is fixed (`refuseChangedRows`). While nobody else commits that is all: no value is sent or read.
   - A moved version says only that something was committed, in any table. The change is refused with
@@ -508,7 +509,15 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   older one it undid or did again, is copied from TEMP into that database after the answer is sent and before the next
   frame (`dispatchFrame`), so the page does not wait for it. An answer larger than the pipe's 64 KiB (an import's,
   which names its rows) is still leaving when the runtime's write resolves, and a copy made then would hold the rest
-  back: there the copy waits for the next frame, 50 ms at most (`nextFrameOr`). The list ends at the first thing that cannot be replayed,
+  back: there the copy waits for the next frame, 50 ms at most (`nextFrameOr`).
+  For a cell edit, the copy includes the other stored values of its rows after the first operation on that
+  entry in this transaction (`engine-history.js` `keepEditedRows`). A replay compares them exactly at the
+  same point, before another operation can change them. This covers a row whose key was reused or whose
+  rowid changed. A difference even in an unedited column holds all the changes. Two rows identical in
+  every stored value under the same key cannot be told apart. These values come from SQLite itself,
+  including for a JSON merge or a change that moved a key. The 256 MiB includes them, so an edit beside
+  large values can reach the limit sooner. Inserts and deletes already keep the rows.
+  The list ends at the first thing that cannot be replayed,
   the barrier, and nothing after it is ever listed: `console` (a console run with a statement that is no read),
   `schema`, `view`, `pragma` (one the file stores), `size` (the 256 MiB, 100,000 operations, or a value too large for
   the history) or `unknown` (an entry SQLite took back before it was copied, any other message). A method that failed

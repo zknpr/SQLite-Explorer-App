@@ -1934,6 +1934,7 @@ async function openConnection(config, again = false) {
     let consoleStop;
     let fileAnswers;
     ({ SQL, db, measureReply, cellWire: engineCellWire, consoleStop, fileAnswers } = await __desktopNativeCreateEngine(config, again));
+    connectionNumber++;
     engineFileAnswers = typeof fileAnswers === 'function' ? fileAnswers : null;
     measureEngineReply = typeof measureReply === 'function' ? measureReply : null;
     frameCellWire = engineCellWire ?? null;
@@ -5632,11 +5633,12 @@ function filteredSortOverIndex(table, key, plan, offset, limit, whereClauses, fi
 /**
  * The version of the file as this connection reads it, natively: a page's
  * answer carries it and a change of its rows brings it back (refuseChangedRows).
- * data_version counts for one connection alone, so another sidecar's never
- * matches: the tag is this one's own.
+ * data_version counts for one connection alone. A sidecar can open the same
+ * file more than once, and the new counter can start where the last one ended.
  */
 const FILE_VERSION_TAG = Date.now().toString(36) + Math.random().toString(36).slice(2, 12) + '.';
-const fileVersion = () => FILE_VERSION_TAG + db.dataVersion();
+let connectionNumber = 0;
+const fileVersion = () => FILE_VERSION_TAG + connectionNumber + '.' + db.dataVersion();
 
 /**
  * Fetch table data with pagination and filtering.
@@ -11248,6 +11250,8 @@ const engineHistory = createEngineHistory({
   smallEntryLimit: self.__sqliteExplorerHistorySmallEntryLimit,
   statements: createHistoryStatementCache,
   rowIdAliasColumn: factRowIdAliasColumn,
+  insertableColumns: factInsertableColumnNames,
+  keptRowIds: ids => encodeRowIds(ids.map(([value]) => decodeKeptCellValue(JSON.parse(value)))).ids,
   changes: readChangesCount,
   savepoint: createViewSavepointName,
   rollbackSavepoint: safeRollbackSavepoint,

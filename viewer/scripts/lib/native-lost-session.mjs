@@ -15,6 +15,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { createDesktopHost } from '../../core/ui/modules/desktop-host.js';
 import { nativePageResponse } from '../../core/native/native-page.js';
 import { parsePackedPagePayload } from '../../core/native/packed-page-frame.js';
+import { shownRowsGuard } from '../../src/core/shown-rows.ts';
+import { encodePrimaryKeyRecordId } from '../../src/core/row-identity.ts';
 import { makeLaneBridge, scratchWorker } from './native-large-value-lane.mjs';
 import { startSidecar } from './native-sidecar-lane.mjs';
 import { losingBundle } from './native-losing-bundle.mjs';
@@ -79,6 +81,62 @@ const CASES = [
             same(codes(), 'first second c', 'the file');
         }
     },
+    ...['same row', 'other row', 'renumbered', 'reused', 'reused alias', 'reused primary key'].map(end => ({
+        name: 'the row of a restored edit, ' + end,
+        async run({ host, bridge, other, held, told }) {
+            const without = end === 'reused primary key';
+            const keyed = without || end === 'reused alias';
+            const key = keyed ? 'id' : 'rowid';
+            other.exec('CREATE TABLE bills(' + (keyed ? 'id INTEGER PRIMARY KEY, ' : '') +
+                'name TEXT, paid INTEGER, city TEXT)' + (without ? ' WITHOUT ROWID' : '') +
+                '; INSERT INTO bills(' + key + ", name, paid, city) VALUES (1, 'Alice', 0, 'Rome'), (2, 'Bob', 0, 'London'), (3, 'Claire', 0, 'Madrid')");
+            const columns = [...(keyed ? ['id'] : []), 'name', 'paid', 'city'];
+            const page = await host.invoke('fetchTableData', ['bills', { columns: without ? columns : ['rowid', ...columns], limit: 3, offset: 0 }]);
+            const rowId = without ? encodePrimaryKeyRecordId([{ identifier: 'id', declaredType: 'INTEGER', position: 1 }], [2n]) : 2;
+            const guard = shownRowsGuard(columns, [{ rowId, readAt: page.dataVersion, values: page.rows[1] }]);
+            await host.invoke('updateCell', ['bills', rowId, 'paid', 1, 0, EDIT_LIMIT, guard]);
+            const { nativeRpc } = bridge;
+            let first = true;
+            bridge.nativeRpc = async (id, json) => {
+                if (first && JSON.parse(json).content.targetMethod === 'restoreUnsavedChanges') {
+                    first = false;
+                    if (end === 'renumbered') other.exec('DELETE FROM bills WHERE rowid = 1; VACUUM');
+                    if (end.startsWith('reused')) other.exec('DELETE FROM bills WHERE ' + key + ' = 2; INSERT INTO bills(' + key + ", name, paid, city) VALUES (2, 'Dan', 0, 'Paris')");
+                    if (end === 'other row') other.exec("UPDATE bills SET city = 'Paris' WHERE rowid = 3");
+                }
+                return nativeRpc(id, json);
+            };
+            await host.invoke('runConsole', ["INSERT OR ROLLBACK INTO t VALUES (2, 'x')", {}]);
+            const moved = end === 'renumbered' || end.startsWith('reused');
+            const paid = () => other.prepare('SELECT name FROM bills WHERE paid = 1').all().map(row => row.name);
+            same([first, paid(), told, host.hasUnsavedChanges()], [false, [], [], true], 'before Save');
+            const save = await host.saveToDisk().then(answer => answer.success, error => error.message);
+            same(paid(), moved ? [] : ['Bob'], 'rows paid after Save');
+            same(held(), moved, 'held');
+            if (moved) refusedFor(save, /changed the same data/, 'Save');
+            else same(save, true, 'Save');
+        }
+    })),
+    ...['Refresh', 'a new connection'].map(how => ({
+        name: 'an edit from the previous page after ' + how,
+        losing: how !== 'Refresh',
+        async run({ host, call, other, codes, loseNext, page }) {
+            const shown = await host.invoke('fetchTableData', ['t', { columns: ['rowid', 'code'], limit: 3, offset: 0 }]);
+            const guard = shownRowsGuard(['code'], [{ rowId: 2, readAt: shown.dataVersion, values: shown.rows[1] }]);
+            other.exec("UPDATE t SET code = 'theirs' WHERE id = 2");
+            if (how === 'Refresh') await host.refreshFromDisk();
+            else await loseNext('die');
+            same(await page(), 'a theirs c', 'the new page');
+            const edit = await call('updateCell', 't', 2, 'code', 'second', 'b', EDIT_LIMIT, guard);
+            await host.saveToDisk();
+            same(codes(), 'a theirs c', 'the file');
+            refusedFor(edit, /changed since it was shown/, 'the edit');
+            const unchanged = shownRowsGuard(['code'], [{ rowId: 1, readAt: shown.dataVersion, values: shown.rows[0] }]);
+            same(await call('updateCell', 't', 1, 'code', 'first', 'a', EDIT_LIMIT, unchanged), 'ok', 'the unchanged row');
+            await host.saveToDisk();
+            same(codes(), 'first theirs c', 'the file after the edit');
+        }
+    })),
     ...['ok', 'already closed', 'away once', 'away', 'refused', 'unanswered'].map(end => ({
         name: 'the rollback of an undone edit after a partial restore is ' + end,
         async run({ host, edit, bridge, page, codes, other }) {

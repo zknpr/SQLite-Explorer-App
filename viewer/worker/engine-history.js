@@ -1450,11 +1450,81 @@ export function createEngineHistory(env) {
     };
   }
 
-  /** The columns in groups of at most as many as sqlite_explorer_keep_rows takes (src/runtime/query-plan.c KEEP_MAX_COLUMNS). */
+  /** How many columns sqlite_explorer_keep_rows takes (src/runtime/query-plan.c KEEP_MAX_COLUMNS). */
+  const KEEP_MAX_COLUMNS = 900;
   function keptParts(columns) {
     const parts = [];
-    for (let start = 0; start < columns.length; start += 900) parts.push(columns.slice(start, start + 900));
+    for (let start = 0; start < columns.length; start += KEEP_MAX_COLUMNS) parts.push(columns.slice(start, start + KEEP_MAX_COLUMNS));
     return parts;
+  }
+
+  /**
+   * A key can be given to a different row with the same value in the edited
+   * cell. Keep the rest of the row after the entry's first operation, in the
+   * same bounded storage as the entry. Row entries already have their images.
+   */
+  function keepEditedRows(st, id, entry, shape, part, keep, undo) {
+    const { kind, meta, table } = entry;
+    if (kind === 'rows') return null;
+    const identity = meta.identity === 'rowid' ? { kind: 'rowid' } : {
+      kind: 'primaryKey',
+      columns: meta.key.map(([identifier, , collation]) => ({ identifier, collation: collation ?? undefined }))
+    };
+    const idn = identitySql(identity);
+    const columns = env.insertableColumns(table);
+    // Every row of a single-column edit already has both values in the history.
+    const skip = kind === 'cells' && meta.columns.length === 1 ? meta.columns[0] : null;
+    const alias = meta.identity === 'rowid' ? meta.key : null;
+    const others = columns.filter(column => column !== skip && column !== alias);
+    if (others.length === 0) return null;
+    // Leave room for the key in each group and bound the size of its exactEq comparisons.
+    const width = Math.min(96, KEEP_MAX_COLUMNS - idn.width);
+    if (width < 1) throw new Error('A row key takes every column and the copy is full');
+    const keys = kCols(idn);
+    const members = membersOf(idn, 't').map((member, i) => member + ' AS ' + keys[i]);
+    const join = ' CROSS JOIN ' + escapeMainIdentifier(table) + ' AS t ON ';
+    let rows = meta.rows;
+    let from, ids;
+    if (kind === 'cells') {
+      const store = shape ? shape.store + ' WHERE id = ?2' : entryTable(id);
+      const names = meta.moves && !undo ? keys.map((k, i) => 'coalesce(n' + i + ', ' + k + ') AS ' + k) : keys;
+      from = '(SELECT DISTINCT ' + names.join(', ') + ' FROM ' + store + ') AS h' + join + matchStored(idn, 't', 'h');
+    } else {
+      // JSON merges keep the two identities as worker.js encoded them.
+      const named = st.rows("SELECT DISTINCT cell -> '$." + (undo ? 'rowId' : 'newRowId') + "' FROM " + entryTable(id), []);
+      ids = env.keptRowIds(named);
+      rows = named.length;
+      from = 'pragma.json_each(?3) AS h' + join + requestMatch(identity, idn, 't', 'h.value');
+    }
+    for (let start = 0; start < others.length; start += width) {
+      const names = others.slice(start, start + width);
+      const select = names.map((name, i) => 't.' + Q(name) + ' AS v' + i);
+      keep(part + start / width, [...keys, ...names.map((_, i) => 'v' + i)],
+        '(SELECT ' + [...members, ...select].join(', ') + ' FROM ' + from + ')', rows, ids);
+    }
+    return { table, columns, rows, skip, alias, identity, part, width };
+  }
+
+  /** Compare at the same point in the replay, before another operation can
+   * change the row. A difference takes the entire restore back. */
+  function checkEditedRows(id, token, { table, columns, rows, skip, alias, identity, part, width }) {
+    const now = env.insertableColumns(table);
+    if (now.length !== columns.length || now.some((name, i) => name !== columns[i])) throw new RowHistoryConflictError(table);
+    const others = columns.filter(column => column !== skip && column !== alias);
+    const idn = identitySql(identity);
+    const st = env.statements();
+    try {
+      for (let start = 0; start < others.length; start += width) {
+        const kept = i => 'sqlite_explorer_keep_value(?1, ?2, ' + (part + start / width) + ', r.i, ' + i + ')';
+        const equal = others.slice(start, start + width).map((name, i) => exactEq('t.' + Q(name), kept(i + idn.width)));
+        const count = st.rows('WITH RECURSIVE r(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM r WHERE i+1 < ?3)' +
+          ' SELECT count(*) FROM r CROSS JOIN ' + escapeMainIdentifier(table) + ' AS t ON ' + idn.match('t', kept) +
+          ' WHERE ' + equal.join(' AND '), [token, id, rows]);
+        if (Number(count[0][0]) !== rows) throw new RowHistoryConflictError(table);
+      }
+    } finally {
+      st.free();
+    }
   }
 
   /**
@@ -1520,10 +1590,11 @@ export function createEngineHistory(env) {
 
   /**
    * Copies an entry, its catalog row and its rows, out of TEMP into the copy
-   * beside the connection, whole or not at all, and answers its charged bytes.
+   * beside the connection, whole or not at all. Returns the charged history
+   * bytes and where to compare the edited rows when replaying it.
    * A failure there ends no transaction here.
    */
-  function keepEntry(id, token) {
+  function keepEntry(id, token, undo) {
     assertHistoryId(id);
     const st = env.statements();
     let begun = false;
@@ -1532,18 +1603,21 @@ export function createEngineHistory(env) {
       const entry = catalogEntry(st, id);
       if (entry === null) throw new HistoryEntryGoneError(describe(id)?.table, describe(id)?.kind === 'rows' ? 'rows' : 'cells');
       const { shape, columns, key } = entryLayout(entry.kind, entry.meta);
-      const keep = (part, names, from, rows) => {
-        const kept = st.rows('SELECT sqlite_explorer_keep_rows(?1, ?2, ' + part + ', ' + names.join(', ') + ') FROM ' + from, [token, id])[0][0];
+      const keep = (part, names, from, rows, ids) => {
+        const args = ids === undefined ? [token, id] : [token, id, ids];
+        const kept = st.rows('SELECT sqlite_explorer_keep_rows(?1, ?2, ' + part + ', ' + names.join(', ') + ') FROM ' + from, args)[0][0];
         if (Number(kept) !== rows) throw new Error('History entry ' + id + ' does not hold what its catalog row says');
       };
       st.rows("SELECT sqlite_explorer_keep_begin(?1, 'e')", [token]);
       begun = true;
       keep(0, KEPT_CATALOG_COLUMNS, HISTORY_CATALOG + ' WHERE id = ?2', 1);
-      keptParts(columns).forEach((names, index) => keep(index + 1, names, '(SELECT ' + names.join(', ') + ' FROM ' +
+      const parts = keptParts(columns);
+      parts.forEach((names, index) => keep(index + 1, names, '(SELECT ' + names.join(', ') + ' FROM ' +
         (shape === null ? entryTable(id) : shape.store + ' WHERE id = ?2') + ' ORDER BY ' + key + ')', entry.meta.n));
+      const editedRows = keepEditedRows(st, id, entry, shape, parts.length + 1, keep, undo);
       st.rows('SELECT sqlite_explorer_keep_commit(?1)', [token]);
       begun = false;
-      return entry.meta.bytes;
+      return { bytes: entry.meta.bytes, editedRows };
     } finally {
       // A rollback that fails leaves the copy begun: every later copy is then refused.
       try {
@@ -1990,6 +2064,7 @@ export function createEngineHistory(env) {
     carryEntries,
     restoreCarried,
     keepEntry,
+    checkEditedRows,
     restoreKept,
     settleDrops,
     reset,

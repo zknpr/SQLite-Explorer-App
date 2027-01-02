@@ -32,6 +32,61 @@ const refusal = ({ message, own, ...rest }) => {
 };
 
 const CASES = [
+    ...['edit', 'JSON merge'].map(operation => ({
+        name: 'the rows of a restored ' + operation + ' which moved a composite key and an undo after Save',
+        async run({ change, side, other, lose, restore, save, undo }) {
+            other.exec("CREATE TABLE k(a TEXT COLLATE NOCASE, b INTEGER, doc TEXT, note, PRIMARY KEY(a, b)) WITHOUT ROWID;" +
+                "INSERT INTO k VALUES ('alpha', 7, '{}', 'blue'), ('alpha', 8, '{}', 'red')");
+            const rowId = encodePrimaryKeyRecordId([
+                { identifier: 'a', declaredType: 'TEXT', position: 1 },
+                { identifier: 'b', declaredType: 'INTEGER', position: 2 }
+            ], ['alpha', 7n]);
+            await change('updateCellBatch', cellEditArgs('k', [
+                { rowId, column: 'b', value: 9 },
+                { rowId, column: 'doc', value: '{"a":1}', ...(operation === 'JSON merge' ? { operation: 'json_patch' } : {}) }
+            ]));
+            const row = () => side.rows("SELECT b, doc, note FROM k WHERE b <> 8");
+            for (const before of [7, 9]) {
+                if (before === 9) await undo(1);
+                await lose();
+                other.exec("UPDATE k SET note = 'green' WHERE b = " + before);
+                same(refusal(await restore()), { state: 'refused', code: 'conflict', of: 1, open: false }, 'changed row');
+                same(await row(), [[before, before === 7 ? '{}' : '{"a":1}', 'green']], 'the other change');
+                other.exec("UPDATE k SET note = 'blue' WHERE b = " + before);
+                same(await restore(), restored(1, 1, null, before === 7 ? [1] : [], before === 7 ? [] : [1]), 'same row');
+                same(await row(), [[before === 7 ? 9 : 7, before === 7 ? '{"a":1}' : '{}', 'blue']], 'the change put back');
+                await save();
+            }
+        }
+    })),
+    {
+        name: 'rows with no key across a batch, a JSON merge, repeated losses and an undo of a saved change',
+        async run({ change, side, other, lose, restore, save, undo }) {
+            const padding = Array.from({ length: 100 }, (_, i) => 'x' + i).join(', ');
+            other.exec('CREATE TABLE bills(v, doc, ' + padding + ', proof);' +
+                "INSERT INTO bills(rowid, v, doc, proof) VALUES (1, 0, '{}', x'8182'), (9007199254740993, 0, '{}', x'8384')");
+            const rows = () => side.rows('SELECT v, doc, hex(proof) FROM bills ORDER BY rowid');
+            const batch = updates => change('updateCellBatch', cellEditArgs('bills', updates));
+            await batch([{ rowId: 1, column: 'v', value: 1 }, { rowId: 1, column: 'doc', value: '{"a":1}' }]);
+            await batch([{ rowId: 9007199254740993n, column: 'doc', value: '{"b":1}', operation: 'json_patch' }]);
+            const after = [[1, '{"a":1}', '8182'], [0, '{"b":1}', '8384']];
+            same(await rows(), after, 'both edits');
+            for (const [id, proof] of [['1', '8182'], ['9007199254740993', '8384']]) {
+                await lose();
+                other.exec("UPDATE bills SET proof = x'0000' WHERE rowid = " + id);
+                same(refusal(await restore()), { state: 'refused', code: 'conflict', of: 2, open: false }, 'a different row');
+                same((await rows()).map(row => row.slice(0, 2)), [[0, '{}'], [0, '{}']], 'no partial restore');
+                other.exec("UPDATE bills SET proof = x'" + proof + "' WHERE rowid = " + id);
+                same(await restore(), restored(2, 2, null, [1, 2]), 'the same rows');
+                same(await rows(), after, 'both edits again');
+            }
+            await save();
+            await undo(2);
+            await lose();
+            other.exec("UPDATE bills SET proof = x'0000' WHERE rowid = 9007199254740993");
+            same(refusal(await restore()), { state: 'refused', code: 'conflict', of: 1, open: false }, 'saved undo');
+        }
+    },
     ...[
         ['rowid alias', 'k1', 'k2', false],
         ['declared key', 'k1', 'k2', true],
@@ -279,9 +334,9 @@ const CASES = [
     },
     {
         name: 'past 256 MiB the next change stops the restore, and what was copied before it stays',
-        async run({ side, other, change, lose, restore }) {
-            other.exec('CREATE TABLE blobs(id INTEGER PRIMARY KEY, v BLOB); ' +
-                'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9) INSERT INTO blobs SELECT i, zeroblob(40000000) FROM n');
+        async run({ side, other, change, lose, restore, save }) {
+            other.exec('CREATE TABLE blobs(id INTEGER PRIMARY KEY, v BLOB, note TEXT); ' +
+                'WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9) INSERT INTO blobs SELECT i, zeroblob(40000000), NULL FROM n');
             const remove = async (ids) => {
                 const answer = await side.change('deleteRows', rowDeleteArgs('blobs', ids, 1000000000));
                 if (answer.success !== true) throw new Error(answer.errorMessage);
@@ -292,6 +347,13 @@ const CASES = [
             await lose();
             same(await restore(), restored(1, 3, 'size', [1]), 'the restore');
             same((await side.rows('SELECT count(*) FROM blobs'))[0][0], 8, 'the rows');
+            await save();
+            // Save checkpointed the log. Put the next page to read back in it.
+            other.exec('UPDATE big SET v = hex(randomblob(3000))');
+            await change('updateCellBatch', cellEditArgs('blobs', [2, 3, 4, 5, 6, 7, 8, 9].map(rowId => ({ rowId, column: 'note', value: 'yes' }))));
+            await lose();
+            same(await restore(), restored(0, 1, 'size', []), 'the other values of the edited rows also count');
+            same((await side.rows('SELECT count(note) FROM blobs'))[0][0], 0, 'the edit');
         }
     },
     {

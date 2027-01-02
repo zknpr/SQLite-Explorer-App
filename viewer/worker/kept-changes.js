@@ -43,7 +43,7 @@ export function createKeptChanges(env) {
   let available = false;
   /** Made new at each open; an entry copied under another is another connection's and is never replayed. */
   let mark = 0;
-  /** The entries the copy holds: id -> { mark, bytes }. */
+  /** The entries the copy holds: id -> { mark, bytes, editedRows }. */
   const copies = new Map();
   /** The copy is to be emptied, and the entry to copy next, once the frame's answer is out. */
   let clearDue = false;
@@ -240,7 +240,7 @@ export function createKeptChanges(env) {
       if (copyDue === null || env.inTransaction() !== true) return;
       const id = copyDue;
       try {
-        copies.set(id, { mark, bytes: env.history.keepEntry(id, token) });
+        copies.set(id, { mark, ...env.history.keepEntry(id, token, changes.first.get(id) === 'undone') });
         copyDue = null;
       } catch (error) {
         const message = env.messageOf(error);
@@ -299,6 +299,7 @@ export function createKeptChanges(env) {
       try {
         if (operations.length > 0) env.begin();
         held = heldOf([...first.keys()]);
+        const checked = new Set();
         for (let index = 0; index < operations.length; index++) {
           const [id, operation] = operations[index];
           if (!held.has(id)) {
@@ -308,6 +309,11 @@ export function createKeptChanges(env) {
             held.add(id);
           }
           await env.replay(id, operation === 'undone' ? 'undo' : 'redo');
+          const editedRows = copies.get(id)?.editedRows;
+          if (editedRows && !checked.has(id)) {
+            env.history.checkEditedRows(id, token, editedRows);
+            checked.add(id);
+          }
           if (dropped.has(id) && last.get(id).index === index) {
             env.history.dropEntries([id]);
             held.delete(id);
