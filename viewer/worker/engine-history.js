@@ -1615,6 +1615,9 @@ export function createEngineHistory(env) {
       parts.forEach((names, index) => keep(index + 1, names, '(SELECT ' + names.join(', ') + ' FROM ' +
         (shape === null ? entryTable(id) : shape.store + ' WHERE id = ?2') + ' ORDER BY ' + key + ')', entry.meta.n));
       const editedRows = keepEditedRows(st, id, entry, shape, parts.length + 1, keep, undo);
+      // An older entry survives a rollback in TEMP. Its rows in main must
+      // still be those of this transaction when the copy is accepted.
+      if (env.inTransaction() !== true) throw new Error('The session transaction ended while copying its history.');
       st.rows('SELECT sqlite_explorer_keep_commit(?1)', [token]);
       begun = false;
       return { bytes: entry.meta.bytes, editedRows };

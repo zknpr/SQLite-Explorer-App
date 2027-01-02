@@ -520,7 +520,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   which names its rows) is still leaving when the runtime's write resolves, and a copy made then would hold the rest
   back: there the copy waits for the next frame, 50 ms at most (`nextFrameOr`).
   For a cell edit, the copy includes the other stored values of its rows after the first operation on that
-  entry in this transaction (`engine-history.js` `keepEditedRows`). A replay compares them exactly at the
+  entry in this transaction (`engine-history.js` `keepEditedRows`). If the transaction ends during
+  the copy, the entry is left out even if it survived in TEMP from an earlier Save. The file's rows
+  can already differ from the ones just edited or undone. A replay compares them exactly at the
   same point, before another operation can change them. This covers a row whose key was reused or whose
   rowid changed. A difference even in an unedited column holds all the changes. Two rows identical in
   every stored value under the same key cannot be told apart. These values come from SQLite itself,

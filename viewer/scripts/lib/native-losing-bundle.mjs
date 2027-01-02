@@ -6,7 +6,8 @@
  *
  * A read asks for it: SELECT 'lose:<what>:<n>', where the n-th call from there
  * on that <what> counts is the one that fails. any: every call; keep: those
- * that copy a history entry; drops: those that check dropped history;
+ * that copy a history entry; copy-drop: closing a column probe in that copy;
+ * drops: those that check dropped history;
  * mark: a console run's last check of its mark; counters, lines: the console's
  * mutation counters and its bounded reads; pages: the console's page count;
  * vacuum: a read of auto_vacuum;
@@ -38,7 +39,7 @@ const PREFIX = String.raw`import { Database as LaneDatabase } from 'tjs:sqlite';
   const needsFile = (sql) => /\bmain\b/i.test(sql) || !/^\s*(?:BEGIN|ROLLBACK|SAVEPOINT|RELEASE|PRAGMA)\b|sqlite_explorer_keep_|\btemp\b/i.test(sql);
   const { prepare, exec, allAsync } = LaneDatabase.prototype;
   const arm = (sql) => {
-    const asked = /'lose:(any|keep|drops|mark|counters|lines|pages|vacuum|commit|page|slow|off|die|die-cached|header):([0-9]+)'/.exec(String(sql));
+    const asked = /'lose:(any|keep|copy-drop|drops|mark|counters|lines|pages|vacuum|commit|page|slow|off|die|die-cached|header):([0-9]+)'/.exec(String(sql));
     if (asked) { what = asked[1]; left = Number(asked[2]); }
     return asked !== null;
   };
@@ -49,9 +50,15 @@ const PREFIX = String.raw`import { Database as LaneDatabase } from 'tjs:sqlite';
       if (/^\s*COMMIT\b/i.test(String(sql)) || (!dead.get(db) && needsFile(String(sql)))) fail(db, sql);
       return;
     }
+    if (what === 'copy-drop') {
+      if (/sqlite_explorer_keep_begin/.test(String(sql))) what = 'copying';
+      return;
+    }
+    if (what === 'copying' && /sqlite_explorer_keep_(commit|rollback)/.test(String(sql))) what = 'off';
     // query_only is a flag of the connection: no file is read for it, and a connection that could not set it is disabled.
     // And a ROLLBACK ends its transaction without a word of what the disk did.
     if (what === 'off' || what === 'header' || /query_only/.test(String(sql)) || String(sql) === 'ROLLBACK' || (/^(keep|slow)$/.test(what) && !/sqlite_explorer_keep_begin/.test(String(sql)))
+      || (what === 'copying' && !/^DROP VIEW IF EXISTS temp\./i.test(String(sql)))
       || (what === 'drops' && !/^SELECT id FROM temp\."__sqlx_history" WHERE id IN/.test(String(sql)))
       || (what === 'mark' && !/^DELETE FROM temp\."__sqlx_console_mark"/.test(String(sql)))
       || (what === 'counters' && !(db.inTransaction && /^SELECT total_changes\(\) \|\|/.test(String(sql))))

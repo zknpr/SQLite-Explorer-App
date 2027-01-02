@@ -394,6 +394,29 @@ const CASES = [
         }
     },
     {
+        name: 'a loss while copying the rows of an undo after Save',
+        async run({ change, side, other, lost, restore, save, undo }) {
+            other.exec('CREATE TABLE edits(id INTEGER PRIMARY KEY, a, b); INSERT INTO edits VALUES (1, 2, 3)');
+            await change('updateCellBatch', cellEditArgs('edits', [
+                { rowId: 1, column: 'a', value: 4 }, { rowId: 1, column: 'b', value: 5 }
+            ]));
+            // A console COMMIT also clears the cached column names.
+            const commit = await side.console('COMMIT');
+            same([commit.success, commit.data?.error], [true, undefined], 'the commit');
+            await side.call('runQuery', ["SELECT 'lose:copy-drop:1'"]);
+            await undo(1);
+            same(await lost(), 1, 'the transaction ended during the copy');
+            same(await restore(), restored(0, 1, 'unknown', [1]), 'the saved edit is still applied');
+            const disk = () => Object.values(other.prepare('SELECT * FROM edits').get());
+            same(disk(), [1, 4, 5], 'the saved row');
+            await undo(1);
+            same(await side.rows('SELECT * FROM edits'), [[1, 2, 3]], 'a new undo');
+            same(disk(), [1, 4, 5], 'before Save');
+            await save();
+            same(disk(), [1, 2, 3], 'after Save');
+        }
+    },
+    {
         name: 'a loss after the answer blocks a change until the page hears what could be put back',
         async run({ edit, side, lose, restore, codes, file }) {
             await side.call('runQuery', ["SELECT 'lose:keep:1'"]);
