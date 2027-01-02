@@ -276,9 +276,18 @@ export async function runRefusalSessionStateCase(binary, scratch, note) {
         check(said(ended) === '{"success":false,"session":{"open":false}}', 'a-change-that-ended-it', said(ended));
         const rows = await send('runQuery', ['SELECT name FROM t ORDER BY id']);
         check(JSON.stringify(rows.data?.[0]?.rows) === '[["alpha"],["beta"]]', 'the-edit-before-it-went-with-it', JSON.stringify(rows.data));
+        const early = await send('runQuery', ['BEGIN']);
+        check(early.success === false && early.error?.code === 'ERR_NATIVE_SESSION_LOST_BEFORE_CALL',
+            'a-new-transaction-waits-for-recovery', JSON.stringify(early));
+        const restored = await send('restoreUnsavedChanges', []);
+        check(restored.data?.state === 'restored' && restored.data.restored === 1 && restored.data.open === true,
+            'the-first-edit-is-back', JSON.stringify(restored));
+        const discard = await send('runQuery', ['ROLLBACK']);
+        check(discard.success === true, 'the-restored-edit-can-be-discarded', JSON.stringify(discard));
         await send('runQuery', ['PRAGMA foreign_keys = ON']);
-        await send('runQuery', ['BEGIN']);
-        await send('runQuery', ['INSERT INTO c (p) VALUES (7)']);
+        const begin = await send('runQuery', ['BEGIN']);
+        const insert = await send('runQuery', ['INSERT INTO c (p) VALUES (7)']);
+        check(begin.success === true && insert.success === true, 'a-fresh-transaction', JSON.stringify({ begin, insert }));
         const kept = await send('runQuery', ['COMMIT']);
         check(said(kept) === '{"success":false,"session":{"open":true}}', 'a-commit-that-kept-it', said(kept));
         const other = await send('runQuery', ['SELECT * FROM nope']);

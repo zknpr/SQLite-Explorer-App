@@ -125,6 +125,16 @@ export function cellEditArgs(table, updates, { label = null, maxEditValueBytes =
 export function rowDeleteArgs(table, rowIds, undoLimit) {
     return undoLimit === undefined ? [table, encodeRowIds(rowIds)] : [table, encodeRowIds(rowIds), undoLimit];
 }
+
+/** As in the host, finish recovery before the next request. In these
+ * cases the console wrote first, so none of the edits can return. */
+export async function expectConsoleLoss(invoke) {
+    const back = await invoke('restoreUnsavedChanges');
+    if (back.state !== 'restored' || back.restored !== 0 || back.stoppedBy !== 'console' || back.open !== false) {
+        throw new Error('After the console rollback: ' + JSON.stringify(back));
+    }
+}
+
 // The watchdog cases' intermediary spawns the sidecar detached on Windows. A
 // child node starts without detached goes into node's own kill-on-close job
 // object (libuv), so killing the intermediary ended the sidecar outright,

@@ -8,7 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { startSidecar } from './native-sidecar-lane.mjs';
+import { expectConsoleLoss, startSidecar } from './native-sidecar-lane.mjs';
 import { KEY_TWIN_CASES, runKeyTwinCase } from '../../tests/unit/helpers/key-twin-cases.mjs';
 import { encodeCellEdits, encodeRowIds } from '../../src/core/history-codec.ts';
 import { encodePrimaryKeyRecordId } from '../../src/core/row-identity.ts';
@@ -34,14 +34,7 @@ export async function runKeyTwinCases({ binary, scratch, note }) {
         const call = async (method, ...payload) => {
             const reply = await session.invoke(method, payload, 60000);
             if (!reply.content?.success) throw new Error(reply.content?.errorMessage ?? JSON.stringify(reply.content?.error));
-            if (method === 'runConsole' && reply.content.data?.rolledBackBy === 'error') {
-                // As in the host, finish recovery before the next request.
-                // Here the console wrote first, so none of the edits can return.
-                const back = await call('restoreUnsavedChanges');
-                if (back.state !== 'restored' || back.restored !== 0 || back.stoppedBy !== 'console' || back.open !== false) {
-                    throw new Error('After the console rollback: ' + JSON.stringify(back));
-                }
-            }
+            if (method === 'runConsole' && reply.content.data?.rolledBackBy === 'error') await expectConsoleLoss(call);
             return reply.content.data;
         };
         // Told ahead, the session opens as the desktop host opens it
