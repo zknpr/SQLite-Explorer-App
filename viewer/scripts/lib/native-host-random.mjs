@@ -298,6 +298,23 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
         }
         return { done, undone };
     }
+    // Omit an undone edit and its matching steps together. Removing that
+    // branch can expose an earlier one which was itself cut from redo.
+    // An undone saved entry is still held for a rollback.
+    function keepRedo(held) {
+        const had = new Set([...held, ...history(list.slice(0, saved)).done]);
+        for (;;) {
+            const still = history(list);
+            const extra = still.undone.filter(item => !had.has(item));
+            if (extra.length === 0) return { had, still };
+            for (const item of extra) {
+                if (!item || cut.has(item)) fail('the undone entry has no matching edit');
+                trace?.('      cut from redo', item.name);
+                cut.add(item);
+                counts.cut++;
+            }
+        }
+    }
     /** What another program wrote is in the file below everything unsaved. */
     function takeTheirs() {
         if (theirs === null) return;
@@ -365,9 +382,7 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                     // Everything was undone, so the host rolled a partial replay
                     // back. The entries made inside that transaction went with it.
                     if (answer?.state === 'restored' && answer.restored < answer.of) {
-                        for (const item of history(list).undone) {
-                            if (list.indexOf(item) >= begun) cut.add(item);
-                        }
+                        keepRedo(history(list).undone.filter(item => list.indexOf(item) < begun));
                     }
                     break;
                 case 'lost': gone(true); if (answer?.state === 'standing') standing(); break;
@@ -380,20 +395,11 @@ export async function runHostRandomCase({ binary, scratch, seed, steps = 40, mou
                     const gap = stoppedBy === 'unknown' && restored === all - 1 && restored <= n;
                     if (!gap) same([restored, stoppedBy], [n, why], 'how many changes the user is told of');
                     const before = history(list);
-                    // A saved entry cut from redo is still held for a rollback.
-                    const had = new Set([...before.done, ...before.undone, ...history(list.slice(0, saved)).done]);
                     let kept = 0;
                     list = list.filter((item, at) => at < begun || (kept < restored && (!item.counts || ++kept <= restored)));
                     redoLess = false;
                     counts.partly++;
-                    const still = history(list);
-                    // Omit an undone edit and its matching steps together. Its
-                    // effect cancels, and an earlier saved undo may be offered.
-                    for (const item of still.undone) if (!had.has(item)) {
-                        trace?.('      cut from redo', item.name);
-                        cut.add(item);
-                        counts.cut++;
-                    }
+                    const { had, still } = keepRedo([...before.done, ...before.undone]);
                     for (const item of still.done) if (!had.has(item)) {
                         trace?.('      applied without a handle', item.name);
                         item.noHandle = true;
@@ -798,7 +804,8 @@ export async function runHostRandomCases({ binary, scratch, note }) {
         for (const result of results) if (result.status === 'rejected') throw result.reason;
     }
     await check('random runs of the host against a twin that loses nothing', async (one) => {
-        await batch([...first(24), 67, 271, 5631, 5653, 5896, 5994, 6045, 6342, 6642, 7808], one);
+        await batch([...first(24), 67, 271, 5631, 5653, 5896, 5994, 6045, 6342, 6642, 7808, 8209, 8284],
+            seed => one(seed, { steps: seed === 8209 ? 60 : 30 }));
     }, { losses: 100, back: 40, partly: 4, gone: 10, held: 8, saves: 100, cut: 1 });
     await check('the file goes away during a read, a change or a Save', async one => {
         await batch([...first(32), 37, 89, 97, 225, 282, 1158], one);
