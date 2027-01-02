@@ -608,8 +608,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     A page asks for the restore before it sends any other change.
   The WebAssembly engine has no session and answers `nothing`. The native lane's `kept-changes` cases hold the rules
   and compare random runs with a twin that never loses its transaction (`native-kept-random.mjs`; the losses come from
-  `native-losing-bundle.mjs`, a full disk from a small disk image on macOS); `native-image-host-check.mjs` puts one change
-  back on every system.
+  `native-losing-bundle.mjs`, a full disk from a small disk image on macOS). On every system
+  `native-image-host-check.mjs` puts one change back through the image and through the fallback bundle.
+  The second sidecar must still read only the original row from the file before making its own change.
 - **A file that stopped answering** (`native-host.js` `fileAnswers`, `worker.js` `openAgain`). A drive that was pulled
   out can leave a connection whose file never answers again, even once the drive is back.
   Measured with disk images detached by force on macOS (HFS+, APFS, exFAT, FAT): a read of the file fails as

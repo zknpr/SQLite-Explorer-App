@@ -383,7 +383,7 @@ test('nothing was unsaved, and what is back would be: it is taken back, and what
     await undo(host);
     answers.push(answer, part(1, 3, { stoppedBy: 'view' }), part(1, 1));
     lose();
-    if (answer.code === 'unreadable') {
+    if ('code' in answer && answer.code === 'unreadable') {
       await assert.rejects(read(host), /file cannot be read/);
       assert.equal(order().includes('ROLLBACK'), false);
     }
@@ -1249,7 +1249,9 @@ test('while a restore waits, reads report the file as unavailable and the edits 
   failNext('getTableInfo', malformed);
   await assert.rejects(read(host), /cannot be read/);
   assert.deepEqual([host.hasUnsavedChanges(), told('changesHeld').at(-1)?.choices], [true, false]);
-  await host.closeDatabase(host.activeDatabaseId());
+  const id = host.activeDatabaseId();
+  assert.ok(id);
+  await host.closeDatabase(id);
 });
 
 test('the console names a lost handle only when the file had to be opened again', async () => {

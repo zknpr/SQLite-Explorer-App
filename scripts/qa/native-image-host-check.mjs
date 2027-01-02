@@ -40,6 +40,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
@@ -172,19 +173,21 @@ try {
   });
   // The ping is answered by the worker's own code, so by whatever the loader ran.
   const pinged = (run) => run.answers?.get('__shell_init_ping')?.success === true && run.code === 0;
-  const opened = (run) => run.answers?.get('init')?.success === true && run.answers?.get('read')?.data?.rows?.[0]?.[0] === 'READ'
+  // The second sidecar must still find only the original row. Neither one was asked to save.
+  const opened = (run) => run.answers?.get('init')?.success === true && isDeepStrictEqual(run.answers?.get('read')?.data?.rows, [['READ']])
     && run.answers?.get('file')?.data?.rows?.[0]?.[0] === 0;
-  const restored = (run) => JSON.stringify([run.answers?.get('insert')?.success, run.answers?.get('lose')?.sessionsLost, run.answers?.get('restore')?.data,
-    run.answers?.get('kept')?.data?.rows]) === JSON.stringify([true, 1, { state: 'restored', restored: 1, of: 1, stoppedBy: null, applied: [1], redoable: [], open: true },
-    [['READ'], ['KEPT']]]);
+  const restored = (run) => run.answers?.get('insert')?.success === true && run.answers?.get('lose')?.sessionsLost === 1
+    && run.answers?.get('restore')?.success === true && isDeepStrictEqual(run.answers.get('restore').data, {
+      state: 'restored', restored: 1, of: 1, own: 0, stoppedBy: null, applied: [1], redoable: [], others: 0, open: true
+    }) && isDeepStrictEqual(run.answers.get('kept')?.data?.rows, [['READ'], ['KEPT']]);
+  const recovery = (run) => JSON.stringify(['insert', 'lose', 'restore', 'kept'].map((id) => run.answers?.get(id) ?? null)).slice(0, 900);
   const lines = (text) => String(text).split(/\r?\n/).filter(Boolean);
   const show = (run) => JSON.stringify({ code: run.code, error: run.error, stderr: lines(run.stderr), init: run.answers?.get('init') }).slice(0, 600);
 
   const shipped = await bound(shellEnv);
   report(pinged(shipped) && lines(shipped.stderr).length === 0, 'loader/as-the-shell-starts-it/runs-the-image-with-nothing-on-stderr', show(shipped));
   report(opened(shipped), 'loader/as-the-shell-starts-it/opens-and-reads-the-bound-database', show(shipped));
-  report(restored(shipped), 'loader/as-the-shell-starts-it/puts-back-an-unsaved-change-that-was-lost',
-    JSON.stringify(['insert', 'lose', 'restore', 'kept'].map((id) => shipped.answers?.get(id) ?? null)).slice(0, 900));
+  report(restored(shipped), 'loader/as-the-shell-starts-it/puts-back-an-unsaved-change-that-was-lost', recovery(shipped));
 
   const usage = spawnSync(binary, ['run', script], { cwd: folder, env: { ...shellEnv, [IMAGE_ONLY_SWITCH]: '1' }, encoding: 'utf8', windowsHide: true, timeout: 90000 });
   const usageLines = lines(usage.stderr);
@@ -200,6 +203,7 @@ try {
     fallbackLines[0].includes('SHA-512') && fallbackLines[0].endsWith('running ' + SIDECAR_SOURCE),
   'loader/a-changed-image/falls-back-after-one-line', show(fallback));
   report(opened(fallback), 'loader/a-changed-image/the-bundle-opens-and-reads-the-bound-database', show(fallback));
+  report(restored(fallback), 'loader/a-changed-image/the-bundle-puts-back-the-same-unsaved-change', recovery(fallback));
 } catch (error) {
   report(false, 'host-check', error?.stack ?? String(error));
 } finally {
