@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.5
 
 - The native engine now keeps a copy of unsaved edits in memory. If SQLite rolls them back after
   a read error or a full disk during Save, the app puts back as many as it can, in order. They stay
