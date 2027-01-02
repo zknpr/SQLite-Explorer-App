@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.5.5
+
+- The native engine now keeps a copy of unsaved edits in memory. If SQLite rolls them back after
+  a read error or a full disk during Save, the app puts back as many as it can, in order. They stay
+  unsaved. You can review them and try Save again.
+  Recovery stops at the first change the app cannot copy, such as a write in the SQL console, a
+  change to a table's structure, a view or a database setting, or an edit that would take the copy
+  over 256 MiB. The app tells you if any changes were lost.
+  If another program has changed the same data, the app keeps your edits aside and offers Try again
+  and Discard changes below the table. Further edits, saves and exports wait until your edits are
+  back or you discard them.
+- On a Mac, the native engine can resume work when a drive returns with the same database in the
+  same place. You can save the edits it recovered. If the app had to reopen the file, undo history
+  from before the last Save is gone. This was tested with disk images and rollback journals. If a
+  drive goes away with a database in WAL mode, you can lose all unsaved changes and have to reopen it.
+- If SQLite rolls back a transaction in the middle of a change, the native engine now stops the
+  rest of that change too. Previously, part of it could reach the file before Save.
+- On the native engine, undoing every unsaved change now frees the file for other programs even if
+  you ran queries in the SQL console in between. The console statements must all be `SELECT`,
+  `VALUES` or `WITH` queries that only read.
+- On Linux and Windows, opening files just after a crash can start several copies of the app while
+  the system still holds the crashed process. If it clears within 30 seconds, one copy now takes
+  over and opens later files as tabs.
+- The Batch Update panel now closes when editing or clearing cells, changing a value in the value
+  window or dropping a column ends the selection. Previously, the panel stayed open with the old
+  value and Apply did nothing.
+- On the WebAssembly engine, a `BEGIN` in one SQL console run and a `ROLLBACK` in a later one no
+  longer leave the database marked as edited when the rollback brings it back to its saved state.
+  The flag stays if you had unsaved changes at `BEGIN`, saved in between, used `ROLLBACK TO` a
+  savepoint or set `PRAGMA journal_mode = OFF`.
+
 ## 0.5.4
 
 ### Unsaved changes

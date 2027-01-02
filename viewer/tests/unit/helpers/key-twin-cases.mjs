@@ -126,6 +126,8 @@ KEY_TWIN_CASES.push({
   schema: FOLDED_BINARY + "; INSERT INTO folded VALUES ('A', 'same'), ('a', 'same'), ('b', 'lower b')",
   table: 'folded',
   refuses: true,
+  // The history compares the key declaration before it reaches the first write.
+  refusal: /^folded\.v: Cell changed outside SQLite Explorer history; undo\/redo was not applied\.$/,
   async prepare(t) {
     const answer = await t.edit('folded', [{ rowId: t.id(A, ['A']), column: 'v', value: 'edited' }]);
     const version = Number(await t.scalar('PRAGMA schema_version'));
@@ -144,6 +146,7 @@ KEY_TWIN_CASES.push({
   schema: FOLDED_BINARY + "; INSERT INTO folded VALUES ('A', 'upper A'), ('B', 'same'), ('a', 'lower a'), ('b', 'same')",
   table: 'folded',
   refuses: true,
+  refusal: /^folded: Row changed outside SQLite Explorer history; undo\/redo was not applied\.$/,
   async prepare(t) {
     const answer = await t.del('folded', [t.id(A, ['A']), t.id(A, ['B'])]);
     await t.invoke('undoHistoryEntry', answer.history.id);
@@ -628,6 +631,6 @@ export async function runKeyTwinCase(invoke, kase, codec) {
     outcome = String(error?.message ?? error);
   }
   const after = await snapshot();
-  expect(REFUSAL.test(outcome), 'answered ' + outcome.slice(0, 300) + (after === before ? '' : '; the table became ' + after.slice(0, 300) + ' from ' + before.slice(0, 300)));
+  expect((kase.refusal ?? REFUSAL).test(outcome), 'answered ' + outcome.slice(0, 300) + (after === before ? '' : '; the table became ' + after.slice(0, 300) + ' from ' + before.slice(0, 300)));
   expect(after === before, 'the refusal changed the table to ' + after.slice(0, 300) + ' from ' + before.slice(0, 300));
 }

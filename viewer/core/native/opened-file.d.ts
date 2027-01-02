@@ -26,6 +26,13 @@ export function folderByIdentity(
 ): Promise<string | null>;
 /** Throws unless the main database's file as SQLite names it is `openPath`. */
 export function assertOpenedAtItsName(mainFile: unknown, openPath: string, boundPath: string): void;
+/** The identity of the file at `target` by `stat`, or null when it cannot be looked up. */
+export function fileIdentityAt(
+    target: string,
+    fs: { stat(path: string): Promise<{ dev: number; ino: number }> }
+): Promise<string | null>;
+/** Throws unless an open that stands in for the first one reached the same file (Windows). */
+export function assertSameFileAsFirst(first: string | null, reached: string | null, boundPath: string): void;
 /** `open()` checked from the runtime's own answer for the connection's file (tjs:sqlite `mainFileIdentity`); opens nothing else. */
 export function openNamedFile<Db extends { backingDatabase: { mainFileIdentity(): { dev: number | bigint; ino: number | bigint } } }>(
     open: () => Db,

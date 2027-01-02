@@ -25,7 +25,9 @@
  *      adds a few system variables back), "--unbound"; binds it with the
  *      shell's bind frame to a database in that folder, and requires the init
  *      ping and initializeDatabase answered and NOTHING on stderr: no fallback
- *      line, so the image is what ran;
+ *      line, so the image is what ran. The same sidecar then loses an unsaved row
+ *      to a statement that rolls its transaction back and puts it back from the
+ *      copy the runtime's reader keeps (worker/kept-changes.js);
  *   3. with the image-only switch set and no arguments, requires the worker's
  *      usage exit (2) and no loader line: the image's own code ran;
  *   4. with one byte of the image changed, requires exactly one loader line
@@ -38,6 +40,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
@@ -146,9 +149,9 @@ try {
       }
     });
     const frame = (value) => { const body = Buffer.from(JSON.stringify(value), 'utf8'); const head = Buffer.alloc(4); head.writeUInt32BE(body.length); return Buffer.concat([head, body]); };
-    const invoke = (id, targetMethod, payload) => new Promise((done) => {
+    const invoke = (id, targetMethod, payload, more = {}) => new Promise((done) => {
       waiting.set(id, done);
-      child.stdin.write(frame({ channel: 'rpc', content: { kind: 'invoke', messageId: id, targetMethod, payload } }));
+      child.stdin.write(frame({ channel: 'rpc', content: { kind: 'invoke', messageId: id, targetMethod, payload, ...more } }));
       setTimeout(done, 20000);
     });
     child.on('error', (error) => resolve({ error: error.message, stderr }));
@@ -159,18 +162,32 @@ try {
       await invoke('__shell_init_ping', 'ping', []);
       await invoke('init', 'initializeDatabase', [path.basename(dbPath), { path: dbPath, readOnlyMode: false, queryTimeout: 30000 }]);
       await invoke('read', 'executeReadQuery', ['SELECT v FROM t']);
+      // How the sidecar learns that a file stopped answering (native-host.js fileAnswers): this one answers.
+      await invoke('file', 'executeReadQuery', ['SELECT sqlite_explorer_file_read()']);
+      await invoke('insert', 'insertRowWithHistory', ['t', { v: 'KEPT' }], { inSession: true });
+      await invoke('lose', 'runConsole', ["INSERT OR ROLLBACK INTO t(rowid, v) VALUES (1, 'again')", { nativeSession: { begin: true } }]);
+      await invoke('restore', 'restoreUnsavedChanges', []);
+      await invoke('kept', 'executeReadQuery', ['SELECT v FROM t ORDER BY rowid']);
       child.stdin.end();
     })();
   });
   // The ping is answered by the worker's own code, so by whatever the loader ran.
   const pinged = (run) => run.answers?.get('__shell_init_ping')?.success === true && run.code === 0;
-  const opened = (run) => run.answers?.get('init')?.success === true && run.answers?.get('read')?.data?.rows?.[0]?.[0] === 'READ';
+  // The second sidecar must still find only the original row. Neither one was asked to save.
+  const opened = (run) => run.answers?.get('init')?.success === true && isDeepStrictEqual(run.answers?.get('read')?.data?.rows, [['READ']])
+    && run.answers?.get('file')?.data?.rows?.[0]?.[0] === 0;
+  const restored = (run) => run.answers?.get('insert')?.success === true && run.answers?.get('lose')?.sessionsLost === 1
+    && run.answers?.get('restore')?.success === true && isDeepStrictEqual(run.answers.get('restore').data, {
+      state: 'restored', restored: 1, of: 1, own: 0, stoppedBy: null, applied: [1], redoable: [], others: 0, open: true
+    }) && isDeepStrictEqual(run.answers.get('kept')?.data?.rows, [['READ'], ['KEPT']]);
+  const recovery = (run) => JSON.stringify(['insert', 'lose', 'restore', 'kept'].map((id) => run.answers?.get(id) ?? null)).slice(0, 900);
   const lines = (text) => String(text).split(/\r?\n/).filter(Boolean);
   const show = (run) => JSON.stringify({ code: run.code, error: run.error, stderr: lines(run.stderr), init: run.answers?.get('init') }).slice(0, 600);
 
   const shipped = await bound(shellEnv);
   report(pinged(shipped) && lines(shipped.stderr).length === 0, 'loader/as-the-shell-starts-it/runs-the-image-with-nothing-on-stderr', show(shipped));
   report(opened(shipped), 'loader/as-the-shell-starts-it/opens-and-reads-the-bound-database', show(shipped));
+  report(restored(shipped), 'loader/as-the-shell-starts-it/puts-back-an-unsaved-change-that-was-lost', recovery(shipped));
 
   const usage = spawnSync(binary, ['run', script], { cwd: folder, env: { ...shellEnv, [IMAGE_ONLY_SWITCH]: '1' }, encoding: 'utf8', windowsHide: true, timeout: 90000 });
   const usageLines = lines(usage.stderr);
@@ -186,6 +203,7 @@ try {
     fallbackLines[0].includes('SHA-512') && fallbackLines[0].endsWith('running ' + SIDECAR_SOURCE),
   'loader/a-changed-image/falls-back-after-one-line', show(fallback));
   report(opened(fallback), 'loader/a-changed-image/the-bundle-opens-and-reads-the-bound-database', show(fallback));
+  report(restored(fallback), 'loader/a-changed-image/the-bundle-puts-back-the-same-unsaved-change', recovery(fallback));
 } catch (error) {
   report(false, 'host-check', error?.stack ?? String(error));
 } finally {

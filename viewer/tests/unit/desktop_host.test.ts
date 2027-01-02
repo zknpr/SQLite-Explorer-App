@@ -1824,10 +1824,7 @@ function makeNativeBridgeMembers(
 
 /**
  * Stateful transaction fake mirroring SQLite's real autocommit answers: nested
- * BEGIN and txn-less COMMIT/ROLLBACK throw. The host's post-console
- * reconciliation probe (a bare BEGIN) is only meaningful against a fake that
- * answers it the way an engine would — the old stateless `runQuery: () => []`
- * would make every probe "discover" autocommit.
+ * BEGIN and txn-less COMMIT/ROLLBACK throw. A ping reads the same transaction state.
  *
  * Two message flavors, both real: 'classic' throws sql.js/sqlite3's
  * contextual messages ("cannot start a transaction within a transaction");
@@ -1914,6 +1911,8 @@ function makeTxnFake(flavor: 'classic' | 'fork' = 'classic') {
   return { txn, exec, mutate };
 }
 
+const transactionPing = (txn: { open: boolean }) => new WithContent(true, { nativeSession: { open: txn.open } });
+
 /** A fake's answer that carries more in its response content than its data (runConsole's nativeSession). */
 class WithContent {
   constructor(readonly data: unknown, readonly more: Record<string, unknown>) {}
@@ -1997,7 +1996,7 @@ function makeNativeHost(
     // Re-init opens a fresh engine session: any transaction is implicitly gone.
     initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
     runQuery: (args) => exec(args[0]),
-    ping: () => true,
+    ping: () => transactionPing(txn),
     ...(typeof nativeHandlers === 'function' ? nativeHandlers(exec) : nativeHandlers)
   };
   // The frame runs its BEGIN and COMMIT as the statements runQuery runs, so a
@@ -3090,6 +3089,7 @@ test('a native console answer with no session state falls back to the probe', as
       initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
       runQuery: (args) => exec(args[0]),
       runConsole: () => ({ results: [], mutated: true, changes: 1, durationMs: 1 }),
+      ping: () => transactionPing(txn),
       updateCell: () => 1,
       fetchSchema: () => ({ tables: [], views: [], indexes: [] })
     });
@@ -3103,7 +3103,7 @@ test('a native console answer with no session state falls back to the probe', as
     assert.ok(warnings.some(w => /did not report its session transaction/.test(w)), warnings.join('\n'));
     const sent = log.envelopes.slice(sentBefore);
     assert.deepEqual(sent.map(e => e.content.targetMethod === 'runQuery' ? e.content.payload[0] : e.content.targetMethod),
-      ['runConsole', 'BEGIN', 'COMMIT']);                        // the probe pair: the engine was in autocommit
+      ['runConsole', 'ping']);
     assert.equal(txn.open, false);
     await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
     assert.equal(txn.open, true);                                 // the flag was false: the edit began its own
@@ -3679,7 +3679,7 @@ test('outbound native envelopes are frame-codec encoded: Uint8Array args become 
   const { members } = makeNativeBridgeMembers({
     initializeDatabase: () => ({ isReadOnly: false, storage: 'memory' }),
     runQuery: () => [],
-    ping: () => true
+    ping: () => transactionPing({ open: true })
   });
   let editJson = '';
   const innerRpc = members.nativeRpc;
@@ -4031,7 +4031,7 @@ test('worker.onerror rejects only WASM-transport pendings; in-flight native call
 // fork's actual message behavior.
 // ---------------------------------------------------------------------------
 
-test('fork messages: a mutating console run still lands — the probe adopts the generic nesting answer', async () => {
+test('fork messages: a mutating console run leaves the transaction open for Save', async () => {
   const { host, txn } = makeNativeHost({
     runConsole: () => ({ results: [], mutated: true, changes: 1, durationMs: 1 })
   }, {}, {}, { txnFlavor: 'fork' });
@@ -4101,9 +4101,7 @@ test('fork messages: a genuine COMMIT failure is still separated from the generi
   await host.openFromShellPath('/tmp/y.db');
   await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
 
-  // The COMMIT failure is not the classic no-txn message, so the host probes:
-  // the transaction is still open (probe BEGIN answers the generic nesting
-  // refusal) ⇒ genuine failure ⇒ reject, stay dirty, keep the txn.
+  // The state check sees an open transaction. The Save fails and the edits stay pending.
   await assert.rejects(() => host.saveToDisk(), /disk I\/O error/);
   assert.equal(host.hasUnsavedChanges(), true);
   assert.equal(txn.open, true);
@@ -4232,16 +4230,15 @@ test('an auto-rolled-back COMMIT is a loud failure, not a fake save (fork messag
   assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'empty' });
   assert.equal(txn.open, false);                          // engine really is in autocommit
   assert.equal(refreshes, 1);                             // grid told to reload the engine truth
-  // Edit txn, the engine's auto-rollback, then the classifying probe's own
-  // empty open/close pair (real transitions, so the fake logs them).
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  // Reading the state opens no transaction.
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK']);
 
   // The session is recoverable: a new edit opens a fresh transaction and a
   // clean save commits it.
   await host.invoke('updateCell', ['t', 1, 'c', 'v2', 'v', 1048576]);
   const ok = await host.saveToDisk();
   assert.equal(ok.success, true);
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
 });
 
 test('a failed Save takes the history back to the last one: earlier edits stay undoable, an undone one is applied again', async () => {
@@ -4293,11 +4290,11 @@ test('a Save whose failure cannot be read is not saved by the next one', async (
   // The COMMIT rolled the changes back, and the question after it failed too
   // (a file with a damaged page, a disk that went away).
   let broken = false;
-  const { host, txn, execTxnSql } = makeNativeHost({
+  const { host, txn } = makeNativeHost({
     updateCell: () => 1,
-    runQuery: (args) => {
-      if (broken && args[0] === 'BEGIN') { broken = false; throw new Error('disk I/O error'); }
-      return execTxnSql(args[0]);
+    ping: () => {
+      if (broken) { broken = false; throw new Error('disk I/O error'); }
+      return transactionPing(txn);
     }
   });
   await host.start();
@@ -4311,6 +4308,18 @@ test('a Save whose failure cannot be read is not saved by the next one', async (
   await assert.rejects(() => host.saveToDisk(), COMMIT_ENDED);
   assert.equal(host.hasUnsavedChanges(), false);
   assert.equal(txn.applied.includes('COMMIT'), false);
+});
+
+test('a session check without transaction state cannot confirm a Save', async () => {
+  const { host, txn, nativeLog } = makeNativeHost({ updateCell: () => 1, ping: () => true });
+  await host.start();
+  await host.openFromShellPath('/tmp/a.db');
+  await host.invoke('updateCell', ['t', 1, 'c', 'v', 'o', 1048576]);
+  txn.autoRollbackNextCommit = true;
+  await assert.rejects(host.saveToDisk(), /did not say whether a transaction was open/);
+  assert.deepEqual(nativeMethods(nativeLog).slice(-2), ['runQuery', 'ping']);
+  assert.equal(host.hasUnsavedChanges(), true);
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK']);
 });
 
 test('a Save after one that lost the changes is not "Saved" while the table still shows them', async () => {
@@ -4386,6 +4395,7 @@ test('an auto-rolled-back mutation reconciles to engine truth: no phantom edits,
   const { host } = makeNativeHost({
     initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
     runQuery: (args) => exec(args[0]),
+    ping: () => transactionPing(txn),
     updateCell: () => mutate()
   });
   await host.start();
@@ -4410,23 +4420,22 @@ test('an auto-rolled-back mutation reconciles to engine truth: no phantom edits,
   assert.equal(host.hasUnsavedChanges(), false);
   assert.equal(txn.open, false);
   assert.equal(refreshes, 1);
-  // Edit txn, the engine's auto-rollback, then the classifying probe's own
-  // empty BEGIN/COMMIT pair — the same signature as the COMMIT-path test.
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  // Reading the state opens no transaction.
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK']);
 
   // Edit N+1 must open a FRESH transaction (no early-return on a stale flag)
   // and stay pending until ⌘S. mutationsInTxn records whether an enclosing
   // txn existed when each mutation body ran — a false entry means the edit
   // autocommitted to the real file, the exact defect this fix closes.
   await host.invoke('updateCell', ['t', 1, 'c', 'v4', 'v2', 1048576]);
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN']);
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN']);
   assert.deepEqual(txn.mutationsInTxn, [true, true, true]);  // edits 1, 2 and N+1 all inside a txn
   assert.equal(txn.open, true);                              // still pending…
   assert.equal(host.hasUnsavedChanges(), true);
 
   const ok = await host.saveToDisk();                        // …until Save commits it
   assert.equal(ok.success, true);
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
   assert.equal(host.hasUnsavedChanges(), false);
 });
 
@@ -4568,15 +4577,14 @@ test('a statement that meets damage while changes are unsaved says that a Save m
 // The probe must CLASSIFY, not blanket-discard: a statement-level failure
 // (constraint violation et al.) keeps the transaction open and edits 1..N-1
 // validly pending — discarding them here would be the opposite data-loss bug.
-// The failing mutation deliberately throws the fork's generic "SQL logic
-// error" — the same string as the probe's nesting refusal — proving the
-// classification comes from engine state, never from error-string matching.
+// The same error can leave SQLite in either state. Read the engine's answer.
 test('a mutation failure that KEEPS the transaction stays pending: no discard, no stale re-BEGIN', async () => {
   const { txn, exec, mutate } = makeTxnFake('fork');
   let failNext = false;
   const { host } = makeNativeHost({
     initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
     runQuery: (args) => exec(args[0]),
+    ping: () => transactionPing(txn),
     updateCell: () => {
       if (failNext) { failNext = false; throw new Error('SQL logic error'); }  // txn survives (statement-level)
       return mutate();
@@ -4612,6 +4620,7 @@ test('an auto-rolled-back barrier DDL reconciles too: phantom cleared, fresh txn
   const { host } = makeNativeHost({
     initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
     runQuery: (args) => exec(args[0]),
+    ping: () => transactionPing(txn),
     updateCell: () => mutate(),
     createTable: () => mutate()
   });
@@ -4627,10 +4636,10 @@ test('an auto-rolled-back barrier DDL reconciles too: phantom cleared, fresh txn
   assert.equal(host.hasUnsavedChanges(), false);          // the pending edit died with the session
   assert.equal(txn.open, false);
   assert.equal(refreshes, 1);
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK']);
 
   await host.invoke('updateCell', ['t', 1, 'c', 'v2', 'o', 1048576]);   // N+1: fresh txn, pending
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN']);
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN']);
   assert.deepEqual(txn.mutationsInTxn, [true, true]);     // never a bare autocommitted write
   assert.equal(txn.open, true);
   assert.equal(host.hasUnsavedChanges(), true);
@@ -4641,6 +4650,7 @@ test('an auto-rolled-back undo replay reconciles AND leaves no dangling history 
   const { host } = makeNativeHost({
     initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
     runQuery: (args) => exec(args[0]),
+    ping: () => transactionPing(txn),
     updateCell: () => mutate(),
     undoModification: () => mutate()
   });
@@ -4657,7 +4667,7 @@ test('an auto-rolled-back undo replay reconciles AND leaves no dangling history 
   assert.equal(host.hasUnsavedChanges(), false);          // whole session gone — nothing pending
   assert.equal(txn.open, false);
   assert.equal(refreshes, 1);
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK']);
   // The stepped entry must NOT dangle: the history died with the session, so
   // BOTH directions are empty — no stepForward-resurrected phantom on the
   // fresh tracker, nothing left to undo.
@@ -4667,7 +4677,7 @@ test('an auto-rolled-back undo replay reconciles AND leaves no dangling history 
   assert.deepEqual(await host.invoke('triggerRedo', []), { performed: false, reason: 'empty' });
 
   await host.invoke('updateCell', ['t', 1, 'c', 'v3', 'o', 1048576]);   // fresh txn, pending
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN']);
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN']);
   assert.deepEqual(txn.mutationsInTxn, [true, true, true]);
   assert.equal(txn.open, true);
   assert.equal(host.hasUnsavedChanges(), true);
@@ -4680,6 +4690,7 @@ test('an undo replay failure that KEEPS the transaction restores the stepped ent
   const { host } = makeNativeHost({
     initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
     runQuery: (args) => exec(args[0]),
+    ping: () => transactionPing(txn),
     updateCell: () => 1,
     undoModification: (args) => {
       undoPayloads.push(args[0]);
@@ -4715,6 +4726,7 @@ test('an auto-rolled-back redo replay reconciles symmetrically', async () => {
   const { host } = makeNativeHost({
     initializeDatabase: () => { txn.open = false; return { isReadOnly: false, storage: 'memory' }; },
     runQuery: (args) => exec(args[0]),
+    ping: () => transactionPing(txn),
     updateCell: () => mutate(),
     undoModification: () => ({ success: true }),
     redoModification: () => mutate()
@@ -4731,10 +4743,10 @@ test('an auto-rolled-back redo replay reconciles symmetrically', async () => {
   assert.equal(host.hasUnsavedChanges(), false);          // no stepForward-dangled entry on the fresh tracker
   assert.equal(txn.open, false);
   assert.deepEqual(await host.invoke('triggerRedo', []), { performed: false, reason: 'empty' });
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT']);
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK']);
 
   await host.invoke('updateCell', ['t', 1, 'c', 'v2', 'o', 1048576]);   // fresh txn, pending
-  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN', 'COMMIT', 'BEGIN']);
+  assert.deepEqual(txn.applied, ['BEGIN', 'AUTO-ROLLBACK', 'BEGIN']);
   assert.equal(txn.open, true);
 });
 
@@ -6781,7 +6793,7 @@ function makeConsoleOutcomeHost() {
     updateCell: () => mutate(),
     runConsole: inFrameConsole(() => { mutate(); return { results: [], mutated: true, changes: 1, durationMs: 1 }; }, txn, exec),
     fetchSchema: () => ({ tables: [], views: [], indexes: [] }),
-    ping: () => true
+    ping: () => transactionPing(txn)
   });
   // `next`: how the shell answers the next runConsole. `ran` lets the fake
   // sidecar run it first (its write lands in the session transaction).
@@ -6844,10 +6856,8 @@ for (const [label, answer, causeMessage] of [
     // probe found it open, the history is walled off and the file is marked
     // unsaved, as after a mutating run, and the page was refreshed.
     assert.deepEqual(txn.mutationsInTxn, [true]);
-    const sent = nativeSql({ ...nativeLog, envelopes: nativeLog.envelopes.slice(sentBefore) } as NativeLog);
-    // The session BEGIN rode the run's own frame (nativeSession); the probe is
-    // the one round trip after it.
-    assert.deepEqual(sent, ['BEGIN'], 'only the probe after the run');
+    const sent = nativeMethods(nativeLog).slice(sentBefore);
+    assert.deepEqual(sent, ['runConsole', 'ping'], 'only the probe after the run');
     assert.equal(txn.open, true);
     assert.equal(host.hasUnsavedChanges(), true);
     assert.deepEqual(await host.invoke('triggerUndo', []), { performed: false, reason: 'barrier', barrierDescription: 'runConsole' });
@@ -6938,7 +6948,7 @@ function makeMutationOutcomeHost() {
     redoModification: () => { mutate(); return { success: true }; },
     createTable: () => { mutate(); return undefined; },
     fetchSchema: () => ({ tables: [], views: [], indexes: [] }),
-    ping: () => true
+    ping: () => transactionPing(txn)
   });
   // `next`: how the shell answers the next envelope for `method`; `ran` lets
   // the fake sidecar apply it first. `after`: what every later envelope gets.

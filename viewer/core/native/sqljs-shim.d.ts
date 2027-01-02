@@ -177,6 +177,8 @@ export interface ShimDatabase {
     clearQueryDeadline(): void;
     interrupt(): void;
     readonly inTransaction: boolean;
+    /** Calls that failed as they do where the database's file no longer answers. */
+    readonly fileFailures: number;
     /** True for a connection opened read-only or escalated by enforceReadOnly(). */
     readonly isReadOnly: boolean;
     /**

@@ -1025,6 +1025,15 @@ const SWEEP = [
             `${detail(invalid)} ${detail(notAList)} ${detail(tooMany)}`);
     }],
 
+    ['restoreUnsavedChanges', async ({ s, check }) => {
+        // With nothing lost there is nothing to put back; what a loss brings back is native-kept-changes.mjs's.
+        const nothing = await s.invoke('restoreUnsavedChanges', []);
+        check(body(nothing).success === true && ['nothing', 'standing'].includes(body(nothing).data?.state),
+            'sweep/restoreUnsavedChanges/happy-says-that-nothing-was-lost', detail(nothing));
+        const given = await s.invoke('restoreUnsavedChanges', [1]);
+        check(failed(given, /restoreUnsavedChanges takes no argument/), 'sweep/restoreUnsavedChanges/error-it-takes-nothing', detail(given));
+    }],
+
     ['dropHistoryEntries', async ({ s, check, state }) => {
         const dropped = await s.invoke('dropHistoryEntries', [[state.historyId]]);
         // A dropped entry is gone: its undo is a conflict, the cells untouched.
@@ -1410,12 +1419,17 @@ function shippedMethods() {
 }
 
 /**
- * @param {{binary: string, scratch: string, note: (ok: boolean, label: string, detail?: string) => void}} context
+ * `opened`, when given, is run on the session right after its first open, and
+ * `label` stands for `sweep` in the names: native-file-away.mjs sweeps a
+ * database that was opened again. `script`: startSidecar's.
+ *
+ * @param {{binary: string, scratch: string, note: (ok: boolean, label: string, detail?: string) => void,
+ *   label?: string, script?: string, opened?: (session: object) => Promise<void>}} context
  * @returns {Promise<number>} number of checks run
  */
-export async function runMethodSweep({ binary, scratch, note }) {
+export async function runMethodSweep({ binary, scratch, note, label: prefix = 'sweep', script, opened }) {
     let checks = 0;
-    const check = (ok, label, detail) => { note(ok, label, detail); checks += 1; };
+    const check = (ok, label, detail) => { note(ok, label.replace(/^sweep/, () => prefix), detail); checks += 1; };
 
     // ---- completeness gate, before anything is driven --------------------
     const shipped = shippedMethods();
@@ -1433,12 +1447,13 @@ export async function runMethodSweep({ binary, scratch, note }) {
     const dbPath = path.join(scratch, 'method-sweep.sqlite');
     createSweepFixture(dbPath);
 
-    const s = startSidecar(binary, dbPath, 'rw');
+    const s = startSidecar(binary, dbPath, 'rw', script === undefined ? {} : { script });
     const state = {};
     try {
         for (const [name, run] of SWEEP) {
             try {
                 await run({ s, check, scratch, dbPath, state });
+                if (name === 'initializeDatabase') await opened?.(s);
             } catch (error) {
                 // A lane-side throw (timeout, dead sidecar) must be reported as
                 // this method's failure, not swallowed into a shorter run.

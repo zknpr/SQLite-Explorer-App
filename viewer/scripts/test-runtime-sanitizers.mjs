@@ -40,6 +40,8 @@ const mathDriver = path.join(root, 'tests', 'runtime', 'math-schema-driver.c');
 const work = path.join(root, '.tmp', 'runtime-sanitizers');
 
 const sanitize = ['-g', '-O1', '-fsanitize=address,undefined', '-fno-sanitize-recover=undefined', '-fno-omit-frame-pointer'];
+/** The kept rows' bound (query-plan.c), small enough that the driver can fill it. */
+const keepBound = '-DSQLITE_EXPLORER_KEEP_MAX_BYTES=4194304';
 const sqliteFlags = ['-DSQLITE_CORE', '-DSQLITE_THREADSAFE=0', '-DSQLITE_OMIT_LOAD_EXTENSION', '-DSQLITE_ENABLE_FTS5'];
 /**
  * `release` mirrors the shipped LIKE setting. `debug` adds SQLite's own
@@ -56,7 +58,9 @@ const variants = {
 /**
  * Defects the lane must catch, as exact replacements in query-plan.c. A
  * mutation whose anchor is gone fails the run, so the control arm cannot
- * silently stop covering code that was rewritten.
+ * silently stop covering code that was rewritten. The kept rows' defects and the
+ * file read's run against the native runtime's SQLite alone, where the driver
+ * checks them.
  */
 const mutations = [
   ['pack descriptor one byte short',
@@ -140,6 +144,45 @@ const mutations = [
   ['key order leaks its buffers when stopped',
     '        for (int i = 0; i < state->members; i++) sqlite3_free(state->member[i].bytes);\n',
     '']
+];
+
+const keptRowMutations = [
+  ['a file that cannot be read passes for read',
+    'rc = file->pMethods->xRead(file, header, (int) sizeof header, 0);',
+    '(void) header;'],
+  ['an empty file passes for one that cannot be read',
+    '        if (rc == SQLITE_IOERR_SHORT_READ) rc = SQLITE_OK;\n',
+    ''],
+  ['a kept row fails with the code of the copy\'s own database',
+    '    sqlite3_result_error(context, message, -1);\n}\n\nstatic void keep_stop_read',
+    '    sqlite3_result_error(context, message, -1);\n    if (rc) sqlite3_result_error_code(context, rc);\n}\n\nstatic void keep_stop_read'],
+  ['the kept rows answer to any token',
+    'same = bytes[i] == keep.token[i];',
+    'same = bytes[i] == keep.token[i] || i > 0;'],
+  ['the kept rows have no bound',
+    'PRAGMA max_page_count = %d;',
+    'SELECT %d;'],
+  ['a kept value is measured as UTF-8',
+    '    return sqlite3_value_encoding(value) == SQLITE_UTF8 ? sqlite3_value_bytes(value) : sqlite3_value_bytes16(value);',
+    '    return sqlite3_value_bytes(value);'],
+  ['the kept rows are read one row on',
+    'sqlite3_bind_int64(keep.read, 1, keep.read_first + row);',
+    'sqlite3_bind_int64(keep.read, 1, keep.read_first + row + (row > 0));'],
+  ['a part is read past its rows',
+    '    if (row >= keep.read_rows) return SQLITE_NOTFOUND;\n',
+    ''],
+  ['a column a part does not have reads as NULL',
+    '(column < 0 || column >= keep.read_columns)',
+    '(column < 0)'],
+  ['a copy taken back leaves the INSERT of its table',
+    '    /* The table the kept INSERT names may be one this copy made. */\n    keep_stop_insert();\n',
+    ''],
+  ['a read under way meets a copy taken back',
+    '    /* A read under way fails at its next row when a ROLLBACK takes a table back. */\n    keep_stop_read();\n',
+    ''],
+  ['the kept rows are not freed',
+    '    sqlite3_close(keep.db);\n    keep.db = 0;',
+    '    keep.db = 0;']
 ];
 
 function parseArguments(argv) {
@@ -258,10 +301,10 @@ function buildVariant(options, amalgamation, name, helperSource, tag = name, rel
   }
   const driverObject = path.join(work, `driver-${name}.o`);
   if (!fs.existsSync(driverObject)) {
-    run(options.cc, [...sanitize, '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', driver, '-o', driverObject]);
+    run(options.cc, [...sanitize, keepBound, '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', driver, '-o', driverObject]);
   }
   const helperObject = path.join(work, `query-plan-${tag}.o`);
-  run(options.cc, [...sanitize, '-DSQLITE_CORE', '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', helperSource, '-o', helperObject]);
+  run(options.cc, [...sanitize, '-DSQLITE_CORE', keepBound, '-Wall', '-Wextra', '-Werror', '-I', amalgamation, '-c', helperSource, '-o', helperObject]);
   const binary = path.join(work, `fuzz-${tag}`);
   run(options.cc, [...sanitize, sqliteObject, helperObject, driverObject, '-o', binary, '-lm']);
   return binary;
@@ -276,13 +319,16 @@ async function main() {
   if (options.mutations) {
     const source = fs.readFileSync(helper, 'utf8');
     let missed = 0;
-    for (const [index, [label, from, to]] of mutations.entries()) {
+    const native = await fetchAmalgamation(NATIVE_RUNTIME_SQLITE);
+    for (const [index, [label, from, to]] of [...mutations, ...keptRowMutations].entries()) {
       if (source.split(from).length !== 2) {
         throw new Error(`Mutation "${label}" no longer matches query-plan.c exactly once; update it with the code it guards`);
       }
       const mutated = path.join(work, `mutation-${index}.c`);
       fs.writeFileSync(mutated, source.replace(from, () => to));
-      const binary = buildVariant(options, amalgamation, 'release', mutated, `mutation-${index}`);
+      const binary = index < mutations.length
+        ? buildVariant(options, amalgamation, 'release', mutated, `mutation-${index}`)
+        : buildVariant(options, native, 'release', mutated, `mutation-${index}`, `-${NATIVE_RUNTIME_SQLITE.version}`);
       const result = await runAsync(binary, [String(options.seed ?? 1), String(options.databases ?? 12), String(options.statements ?? 600)]);
       const caught = result.code !== 0 || result.signal !== null;
       if (!caught) missed++;
@@ -300,7 +346,7 @@ async function main() {
       console.log(`${caught ? 'caught' : 'MISSED'}: ${label}`);
     }
     if (missed > 0) throw new Error(`${missed} injected defect(s) passed the sanitizer lane`);
-    console.log(`All ${mutations.length + mathMutations.length} injected defects were caught.`);
+    console.log(`All ${mutations.length + keptRowMutations.length + mathMutations.length} injected defects were caught.`);
     return;
   }
 

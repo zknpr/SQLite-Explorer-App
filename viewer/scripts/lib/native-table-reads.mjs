@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { runCountYieldCases } from './native-count-yield.mjs';
-import { startSidecar } from './native-sidecar-lane.mjs';
+import { expectConsoleLoss, startSidecar } from './native-sidecar-lane.mjs';
 import { expectCount, TABLE_COUNT_SCHEMA, TABLE_READ_CASES, TABLE_READ_SCHEMA } from '../../tests/unit/helpers/table-read-cases.mjs';
 import { readPackedPage } from '../../core/native/native-page.js';
 import { parsePackedPagePayload } from '../../core/native/packed-page-frame.js';
@@ -145,6 +145,7 @@ export async function runTableReadCases({ binary, scratch, note }) {
                 return page ? withGridPageRows(page) : invoke(method, payload[0], { ...payload[1], pageTransport: undefined });
             }
             if (!reply.content?.success) throw new Error(reply.content?.errorMessage ?? JSON.stringify(reply.content?.error));
+            if (method === 'runConsole' && reply.content.data?.rolledBackBy === 'error') await expectConsoleLoss(invoke);
             return reply.content.data;
         };
         let failure = '';

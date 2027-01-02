@@ -19,7 +19,7 @@ import {
 // response envelopes with exactly this codec (BigInt/Uint8Array/Error markers,
 // ~-escaped scalar sentinels), and the Rust proxy forwards the payload JSON
 // verbatim — importing the same module keeps the two ends incapable of drift.
-import { encodeFrameValue } from '../../native/frame-codec.js';
+import { NATIVE_SESSION_LOST_BEFORE_CALL, encodeFrameValue } from '../../native/frame-codec.js';
 // Values larger than one native frame cross in pieces, inside the call's turn
 // of its database's chain (runNativeTurn): see native-transfer.js.
 import {
@@ -223,6 +223,37 @@ const BARRIER_METHODS = new Set([
 const CHANGE_REPORT_MS = 200;
 /** The time between two tries of a Save that another program's lock refused (waitToSave). */
 const SAVE_RETRY_MS = 500;
+/** How long until changes that wait for their file are tried again (waitForHeld): a minute long, and from then on. */
+const HELD_RETRY_MS = 2000;
+const HELD_SLOW_RETRY_MS = 10000;
+const HELD_SLOW_AFTER_MS = 60000;
+/**
+ * What a database whose unsaved changes are kept beside it, and not in it
+ * (holdChanges), still answers: reads of what it shows, and what puts the
+ * changes back or ends them. Everything else would change the file without
+ * them or hand out their absence. A ROLLBACK is the user's word that they go.
+ */
+const ANSWERED_WHILE_HELD = new Set([
+    'restoreUnsavedChanges', 'initializeDatabase', 'ping', 'fetchTableData', 'fetchTableCount', 'fetchSchema', 'getTableInfo',
+    'getPragmas', 'getCellMetadata', 'openCellReadSession', 'readCellChunk', 'closeCellReadSession', 'executeReadQuery',
+    'getViewDefinition', 'validateViewDefinition', 'previewViewDefinition', 'findDependentIndexes', 'getImportTarget',
+    'historyEntriesHeld', 'dropHistoryEntries', 'startKeyOrderRead'
+]);
+/** Reads that can start again from the same arguments on a new connection. A chunk belongs to the old snapshot. */
+const READ_AGAIN = new Set([
+    'fetchTableData', 'fetchTableCount', 'fetchSchema', 'getTableInfo', 'getPragmas', 'getCellMetadata', 'openCellReadSession',
+    'executeReadQuery', 'getViewDefinition', 'validateViewDefinition', 'previewViewDefinition', 'findDependentIndexes', 'getImportTarget'
+]);
+const FILE_NOT_READY = 'The file cannot be read right now. Try again when it is available.';
+const OLD_HANDLE_ERROR = /database disk image is malformed|SQLITE_CORRUPT|No database initialized|Cell containment requires a positive column count, got 0/i;
+/** The calls that undo or redo: what they write is a step of a history, and nothing without it. */
+const REPLAYS = new Set(['undoHistoryEntry', 'redoHistoryEntry', 'undoModification', 'redoModification']);
+/** The failure of a change SQLite took back before it was answered as made (putBack), in the words of sqljs-shim.js. */
+const CHANGE_NOT_KEPT = 'The change could not be made: an error while the file was read or written took it back.';
+/** What a change can fail with that went on after the loss: it names nothing the user did. */
+const AFTER_A_LOSS = /^no such (savepoint: |table: (temp\.)?"?__sqlx_)/;
+/** A refresh of the page that leaves its pinned rows on their records: nothing it shows has changed. */
+const NOTHING_CHANGED = { rowIdentity: { table: null, removedRowIds: [], movedRowIds: [] } };
 
 /** One statement that can only read. Any other console text, a WITH or a leading comment included, may write. */
 const ONLY_READS = /^\s*(?:select|values|explain)\b[^;]*(?:;\s*)?$/i;
@@ -605,8 +636,22 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // Native: the error that says so of the last unsaved changes SQLite took
             // back, or null. A Save asked for before it saves none of them (saveToDisk).
             loss: null,
-            // Native: the transactions this sidecar said SQLite ended by itself (noteLostSessions).
+            // Native: the transactions this sidecar said SQLite ended by itself (hearOfLoss).
             lostSessions: { nativeDbId: null, count: 0 },
+            // A restore can open the same file again before it can put the changes back.
+            reopened: { count: 0, awaitingHistory: false },
+            // A restore or Refresh still to confirm, or a file the shell could not reach.
+            retryOpen: null,
+            // Changes that got no answer, while the host asks whether they could still be pending.
+            checkingChanges: 0,
+            // Native: the unsaved changes are kept beside the database and could not be
+            // put back yet: why, and the next try (holdChanges), or null.
+            held: null,
+            // The undo or redo whose entry the history has moved already, until it is
+            // answered: { back(), unsaved } (stepOut), or null.
+            step: null,
+            // Loads of the page under way that follow a loss (showAgain).
+            showingAgain: 0,
             // WASM: the write of the file under way (saveToDisk), or null.
             fileWrite: null,
             // The changes, undo and redo steps and Saves asked for and not ended (takeTurn).
@@ -630,7 +675,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // here because the sidecar serves exportDatabase ABOVE that guard:
             // the host refuses native exports while a session is open, with the
             // worker's own message, so both engines answer identically.
-            cellReadSessionOpen: false,
+            cellReadSession: null,
             // The boot placeholder: an empty in-memory database nobody asked
             // for. Replaced (not accumulated) by the first real open.
             isScratch: isScratch === true,
@@ -649,7 +694,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     /** What an engine and its open session give an entry (createEntry, initializeWorkerDatabase); the rest is the tab's own. */
     const ENGINE_SESSION_FIELDS = ['engine', 'worker', 'sharedWords', 'nativeDbId', 'nativeBoundPath', 'canonicalPath',
         'connectionInfo', 'leftNativeForTables', 'copyOfLocked', 'moduleCandidates', 'queryTimeoutMs', 'rowPageTables',
-        'cellReadSessionOpen', 'nativeTxnOpen', 'sessionBegin', 'failedCommit', 'lostSessions'];
+        'cellReadSession', 'nativeTxnOpen', 'sessionBegin', 'failedCommit', 'lostSessions', 'reopened', 'retryOpen'];
 
     const hasNativeBridge = () =>
         typeof bridge.nativeAvailable === 'function'
@@ -728,6 +773,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     const saveLocked = (error) => inBandRefusalCodes.get(error) === 'ERR_NATIVE_COMMIT_LOCKED';
     /** The errors of a Save that left its changes pending, so the next one writes them (saveOnChange). */
     const keptPending = new WeakSet();
+    /** Why a Save failed, without what its error says of the changes (notSaved). */
+    const saveReasons = new WeakMap();
 
     function settleFromEnvelope(envelope, sourceDbId) {
         if (envelope?.channel !== 'rpc' || envelope.content?.kind !== 'response') return;
@@ -864,6 +911,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // the end of it, so the page is told then, if that Save told it nothing.
         if (mayChange && endSaveWait(entry) && settings.instantCommit !== 'always') tellSave(entry, 'changed');
         return {
+            /** Whether a change beside this one is on its way. */
+            besideChange: () => changeOnItsWay(entry, turn),
             ready: waits.length === 0 ? null
                 : Promise.all(waits).then(() => assertSameConnection(entry, generation, kind, method)),
             begun() {
@@ -925,6 +974,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 onWaiting?.();
                 await turn.ready;
             }
+            // Opening the file again changes which undo and redo entries exist.
+            if (kind === 'step' && entry.retryOpen) await runNativeTurn(entry, method, () => {});
             const running = run();
             turn.begun();
             return await running;
@@ -1244,18 +1295,71 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     function runNativeTurn(entry, method, send, args = []) {
         countGivesWay(entry, method, args);
         const issuedTo = entry.nativeDbId;
-        const turn = entry.nativeQueue.then(() => {
+        let started = false;
+        const run = () => {
             if (entry.invalidatedError) throw entry.invalidatedError;
             if (entry.engine !== 'native' || entry.nativeDbId === null || entry.nativeDbId !== issuedTo) {
                 throw closedEntryError(entry, method);
             }
+            // At its turn, not when it was asked for: a call before it may have lost the changes.
+            if (entry.held && !ANSWERED_WHILE_HELD.has(method) && !(method === 'runQuery' && args[0] === 'ROLLBACK')) {
+                throw refusedWhileHeld(entry);
+            }
+            started = true;
             return send(issuedTo);
+        };
+        const closing = method === 'closeCellReadSession';
+        const checked = () => {
+            // A snapshot refuses the file check itself. Close it first, leaving
+            // the check due before the next ordinary call on this connection.
+            if (entry.retryOpen && !closing && runsOn(entry, issuedTo) && method !== 'initializeDatabase' && method !== 'restoreUnsavedChanges') {
+                return retryOpening(entry, issuedTo).then(run);
+            }
+            return run();
+        };
+        const turn = entry.nativeQueue.then(() => {
+            if (entry.cellReadSession?.retry && !closing && method !== 'initializeDatabase' && runsOn(entry, issuedTo)) {
+                return finishCellClose(entry, issuedTo, entry.cellReadSession).then(checked);
+            }
+            return checked();
         }).catch((error) => {
-            throw isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE') ? shellRefusal(error) : error;
+            if (closing && answerWasLost(error) && runsOn(entry, issuedTo) && entry.cellReadSession?.id === args[0]
+                && typeof args[0] === 'string') entry.cellReadSession.retry = true;
+            if (!isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE')) {
+                // A missing answer to the close or file check is not a
+                // missing answer to a change that never reached send().
+                if (!started && answerWasLost(error)) throw new Error(errorText(error), { cause: error });
+                throw error;
+            }
+            // The sidecar may never have seen the drive go. Check the handle
+            // before a new change can run entirely from SQLite's cache.
+            if (runsOn(entry, issuedTo) && !entry.held) entry.retryOpen ??= 'check';
+            throw shellRefusal(error);
         });
         entry.nativeQueue = turn.then(() => undefined, () => undefined);
         return turn;
     }
+
+    /**
+     * The inspector and Save Full both release their snapshot even on a failed
+     * read. If that close got no answer, finish it in the next native turn.
+     * The worker acknowledges an already closed or expired session by id.
+     */
+    async function finishCellClose(entry, nativeDbId, session) {
+        const method = 'closeCellReadSession';
+        let reply;
+        try {
+            reply = await callInTurn(entry, nativeDbId, method, [session.id]);
+        } catch (error) {
+            throw nativeCallFailed(entry, nativeDbId, method, error);
+        }
+        await hearOfLoss(entry, nativeDbId, reply, method);
+        if (reply.success !== true) throw new Error(reply.errorMessage || FILE_NOT_READY);
+        if (entry.cellReadSession === session) entry.cellReadSession = null;
+    }
+
+    /** A close already requested can finish in the next turn. */
+    const snapshotActive = entry => entry.cellReadSession !== null && !entry.cellReadSession.retry;
 
     // ---- row counts --------------------------------------------------------
     // COUNT(*) can read a whole table, and an engine answers one call at a
@@ -1306,7 +1410,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * waits and is asked again. The flag can outlast a session the engine
      * expired, so countWaits still ends and the engine decides.
      */
-    const besideSnapshot = (entry) => entry.cellReadSessionOpen && !entry.invalidatedError && databases.has(entry.dbId);
+    const besideSnapshot = (entry) => snapshotActive(entry) && !entry.invalidatedError && databases.has(entry.dbId);
 
     async function runCount(entry, count, [table, options]) {
         for (let again = false; ; again = true) {
@@ -1457,7 +1561,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // soon as this call is failed (close, retire).
                 // A page read may be answered as bytes (nativePage): the
                 // same envelope over native_read_page, one round trip.
-                (nativePage
+                const exchange = () => nativePage
                     ? exchangeNativePage({
                         method,
                         messageId,
@@ -1473,16 +1577,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         envelopeJson: nativeJson,
                         send: (json) => bridge.nativeRpc(nativeDbId, json),
                         alive: () => pendingCalls.has(messageId)
-                    })).then(
-                    (envelope) => {
+                    });
+                const receive = (envelope, repeated = false) => {
+                    const settle = () => {
                         // What the response carries besides its data, for the
                         // caller that asked (runConsole's nativeSession), before
                         // the call settles.
                         if (nativeContent && envelope?.channel === 'rpc' && envelope.content?.messageId === messageId) {
                             nativeContent(envelope.content);
                         }
-                        // Before the call settles: what its caller records next belongs to the session after the loss.
-                        noteLostSessions(entry, nativeDbId, envelope?.content, method, unsaved);
                         settleFromEnvelope(envelope, entry.dbId);
                         // The Rust proxy routes by dbId + messageId, so the
                         // response is ours; if it somehow wasn't, fail this call
@@ -1492,63 +1595,42 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                             `Native RPC response for ${method} did not settle its own call `
                             + '(foreign messageId or database)'
                         )));
-                    },
-                    (error) => {
-                        const failure = error instanceof Error ? error : new Error(String(error));
-                        if (isShellError(failure, 'ERR_NATIVE_FILE_CHANGED')) {
-                            // The shell refused to forward: the file at the
-                            // bound path is not the file this sidecar opened.
-                            // Retire synchronously-first so the caller's own
-                            // failure handling (the txn reconcile probe
-                            // included) sees a retired entry rather than
-                            // racing another envelope at the dead sidecar.
-                            // Not for initializeDatabase, as below: a reload
-                            // falls back to WebAssembly on this same entry.
-                            const changed = new DatabaseFileChangedError({ cause: failure });
-                            if (method !== 'initializeDatabase') {
-                                entry.retirement = retireEntry(entry, changed).catch(retireError => {
-                                    console.warn('Retiring a replaced database failed:', retireError);
-                                });
-                            }
-                            rejectPending(messageId, changed);
-                            return;
+                    };
+                    // Before the call settles: what its caller records next belongs to the session after the loss,
+                    // and the next call of this database is sent only then.
+                    const count = entry.reopened.count;
+                    const tracker = entry.tracker;
+                    const content = envelope?.channel === 'rpc' && envelope.content?.messageId === messageId ? envelope.content : null;
+                    const follow = (kept) => {
+                        if (!pendingCalls.has(messageId)) return;
+                        const reopened = entry.reopened.count > count;
+                        const waiting = entry.held?.code === 'unreadable' || entry.retryOpen === 'restore';
+                        // Only the sidecar's refusal before dispatch proves the call never ran.
+                        // A waiting Save stops on recovery. A step belongs to its original history.
+                        if (!repeated && content?.kind === 'response' && content.success === false
+                            && content.error?.code === NATIVE_SESSION_LOST_BEFORE_CALL
+                            && (kept === 'all' || kept === 'nothing') && !entry.retryOpen && !entry.held
+                            && lockWait !== false && (!REPLAYS.has(method) || tracker === entry.tracker)
+                            && (method !== 'runConsole' || (consoleRun?.messageId === messageId && !consoleRun.stopRequested))) {
+                            return exchange().then(reply => receive(reply, true));
                         }
-                        if (endsTheSession(failure) && method !== 'initializeDatabase'
-                            && entry.engine === 'native'
-                            && entry.nativeDbId !== null && entry.nativeDbId === nativeDbId
-                            && !entry.invalidatedError) {
-                            // The sidecar this call went to is gone, and its
-                            // session transaction with it. Whatever the call
-                            // was (a read, a Save's COMMIT, a page refresh),
-                            // the database is retired as a stopped engine, so
-                            // the page offers Reload Database instead of
-                            // answering every later call with the raw refusal.
-                            // Only for the sidecar the database still runs on:
-                            // a reload that closed it to move to WebAssembly
-                            // already replaced it. Not for initializeDatabase:
-                            // an open or a reload owns that call's failure and
-                            // falls back to WebAssembly, which retiring the
-                            // entry here would refuse.
-                            const stopped = new NativeEngineStoppedError(failure);
-                            entry.retirement = retireEntry(entry, stopped).catch(retireError => {
-                                console.warn('Retiring a database whose engine stopped failed:', retireError);
-                            });
-                            rejectPending(messageId, stopped);
-                            return;
+                        // Even a successful read came before the restore. It may show
+                        // too much from cache, or too little after SQLite rolled back.
+                        // The restore closes a cell session begun since the loss too.
+                        if (kept && content?.kind === 'response' && READ_AGAIN.has(method) && (reopened || content.success === true)) {
+                            if (!repeated && !waiting) return exchange().then(reply => receive(reply, true));
+                            Object.assign(content, { success: false, data: undefined, errorMessage: FILE_NOT_READY });
+                        } else if (content?.success === false && (reopened || waiting) && OLD_HANDLE_ERROR.test(content.errorMessage)) {
+                            content.errorMessage = waiting ? FILE_NOT_READY : inSession ? CHANGE_NOT_KEPT : 'The file was reopened. Try again.';
+                        } else if (method === 'runConsole' && (reopened || waiting) && OLD_HANDLE_ERROR.test(content?.data?.error)) {
+                            content.data.error = waiting ? FILE_NOT_READY : 'The file was reopened during the run.';
                         }
-                        if (failure.code === 'ERR_NATIVE_TRANSFER_UNCONFIRMED') {
-                            // An answer in pieces whose commit got no answer
-                            // twice: the write may or may not be in the
-                            // session. Closing the connection rolls the
-                            // session back, which is the only state that can
-                            // be vouched for (native-transfer.js).
-                            entry.retirement = retireEntry(entry, failure).catch(retireError => {
-                                console.warn('Retiring a database after an unconfirmed commit failed:', retireError);
-                            });
-                        }
-                        rejectPending(messageId, failure);
-                    }
-                );
+                        settle();
+                    };
+                    const answered = hearOfLoss(entry, nativeDbId, content, method, unsaved);
+                    return answered === null ? follow() : answered.then(follow);
+                };
+                exchange().then(receive).catch(error => rejectPending(messageId, nativeCallFailed(entry, nativeDbId, method, error)));
             })), args);
         }
         countGivesWay(entry, method, args);
@@ -1558,6 +1640,66 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             postToWorker(entry.worker, entry.sharedWords, message, transfer);
         });
     }
+
+    /**
+     * The error a native call without an answer fails with, its database
+     * retired first where the failure says that its sidecar or its file is not
+     * what it was. The retirement is not awaited (entry.retirement).
+     */
+    function nativeCallFailed(entry, nativeDbId, method, error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        if (isShellError(failure, 'ERR_NATIVE_FILE_CHANGED')) {
+            // The shell refused to forward: the file at the
+            // bound path is not the file this sidecar opened.
+            // Retire synchronously-first so the caller's own
+            // failure handling (the txn reconcile probe
+            // included) sees a retired entry rather than
+            // racing another envelope at the dead sidecar.
+            // Not for initializeDatabase, as below: a reload
+            // falls back to WebAssembly on this same entry.
+            const changed = new DatabaseFileChangedError({ cause: failure });
+            if (method !== 'initializeDatabase') {
+                entry.retirement = retireEntry(entry, changed).catch(retireError => {
+                    console.warn('Retiring a replaced database failed:', retireError);
+                });
+            }
+            return changed;
+        }
+        if (endsTheSession(failure) && method !== 'initializeDatabase' && runsOn(entry, nativeDbId)) {
+            // The sidecar this call went to is gone, and its
+            // session transaction with it. Whatever the call
+            // was (a read, a Save's COMMIT, a page refresh),
+            // the database is retired as a stopped engine, so
+            // the page offers Reload Database instead of
+            // answering every later call with the raw refusal.
+            // Only for the sidecar the database still runs on:
+            // a reload that closed it to move to WebAssembly
+            // already replaced it. Not for initializeDatabase:
+            // an open or a reload owns that call's failure and
+            // falls back to WebAssembly, which retiring the
+            // entry here would refuse.
+            const stopped = new NativeEngineStoppedError(failure);
+            entry.retirement = retireEntry(entry, stopped).catch(retireError => {
+                console.warn('Retiring a database whose engine stopped failed:', retireError);
+            });
+            return stopped;
+        }
+        if (failure.code === 'ERR_NATIVE_TRANSFER_UNCONFIRMED') {
+            // An answer in pieces whose commit got no answer
+            // twice: the write may or may not be in the
+            // session. Closing the connection rolls the
+            // session back, which is the only state that can
+            // be vouched for (native-transfer.js).
+            entry.retirement = retireEntry(entry, failure).catch(retireError => {
+                console.warn('Retiring a database after an unconfirmed commit failed:', retireError);
+            });
+        }
+        return failure;
+    }
+
+    /** Whether `entry` still runs on the sidecar a call of it went to. */
+    const runsOn = (entry, nativeDbId) => entry.engine === 'native' && nativeDbId !== null
+        && entry.nativeDbId === nativeDbId && !entry.invalidatedError;
 
     /**
      * `readOnlyReason`: why the caller opens it read-only, for the page; the engine's own reason goes first.
@@ -1601,6 +1743,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             releaseImage(entry);
             throw error;
         }
+        openedDatabase(entry, result, readOnlyReason, locked);
+        return result;
+    }
+
+    function openedDatabase(entry, result, readOnlyReason, locked) {
         const isReadOnly = result?.isReadOnly === true;
         entry.connectionInfo = { isReadOnly, readOnlyReason: result?.readOnlyReason ?? (isReadOnly ? readOnlyReason : undefined) };
         entry.copyOfLocked = entry.engine === 'wasm' && (locked || entry.copyOfLocked);
@@ -1610,17 +1757,60 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // the engine did not say.
         entry.moduleCandidates = Number.isSafeInteger(result?.moduleCandidates) && result.moduleCandidates >= 0 ? result.moduleCandidates : null;
         entry.connectionGeneration += 1;
+        entry.reopened = { count: 0, awaitingHistory: false };
+        entry.retryOpen = null;
         // A new connection tries packed native pages again (fetchTableData).
         entry.rowPageTables = undefined;
         // A new connection holds none of the old one's history.
         replaceTracker(entry, { dropOld: false });
         // initializeDatabase closes any open cell read session worker-side and
         // opens a fresh engine session with no transaction.
-        entry.cellReadSessionOpen = false;
+        entry.cellReadSession = null;
         entry.nativeTxnOpen = false;
         entry.sessionBegin = null;
         entry.failedCommit = null;
-        return result;
+        // Opened again: the engine gave up what it kept of the connection before.
+        releaseHeld(entry);
+    }
+
+    /** Check the connection before the next call, inside that call's turn. */
+    async function retryOpening(entry, nativeDbId) {
+        if (entry.retryOpen === 'restore') {
+            await putBack(entry, nativeDbId);
+            if (entry.retryOpen) throw new Error(FILE_NOT_READY);
+            return;
+        }
+        // A refusal of an ordinary call leaves the session alone. Only an unconfirmed
+        // Refresh of a clean tab may need a new open when even the ping cannot be sent.
+        const checking = entry.retryOpen === 'check';
+        let ping;
+        try {
+            ping = await callInTurn(entry, nativeDbId, 'ping', ['file']);
+        } catch (error) {
+            if (checking || !isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE')) throw nativeCallFailed(entry, nativeDbId, 'ping', error);
+            if (!runsOn(entry, nativeDbId)) return;
+        }
+        if (ping?.success === true) {
+            entry.retryOpen = null;
+            const loss = entry.loss;
+            await hearOfLoss(entry, nativeDbId, ping, 'ping');
+            if (entry.loss !== loss) throw entry.loss;
+            if (entry.retryOpen) throw new Error(FILE_NOT_READY);
+            return;
+        }
+        if (checking) throw new Error(ping?.errorMessage || FILE_NOT_READY);
+        const config = { queryTimeout: settings.queryTimeout, path: entry.nativeBoundPath, readOnlyMode: false };
+        let content;
+        try {
+            content = await callInTurn(entry, nativeDbId, 'initializeDatabase', [entry.currentName, config]);
+        } catch (error) {
+            throw nativeCallFailed(entry, nativeDbId, 'refreshFile', error);
+        }
+        if (content.success !== true) throw new Error(content.errorMessage || FILE_NOT_READY);
+        if (!runsOn(entry, nativeDbId)) return;
+        countLosses(entry, nativeDbId, content);
+        openedDatabase(entry, content.data);
+        void showAgain(entry);
     }
 
     // ---- native session transaction -----------------------------------------
@@ -1646,32 +1836,22 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     // any other statement's errors.
     const BEGIN_ALREADY_IN_TXN = /within a transaction|SQL logic error/i;
 
-    /**
-     * Asks the engine whether a transaction is open, via a bare deferred
-     * BEGIN (SQLite has no SQL-level autocommit introspection). BEGIN success
-     * means autocommit was active; the empty probe transaction is closed
-     * straight back out (a deferred BEGIN acquires no locks and wrote
-     * nothing, so that COMMIT cannot fail for busy/IO reasons). The nesting
-     * refusal means a transaction is open — and the failed BEGIN changed no
-     * state. Anything else (transport, sidecar death) propagates.
-     */
-    async function probeTxnOpen(entry) {
+    /** A read queued before this ping may report a loss first. Until the
+     * answer, recovery has to account for a change the history cannot see yet. */
+    async function probeTxnOpen(entry, unansweredChange = false) {
+        let session;
+        if (unansweredChange) entry.checkingChanges++;
         try {
-            await callWorker(entry, 'runQuery', ['BEGIN']);
+            await callWorker(entry, 'ping', [], { nativeContent: (content) => { session = content.nativeSession; } });
         } catch (error) {
-            if (!BEGIN_ALREADY_IN_TXN.test(error?.message ?? '')) throw error;
-            return true;
-        }
-        try {
-            await callWorker(entry, 'runQuery', ['COMMIT']);
-        } catch (error) {
-            // Unreachable for an empty deferred transaction short of a dying
-            // engine — but if it happens, a transaction IS now open: record
-            // that truthfully before propagating.
-            entry.nativeTxnOpen = true;
+            // A restore already holds the possible change. The file may still be away.
+            if (unansweredChange && entry.held && !entry.invalidatedError) return false;
             throw error;
+        } finally {
+            if (unansweredChange) entry.checkingChanges--;
         }
-        return false;
+        if (!isNativeSessionState(session)) throw new Error('The database did not say whether a transaction was open.');
+        return session.open;
     }
 
     /**
@@ -1693,14 +1873,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     async function beginSessionTxn(entry) {
+        let heard;
         try {
-            await callWorker(entry, 'runQuery', ['BEGIN']);
+            await callWorker(entry, 'runQuery', ['BEGIN'], { nativeContent: (content) => { heard = content; } });
         } catch (error) {
             // A console script may have left a transaction open — adopt it.
             // Any other failure propagates and the mutation never executes.
             if (!BEGIN_ALREADY_IN_TXN.test(error?.message ?? '')) throw error;
         }
-        entry.nativeTxnOpen = true;
+        entry.nativeTxnOpen = heard?.kept === undefined || heard.nativeSession.open;
     }
 
     /**
@@ -1758,35 +1939,335 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     /**
-     * An answer of `entry`'s sidecar, whatever it answers, says how many session
-     * transactions SQLite has ended by itself (native-host.js sessionsLost).
-     * With one the host has not heard of, the changes since the last Save are
-     * gone although no change and no Save failed: taken for pending, the next
-     * Save committed only what came after them and called everything saved. So
-     * the history goes at once, and the user is told. An answer that names its
-     * own loss is left to its caller, which knows what it was for: a refusal
-     * (reconcileTxnAfterMutationFailure, endSessionTxn) and a console run's
-     * (reconcileConsoleRun). A refused console run has none that does. `unsaved`: whether anything was
-     * unsaved before the call, where the history has moved already (an undo or redo).
+     * The one way a loss is noticed. An answer of `entry`'s sidecar, whatever it
+     * answers, says how many session transactions SQLite has ended by itself
+     * (native-host.js sessionsLost), one it names itself included. With one the
+     * host has not heard of, the changes since the last Save are gone from the
+     * database: taken for pending, the next Save committed only what came after
+     * them and called everything saved. So the sidecar is asked at once to put
+     * them back (putBack), in the turn of the call that said so and before that
+     * call settles: a change that got in first would have them given up. Null
+     * where `content` says nothing new. `unsaved`: whether anything was unsaved
+     * before the call, where the history has moved already (an undo or redo).
      */
-    function noteLostSessions(entry, nativeDbId, content, method, unsaved = entry.tracker.hasUncommittedChanges()) {
+    function hearOfLoss(entry, nativeDbId, content, method, unsaved) {
+        const raised = countLosses(entry, nativeDbId, content);
+        if (raised === 0) return null;
+        // A reload gives up what was unsaved, in the engine too.
+        if (method === 'initializeDatabase') {
+            noteLostSession(entry, content, method, unsaved, raised);
+            return null;
+        }
+        return putBack(entry, nativeDbId, { content, method, unsaved, raised }).catch(async (error) => {
+            console.warn('Following a lost session failed:', error);
+            if (!runsOn(entry, nativeDbId)) return;
+            // Nothing may stand in the engine that the history does not know.
+            if (!await rollBackUntracked(entry, nativeDbId)) return;
+            dropLostChanges(entry, unsaved);
+        });
+    }
+
+    /** How many lost sessions `content` counts that the host had not heard of. */
+    function countLosses(entry, nativeDbId, content) {
         const count = content?.sessionsLost;
-        if (!Number.isSafeInteger(count) || entry.engine !== 'native' || entry.nativeDbId !== nativeDbId || entry.invalidatedError) return;
+        if (!Number.isSafeInteger(count) || !runsOn(entry, nativeDbId)) return 0;
         const known = entry.lostSessions.nativeDbId === nativeDbId ? entry.lostSessions.count : 0;
-        if (count <= known) return;
+        if (count <= known) return 0;
         entry.lostSessions = { nativeDbId, count };
+        return count - known;
+    }
+
+    /**
+     * One call of a native turn that is under way (runNativeTurn), whose answer
+     * that turn waits for: through callWorker it would wait for the turn. Answers
+     * the response's content.
+     */
+    async function callInTurn(entry, nativeDbId, method, args) {
+        const messageId = `rpc_${++messageCounter}_${Date.now()}`;
+        const envelope = await exchangeNativeCall({
+            method, messageId, args,
+            envelopeJson: JSON.stringify(encodeFrameValue({
+                channel: 'rpc', content: { kind: 'invoke', messageId, targetMethod: method, payload: args }
+            })),
+            send: (json) => bridge.nativeRpc(nativeDbId, json),
+            alive: () => runsOn(entry, nativeDbId)
+        });
+        const content = envelope?.channel === 'rpc' ? envelope.content : undefined;
+        if (content?.kind !== 'response' || content.messageId !== messageId) {
+            throw noteLostAnswer(new Error(`Native RPC response for ${method} did not settle its own call`));
+        }
+        return content;
+    }
+
+    /**
+     * The history cannot represent what is open. Only a confirmed rollback
+     * lets us keep this session. A refusal before dispatch can be tried once
+     * in the same turn, while nothing else can start another transaction.
+     */
+    async function rollBackUntracked(entry, nativeDbId) {
+        let cause;
+        for (let attempt = 0; attempt < 2; attempt++) {
+            let reply;
+            try {
+                reply = await callInTurn(entry, nativeDbId, 'runQuery', ['ROLLBACK']);
+            } catch (error) {
+                if (attempt === 0 && runsOn(entry, nativeDbId) && isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE')) continue;
+                cause = nativeCallFailed(entry, nativeDbId, 'runQuery', error);
+                break;
+            }
+            if (!runsOn(entry, nativeDbId)) return false;
+            countLosses(entry, nativeDbId, reply);
+            if (reply.success === true && reply.nativeSession?.open !== true) return true;
+            if (reply.nativeSession?.open === false && /no transaction is active/i.test(reply.errorMessage)) return true;
+            cause = new Error(reply.errorMessage || 'The transaction is still open.');
+            break;
+        }
+        if (runsOn(entry, nativeDbId)) {
+            const stopped = new NativeEngineStoppedError(new Error('The rollback could not be confirmed.', { cause }));
+            entry.retirement = retireEntry(entry, stopped).catch(error => {
+                console.warn('Closing a database after an unconfirmed rollback failed:', error);
+            });
+        }
+        return false;
+    }
+
+    /**
+     * Has the sidecar put the unsaved changes back that SQLite took (worker.js
+     * restoreUnsavedChanges), follows its answer, and answers what came of it:
+     * - 'all': they are there and unsaved as before. Nobody is told of a loss;
+     *   what failed fails with its own error, and the page is loaded again.
+     * - 'part': the first of them are. The history goes back to there (followPart),
+     *   a Save asked for before is refused, and the user is told (changesPartlyBack).
+     * - 'held': none could be put back yet, and the sidecar keeps them (holdChanges).
+     * - 'nothing': nothing was unsaved.
+     * - 'lost': as before there was anything to ask (noteLostSession). An answer
+     *   that is not understood is this one.
+     *
+     * In a native turn. `content`: the answer that told of the loss. It gets what
+     * came of it as `kept`, and `nativeSession` says what is open now; a call
+     * whose changes are back is then like one that failed by itself.
+     */
+    async function putBack(entry, nativeDbId, { content = null, method = null, unsaved, raised = 1 } = {}) {
+        let answer;
+        try {
+            const back = await callInTurn(entry, nativeDbId, 'restoreUnsavedChanges', []);
+            countLosses(entry, nativeDbId, back);
+            answer = back.success === true ? back.data
+                : /^Unknown method/.test(back.errorMessage ?? '') ? null
+                    : { state: 'refused', code: 'failed', message: back.errorMessage, of: 0, own: 0, open: false };
+        } catch (error) {
+            const failure = nativeCallFailed(entry, nativeDbId, 'restoreUnsavedChanges', error);
+            // The sidecar may already have restored some or all of them.
+            // A later refusal before dispatch leaves that answer unknown.
+            const unconfirmed = !isShellError(failure, 'ERR_NATIVE_FILE_UNREACHABLE') || entry.held?.unconfirmed === true;
+            answer = isShellError(failure, 'ERR_NATIVE_METHOD_UNLISTED') ? null
+                : { state: 'refused', code: 'unreadable', unconfirmed, message: errorText(failure), of: 0, own: 0, open: false };
+        }
+        // Closed or retired meanwhile, which told the user what it had to.
+        if (!runsOn(entry, nativeDbId)) return 'gone';
+        if (Number.isSafeInteger(answer?.reopened) && answer.reopened > entry.reopened.count) {
+            entry.reopened = { count: answer.reopened, awaitingHistory: true };
+            entry.connectionGeneration += 1;
+            entry.rowPageTables = undefined;
+            entry.cellReadSession = null;
+        }
+        answer = withUnheard(entry, nativeDbId, answer);
+        if (answer?.state === 'standing' && answer.open && REPLAYS.has(method)) {
+            // An undo or redo of a history that goes with the loss: standing alone it would be a change nobody knows of.
+            if (!await rollBackUntracked(entry, nativeDbId)) return 'gone';
+            answer = { state: 'lost', of: answer.lost, open: false };
+        }
+        if (madeAndGone(content, method, answer)) {
+            if (method === 'runConsole') {
+                // As the engine answers a run whose change it knew to be gone.
+                Object.assign(content.data, { mutated: false, rolledBack: true, rolledBackTo: 'transaction', rolledBackBy: 'error', error: CHANGE_NOT_KEPT });
+            } else Object.assign(content, { success: false, data: undefined, errorMessage: CHANGE_NOT_KEPT });
+        } else if (content?.success === false && AFTER_A_LOSS.test(content.errorMessage)) {
+            content.errorMessage = CHANGE_NOT_KEPT;
+        }
+        const had = unsaved ?? entry.step?.unsaved ?? entry.tracker.hasUncommittedChanges();
+        const failed = entry.held ? entry.held.failed
+            : content !== null && (content.success === false || (method === 'runConsole' && content.data?.rolledBackBy === 'error'));
+        const clean = !had && !entry.checkingChanges && !answersChange(content, method);
+        if (clean && answer?.state === 'refused' && answer.code === 'unreadable') {
+            // There may be no connection for a ROLLBACK and no further loss to hear about.
+            entry.retryOpen = 'restore';
+            entry.nativeTxnOpen = false;
+            if (content) {
+                content.kept = 'nothing';
+                content.nativeSession = { open: false, heldNothing: true };
+                if (content.success === false) content.errorMessage = FILE_NOT_READY;
+            }
+            return 'nothing';
+        }
+        entry.retryOpen = null;
+        if (clean && (answer?.state === 'refused' || (answer?.state === 'restored' && keptBy(answer, had, failed) !== 'all'))) {
+            // Only changes that were all undone: not worth waiting for, and with a part of them back there would be
+            // something unsaved. What was made before the last Save can be undone as before.
+            if (!await rollBackUntracked(entry, nativeDbId)) return 'gone';
+            answer = { state: 'restored', restored: 0, of: 0, own: 0, stoppedBy: null, applied: [], redoable: [], others: 0, open: false };
+            if (runsOn(entry, nativeDbId)) await followPart(entry, nativeDbId, answer);
+            if (!runsOn(entry, nativeDbId)) return 'gone';
+        }
+        const kept = keptBy(answer, had, failed);
+        const say = () => {
+            if (content === null || typeof answer?.open !== 'boolean') return;
+            content.kept = kept;
+            content.nativeSession = { ...content.nativeSession, open: answer.open, ...(kept === 'lost' ? {} : { heldNothing: !answer.open }) };
+        };
+        // Whether a loss names itself is read from the answer as it came.
+        if (kept !== 'lost') say();
+        if (kept === 'held') {
+            // A COMMIT in the console that came first ended a transaction of its own: it saved none of them.
+            if (method === 'runConsole' && content?.data?.committed === true) content.data.committed = false;
+            holdChanges(entry, answer, failed);
+            return kept;
+        }
+        const wasHeld = entry.held !== null;
+        if (kept === 'lost' && wasHeld && answer?.open) {
+            // A change came in before the restore that was asked for first, whose answer was lost: the history has no
+            // entry for what stands there, and the user is about to be told that nothing does.
+            if (!await rollBackUntracked(entry, nativeDbId)) return 'gone';
+        }
+        releaseHeld(entry, kept === 'all');
+        if (kept === 'lost') {
+            if (content !== null) noteLostSession(entry, content, method, unsaved, raised);
+            else dropLostChanges(entry, had);
+            if (entry.reopened.awaitingHistory && !had) replaceTracker(entry, { dropOld: false });
+            entry.reopened.awaitingHistory = false;
+            say();
+            return kept;
+        }
+        const reopened = entry.reopened.awaitingHistory;
+        if (reopened && kept === 'nothing') {
+            replaceTracker(entry, { dropOld: false });
+        } else if (kept === 'part' || reopened) {
+            // A successful edit is recorded by its caller after this turn.
+            const recording = kept === 'all' && content?.success ? content.data?.history?.id : undefined;
+            await followPart(entry, nativeDbId, answer, recording);
+            if (!runsOn(entry, nativeDbId)) return 'gone';
+        }
+        entry.reopened.awaitingHistory = false;
+        entry.nativeTxnOpen = answer.open;
+        if (kept === 'part') {
+            const of = answer.of - (failed ? answer.own : 0);
+            entry.loss = new Error(`${entry.currentName} was not saved: only ${answer.restored} of its ${of} unsaved changes are still there.`);
+            if (endSaveWait(entry)) tellSave(entry, 'ended');
+            notifyWebview('changesPartlyBack', [{ dbId: entry.dbId, name: entry.currentName, restored: answer.restored, of, stoppedBy: answer.stoppedBy }])
+                .catch(notifyError => console.warn('changesPartlyBack notification failed:', notifyError));
+            void reloadWithout(entry, 'SQLite ended the transaction', true);
+        } else {
+            // It does not go on by itself: the user looks at what is there first.
+            if (endSaveWait(entry)) tellSave(entry, 'stopped');
+            void showAgain(entry, wasHeld || reopened ? undefined : NOTHING_CHANGED);
+        }
+        updateTitle();
+        return kept;
+    }
+
+    /** Whether `content` answers a change as made. */
+    function answersChange(content, method) {
+        if (content?.success !== true || method === 'runQuery' || ANSWERED_WHILE_HELD.has(method)) return false;
+        return method !== 'runConsole' || content.data?.mutated === true;
+    }
+
+    /**
+     * Whether such a change is not there any more: it went before its answer
+     * did, and was not put back. One that is kept may come back with the rest,
+     * and an answer of 'standing' says that it stands.
+     */
+    function madeAndGone(content, method, answer) {
+        return answersChange(content, method) && (answer?.state === 'lost' || (answer?.state === 'restored' && answer.restored < answer.of));
+    }
+
+    /**
+     * An answer may come after one that got lost on its way. Its `before` is
+     * what such ones said is gone (kept-changes.js), each with its number, and
+     * is missing still.
+     */
+    function withUnheard(entry, nativeDbId, answer) {
+        const heard = entry.heardMissing?.nativeDbId === nativeDbId ? entry.heardMissing.said : 0;
+        // A file check can return the very same partial restore while its
+        // transaction is still open. Another loss of changes has a new number.
+        if (heard > 0 && answer?.said === heard && answer.state === 'restored' && answer.open && answer.restored < answer.of) {
+            return { ...answer, of: answer.restored, own: 0, stoppedBy: null };
+        }
+        if (Number.isSafeInteger(answer?.said)) entry.heardMissing = { nativeDbId, said: answer.said };
+        const unheard = answer?.state === 'restored' && Array.isArray(answer.before) ? answer.before.filter(({ said }) => !(said <= heard)) : [];
+        if (unheard.length === 0) return answer;
+        // What is gone came before what is back: that is no state the user ever had.
+        if (unheard.some(({ restored }) => restored === null)) return { state: 'lost', of: answer.of, open: answer.open };
+        return {
+            ...answer, of: unheard.reduce((sum, { of, restored }) => sum + of - restored, answer.of),
+            stoppedBy: answer.restored < answer.of ? answer.stoppedBy : unheard.at(-1).stoppedBy
+        };
+    }
+
+    /** What an answer of restoreUnsavedChanges means (putBack); `failed`: what the failed call had done itself is not missed. */
+    function keptBy(answer, had, failed) {
+        const counts = (...values) => values.every(value => Number.isSafeInteger(value) && value >= 0);
+        const ids = (value) => Array.isArray(value) && value.every(id => Number.isSafeInteger(id));
+        if (answer?.state === 'refused') return 'held';
+        if (answer?.state === 'nothing') return had ? 'lost' : 'nothing';
+        if (answer?.state === 'intact' && answer.open === true) return 'all';
+        if (answer?.state !== 'restored' || typeof answer.open !== 'boolean' || !counts(answer.restored, answer.of, answer.own, answer.others)
+            || !ids(answer.applied) || !ids(answer.redoable)) return 'lost';
+        // Nothing unsaved stands there although something was: they are not back, whatever it counts.
+        if (had && !answer.open) return 'lost';
+        if (answer.restored >= answer.of - (failed ? answer.own : 0)) return 'all';
+        return answer.restored > 0 ? 'part' : 'lost';
+    }
+
+    /** Has the undo history stand where the engine stopped (undo-history.ts followPartialRestore). In a native turn. */
+    async function followPart(entry, nativeDbId, { applied, redoable, others, open }, recording) {
+        // A new connection started empty. Only the restore's entries exist on it.
+        const reopened = entry.reopened.awaitingHistory;
+        const ids = reopened ? [] : entry.tracker.allEntries().map(modification => modification?.history?.id).filter(Number.isSafeInteger);
+        let held = new Set();
+        try {
+            for (let start = 0; start < ids.length; start += 4096) {
+                const content = await callInTurn(entry, nativeDbId, 'historyEntriesHeld', [ids.slice(start, start + 4096)]);
+                if (content.success !== true) throw new Error(content.errorMessage);
+                for (const id of content.data.held) held.add(id);
+            }
+        } catch (error) {
+            console.warn('Reading which history entries are back failed:', error);
+            held = null;
+        }
+        // The step that is out was not made, or went with the rest: the answer names where its entry stands.
+        entry.step?.back();
+        // A history of its own, by which a Save or a step that is out sees that it is not the one it began with.
+        entry.tracker = Object.assign(newTracker(entry), entry.tracker);
+        const back = new Set(applied);
+        back.delete(recording);
+        entry.tracker.followPartialRestore({ held, applied: back, redoable: new Set(redoable), others, open, reopened });
+        entry.reopened.awaitingHistory = false;
+    }
+
+    /**
+     * The changes since the last Save are gone although no change and no Save
+     * failed. The history goes at once, and the user is told. An answer that
+     * names its own loss is left to its caller, which knows what it was for: a
+     * refusal (reconcileTxnAfterMutationFailure, endSessionTxn) and a console
+     * run's (reconcileConsoleRun). A refused console run has none that does.
+     */
+    function noteLostSession(entry, content, method, unsaved, raised) {
         const refused = content.success === false;
         const named = isNativeSessionState(content.nativeSession) && (method === 'runConsole'
             ? !refused && content.data?.rolledBackBy === 'error'
             : refused && !content.nativeSession.open && content.nativeSession.heldNothing !== true);
-        if (named && count === known + 1) return;
+        if (named && raised === 1) return;
+        dropLostChanges(entry, unsaved, refused ? content.errorMessage : undefined);
+    }
+
+    function dropLostChanges(entry, unsaved = entry.step?.unsaved ?? entry.tracker.hasUncommittedChanges(), reason) {
         // Only a cell read session's own transaction: it held no change.
         if (!entry.nativeTxnOpen && !unsaved) return;
         entry.nativeTxnOpen = false;
         if (unsaved) noteLoss(entry);
         replaceTracker(entry, { dropOld: true });
         updateTitle();
-        void showLostSession(entry, unsaved, refused ? content.errorMessage : undefined);
+        void showLostSession(entry, unsaved, reason);
     }
 
     /** Unsaved changes of `entry` are gone that no Save and no user ended: a Save asked for before is refused. */
@@ -1794,7 +2275,162 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         entry.loss = new Error(`${entry.currentName} was not saved. ${unsavedDiscarded(entry)}`);
     }
 
-    /** Tells the user of the changes noteLostSessions found gone, and reloads the grid that still shows them. */
+    /**
+     * Loads the page again behind a call whose turn may wait for nothing of the
+     * page. One at a time: what it reads may fail again and be put back again,
+     * which is then no reason for another.
+     */
+    async function showAgain(entry, contentChange) {
+        if (entry.showingAgain > 0) return;
+        entry.showingAgain += 1;
+        try {
+            await refreshUi(entry, contentChange);
+        } catch (uiError) {
+            console.warn('UI refresh after a lost session failed:', uiError);
+        } finally {
+            entry.showingAgain -= 1;
+        }
+    }
+
+    // ---- changes kept beside the database ------------------------------------
+
+    /**
+     * The unsaved changes could not be put back: the sidecar keeps them, and the
+     * database in front of the user is the file without them, unless only
+     * the reply went missing. The history, and
+     * with it every mark and question of unsaved changes, stays as it is. Until
+     * they are back or given up nothing may change, save or export the file
+     * (runNativeTurn). `failed`: whether the call that lost them had failed (keptBy).
+     */
+    function holdChanges(entry, { code, message, unconfirmed = false }, failed) {
+        entry.nativeTxnOpen = false;
+        const first = entry.held === null;
+        entry.held ??= { since: Date.now(), timer: null, trying: null, failed };
+        Object.assign(entry.held, { code, message, unconfirmed });
+        if (endSaveWait(entry)) tellSave(entry, 'ended');
+        entry.saveLine = null;
+        notifyWebview('changesHeld', [{
+            dbId: entry.dbId, name: entry.currentName, held: true,
+            text: code === 'unreadable' ? whyHeld(entry, `The unsaved changes to ${entry.currentName}`)
+                : `The unsaved changes to ${entry.currentName} are not in what is shown. ${whyHeld(entry, 'They')}`,
+            // One the file's return ends by itself needs no answer.
+            choices: code !== 'unreadable'
+        }]).catch(notifyError => console.warn('changesHeld notification failed:', notifyError));
+        waitForHeld(entry);
+        if (first) {
+            updateTitle();
+            void showAgain(entry);
+        }
+    }
+
+    /** Why the changes are not back, and what to do. */
+    function whyHeld({ held: { code, message, unconfirmed } }, they = 'The unsaved changes') {
+        switch (code) {
+            case 'unreadable': return unconfirmed
+                ? `${they} may be missing from the table. SQLite Explorer will check again automatically.`
+                : `${they} are on hold because the file cannot be read right now. SQLite Explorer will try again automatically.`;
+            case 'conflict': return `${they} are kept: another program has changed the same data in the file. Choose Try again or Discard changes below the table.`;
+            case 'full': return `${they} are kept: there is no room for them on the disk. Make room, then choose Try again below the table, or Discard changes.`;
+            default: return `${they} are kept, but could not be put back (${String(message).replace(/[.\s]+$/, '')}). Choose Try again or Discard changes below the table.`;
+        }
+    }
+
+    /** The refusal of everything that has to wait for them. */
+    const refusedWhileHeld = (entry) => {
+        const error = new Error(`This has to wait for the unsaved changes to ${entry.currentName}. ${whyHeld(entry, 'They')}`);
+        keptPending.add(error);
+        return error;
+    };
+
+    /** The next try by itself, where only the file's return is waited for. */
+    function waitForHeld(entry) {
+        const { held } = entry;
+        clearTimeout(held.timer);
+        held.timer = null;
+        if (held.code !== 'unreadable') return;
+        held.timer = setTimeout(() => {
+            tryHeld(entry).catch(error => console.warn('Putting the unsaved changes back failed:', error));
+        }, Date.now() - held.since < HELD_SLOW_AFTER_MS ? HELD_RETRY_MS : HELD_SLOW_RETRY_MS);
+        held.timer.unref?.();
+    }
+
+    /** Asks for the held changes again, one try at a time. Answers what putBack does. */
+    function tryHeld(entry) {
+        const { held } = entry;
+        if (held === null) return Promise.resolve('all');
+        clearTimeout(held.timer);
+        held.timer = null;
+        held.trying ??= runNativeTurn(entry, 'restoreUnsavedChanges', async (nativeDbId) => {
+            // A read ahead of this turn can hear of another rollback and
+            // restore this very hold. Only that open transaction counts.
+            if (entry.held === null && held.restored === entry.lostSessions && entry.nativeTxnOpen) return 'all';
+            const kept = entry.held === held ? await putBack(entry, nativeDbId) : 'gone';
+            // Retirement releases the hold and clears the history too. A Save
+            // waiting for this answer must still hear why the session ended.
+            if (entry.invalidatedError) throw entry.invalidatedError;
+            if (!runsOn(entry, nativeDbId)) throw closedEntryError(entry, 'Restore unsaved changes');
+            if (kept === 'gone') throw new Error('The database changed while its unsaved changes were being restored. Try again.');
+            return kept;
+        })
+            .finally(() => {
+                held.trying = null;
+                if (entry.held === held) waitForHeld(entry);
+            });
+        return held.trying;
+    }
+
+    /** They are `back`, or gone for good. */
+    function releaseHeld(entry, back = false) {
+        if (entry.held === null) return;
+        clearTimeout(entry.held.timer);
+        if (back) entry.held.restored = entry.lostSessions;
+        entry.held = null;
+        notifyWebview('changesHeld', [{ dbId: entry.dbId, name: entry.currentName, held: false, back }])
+            .catch(notifyError => console.warn('changesHeld notification failed:', notifyError));
+    }
+
+    /**
+     * Gives the held changes up, once the user said so. The engine gives up its
+     * copy with a ROLLBACK the page sends, also where no transaction is open
+     * and the ROLLBACK itself fails for that (worker.js noteForKeptChanges).
+     */
+    async function discardHeld(entry) {
+        return inTurn(entry, 'refresh', 'Discard changes', async () => {
+            const { held } = entry;
+            if (held === null) return { discarded: false };
+            const discard = await confirmAction({
+                title: 'Discard changes',
+                message: [['Discard the unsaved changes to "', { name: entry.currentName }, '"?'], 'They are gone then. The file stays as it was last saved.'],
+                confirmLabel: 'Discard changes'
+            });
+            // Back meanwhile: the user sees them now, and may still undo or refresh.
+            if (discard !== true || entry.held !== held) return { discarded: false };
+            let session;
+            try {
+                await callWorker(entry, 'runQuery', ['ROLLBACK'], { nativeContent: (content) => { session = content; } });
+            } catch (error) {
+                if (session === undefined && !fileUnreachable(error)) throw error;
+                if (!/no transaction is active/i.test(errorText(error))) {
+                    // A restore can leave no database at all. Only the bound open can finish the discard then.
+                    await reinitializeOrClose(entry, { path: entry.nativeBoundPath, readOnlyMode: false });
+                }
+            }
+            // The shell may have refused the restore before the sidecar could
+            // replace a dead handle. Even that handle can roll back from cache.
+            if (entry.held?.code === 'unreadable') entry.retryOpen = 'restore';
+            releaseHeld(entry);
+            entry.nativeTxnOpen = false;
+            if (entry.reopened.awaitingHistory) {
+                replaceTracker(entry, { dropOld: false });
+                entry.reopened.awaitingHistory = false;
+            } else entry.tracker.revertToCheckpoint();
+            updateTitle();
+            await refreshUi(entry);
+            return { discarded: true };
+        });
+    }
+
+    /** Tells the user of the changes dropLostChanges found gone, and reloads the grid that still shows them. */
     async function showLostSession(entry, discarded, reason) {
         if (discarded) {
             notifyWebview('changesLost', [{ dbId: entry.dbId, name: entry.currentName, ...(typeof reason === 'string' ? { reason } : {}) }])
@@ -1823,22 +2459,43 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * engine ended theirs some other way, which is no Save.
      *
      * @param {'COMMIT' | 'ROLLBACK'} statement
-     * @param {{ lockWait?: boolean }} [options]
+     * @param {{ ended: Error }} [wait] The waiting Save whose turn this is.
      */
-    async function endSessionTxn(entry, statement, { lockWait } = {}) {
+    async function endSessionTxn(entry, statement, wait) {
         if (entry.engine !== 'native') return;
+        if (wait && entry.saveWait !== wait) throw wait.ended;
         const unsaved = () => statement === 'COMMIT' && entry.tracker.hasUncommittedChanges();
         const hadUnsaved = unsaved();
         if (!entry.nativeTxnOpen && !hadUnsaved) return;
-        const { tracker } = entry;
+        const { tracker, loss } = entry;
         let session;
+        let kept;
+        let sent = false;
         try {
-            await callWorker(entry, 'runQuery', [statement], { lockWait, nativeContent: (content) => { session = content.nativeSession; } });
+            await callWorker(entry, 'runQuery', [statement], {
+                lockWait: wait ? false : undefined,
+                nativeContent: (content) => { ({ nativeSession: session, kept } = content); },
+                beforeSend: () => {
+                    // A check of the file can end the wait in this very turn.
+                    if (wait && entry.saveWait !== wait) throw wait.ended;
+                    // A call ahead of it lost some of the changes: what is left is not what was to be saved.
+                    if (statement === 'COMMIT' && hadUnsaved && entry.loss !== loss) throw entry.loss;
+                    sent = true;
+                }
+            });
         } catch (error) {
             // Never sent: the transaction and its changes are as they were.
+            if (!sent && wait && entry.saveWait !== wait) throw wait.ended;
             if (fileUnreachable(error)) {
                 keptPending.add(error);
                 throw error;
+            }
+            if (!sent && (error === entry.loss || entry.held)) throw error;
+            if (statement === 'COMMIT' && kept !== undefined && kept !== 'lost') {
+                entry.nativeTxnOpen = session.open;
+                // Undone changes alone, and nothing for a Save to write.
+                if (!hadUnsaved && !session.open) return;
+                throw notSaved(entry, error, kept);
             }
             // Three failure families share this catch and MUST diverge: "no
             // transaction is active" (nothing left to end: tolerated when
@@ -1879,7 +2536,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // silently lose them — the save must fail loudly, and
                 // the grid must show what the file holds.
                 entry.nativeTxnOpen = false;   // nothing left to commit against
-                // They went before this COMMIT was sent (noteLostSessions).
+                // They went before this COMMIT was sent (hearOfLoss).
                 if (entry.tracker !== tracker) {
                     throw new Error(`${entry.currentName} was not saved. ${unsavedDiscarded(entry)}`, { cause: error });
                 }
@@ -1889,6 +2546,23 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // own rollback — tolerate and fall through.
         }
         entry.nativeTxnOpen = false;
+    }
+
+    /**
+     * The error of a Save whose COMMIT failed and took the unsaved changes with
+     * it, which are back, or kept (putBack). `reason` on it is the COMMIT's own,
+     * for Auto-Commit's line (saveOnChange). With only a part of them back the
+     * change of that turn may be gone, so it is no change that stays pending.
+     */
+    function notSaved(entry, cause, kept) {
+        if (kept === 'part') return Object.assign(entry.loss, { cause });
+        const none = cause === null || /no transaction is active/i.test(errorText(cause));
+        const reason = none ? '' : errorText(cause).replace(/[.\s]+$/, '');
+        const error = new Error(`${entry.currentName} was not saved${none ? '' : `: ${reason}`}. `
+            + (kept === 'held' ? whyHeld(entry) : 'Your changes are still there, unsaved.'), { cause });
+        if (!none) saveReasons.set(error, reason);
+        keptPending.add(error);
+        return error;
     }
 
     /**
@@ -1931,8 +2605,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * 'transaction') leaves the database the file as of the last Save, so the
      * history goes back there (revertToCheckpoint); a COMMIT of it makes the
      * file the database as of that COMMIT, a new checkpoint (as a Save makes
-     * one). Otherwise (a rollback to a savepoint, or on the WebAssembly engine,
-     * whose rollback goes back to a console BEGIN no history entry marks) where
+     * one). On the WebAssembly engine a rollback goes back to a console BEGIN no
+     * history entry marks. Where that BEGIN found the database as the file has
+     * it, and no Save came since (`rolledBackToFile`: the worker's
+     * transactionBeganAtFile), that is the last Save too. Otherwise (any other
+     * one, or a rollback to a savepoint) where
      * the database stands against the history is not known, so the run is a
      * barrier, as a mutating run is: no undo or redo across it.
      *
@@ -1945,13 +2622,32 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     async function reconcileConsoleRun(entry, result) {
         const native = entry.engine === 'native';
         const wholeRollback = result?.rolledBack === true && result.rolledBackTo === 'transaction';
-        if (native && wholeRollback) entry.tracker.revertToCheckpoint();
+        const toLastSave = wholeRollback && (native || result.rolledBackToFile === true);
+        if (toLastSave) entry.tracker.revertToCheckpoint();
         if (native && result?.committed === true) await entry.tracker.createCheckpoint();
-        const unmapped = result?.rolledBack === true && !(native && wholeRollback);
+        const unmapped = result?.rolledBack === true && !toLastSave;
         const ended = native && (result?.committed === true || wholeRollback);
         return {
             barrier: result?.mutated === true || unmapped,
             settle: ended && !(entry.nativeTxnOpen && result?.pendingAtEnd !== false)
+        };
+    }
+
+    /**
+     * The answer of a run in which a failure took the session transaction back,
+     * once what was unsaved before it is put back or kept (putBack): the run left
+     * nothing, and took nothing. Not so for a run the user stopped with nothing
+     * unsaved before it: that its own changes went is what consoleStopNotice says.
+     */
+    function withChangesKept(entry, result, kept, unsaved) {
+        if (result?.stopped === true && !unsaved) return result;
+        if (result?.rolledBack !== true || result.rolledBackTo !== 'transaction' || result.rolledBackBy !== 'error') return result;
+        const { rolledBackTo: _to, rolledBackBy: _by, ...rest } = result;
+        const before = !unsaved || kept === 'part' ? null
+            : kept === 'held' ? whyHeld(entry) : 'The unsaved changes made before it are still there.';
+        return {
+            ...rest, rolledBack: false, mutated: false, multiStatement: false,
+            notice: [result.notice, 'This run changed nothing.', before].filter(Boolean).join(' ')
         };
     }
 
@@ -2045,6 +2741,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // Whether the run was sent (its turn came), and a Stop that came
             // first (stopConsoleRun), which keeps it from being sent.
             sent: false,
+            stopRequested: false,
             stoppedBeforeSent: false,
             takeOutOfQueue: null
         };
@@ -2219,11 +2916,18 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         if (consoleRun === run) consoleRun = null;
     }
 
-    /** runConsole's arguments with the run's stop channel: `unsavedEdits` in its options, the shared words third. */
-    function withConsoleStop(args, run) {
+    /**
+     * runConsole's arguments with the run's stop channel: `unsavedEdits` in its
+     * options, the shared words third. `atFile`, for the WebAssembly engine: the
+     * database is as the file has it when the run is sent. A change on its way,
+     * which the history does not hold yet, may reach the engine before the run.
+     * It does not count in `unsavedEdits`, which is for the stop: the engine
+     * counts itself what landed in the transaction a stop would take back.
+     */
+    function withConsoleStop(args, run, atFile) {
         const options = args[1] ?? {};
         if (!isPlainRunOptions(options)) return args;
-        return [args[0], { ...options, unsavedEdits: run.unsaved }, ...(run.words === null ? args.slice(2) : [run.words])];
+        return [args[0], { ...options, unsavedEdits: run.unsaved, ...(run.engine === 'wasm' ? { atFile } : {}) }, ...(run.words === null ? args.slice(2) : [run.words])];
     }
 
     /**
@@ -2296,6 +3000,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             return { outcome: 'stopped', ...info };
         }
         if (run.engine === 'native') {
+            run.stopRequested = true;
             // Sent, and the shell may not have it pending yet: it answers
             // 'idle' until it does.
             for (let attempt = 0; ; attempt++) {
@@ -2382,17 +3087,21 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const issuedTo = entry.nativeDbId;
         let open;
         try {
-            open = isNativeSessionState(session) ? session.open : await probeTxnOpen(entry);
+            open = isNativeSessionState(session) ? session.open : await probeTxnOpen(entry, unknown);
         } catch (probeError) {
             if (unknown) return retireUnanswered(entry, probeError, issuedTo);
             // A sidecar that is gone took the session transaction with it:
             // retire rather than keep pending edits that no longer exist.
             if (await retireIfSessionEnded(entry, probeError, issuedTo) !== probeError) return error;
-            // Otherwise unclassifiable (the probe's own COMMIT failed, which
-            // already re-marked the flag true). Keep the pending state; the
-            // next probe path re-derives the flag.
+            // Keep the flag as it is until the next check can ask the engine.
             console.warn('Post-mutation-failure txn probe failed:', probeError);
             return error;
+        }
+        // A probe that heard of the loss: the changes are kept, this one maybe among them (putBack).
+        if (entry.held) {
+            if (!unknown) return error;
+            await recordUnknownOutcome(entry, method);
+            return new MutationOutcomeUnknownError(error, method);
         }
         if (open) {
             entry.nativeTxnOpen = true;
@@ -2736,6 +3445,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return page ? [history.id, page] : [history.id];
     }
 
+    /**
+     * The history has moved for an undo or redo that is not answered yet: a loss
+     * noticed meanwhile counts from before it (putBack), and `back` takes the step
+     * back. Answers what refuses to send it once the history is another one.
+     */
+    function stepOut(entry, done, back, unsaved) {
+        const { tracker } = entry;
+        entry.step = { back, unsaved };
+        return () => {
+            if (entry.tracker !== tracker) throw new Error(`Nothing was ${done}: unsaved changes were lost meanwhile. Look at the table first.`);
+        };
+    }
+
     // ---- host-answered methods ---------------------------------------------
 
     async function notifyWebview(methodName, parameters) {
@@ -2745,11 +3467,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     }
 
     /**
-     * Whether a change of `entry` is asked for and not answered: it may be made,
-     * and the history does not hold it yet. A console run counts unless its text
-     * can only read (ONLY_READS).
+     * Whether a change of `entry`, but the one of the turn `except`, is asked for
+     * and not answered: it may be made, and the history does not hold it yet. A
+     * console run counts unless its text can only read (ONLY_READS).
      */
-    const changeOnItsWay = (entry) => entry.comingChanges.size > 0 || [...entry.turns].some(turn => turn.mayChange);
+    const changeOnItsWay = (entry, except = null) => entry.comingChanges.size > 0 || [...entry.turns].some(turn => turn !== except && turn.mayChange);
     /** What a close, a window's or the tab's, would lose. The title and the edited marks show the history alone. */
     const hasUnsavedWork = (entry) => entry.hasCellDraft || entry.tracker.hasUncommittedChanges() || changeOnItsWay(entry);
     /** The same as told to the shell, which hears of a change on its way only once it takes long. */
@@ -2833,6 +3555,54 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     function dialogOutcome(target) {
         if (target === null || target === undefined) return { success: false, cancelled: true };
         return { success: true, savedAs: basename(target) };
+    }
+
+    function checkExport(entry, nativeDbId, loss, method) {
+        if (entry.invalidatedError) throw entry.invalidatedError;
+        if (!runsOn(entry, nativeDbId)) throw closedEntryError(entry, method);
+        if (entry.held) throw refusedWhileHeld(entry);
+        if (entry.loss !== loss) throw new Error('Nothing was exported: unsaved changes were lost meanwhile. Look at the table, then export again.');
+    }
+
+    /**
+     * An export the shell carries out with a frame of its own, whose answer says
+     * nothing of a lost session. So the sidecar is asked before it, or the file
+     * would lack the unsaved changes and nobody would say so, and behind one that
+     * failed, which may have been the loss.
+     */
+    function exportInTurn(entry, method, send) {
+        const { loss } = entry;
+        return runNativeTurn(entry, method, async (nativeDbId) => {
+            const check = await askForLosses(entry, nativeDbId);
+            checkExport(entry, nativeDbId, loss, method);
+            if (entry.tracker.hasUncommittedChanges() && (check?.data !== true || check.nativeSession?.open !== true)) {
+                throw new Error('The database did not confirm the unsaved changes. Try exporting again.');
+            }
+            try {
+                return await send(nativeDbId);
+            } catch (error) {
+                // Preserve the export's own error if the check behind it fails too.
+                await askForLosses(entry, nativeDbId).catch(failure => {
+                    if (isShellError(failure, 'ERR_NATIVE_FILE_UNREACHABLE') && runsOn(entry, nativeDbId)) entry.retryOpen ??= 'check';
+                    console.warn('Checking the session after a failed export failed:', failure);
+                });
+                throw error;
+            }
+        });
+    }
+
+    /** Hears of a loss without waiting for the next call. In a native turn. */
+    async function askForLosses(entry, nativeDbId) {
+        if (!entry.tracker.hasUncommittedChanges() || !runsOn(entry, nativeDbId)) return;
+        let check;
+        try {
+            check = await callInTurn(entry, nativeDbId, 'ping', []);
+        } catch (error) {
+            throw nativeCallFailed(entry, nativeDbId, 'ping', error);
+        }
+        await hearOfLoss(entry, nativeDbId, check, 'ping');
+        if (check.success !== true) throw new Error(check.errorMessage || FILE_NOT_READY);
+        return check;
     }
 
     /** Same contract for the shell's out-of-band native export routes, whose `{success:false}` is a clean dialog cancel. */
@@ -2932,7 +3702,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // invalidated entry and sends nothing).
         replaceTracker(entry, { dropOld: false });
         entry.nativeTxnOpen = false;
-        entry.cellReadSessionOpen = false;
+        entry.cellReadSession = null;
         failEntryPendingCalls(entry, error);
         // The sidecar's open transaction targeted the orphaned inode; closing
         // it rolls that back by journal semantics and releases the shell's
@@ -2996,13 +3766,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     async function recordUnknownConsoleRun(entry, error, issuedTo) {
         let keptOpen;
         try {
-            keptOpen = await probeTxnOpen(entry);
+            keptOpen = await probeTxnOpen(entry, true);
         } catch (probeError) {
             throw await retireUnanswered(entry, probeError, issuedTo);
         }
         entry.nativeTxnOpen = keptOpen;
-        await recordUnknownOutcome(entry, 'runConsole', { inFile: !keptOpen });
-        throw new ConsoleOutcomeUnknownError(error, keptOpen);
+        // Held (putBack): no transaction is open, and what the run may have left is kept with the rest.
+        const unsaved = keptOpen || entry.held !== null;
+        await recordUnknownOutcome(entry, 'runConsole', { inFile: !unsaved });
+        throw new ConsoleOutcomeUnknownError(error, unsaved);
     }
 
     /**
@@ -3076,7 +3848,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * export's save-first) already guards on `entry.currentPath`; the public
      * `host.saveToDisk` routes the path-less case to Save As instead.
      */
-    async function saveToDisk(entry, { lockWait, loss = entry.loss } = {}) {
+    async function saveToDisk(entry, { wait, loss = entry.loss } = {}) {
         if (!entry.currentPath) {
             throw new Error(
                 `"${entry.currentName}" has no file on disk yet — use Save As (host.saveToDisk `
@@ -3087,6 +3859,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // Native edits already live in the real file inside the session
             // transaction — Save IS the COMMIT. No byte export, no file
             // rewrite; SQLite's journal makes the commit atomic.
+            if (entry.held) {
+                // The file may be back: the Save goes on only with everything in it.
+                const kept = await tryHeld(entry);
+                if (entry.held) throw notSaved(entry, null, 'held');
+                if (kept === 'part' || kept === 'lost') throw entry.loss;
+            }
             if (entry.failedCommit) {
                 // The grid may still show changes that are gone: reload it,
                 // and with nothing else to save, this Save saves nothing.
@@ -3097,12 +3875,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // Lost since it was asked for, while it waited its turn or for the
             // grid: with nothing left unsaved it would be called saved.
             if (entry.loss !== loss) throw entry.loss;
-            await endSessionTxn(entry, 'COMMIT', { lockWait });
+            await endSessionTxn(entry, 'COMMIT', wait);
             await entry.tracker.createCheckpoint();
             updateTitle();
             endSaveWait(entry);
             // Of a try the page hears in any case: it may have ended the wait since.
-            if (entry.saveLine !== null || lockWait === false) tellSave(entry, 'saved');
+            if (entry.saveLine !== null || wait) tellSave(entry, 'saved');
             return true;
         }
         // One write at a time: two images of one database written side by side
@@ -3168,9 +3946,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 waitToSave(entry);
                 return;
             }
-            if (!entry.tracker.hasUncommittedChanges()) return;
+            // The line of changes that are held says it already.
+            if (!entry.tracker.hasUncommittedChanges() || entry.held) return;
             entry.saveLine = null;
-            notifyWebview('changeNotSaved', [{ dbId: entry.dbId, name: entry.currentName, reason: errorText(error) }])
+            notifyWebview('changeNotSaved', [{ dbId: entry.dbId, name: entry.currentName, reason: saveReasons.get(error) ?? errorText(error) }])
                 .catch(notifyError => console.warn('changeNotSaved notification failed:', notifyError));
         }
     }
@@ -3191,13 +3970,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         endSaveWait(entry);
         const { tracker } = entry;
         const revision = tracker.getMutationRevision();
-        const wait = { timer: null };
+        const wait = { timer: null, ended: new Error('The waiting Save ended.') };
         entry.saveWait = wait;
         tellSave(entry, 'waiting');
         const later = () => { wait.timer = setTimeout(() => { void tryAgain(); }, SAVE_RETRY_MS); };
         const tryAgain = async () => {
             // A cell read session's own transaction refuses a COMMIT.
-            if (entry.turns.size > 0 || entry.comingChanges.size > 0 || entry.saveHolds > 0 || entry.cellReadSessionOpen
+            if (entry.turns.size > 0 || entry.comingChanges.size > 0 || entry.saveHolds > 0 || snapshotActive(entry)
                 || [...pendingCalls.values()].some(call => call.dbId === entry.dbId)) {
                 later();
                 return;
@@ -3208,14 +3987,20 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 return;
             }
             try {
-                await inTurn(entry, 'save', 'Save', () => saveToDisk(entry, { lockWait: false }));
+                await inTurn(entry, 'save', 'Save', () => saveToDisk(entry, { wait }));
             } catch (error) {
+                if (error === wait.ended) return;
                 if (saveLocked(error)) {
                     if (entry.saveWait === wait) later();
                     return;
                 }
+                // Recovery already told the page why this wait ended. No COMMIT ran.
+                if (entry.saveWait !== wait && inBandRefusalCodes.get(error.cause) === NATIVE_SESSION_LOST_BEFORE_CALL) return;
                 endSaveWait(entry);
-                if (databases.get(entry.dbId) === entry) tellSave(entry, 'failed', errorText(error));
+                if (databases.get(entry.dbId) === entry) {
+                    // The line names the database itself.
+                    tellSave(entry, 'failed', errorText(error).replace(`${entry.currentName} was not saved: `, ''));
+                }
             }
         };
         later();
@@ -3364,6 +4149,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     async function disposeEntryTransport(entry) {
         endSaveWait(entry);
         entry.saveLine = null;
+        // The sidecar takes what it kept with it.
+        releaseHeld(entry);
         if (entry.engine === 'native') {
             const nativeDbId = entry.nativeDbId;
             entry.nativeDbId = null;
@@ -3569,6 +4356,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         try {
             await initializeWorkerDatabase(entry, entry.currentName, config);
         } catch (error) {
+            if (fileUnreachable(error) && !entry.held && !entry.tracker.hasUncommittedChanges()) entry.retryOpen = 'initialize';
             // The file was replaced, or another program has it locked: refreshFile opens it again.
             // Or nothing was sent, and the engine still holds what it held.
             if (error instanceof DatabaseFileChangedError || lockedByAnotherProgram(error) || fileUnreachable(error)) throw error;
@@ -4249,7 +5037,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // The sidecar answers exportDatabase at its dispatch layer,
                 // above the worker's cell-read-session guard — replicate the
                 // refusal here so both engines answer identically.
-                if (entry.cellReadSessionOpen) {
+                if (snapshotActive(entry)) {
                     throw new Error('A cell read snapshot is active; close it before another database operation');
                 }
                 if (entry.nativeTxnOpen) {
@@ -4278,7 +5066,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // its turn with the database's other native calls, so the
                 // export frame the shell builds cannot overtake an edit sent
                 // before it (the turn spans the shell's dialog).
-                const result = await runNativeTurn(entry, 'exportDatabase',
+                const result = await exportInTurn(entry, 'exportDatabase',
                     (nativeDbId) => bridge.nativeExportDatabase(nativeDbId));
                 return shellDialogOutcome(result);
             }
@@ -4289,12 +5077,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             if (options.download !== true) {
                 return { success: false, message: 'Use the cell inspector to view this value, or Save Full to download its stored bytes.' };
             }
+            // An inspector may read the file while edits are held. Save Full
+            // needs the requested state, including after a queued snapshot or
+            // a loss reported by its close.
+            const { nativeDbId, loss } = entry;
+            const ready = entry.engine === 'native' ? () => checkExport(entry, nativeDbId, loss, 'Save Full') : undefined;
+            ready?.();
             // Bind the complete read to this entry, even if the active tab changes.
-            const session = await callWorker(entry, 'openCellReadSession', [{ table: params?.table, rowId, column }]);
-            entry.cellReadSessionOpen = true;
+            const session = await callWorker(entry, 'openCellReadSession', [{ table: params?.table, rowId, column }], { beforeSend: ready });
+            entry.cellReadSession = { id: session.sessionId };
             let bytes;
             let readError;
             try {
+                ready?.();
                 const size = session.metadata?.byteLength;
                 if (!Number.isSafeInteger(size) || size < 0 || size > DESKTOP_EXPORT_MAX_BYTES) {
                     throw new Error('Cell download exceeds the 512 MiB limit or has an invalid byte length.');
@@ -4324,12 +5119,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // visible and keeps the native export guard armed.
             try {
                 await callWorker(entry, 'closeCellReadSession', [session.sessionId]);
-                entry.cellReadSessionOpen = false;
+                if (entry.cellReadSession?.id === session.sessionId) entry.cellReadSession = null;
             } catch (error) {
                 if (readError) throw new AggregateError([readError, error], `${readError.message}; snapshot close failed: ${error.message}`);
                 throw error;
             }
             if (readError) throw readError;
+            ready?.();
             const extension = /^[a-z0-9]{1,8}$/i.test(options.type?.ext ?? '') ? options.type.ext
                 : session.metadata.storageClass === 'text' ? 'txt' : 'bin';
             const basename = `${params.table}_${column}`.replace(/[\\/:\x00-\x1f]/g, '_');
@@ -4355,7 +5151,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // shell owns the dialog and returns savedAs already basenamed.
                 // Ordered with the database's other native calls, as above.
                 const argsJson = JSON.stringify(args);
-                const result = await runNativeTurn(entry, 'exportTable',
+                const result = await exportInTurn(entry, 'exportTable',
                     (nativeDbId) => bridge.nativeExportTable(nativeDbId, argsJson));
                 return shellDialogOutcome(result);
             }
@@ -4486,10 +5282,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // session transaction, or opens a fresh one after a save. A BEGIN
                 // failure means the replay never executed — put the history entry
                 // back so tracker and database stay in step.
+                const trackerBeforeReplay = entry.tracker;
+                const sameHistory = stepOut(entry, 'undone', () => trackerBeforeReplay.stepForward(), unsaved);
                 try {
                     await ensureSessionTxn(entry);
                 } catch (error) {
-                    entry.tracker.stepForward();
+                    entry.step = null;
+                    if (entry.tracker === trackerBeforeReplay) entry.tracker.stepForward();
                     throw error;
                 }
                 // A failed replay composes TWO compensations, order-sensitive:
@@ -4503,15 +5302,16 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // A replay of unknown outcome settled the history itself: its
                 // barrier dropped the stepped entry with the redo stack, so the
                 // entry is not put back on a side it may have left.
-                const trackerBeforeReplay = entry.tracker;
                 try {
-                    if (entryToUndo.history) await callMutationGuarded(entry, 'undoHistoryEntry', replayPayload(entryToUndo), undefined, unsaved);
-                    else await callMutationGuarded(entry, 'undoModification', [entryToUndo], undefined, unsaved);
+                    if (entryToUndo.history) await callMutationGuarded(entry, 'undoHistoryEntry', replayPayload(entryToUndo), { beforeSend: sameHistory }, unsaved);
+                    else await callMutationGuarded(entry, 'undoModification', [entryToUndo], { beforeSend: sameHistory }, unsaved);
                 } catch (error) {
                     if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
                         entry.tracker.stepForward();
                     }
                     throw error;
+                } finally {
+                    entry.step = null;
                 }
                 // Past the replay: a refused Save does not put the step back.
                 await saveOnChange(entry);
@@ -4529,23 +5329,27 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // No barrier case: a barrier clears the future stack when it is
                 // recorded, so "nothing to redo" is the only refusal here.
                 if (!entryToRedo) return { performed: false, reason: 'empty' };
+                const trackerBeforeReplay = entry.tracker;
+                const sameHistory = stepOut(entry, 'redone', () => trackerBeforeReplay.stepBack(), unsaved);
                 try {
                     await ensureSessionTxn(entry);
                 } catch (error) {
-                    entry.tracker.stepBack();
+                    entry.step = null;
+                    if (entry.tracker === trackerBeforeReplay) entry.tracker.stepBack();
                     throw error;
                 }
                 // Mirror of triggerUndo's composition — see the comment there. A
                 // redo of unknown outcome stays applied behind its barrier.
-                const trackerBeforeReplay = entry.tracker;
                 try {
-                    if (entryToRedo.history) await callMutationGuarded(entry, 'redoHistoryEntry', replayPayload(entryToRedo), undefined, unsaved);
-                    else await callMutationGuarded(entry, 'redoModification', [entryToRedo], undefined, unsaved);
+                    if (entryToRedo.history) await callMutationGuarded(entry, 'redoHistoryEntry', replayPayload(entryToRedo), { beforeSend: sameHistory }, unsaved);
+                    else await callMutationGuarded(entry, 'redoModification', [entryToRedo], { beforeSend: sameHistory }, unsaved);
                 } catch (error) {
                     if (entry.tracker === trackerBeforeReplay && !(error instanceof MutationOutcomeUnknownError)) {
                         entry.tracker.stepBack();
                     }
                     throw error;
+                } finally {
+                    entry.step = null;
                 }
                 await saveOnChange(entry);
                 return { performed: true, modification: entryToRedo };
@@ -4804,7 +5608,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // leave this stale-open; the inspector's eventual close (which
                 // the worker tolerates for expired sessions) re-syncs it.
                 const result = await callWorker(entry, method, args);
-                entry.cellReadSessionOpen = method === 'openCellReadSession';
+                if (method === 'openCellReadSession') entry.cellReadSession = { id: result.sessionId };
+                else if (entry.cellReadSession?.id === args[0]) entry.cellReadSession = null;
                 return result;
             }
             if (method === 'runConsole') {
@@ -4877,13 +5682,14 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     const inFrame = bracketed && entry.engine === 'native' && isPlainRunOptions(args[1] ?? {});
                     if (bracketed && !inFrame) await ensureSessionTxn(entry);
                     let session;
+                    let kept;
                     let result;
-                    const runArgs = withConsoleStop(args, run);
+                    const runArgs = withConsoleStop(args, run, !entry.tracker.hasUncommittedChanges() && !turn.besideChange());
                     try {
                         const call = callWorker(entry, method, inFrame
                             ? [runArgs[0], { ...(runArgs[1] ?? {}), nativeSession: { begin: true } }, ...runArgs.slice(2)]
                             : runArgs, {
-                            ...(inFrame ? { nativeContent: (content) => { session = content.nativeSession; } } : {}),
+                            ...(inFrame ? { nativeContent: (content) => { ({ nativeSession: session, kept } = content); } } : {}),
                             onMessageId: (id) => { run.messageId = id; },
                             beforeSend: () => {
                                 if (run.stoppedBeforeSent) throw new Error('The console run was stopped before it was sent');
@@ -4919,6 +5725,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // history holds it now, and the stop's notice says what the
                     // rollback took (consoleStopNotice).
                     if (entry.tracker.hasUncommittedChanges()) run.unsaved = true;
+                    if (kept !== undefined && kept !== 'lost') result = withChangesKept(entry, result, kept, run.unsaved);
                     const rolledBack = bracketed ? (result?.rolledBack ?? null) : false;
                     const answeredInFrame = inFrame && isNativeSessionState(session);
                     if (answeredInFrame) {
@@ -4927,7 +5734,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                         // A run that could not say whether it rolled anything
                         // back: the session's end, as the probe would have
                         // seen it (reconcileConsoleTxnState).
-                        if (rolledBack === null && !session.open) await reconcileHistoryAfterSessionEnded(entry);
+                        // One SQLite ended by itself is heard of before (putBack).
+                        if (rolledBack === null && !session.open && kept === undefined) await reconcileHistoryAfterSessionEnded(entry);
                     } else {
                         // A sidecar that did not answer for the session ran the
                         // script as it came, with no BEGIN of its own (none ships
@@ -4990,8 +5798,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                     // the session, or may keep it from being saved: its error
                     // names only itself.
                     if (discarded && result.rolledBackBy === 'error') noteLoss(entry);
-                    const loss = !result?.error ? null
-                        : discarded ? unsavedDiscarded(entry) : damageWarning(entry, result.error);
+                    const loss = discarded && (result.error || result.rolledBackBy === 'error') ? unsavedDiscarded(entry)
+                        : result?.error ? damageWarning(entry, result.error) : null;
                     const later = result?.error ? changedAfterOwnEnd(entry, result) : null;
                     return loss === null && later === null ? result
                         : { ...result, notice: [result.notice, loss, later].filter(Boolean).join(' ') };
@@ -5012,6 +5820,10 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // unsafe one, so a hand-edited settings.json can only ever
                 // LOWER the amount of cell data a page carries.
                 const [table, options] = args;
+                // The user looks at the file again: it may be back (holdChanges).
+                if (entry.held?.code === 'unreadable' && entry.showingAgain === 0) {
+                    await tryHeld(entry).catch(error => console.warn('Putting the unsaved changes back failed:', error));
+                }
                 if (entry.engine !== 'wasm') {
                     const pageOptions = { ...(options ?? {}), maxInlineCellBytes: settings.maxInlineCellBytes };
                     // The native engine sends a page the plain-page reader can
@@ -5340,6 +6152,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         /** What saveToDisk takes as `asked`, for a Save the user asked for and the page has something to do before. */
         saveAsked(dbId) {
             return databases.get(dbId)?.loss ?? null;
+        },
+        /** Asks for the unsaved changes of `dbId` again that could not be put back (holdChanges); answers whether that is over. */
+        async tryHeldChanges(dbId) {
+            const entry = databases.get(dbId);
+            if (!entry) return false;
+            if (entry.invalidatedError) throw entry.invalidatedError;
+            if (entry.held) await tryHeld(entry);
+            return !entry.held;
+        },
+        /** Gives them up, once the user has said so again. */
+        async discardHeldChanges(dbId) {
+            const entry = databases.get(dbId);
+            return entry ? discardHeld(entry) : { discarded: false };
         },
         /** Ends the waiting Save of `dbId`, if it has one: its changes stay unsaved. */
         cancelSave(dbId) {

@@ -190,6 +190,75 @@ const CASES = [
         }
     },
     {
+        name: 'console runs that only read, between every two steps',
+        async run({ edit, undo, redo, save, free, codes, page, call, host, title }) {
+            const reads = ['SELECT count(*) FROM t', 'VALUES (1)', "WITH c AS (SELECT code FROM t) SELECT * FROM c; SELECT 'two'", ';SELECT 1;;',
+                'SELECT nothing FROM t', 'SELECT abs(-9223372036854775808)', 'SELECT 1; SELECT * FROM missing'];
+            const query = async () => { for (const sql of reads) await call('runConsole', sql, {}); };
+            const shown = async (codesShown, unsaved, what) => same([await page(), host.hasUnsavedChanges(), / — Edited/.test(title())], [codesShown, unsaved, unsaved], what);
+            await query();
+            free();
+            await edit(1, 'mine');
+            await query();
+            await undo();
+            await shown('a b c later', false, 'after the undo');
+            free();
+            await query();
+            await redo();
+            await query();
+            await shown('mine b c later later', true, 'after the redo');
+            await undo();
+            free('UPDATE doc SET id = id');
+            await redo();
+            await query();
+            same(codes(), 'a b c later later', 'the file before the Save');
+            await save();
+            await shown('mine b c later later', false, 'after the Save');
+            await query();
+            await undo();
+            await query();
+            await redo();
+            await shown('mine b c later later', false, 'back at the Save');
+            free();
+            same(codes(), 'mine b c later later later', 'the file');
+        }
+    },
+    {
+        name: 'a stopped read keeps nothing open',
+        async run({ edit, undo, free, call, host }) {
+            await edit(1, 'mine');
+            const running = call('runConsole', 'WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT count(*) FROM c', {});
+            await sleep(300);
+            await host.stopConsoleRun(false);
+            same((await running).stopped, true, 'the run');
+            await undo();
+            free();
+        }
+    },
+    {
+        name: 'an explained statement keeps nothing open',
+        async run({ edit, undo, free, call }) {
+            await edit(1, 'mine');
+            for (const sql of ['SELECT * FROM t', "UPDATE t SET code = 'x'", 'SELECT * FROM missing']) await call('runConsole', sql, { explain: true });
+            await undo();
+            free();
+        }
+    },
+    {
+        name: 'an undo keeps the transaction open behind any console statement that is not a read',
+        async run({ edit, undo, save, call, elsewhere: at }) {
+            for (const sql of ["UPDATE t SET code = 'x' WHERE 0", 'WITH c(v) AS (VALUES (1)) UPDATE t SET code = v FROM c WHERE 0', 'SELECT 1; CREATE TEMP TABLE kept(x)',
+                'PRAGMA cache_size = 500', 'PRAGMA defer_foreign_keys = ON', 'BEGIN', 'SAVEPOINT mine', "INSERT INTO t VALUES (1, 'twice')"]) {
+                await edit(1, 'mine');
+                await call('runConsole', sql, {});
+                await call('runConsole', 'SELECT 1', {});
+                await undo();
+                same(at('BEGIN IMMEDIATE'), 'refused: database is locked', 'another program\'s write behind ' + sql);
+                await save();
+            }
+        }
+    },
+    {
         name: 'an undo keeps a change that undo cannot take back',
         setup: "INSERT INTO t VALUES (4, 'longer than the limit');",
         async run({ edit, undo, call, save, elsewhere: at, host }) {
@@ -202,21 +271,35 @@ const CASES = [
         }
     },
     {
-        name: 'the undo of a change too large to carry keeps the transaction, and its redo works',
-        async run({ call, undo, redo, save, elsewhere: at }) {
+        name: 'the undo of a change of megabytes ends the transaction, and its redo works',
+        async run({ call, undo, redo, save, free, elsewhere: at }) {
             await call('updateCellBatch', 'big', Array.from({ length: 200 }, (_, i) => ({ rowId: i + 1, column: 'body', value: 'x'.repeat(20000) })), 'Edit 200 cells', EDIT_LIMIT);
             await undo();
-            same(at('BEGIN IMMEDIATE'), 'refused: database is locked', 'another program\'s write');
+            free();
             await redo();
             await save();
             same(at('SELECT sum(length(body)) FROM big'), 4000000, 'the file');
         }
     },
     {
-        name: 'a Save that only ends such a transaction waits for the other program as well',
+        name: 'the undo of a change past 64 MiB of history keeps the transaction, and its redo works',
+        maxUndoMemory: 200 * 1048576,
+        async run({ call, undo, redo, save, elsewhere: at }) {
+            await call('updateCellBatch', 'big', Array.from({ length: 200 }, (_, i) => ({ rowId: i + 1, column: 'body', value: 'x'.repeat(200000) })), 'Edit 200 cells', EDIT_LIMIT);
+            await undo();
+            same(at('BEGIN IMMEDIATE'), 'refused: database is locked', 'another program\'s write');
+            await redo();
+            await save();
+            same(at('SELECT sum(length(body)) FROM big'), 40000000, 'the file');
+        }
+    },
+    {
+        name: 'a Save that only ends a transaction with nothing unsaved in it waits for the other program as well',
         only: 'DELETE',
-        async run({ call, undo, saveWaiting, free, host, reader }) {
-            await call('updateCellBatch', 'big', Array.from({ length: 200 }, (_, i) => ({ rowId: i + 1, column: 'body', value: 'x'.repeat(20000) })), 'Edit 200 cells', EDIT_LIMIT);
+        async run({ call, edit, undo, saveWaiting, free, host, reader }) {
+            await edit(1, 'mine');
+            // No read to the sidecar: its undo leaves the transaction open.
+            await call('runConsole', 'PRAGMA page_count', {});
             await undo();
             same(host.hasUnsavedChanges(), false, 'unsaved after the undo');
             const other = await reader();
@@ -302,9 +385,14 @@ const CASES = [
  * and end it where they leave nothing. A write they make behind the history is
  * then committed, as another program's would be.
  */
-function startCarrying(counted, everyReplay) {
-    return (...args) => {
-        const session = startSidecar(...args);
+function startCarrying(counted, everyReplay, withoutTheCopy) {
+    return (binary, dbPath, mode, options = {}) => {
+        if (withoutTheCopy !== null) {
+            // A suite can have a loader of its own (the write order's).
+            fs.writeFileSync(withoutTheCopy, refusing(THE_COPY, options.script));
+            options = { ...options, script: withoutTheCopy };
+        }
+        const session = startSidecar(binary, dbPath, mode, options);
         let sequence = 0;
         const run = async (sql) => {
             const reply = await session.invoke('runQuery', [sql]);
@@ -350,21 +438,27 @@ function startCarrying(counted, everyReplay) {
     };
 }
 
-/** Runs the shipped loader with a tjs:sqlite that refuses the last write of a carried history: its catalog rows. */
-const REFUSING_THE_CATALOG = `import { Database } from 'tjs:sqlite';
+/** Runs the shipped loader with a tjs:sqlite that refuses the statements `refused` names. */
+const refusing = (refused, loader = LOADER_PATH) => `import { Database } from 'tjs:sqlite';
 const prepare = Database.prototype.prepare;
 Database.prototype.prepare = function (sql) {
-    if (/^INSERT INTO temp\\."__sqlx_history"\\(id, kind, tbl, bytes, meta\\) SELECT CASE/.test(sql)) throw new Error('refused by the lane');
+    if (${refused}.test(sql)) throw new Error('refused by the lane');
     return prepare.call(this, sql);
 };
-await import(${JSON.stringify(pathToFileURL(LOADER_PATH).href)});
+await import(${JSON.stringify(pathToFileURL(loader).href)});
 `;
 
+/** The copy beside the connection (worker/kept-changes.js): without it a history is read before the ROLLBACK and written again. */
+const THE_COPY = /sqlite_explorer_keep_claim/;
+/** The write of a history's catalog rows: the last of one that was read, the first of one from the copy. */
+const THE_CATALOG = /^INSERT INTO temp\."__sqlx_history"\(id, kind, tbl, bytes, meta\) SELECT (CASE|\?2)/;
+
 /** A history that cannot be written again is not left there in part, and the answer says so. */
-async function historyLostCase({ binary, scratch }) {
+async function historyLostCase({ binary, scratch, refused }) {
     const script = path.join(scratch, 'refusing-the-catalog.mjs');
-    fs.writeFileSync(script, REFUSING_THE_CATALOG);
+    fs.writeFileSync(script, refusing(refused));
     const dbPath = path.join(scratch, 'idle-lock-lost.db');
+    fs.rmSync(dbPath, { force: true });
     const seed = new DatabaseSync(dbPath);
     seed.exec(TABLES);
     seed.close();
@@ -407,7 +501,7 @@ const SUITES = [
 export async function runIdleLockCases({ binary, scratch, note, only }) {
     let checks = 0;
     for (const journal of ['WAL', 'DELETE']) {
-        for (const [index, { name, run, only: mode, encoding = 'UTF-8', setup = '' }] of CASES.entries()) {
+        for (const [index, { name, run, only: mode, encoding = 'UTF-8', setup = '', maxUndoMemory = 52428800 }] of CASES.entries()) {
             const label = `idle-lock/${name}, ${journal}`;
             if ((mode && mode !== journal) || (only && !only.test(label))) continue;
             checks++;
@@ -415,9 +509,11 @@ export async function runIdleLockCases({ binary, scratch, note, only }) {
             const seed = new DatabaseSync(dbPath);
             seed.exec(`PRAGMA encoding = '${encoding}'; PRAGMA journal_mode = ${journal}; ${TABLES}${setup}`);
             seed.close();
-            const { bridge, sidecars } = makeLaneBridge(binary, { maxUndoMemory: 52428800 });
+            const { bridge, sidecars } = makeLaneBridge(binary, { maxUndoMemory });
             const commits = [];
             const { nativeRpc } = bridge;
+            let title = '';
+            bridge.setTitle = async (shown) => { title = shown; };
             bridge.nativeRpc = async (dbId, json) => {
                 const [{ content }, began] = [JSON.parse(json), performance.now()];
                 try {
@@ -444,6 +540,7 @@ export async function runIdleLockCases({ binary, scratch, note, only }) {
                     undo: () => step('triggerUndo'),
                     redo: () => step('triggerRedo'),
                     save: () => host.saveToDisk(),
+                    title: () => title,
                     saveWaiting: () => host.saveToDisk(null, undefined, { waitForLock: true }),
                     commits,
                     elsewhere: (sql) => elsewhere(dbPath, sql),
@@ -465,20 +562,21 @@ export async function runIdleLockCases({ binary, scratch, note, only }) {
         }
     }
     const lost = 'idle-lock/a history that cannot be written again is lost whole';
-    if (!only || only.test(lost)) {
+    for (const [label, refused] of [[lost, THE_CATALOG], [lost + ', without the copy', new RegExp(`${THE_COPY.source}|${THE_CATALOG.source}`)]]) {
+        if (only && !only.test(label)) continue;
         checks++;
-        await historyLostCase({ binary, scratch }).then(() => note(true, lost, ''), error => note(false, lost, String(error?.message ?? error)));
+        await historyLostCase({ binary, scratch, refused }).then(() => note(true, label, ''), error => note(false, label, String(error?.message ?? error)));
     }
-    // Every value the history suites write, redone from a history carried over the ROLLBACK.
-    for (const [suite, run, { everyReplay = false, compared }] of SUITES) {
-        const label = `idle-lock/carried/${suite}`;
+    // Every value the history suites write, redone from the copy's history, and from one read before the ROLLBACK.
+    for (const [way, script] of [['carried', null], ['carried-without-the-copy', path.join(scratch, 'refusing-the-copy.mjs')]]) for (const [suite, run, { everyReplay = false, compared }] of SUITES) {
+        const label = `idle-lock/${way}/${suite}`;
         if (only && !only.test(label)) continue;
         const counted = { ended: 0, lost: 0, redone: 0 };
-        const directory = path.join(scratch, 'idle-lock-' + suite);
+        const directory = path.join(scratch, `idle-lock-${way}-${suite}`);
         fs.mkdirSync(directory);
         checks += await run({
-            binary, scratch: directory, compared, start: startCarrying(counted, everyReplay),
-            note: (ok, name, detail) => note(ok, 'idle-lock/carried/' + name, detail)
+            binary, scratch: directory, compared, start: startCarrying(counted, everyReplay, script),
+            note: (ok, name, detail) => note(ok, `idle-lock/${way}/${name}`, detail)
         });
         // All but the few whose history is too large to carry.
         note(counted.redone > 0 && counted.ended >= 0.9 * counted.redone && counted.lost === 0, label + ' ended undone transactions', JSON.stringify(counted));

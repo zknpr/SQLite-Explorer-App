@@ -5,7 +5,7 @@ import { state } from './state.js';
 import { backendApi } from './api.js';
 import { updateStatus, updateToolbarButtons } from './ui.js';
 import { openModal, closeModal, registerModalCloseHandler, showModalError, showMessageParagraph, nameParts, keepNamesInView } from './modals.js';
-import { loadTableData, loadTableColumns, reloadAfterOwnMutation } from './grid.js';
+import { clearCellSelection, loadTableData, loadTableColumns, reloadAfterOwnMutation } from './grid.js';
 import { refreshSchema } from './sidebar.js';
 import { formatCellValueAsText, getErrorMessage, parseGridInputValue } from './utils.js';
 import { noteRowCountChanged, noteCellValuesChanged } from './count-cache.js';
@@ -611,8 +611,8 @@ async function submitDeleteColumns(session, isCurrentSession) {
         // responsible for reconciling the grid instead.
         if (schemaRefreshed && targetStillSelected) {
             state.selectedColumns.clear();
-            state.selectedCells = [];
             state.lastSelectedCell = null;
+            clearCellSelection();
             if (await loadTableColumns()) await loadTableData();
             updateToolbarButtons();
         }

@@ -896,6 +896,48 @@ try {
         await page.locator('.cm-content').fill('');
         await menu('sql-console');
     });
+    await step('the Batch Update panel goes with the selection an edit, the value window, a clear or a dropped column ends', async () => {
+        await sql("CREATE TABLE panel(id INTEGER PRIMARY KEY, a TEXT, b TEXT); INSERT INTO panel VALUES(1,'one','uno'),(2,'two','due')");
+        await menu('sql-console');
+        await table('panel');
+        const input = page.locator('.batch-input');
+        const ends = async (what, change) => {
+            await input.waitFor();
+            await change();
+            await page.waitForFunction(() => document.querySelector('#batchUpdateList').classList.contains('hidden')
+                && !document.querySelector('.batch-input, .cell-selected'), null, { timeout: 5000 }).catch(async () => {
+                throw new Error(`the panel stays after ${what}, showing "${await input.getAttribute('placeholder')}"`);
+            });
+            // A click selects nothing until the change has ended.
+            await page.waitForTimeout(100);
+        };
+        const valueWindow = async (text) => {
+            await cell(1, 1).locator('.expand-icon').click();
+            if (text !== null) await page.locator('#cellPreviewTextarea').fill(text);
+            await page.locator('#cellPreviewSaveBtn').click();
+            await page.locator('#cellPreviewModal').waitFor({ state: 'hidden' });
+        };
+        await cell(1, 1).dblclick();
+        await ends('an edit', async () => {
+            await page.locator('.cell-input').fill('edited');
+            await page.locator('.cell-input').press('Enter');
+        });
+        assert.equal(await cell(1, 1).innerText(), 'edited');
+        await cell(1, 1).click();
+        await ends('a change in the value window', () => valueWindow('in the window'));
+        await cell(1, 1).click();
+        await ends('the value window saved as it was', () => valueWindow(null));
+        await cell(2, 1).click();
+        await ends('a clear', () => page.keyboard.press('Control+Delete'));
+        await page.locator('.header-cell[data-column="b"] .select-column-icon').click();
+        await ends('a dropped column', async () => {
+            await page.locator('#btnDeleteRows').click();
+            await page.locator('#btnSubmitDelete').click();
+            await page.getByRole('button', { name: 'Drop column', exact: true }).click();
+            await page.locator('.header-cell[data-column="b"]').waitFor({ state: 'detached' });
+        });
+        assert.equal(await page.locator('.header-cell[data-column="b"]').count(), 0);
+    });
     await step('create WITHOUT ROWID table with literal default', async () => {
         await page.locator('#btnOpenCreateTable').click();
         await page.locator('#newTableName').fill('created_ui');
@@ -1380,70 +1422,73 @@ try {
             await page.setViewportSize({ width: 1440, height: 1000 });
         }
     });
-    await step('a launch opens the files the shell held, with the empty database only when none of them opens', async () => {
-        // As the shell delivers them: held until viewerReady, then one event a
-        // file, before that call's answer.
-        async function launch(paths, locked = false) {
-            const launched = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
-            launched.setDefaultTimeout(15_000);
-            launched.on('pageerror', error => errors.push(error.stack ?? error.message));
-            await launched.exposeFunction('__qaRead', async path => {
-                if (!allowed.has(path)) throw new Error(`No such file: ${path}`);
-                return (await readFile(path)).toString('base64');
-            });
-            await launched.addInitScript(([held, locked]) => {
-                const seen = window.__QA_LAUNCH__ = { opens: 0, titles: [], locked, readable: true };
-                let openFile;
-                let menuHandler;
-                window.__SQLITE_DESKTOP__ = {
-                    pickDatabase: async () => null,
-                    readDatabaseBytes: async path => { seen.opens++; if (!seen.readable) throw new Error(`Cannot read ${path}`); return Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)); },
-                    databaseWritable: async () => true,
-                    loadSettings: async () => ({}),
-                    saveSettings: async () => {},
-                    onMenu: handler => { menuHandler = handler; },
-                    onOpenFile: handler => { openFile = handler; },
-                    setTitle: async title => { seen.titles.push(title); },
-                    opensWaiting: async () => held.length > 0,
-                    viewerReady: async () => { for (const path of held.splice(0)) openFile(path); }
-                };
-                // A native engine that finds every file locked by another program, as native-sidecar-lane.mjs has its answer.
-                // Once seen.locked is false it serves the file: a worker of this page behind the native route's JSON.
-                const engines = new Map();
-                const serve = async (dbId, { content }) => {
-                    if (content.targetMethod === 'initializeDatabase') {
-                        const { path, ...config } = content.payload[1];
-                        content.payload[1] = { ...config, content: Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)) };
-                        if (!engines.has(dbId)) engines.set(dbId, new Worker('worker.js'));
-                    }
-                    const engine = engines.get(dbId);
-                    const answer = await new Promise(resolve => {
-                        const heard = ({ data }) => {
-                            if (data?.content?.messageId !== content.messageId) return;
-                            engine.removeEventListener('message', heard);
-                            resolve(data);
-                        };
-                        engine.addEventListener('message', heard);
-                        engine.postMessage({ channel: 'rpc', content });
-                    });
-                    return JSON.stringify(answer, (key, value) => (value instanceof Uint8Array
-                        ? { __type: 'Uint8Array', base64: btoa(String.fromCharCode(...value)) } : value));
-                };
-                if (locked) Object.assign(window.__SQLITE_DESKTOP__, {
-                    nativeAvailable: async () => true,
-                    nativeOpen: async path => ({ dbId: `native:${path}`, boundPath: path }),
-                    nativeRpc: async (dbId, text) => (seen.locked && JSON.parse(text).content.targetMethod === 'initializeDatabase'
-                        ? JSON.stringify({ channel: 'rpc', content: {
-                            kind: 'response', messageId: JSON.parse(text).content.messageId, success: false,
-                            errorMessage: 'database is locked', error: { code: 'ERR_NATIVE_DATABASE_LOCKED' }
-                        } }) : serve(dbId, JSON.parse(text))),
-                    nativeClose: async dbId => { engines.get(dbId)?.terminate(); engines.delete(dbId); }
+    // As the shell delivers them: held until viewerReady, then one event a
+    // file, before that call's answer.
+    async function launch(paths, locked = false) {
+        const launched = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+        launched.setDefaultTimeout(15_000);
+        launched.on('pageerror', error => errors.push(error.stack ?? error.message));
+        await launched.exposeFunction('__qaRead', async path => {
+            if (!allowed.has(path)) throw new Error(`No such file: ${path}`);
+            return (await readFile(path)).toString('base64');
+        });
+        await launched.addInitScript(([held, locked]) => {
+            const seen = window.__QA_LAUNCH__ = { opens: 0, titles: [], locked, readable: true };
+            let openFile;
+            let menuHandler;
+            window.__SQLITE_DESKTOP__ = {
+                pickDatabase: async () => null,
+                readDatabaseBytes: async path => { seen.opens++; if (!seen.readable) throw new Error(`Cannot read ${path}`); return Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)); },
+                databaseWritable: async () => true,
+                loadSettings: async () => ({}),
+                saveSettings: async () => {},
+                onMenu: handler => { menuHandler = handler; },
+                onOpenFile: handler => { openFile = handler; },
+                setTitle: async title => { seen.titles.push(title); },
+                opensWaiting: async () => held.length > 0,
+                viewerReady: async () => { for (const path of held.splice(0)) openFile(path); }
+            };
+            // A native engine that finds every file locked by another program, as native-sidecar-lane.mjs has its answer.
+            // Once seen.locked is false it serves the file: a worker of this page behind the native route's JSON.
+            const engines = new Map();
+            const serve = async (dbId, { content }) => {
+                // What a step has the engine say by hand, once for each answer listed.
+                const said = seen.says?.[content.targetMethod]?.shift();
+                if (said) return JSON.stringify({ channel: 'rpc', content: { kind: 'response', messageId: content.messageId, ...said } });
+                if (content.targetMethod === 'initializeDatabase') {
+                    const { path, ...config } = content.payload[1];
+                    content.payload[1] = { ...config, content: Uint8Array.from(atob(await window.__qaRead(path)), char => char.charCodeAt(0)) };
+                    if (!engines.has(dbId)) engines.set(dbId, new Worker('worker.js'));
+                }
+                const engine = engines.get(dbId);
+                const answer = await new Promise(resolve => {
+                    const heard = ({ data }) => {
+                        if (data?.content?.messageId !== content.messageId) return;
+                        engine.removeEventListener('message', heard);
+                        resolve(data);
+                    };
+                    engine.addEventListener('message', heard);
+                    engine.postMessage({ channel: 'rpc', content });
                 });
-                window.__QA_MENU__ = id => menuHandler(id);
-            }, [paths, locked]);
-            await launched.goto(`${baseUrl}/viewer.html`);
-            return launched;
-        }
+                return JSON.stringify(answer, (key, value) => (value instanceof Uint8Array
+                    ? { __type: 'Uint8Array', base64: btoa(String.fromCharCode(...value)) } : value));
+            };
+            if (locked) Object.assign(window.__SQLITE_DESKTOP__, {
+                nativeAvailable: async () => true,
+                nativeOpen: async path => ({ dbId: `native:${path}`, boundPath: path }),
+                nativeRpc: async (dbId, text) => (seen.locked && JSON.parse(text).content.targetMethod === 'initializeDatabase'
+                    ? JSON.stringify({ channel: 'rpc', content: {
+                        kind: 'response', messageId: JSON.parse(text).content.messageId, success: false,
+                        errorMessage: 'database is locked', error: { code: 'ERR_NATIVE_DATABASE_LOCKED' }
+                    } }) : serve(dbId, JSON.parse(text))),
+                nativeClose: async dbId => { engines.get(dbId)?.terminate(); engines.delete(dbId); }
+            });
+            window.__QA_MENU__ = id => menuHandler(id);
+        }, [paths, locked]);
+        await launched.goto(`${baseUrl}/viewer.html`);
+        return launched;
+    }
+    await step('a launch opens the files the shell held, with the empty database only when none of them opens', async () => {
         const status = shown => shown.locator('#statusText').innerText();
         const seen = shown => shown.evaluate(() => window.__QA_LAUNCH__);
         const tabs = shown => shown.locator('.db-tab-name').allTextContents().then(names => names.sort());
@@ -1556,6 +1601,80 @@ try {
                 && document.querySelector('#statusText').textContent.endsWith(` ${copy}`), copy);
             await both.close();
         }
+    });
+    await step('unsaved changes that SQLite took back: a line says while they are kept, and a message when only a part is back', async () => {
+        // The WebAssembly engine behind this page's native route has no session to lose. The loss and what the restore
+        // answers are made by hand, so this is the page's part; the native lane has the real ones.
+        const shown = await launch([secondaryDb], true);
+        const set = change => shown.evaluate(change => Object.assign(window.__QA_LAUNCH__, change), change);
+        const title = () => shown.evaluate(() => window.__QA_LAUNCH__.titles.at(-1));
+        const notice = shown.locator('#unsavedNotice');
+        await shown.waitForFunction(() => window.__QA_LAUNCH__.titles.at(-1) === 'secondary.sqlite — SQLite Explorer');
+        await set({ locked: false });
+        await shown.evaluate(() => window.__QA_MENU__('refresh-db'));
+        await shown.waitForFunction(() => document.querySelector('#engineBadge').textContent === 'native');
+        await shown.locator('.list-item[data-name="people"] .list-item-select').click();
+        const name = shown.locator('.data-row[data-rowid="1"] .data-cell[data-colidx="1"]');
+        await name.dblclick();
+        await shown.locator('.cell-input').fill('not saved');
+        await shown.locator('.cell-input').press('Enter');
+        await shown.waitForFunction(() => /Edited/.test(window.__QA_LAUNCH__.titles.at(-1)));
+        const loses = async (count, answer) => {
+            await set({ says: {
+                fetchTableData: [{ success: false, errorMessage: 'disk I/O error (SQLITE_IOERR)', sessionsLost: count }],
+                restoreUnsavedChanges: [{ success: true, data: answer }]
+            } });
+            // A read of the page: the rows in another order. As an event, since a load of the page that is still out can
+            // be the read that fails, and its message is then in the way of a mouse.
+            await shown.locator('.header-cell[data-column="name"] .header-sort-button').dispatchEvent('click');
+        };
+        const back = { state: 'restored', restored: 1, of: 1, own: 0, stoppedBy: null, applied: [1], redoable: [], others: 0, open: true };
+
+        await loses(1, { state: 'refused', code: 'conflict', message: 'changed', of: 1, own: 0, open: false });
+        await notice.waitFor();
+        assert.equal(await notice.locator('span').innerText(), 'The unsaved changes to secondary.sqlite are not in what is shown. They are kept: '
+            + 'another program has changed the same data in the file. Choose Try again or Discard changes below the table.');
+        assert.deepEqual(await notice.locator('button').allInnerTexts(), ['Try again', 'Discard changes']);
+        assert.match(await title(), /Edited/);
+        const checkChoices = async () => {
+            const [retry, discard] = await notice.locator('button').evaluateAll(buttons => buttons.map(button => {
+                const { top, bottom, left, right } = button.getBoundingClientRect();
+                return { top, bottom, left, right };
+            }));
+            assert.equal(retry.top, discard.top, 'the two choices stay together when the message wraps');
+            assert.ok(retry.right <= discard.left && discard.right <= shown.viewportSize().width && discard.bottom <= shown.viewportSize().height);
+        };
+        await checkChoices();
+        await shown.screenshot({ path: join(evidence, '10-changes-kept.png') });
+        const size = shown.viewportSize();
+        await shown.setViewportSize({ width: 800, height: 500 });
+        await checkChoices();
+        await shown.screenshot({ path: join(evidence, '10-changes-kept-small.png') });
+        await shown.setViewportSize(size);
+        await set({ says: { restoreUnsavedChanges: [{ success: true, data: back }] } });
+        // The page loads the table again at the same time, whose own line may follow at once.
+        await shown.evaluate(() => {
+            const line = document.querySelector('#statusText');
+            window.__QA_LAUNCH__.lines = [];
+            new MutationObserver(() => window.__QA_LAUNCH__.lines.push(line.textContent)).observe(line, { childList: true, characterData: true, subtree: true });
+        });
+        await notice.locator('button', { hasText: 'Try again' }).click();
+        await notice.waitFor({ state: 'hidden' });
+        await shown.waitForFunction(() => window.__QA_LAUNCH__.lines.includes('The unsaved changes to secondary.sqlite are back. They are still unsaved.'));
+        assert.match(await title(), /Edited/);
+        await shown.waitForFunction(() => document.querySelector('.data-row[data-rowid="1"] .data-cell[data-colidx="1"]')?.textContent === 'not saved');
+
+        await loses(2, { ...back, of: 3, stoppedBy: 'console' });
+        await shown.locator('#noticeModal:not(.hidden)').waitFor();
+        assert.equal(await shown.locator('#noticeModalTitle').innerText(), 'Some unsaved changes lost');
+        assert.deepEqual(await shown.locator('#noticeModalBody p').allTextContents(), [
+            'After an error, only the first of 3 unsaved changes to "secondary.sqlite" could be put back. It is still unsaved.',
+            'The next one was a statement run in the SQL console, which cannot be put back. It and everything after it are lost.',
+            'The table and the undo history show what is left.'
+        ]);
+        assert.match(await title(), /Edited/);
+        await shown.screenshot({ path: join(evidence, '10-changes-partly-back.png') });
+        await shown.close();
     });
     await writeFile(join(evidence, 'results.json'), JSON.stringify({ viewerDir, artifacts, saves, errors }, null, 2));
     console.log(`Evidence: ${evidence}`);

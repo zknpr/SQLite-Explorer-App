@@ -111,6 +111,9 @@ thread_local! {
     /// Tests: the 8.3 short name every file has on this thread (`Folder::short_name`), for
     /// a volume that gives none.
     pub(crate) static SHORT_NAME: std::cell::RefCell<Option<OsString>> = const { std::cell::RefCell::new(None) };
+    /// Tests: every lookup this thread makes in a folder is answered as by a drive that does
+    /// not answer.
+    pub(crate) static SILENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A folder held open by one descriptor.
@@ -199,6 +202,55 @@ impl Folder {
         fstat(self.fd.as_raw_fd())
     }
 
+    /// macOS: what tells the volume the folder is on from any other. The system gives a
+    /// device number to the next volume once one is unmounted, so that and an inode number
+    /// do not: two images attached after each other had the same of both, folder and file
+    /// (measured, macOS 27, on HFS+, APFS, exFAT and FAT). The volume's UUID, which those
+    /// four give; for a volume of no local disk (a share), its type and what it is mounted
+    /// from. `None` for a disk that gives no UUID (measured: UDF).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn volume(&self) -> Option<String> {
+        /// What getattrlist writes: its own length, then the one attribute asked for.
+        #[repr(C)]
+        struct Answer {
+            length: u32,
+            uuid: [u8; 16],
+        }
+        let mut wanted = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: 0,
+            volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        let mut answer = Answer { length: 0, uuid: [0; 16] };
+        // SAFETY: the descriptor is live, `wanted` is the struct the call reads and `answer`
+        // the buffer of the size given that it fills.
+        let got = unsafe {
+            libc::fgetattrlist(
+                self.fd.as_raw_fd(),
+                (&raw mut wanted).cast(),
+                (&raw mut answer).cast(),
+                std::mem::size_of::<Answer>(),
+                0,
+            )
+        };
+        if got == 0 && answer.length as usize == std::mem::size_of::<Answer>() && answer.uuid != [0; 16] {
+            return Some(answer.uuid.iter().map(|byte| format!("{byte:02x}")).collect());
+        }
+        let mut fs = MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: as in `free_space`.
+        cvt(unsafe { libc::fstatfs(self.fd.as_raw_fd(), fs.as_mut_ptr()) }).ok()?;
+        // SAFETY: fstatfs succeeded, so it filled the whole struct.
+        let fs = unsafe { fs.assume_init() };
+        // SAFETY: the kernel ends both names within their arrays.
+        let text = |name: &[libc::c_char]| unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }.to_string_lossy().into_owned();
+        let from = text(&fs.f_mntfromname);
+        (!from.is_empty() && !from.starts_with("/dev/")).then(|| format!("{} {from}", text(&fs.f_fstypename)))
+    }
+
     /// The bytes this user may still write on the folder's volume.
     #[allow(clippy::unnecessary_cast)] // the fields' widths differ by system
     pub(crate) fn free_space(&self) -> io::Result<u64> {
@@ -225,6 +277,10 @@ impl Folder {
 
     /// `fstatat` on one entry, following a link at the name only when `follow`.
     pub(crate) fn stat(&self, name: &OsStr, follow: bool) -> io::Result<libc::stat> {
+        #[cfg(test)]
+        if SILENT.with(std::cell::Cell::get) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
         let name = entry_name(name)?;
         let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
         let mut st = MaybeUninit::<libc::stat>::uninit();

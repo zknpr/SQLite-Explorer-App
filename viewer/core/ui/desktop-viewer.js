@@ -102,7 +102,7 @@ import {
 // Desktop-only: CSV/JSON import needs the shell's file dialog and bounded file
 // read, which only this build has. Pinned by tests/unit/import_data.test.ts.
 import { initImportData, openImportDialog } from './modules/import-data.js';
-import { onCancelSave, showChangeNotSaved, showChangesLost, showSaveProgress, syncChangeNotSaved } from './modules/unsaved-notice.js';
+import { onCancelSave, onHeldChanges, showChangeNotSaved, showChangesHeld, showChangesLost, showChangesPartlyBack, showSaveProgress, syncChangeNotSaved } from './modules/unsaved-notice.js';
 
 // Like the demo, ordinary edits get no host-echoed refreshContent, so
 // optimistic count reuse stays off, and a refresh that began while an edit was
@@ -610,6 +610,12 @@ const webviewMethods = {
     /** SQLite took back the unsaved changes of a database; its history is cleared already. */
     changesLost(notice) { void showChangesLost(notice); },
 
+    /** The same, and only the first of them could be put back. */
+    changesPartlyBack(notice) { void showChangesPartlyBack(notice); },
+
+    /** The unsaved changes of a database are kept but not in it, or that is over. */
+    changesHeld(notice) { showChangesHeld(notice); },
+
     /** Where a Save that waits for another program stands. */
     saveProgress(progress) { showSaveProgress(progress); },
 
@@ -826,6 +832,7 @@ if (!bridge) {
     initDesktopApi(host);
     host.setWebviewMethods(webviewMethods);
     onCancelSave(host.cancelSave);
+    onHeldChanges({ tryAgain: host.tryHeldChanges, discard: host.discardHeldChanges });
 
     host.start().then(() => {
         // Registered only after host.start() resolves. Both handlers reach

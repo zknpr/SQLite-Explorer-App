@@ -326,10 +326,19 @@ export interface DesktopHost {
      * - `changesLost({ dbId, name, reason? })` — SQLite ended the session by itself
      *   and took back every change since the last Save, though no change and no
      *   Save failed. `reason` is the error of the read that failed, where known.
+     * - `changesPartlyBack({ dbId, name, restored, of, stoppedBy })` — SQLite ended
+     *   the session by itself, and only the first `restored` of `of` unsaved
+     *   changes could be put back: the next one, `stoppedBy`, could not.
+     * - `changesHeld({ dbId, name, held, text, choices, back })` — the restore
+     *   was refused or has yet to be confirmed, as explained in `text`. Some
+     *   edits can already be visible. With `choices` only the user can end it
+     *   (host.tryHeldChanges, host.discardHeldChanges). `held` false: it is over,
+     *   and `back` says that they are in the database again.
      * - `saveProgress({ dbId, name, state, reason? })` — where a Save stands that
      *   another program's lock refused: `waiting` (it is tried again until it goes
      *   through), `saved`, `failed` for `reason`, `changed` (given up because the
-     *   database was changed since), `cancelled` (host.cancelSave), or `ended`
+     *   database was changed since), `cancelled` (host.cancelSave), `stopped` (an
+     *   error ended the session meanwhile, and its changes are back), or `ended`
      *   (there is nothing left to say of it).
      * - `leavingDatabase()` — fired inside `setActiveDb` and an open, BEFORE the
      *   swap, for what cannot survive it: a call it makes synchronously goes to
@@ -396,6 +405,10 @@ export interface DesktopHost {
     saveAsked(dbId: string | null): unknown;
     /** Ends the Save of `dbId` that waits for another program, if there is one; its changes stay unsaved. */
     cancelSave(dbId: string): void;
+    /** Tries again to put the unsaved changes of `dbId` back (`changesHeld`); answers whether none are held any more. */
+    tryHeldChanges(dbId: string | null): Promise<boolean>;
+    /** Gives them up, once the user confirmed it (`confirmAction`). */
+    discardHeldChanges(dbId: string | null): Promise<{ discarded: boolean }>;
     /** Keeps such a Save from finishing until the returned function is called. */
     holdSave(dbId: string): () => void;
     /**

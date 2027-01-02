@@ -4,7 +4,7 @@
 import { state } from './state.js';
 import { backendApi } from './api.js';
 import { updateStatus, updateToolbarButtons } from './ui.js';
-import { reloadAfterOwnMutation } from './grid.js';
+import { clearCellSelection, reloadAfterOwnMutation } from './grid.js';
 import { noteCellValuesChanged } from './count-cache.js';
 import {
     getCellValueForDisplay,
@@ -1094,9 +1094,9 @@ export async function clearSelectedCellValues() {
         if (stillOnTargetTable) showClearedCells(updates, outcomes ?? []);
 
         if (stillOnTargetTable && cellSelectionSignature() === targetSelectionSignature) {
-            state.selectedCells = [];
             state.lastSelectedCell = null;
             state.selectedColumns.clear();
+            clearCellSelection();
         }
 
         if (stillOnTargetTable) {

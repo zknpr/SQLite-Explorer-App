@@ -37,6 +37,7 @@ export function makeSessionFake() {
     if (content.inSession) engine.open = true;
     switch (targetMethod) {
       case 'initializeDatabase': return ok({ isReadOnly: false, storage: 'native' });
+      case 'ping': return ok(true, { nativeSession: { open: engine.open } });
       case 'runQuery':
         if (payload[0] === 'BEGIN') {
           if (engine.open) return { success: false, errorMessage: 'cannot start a transaction within a transaction' };

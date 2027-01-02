@@ -92,7 +92,11 @@ Which paths may be read or written, how a save is made, how a replaced file is n
     (its own restart must find nobody), and while an update has hidden the windows. A request on its way to the
     main thread by then is turned down there (`RunningApp::takes`). Where the app goes on after all (an installer that
     did not start, `RunningApp::go_on`), it asks for the address until 30 s after
-    the last start from before is served: on Windows such a start keeps the pipe's name taken. The app looks once more
+    the last start from before is served: on Windows such a start keeps the pipe's name taken. A start that goes on
+    as a copy because the app there did not take its files asks for the address too, for 30 s (`RunningApp::beside`):
+    a process that crashed answers nothing and keeps the address for as long as the system looks at it (about 5 s on
+    Ubuntu), and without it every later start would be one more copy. Later starts go to the copy from then on. An app
+    that only hung still holds the address and keeps it, and a copy that ends asks no more. The app looks once more
     right after it has opened a start's files: where it stopped meanwhile (an update hides the windows from another
     thread), the start opens them too. A full window is sent none: they go together
     to another with room, or to a new one (`window_with_room`), counted by what `OpenFiles` holds for it, what
@@ -462,7 +466,12 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   search, so it holds for every target), the native lane requires it
   (`sidecar/runtime/names-the-file-sqlite-opened`), and an open on a runtime without it is
   `ERR_NATIVE_FILE_UNCHECKED`, never passed. Ordinary concurrent opens all open
-  (`sidecar/opened-file/concurrent-opens-all-open`).
+  (`sidecar/opened-file/concurrent-opens-all-open`). The open of a file that stopped answering
+  (`worker.js` `openAgain`) is held to all of this (native lane `file-away/opened-file/*`). On Windows,
+  where the sidecar gets no pin to compare, the shell's handle on the file is what proves that an open
+  reached it (`PinHold`, below). The sidecar also compares that open with the first one, by a `stat`
+  of the bound path behind each (`assertSameFileAsFirst`; unit-tested, not run on a drive that went):
+  a second look at the name, not at the file SQLite has.
   SQLite opens the database's `-wal`, `-shm` and `-journal` BY NAME later (a rollback
   database looks for a `-wal` at the start of every read and keeps the one it finds; a write
   transaction creates its `-journal`), so after every answer, before the page sees it, the
@@ -509,7 +518,14 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   start and cannot be read later refuses each answer as `ERR_NATIVE_FILE_UNCHECKED` without
   retiring anything (a write applied before such an answer is reported as failed and stays in
   the session's transaction): the system changed under a running session, and admitting
-  answers unread would switch the audit off for it. A sidecar holding
+  answers unread would switch the audit off for it. A descriptor whose volume was unmounted
+  under it reaches no file any more, also once the volume is back, and is not among the files
+  held: macOS says ENOENT of it, while a deleted file that is still open answers (both
+  measured). A held file on the database's own volume whose names cannot be looked up because
+  that volume does not answer (`drive_is_silent`, `Foreign::unanswered`: EIO, ESTALE, a
+  timeout; no other failure) refuses the answer as `ERR_NATIVE_FILE_UNCHECKED` and stops
+  nothing; at a close that sidecar is killed like any that holds a foreign file
+  (`the_audit_stops_no_sidecar_for_a_drive_that_does_not_answer`). A sidecar holding
   anything else is KILLED, not shut down (on stdin EOF it closes its connection, and SQLite's
   close of a WAL connection checkpoints the `-wal` it holds into the database file and
   deletes the log by name: from SQLite's source), and the answer is refused with
@@ -518,9 +534,35 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   page only from a sidecar whose open files are the ones listed above.
   Measured: 6.5-7.5 us an answer for a WAL database's sidecar (debug build, macOS).
   `live_a_session_caught_holding_another_databases_logs_is_stopped` holds this. Windows cannot ask that of a process, so there the shell keeps
-  the handle the pin was read from (`SidecarHandle::_pin_hold`), shared read and write but not
-  delete as SQLite's own is, for the sidecar's life: the file cannot be renamed or deleted, nor
-  a folder above it renamed (measured on NTFS, Windows 11 build 26200), before the sidecar's open has it. Every
+  a handle on the file (`PinHold`), first the one the pin was read from, shared read and write but not
+  delete as SQLite's own is, while the sidecar is registered: the file cannot be renamed or deleted, nor
+  a folder above it renamed (measured on NTFS, Windows 11 build 26200), before the sidecar's open has it.
+  **Each frame on which the sidecar may open the file goes under a handle taken for it**
+  (`OPENING_METHODS`: `initializeDatabase`, Refresh From Disk's too, and `restoreUnsavedChanges`), by the
+  lookup and checks of the first open (`submit_opening`, `hold_anew`). A handle dies with its drive and
+  stays dead once the drive is back (measured with disk images on macOS, HFS+ and exFAT), so the one of an
+  earlier open says nothing of a later one, and none is asked whether it does:
+  - before: the file at the path must be the pinned one, or the call is `ERR_NATIVE_FILE_CHANGED`. Where
+    it cannot be opened, or a link leads to it, the call is `ERR_NATIVE_FILE_UNREACHABLE`. Either way
+    nothing is sent, and the sidecar keeps the unsaved changes. `maxFileSize` is not asked: it is for
+    opening a database, and this one may have grown past it by its own edits;
+  - after: that handle has to answer once more, with the pinned identity and the path (`assert_held_through`). One
+    that does was alive all along, and held the name for whatever the sidecar opened meanwhile. That says nothing of a
+    connection that stayed, so the sidecar says beside the content of its answer what became of it in the frame
+    (`connection`: `new`, `none` or `kept`; `native-host.js` `withConnectionWord`, from what `createNativeEngine` did, also
+    where the call failed before the worker saw it). One that stayed is believed only if it was before the frame; no word
+    counts as `kept`. Where the handle does not answer, the connection is not believed or the call was never answered,
+    the page gets `ERR_NATIVE_FILE_UNREACHABLE`, the sidecar's own refusal or the timeout, and nothing is queued from
+    then on (`submit_with`) but another such frame and the console's stop. A restore then carries the shell's
+    `openAgain`, on which the sidecar opens the file again however well its connection answers. The host asks for
+    the restore again, including on a clean tab (`engines.md`, `retryOpening`). After a Refresh on a clean tab
+    that the shell could not confirm, the next call first asks for a ping. If the shell still refuses ordinary
+    calls the host repeats the open on the same bound path, with the same checks.
+
+  `the_sidecar_opens_its_file_only_under_a_handle_taken_for_that`,
+  `an_answer_vouches_for_no_connection_that_stayed_and_was_not_known` and the test behind them hold this on every
+  system, the lane's `file-away/the answer to an open or a restore` the sidecar's word, `a_later_open_takes_the_file_at_its_own_path_and_holds_its_folders` with the handles of Windows,
+  `live_unsaved_changes_are_put_back_once_their_drive_is_back` with a real sidecar on macOS. Every
   `native_rpc`/`native_read_page` re-`stat`s the bound path BEFORE forwarding and AFTER the answer (an export
   once, before its dialog) and refuses with `ERR_NATIVE_FILE_CHANGED` on a mismatch, so a sidecar whose
   descriptor points at an orphaned inode (atomic rename over the path, move, delete)
@@ -535,7 +577,40 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   (a folder that cannot be searched for now) says nothing of the file: the call is refused as
   `ERR_NATIVE_FILE_UNREACHABLE`, the sidecar never sees it, and nothing is retired, so the session
   keeps its unsaved edits and the next call looks again
-  (`a_file_that_cannot_be_looked_at_refuses_the_call_and_keeps_the_session`). The page takes it as a call
+  (`a_file_that_cannot_be_looked_at_refuses_the_call_and_keeps_the_session`). When the shell can send ordinary
+  calls again, the host first asks the sidecar to read the file through its own handle (`engines.md`,
+  `retryOpening`). The path may be back while that handle is still dead.
+  **A name that is not found says that the file is gone only while the folder it was opened in is
+  still at its path** (`FolderMark`, pinned at the open by the lookup that pins the file;
+  `FolderMark::judge`). With that folder gone or another one there, the drive was pulled out, the
+  share is away or the folder was moved, and nobody knows about the file:
+  - the file deleted, moved or replaced in its folder: changed;
+  - the folder gone, or another one at its path without that name (the mount point an unmount
+    leaves empty): unreachable, and the calls go on once the folder is back;
+  - another file under the name, whichever folder is there: changed
+    (`a_file_whose_folder_is_away_is_not_gone`).
+
+  So a folder the user renames, moves or deletes is unreachable too: its unsaved edits stay in the
+  session and can be saved once it is put back under its name. Before, each of these retired the
+  database with its edits. A database whose drive is mounted at another path is unreachable at the
+  old one: nothing follows the drive there.
+  Device and inode tell two files apart only while both volumes are there. Once one is unmounted
+  macOS gives its device number to the next, and a stick or an image attached in its place had the
+  device and inode numbers of the file and of its folder on HFS+, APFS, exFAT and FAT (4 of 4,
+  measured). So the mark also holds the volume's UUID (`folder::Folder::volume`; for a share, its
+  type and what it is mounted from). The shell's descriptor on the folder dies with the volume; the
+  next look then holds the folder anew, and only if it is the same one on the same volume
+  (`FolderPin::held`), else the file has changed
+  (`live_a_drive_pulled_out_is_away_until_the_same_one_is_back`, with disk images). The sidecar's
+  connection stays dead all the same: `restoreUnsavedChanges` opens the file again, by the same path,
+  pins and checks as the first open (`engines.md`, A file that stopped answering;
+  `live_unsaved_changes_are_put_back_once_their_drive_is_back`). A volume that
+  gives no UUID (UDF) has changed once it was away, and a block-for-block copy of a drive cannot be
+  told from it. On Linux the held descriptor keeps the device number from another volume, so a
+  drive that comes back does so under another number, or its FAT inode numbers are new, and its file
+  is told as changed (from the kernel's rules, not measured). On Windows the identity holds the volume's
+  serial number, and the folder's is pinned beside the file's. Not measured: SMB and NFS shares
+  that go away on macOS, and a drive pulled out on Windows or Linux. The page takes it as a call
   that did not run (`fileUnreachable`): it asks the engine nothing about it, and an auto-commit that
   meets it leaves the change unsaved with a notice. A Refresh From Disk that meets it leaves the
   database as it was, or, when its `ROLLBACK` went through first, reloads it as a retired one, which it
@@ -587,11 +662,18 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   program that opened the file sharing it with no one) is that program's hold, in the words
   of `held_open_error`, and any other failure is `ERR_FILE_UNCHECKED`, since the advice to
   reload would drop the edits for a file nobody changed. On Windows a network share that
-  cannot be reached is one of those, though Rust calls it `NotFound` (`gone`). That holds for every look of a save:
+  cannot be reached is one of those, though Rust calls it `NotFound` (`gone`): only
+  ERROR_FILE_NOT_FOUND and ERROR_PATH_NOT_FOUND can mean a file that is gone, and then, as on
+  every system and for the native engine, the folder decides: the record holds the one the file
+  was in (`GenerationRecord::folder`, `judged`), and with that gone or replaced the save is
+  `ERR_FILE_UNCHECKED` and goes through once it is back
+  (`a_save_whose_folder_is_away_does_not_call_the_file_changed`,
+  `a_windows_drive_or_share_that_is_away_does_not_say_the_file_is_gone`, which lists Microsoft's
+  codes). That holds for every look of a save:
   the generation, the bytes behind times that moved, and the one for a write lock right before
   the rename. The log check that comes before that one has its own words
   (`ERR_DATABASE_LOG_UNCHECKED`). A look that fails right after a save (`record_written`) records the file as the
-  write left it, and the next save goes by its bytes. `database_unchanged` answers false
+  write left it, where the record before had it if the path cannot be resolved by then, and the next save goes by its bytes. `database_unchanged` answers false
   for one, and the page's read then says why
   (`a_save_that_cannot_look_at_the_file_does_not_call_it_changed`,
   `a_save_names_a_program_that_shares_the_file_with_no_one` on Windows). A WAL writer

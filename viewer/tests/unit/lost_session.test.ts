@@ -1,7 +1,8 @@
 /**
  * A session transaction SQLite ended by itself in a call that is no change and
  * no Save, as the desktop host takes it from any answer (desktop-host.js
- * noteLostSessions). What the sidecar counts is the native lane's
+ * noteLostSession), here from a sidecar that cannot put the changes back (what
+ * one that can does is changes_put_back.test.ts). What the sidecar counts is the native lane's
  * (scripts/lib/native-lost-session.mjs).
  */
 import test from 'node:test';
@@ -49,7 +50,7 @@ async function losingSession(options: Record<string, unknown> = {}) {
   };
 }
 const read = (host: any) => host.invoke('getTableInfo', ['t']);
-/** The refresh noteLostSessions starts by itself. */
+/** The refresh dropLostChanges starts by itself. */
 const settled = () => new Promise(resolve => setTimeout(resolve, 5));
 
 test('a read that fails and takes the unsaved changes with it is told once, with its reason', async () => {

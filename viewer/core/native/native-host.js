@@ -32,6 +32,7 @@ import {
   FRAME_CELL_WIRE,
   MAX_FRAME_BYTES,
   NATIVE_FRAME_TOO_LARGE,
+  NATIVE_SESSION_LOST_BEFORE_CALL,
   encodeFrame,
   encodeFrameValue,
   encodeResponseFrame,
@@ -43,6 +44,8 @@ import {
 import { decodeBoundPathArgument } from './bound-path-argument.js';
 import {
   assertOpenedAtItsName,
+  assertSameFileAsFirst,
+  fileIdentityAt,
   folderByIdentity,
   isPinnedFolder,
   namesPinnedFile,
@@ -194,8 +197,8 @@ const tempRoot = (tjs.env.TMPDIR ?? tjs.env.TEMP ?? tjs.env.TMP ?? '/tmp').repla
 /**
  * Whether this process checks which file its open reached (opened-file.js
  * `openNamedFile`, from the runtime's tjs:sqlite `mainFileIdentity`): Unix. On
- * Windows the shell keeps the pinned file from being renamed until the open has
- * it instead (native.rs admit_file).
+ * Windows the shell holds the pinned file at its name instead, with a handle it
+ * takes for each frame on which this process may open the file (native.rs PinHold).
  */
 const checksOpenedFile = path.sep !== '\\';
 
@@ -248,7 +251,9 @@ let folderFlushMapped = false;
  * this process's life (native.rs FolderPin), so its identity names no other folder
  * meanwhile. Only the lookup is kept: every open still runs, through the name, and
  * is checked, and meets whatever refuses it then (search permission along the
- * folder's current path, the privacy layer). Only a lookup that found the folder is
+ * folder's current path, the privacy layer). Once the folder's volume was away the
+ * identity can name another volume's folder: before and after every frame the shell
+ * then compares the volume too. Only a lookup that found the folder is
  * kept: one that refused, or found none (the bound path is then opened), is not,
  * and an open that fails drops the one it went through, so the next open looks again.
  */
@@ -293,6 +298,39 @@ let activeIoPath = null;
  */
 let activeOpenFoundNoWal = false;
 
+/** Windows: the file this process's first open reached (`fileIdentityAt`), for the open that stands in for it. */
+let firstOpenedFile = null;
+
+/**
+ * Whether the frame that is running has the shell's word to open the file again
+ * (`openAgain`, which the shell admits from no page): what there is was opened
+ * while nobody held the file at its name (native.rs submit_opening), so that it
+ * answers says nothing. Until the file is opened.
+ */
+let mustOpenAgain = false;
+
+/** How many connections createNativeEngine has handed out. */
+let connectionsMade = 0;
+
+/**
+ * The call being served, if the file may be opened in it (native.rs
+ * OPENING_METHODS): its messageId, and connectionsMade as it came.
+ */
+let openingCall = null;
+
+/**
+ * `message`, and if it answers that call what became of the connection in it:
+ * `new`, `none` (there is none now), or `kept` (the one there was, if nothing
+ * else is known). The shell believes a connection on this word (native.rs
+ * assert_held_through), so it is made here, from what createNativeEngine did,
+ * and goes beside the content, which is the worker's and the page's.
+ */
+function withConnectionWord(message) {
+  if (openingCall === null || message?.channel !== 'rpc' || message.content?.messageId !== openingCall.messageId) return message;
+  const connection = activeDb === null ? 'none' : connectionsMade === openingCall.before ? 'kept' : 'new';
+  return { ...message, connection };
+}
+
 /** The shell installs the pinned reader beside the executable, never at a page-supplied path. */
 async function loadQueryPlanReader(db) {
   const directory = path.dirname(tjs.exePath);
@@ -331,12 +369,17 @@ async function loadQueryPlanReader(db) {
  * this factory is the only code in the process that opens databases.
  * Refusals throw; worker.js's dispatch catch turns them into a structured
  * `{ success: false, errorMessage }` response for the caller.
+ *
+ * `again`: the open stands in for the one before it, whose file no longer
+ * answered (worker.js openAgain). It takes the same way and meets the same
+ * checks, and must reach the same file.
  */
-export async function createNativeEngine(config) {
+export async function createNativeEngine(config, again = false) {
   // Whatever happens next, the engine we handed out before this call is gone:
   // worker.js closes it before asking for a new one.
   activeDb = null;
   activeOpenFoundNoWal = false;
+  mustOpenAgain = false;
 
   if (boundPath === null) throw new Error('refusing to open a database: this sidecar is not bound to one yet');
   if (config?.path !== boundPath) {
@@ -376,6 +419,16 @@ export async function createNativeEngine(config) {
       db.close();
       throw error;
     }
+  } else {
+    const reached = await fileIdentityAt(boundPath, tjs);
+    if (!again) firstOpenedFile = reached;
+    else {
+      try { assertSameFileAsFirst(firstOpenedFile, reached, boundPath); }
+      catch (error) {
+        db.close();
+        throw error;
+      }
+    }
   }
   try { await loadQueryPlanReader(db); }
   catch (error) {
@@ -409,6 +462,7 @@ export async function createNativeEngine(config) {
   };
 
   activeDb = db;
+  connectionsMade += 1;
   activeIoPath = ioPath;
   folderIdentityLookup = folderLookupInUse;
   activeOpenFoundNoWal = foundNoWal;
@@ -431,8 +485,38 @@ export async function createNativeEngine(config) {
     db,
     measureReply,
     cellWire: FRAME_CELL_WIRE,
-    consoleStop
+    consoleStop,
+    fileAnswers() {
+      if (mustOpenAgain || !fileAnswers(db)) return false;
+      if (askedFile.db === db && !askedFile.answers) {
+        // A temporary read error can leave the very same transaction open.
+        askedFile.answers = true;
+        globalThis.__sqliteExplorerKeptChanges?.fileAnswered();
+      }
+      return true;
+    }
   };
+}
+
+/**
+ * Whether the file of `db` still answers a read through SQLite's own file
+ * (query-plan.c file_read). A drive that was pulled out, or a share that was
+ * taken away, leaves a connection whose file never answers again, also once it
+ * is back, while SQLite goes on answering what it has in its cache. True too
+ * where the connection cannot be asked (a read on the thread pool holds it, no
+ * memory): that says nothing of the file.
+ */
+function fileAnswers(db) {
+  try {
+    const statement = db.backingDatabase.prepare('SELECT sqlite_explorer_file_read() AS code');
+    try {
+      return !(Number(statement.all()[0]?.code) > 0);
+    } finally {
+      statement.finalize();
+    }
+  } catch {
+    return true;
+  }
 }
 
 /**
@@ -821,9 +905,12 @@ let servesSessionChange = false;
  * that failed is not enough: it can come too late to be taken, a key-order read
  * between frames has none, and an export's goes to the shell. So this only
  * grows, and every answer after the first loss carries it (`sessionsLost`):
- * the page compares it with what it knows (desktop-host.js noteLostSessions).
+ * the page compares it with what it knows (desktop-host.js hearOfLoss).
+ * A file that no longer answers counts too, once (fileNoLongerAnswers).
  */
 let sessionsLost = 0;
+/** Wait for the page to restore or discard. A reply can be lost on the way. */
+let restorePending = false;
 /** Whether a transaction was open when the last frame ended, or since this one began it. */
 let sessionWasOpen = false;
 /**
@@ -841,6 +928,8 @@ let readBeganSession = false;
  * page's word, __sqliteExplorerAnswerKeyOrderIntent) asks it nothing.
  */
 let frameEndsSession = 'unserved';
+/** A runQuery of the page's that ends no transaction, so one that is gone behind it is lost. */
+const READ_SQL = /^\s*(?:SELECT|VALUES|PRAGMA|EXPLAIN)\b/i;
 /**
  * Whether a transaction is open; null where the connection cannot say, closed
  * by the worker or held by a read that did not stop. It refuses the question
@@ -853,10 +942,33 @@ function sessionIsOpen() {
     return null;
   }
 }
-function noteLostSession() {
-  if (!sessionWasOpen || activeDb === null || sessionIsOpen() !== false) return;
-  if (!readBeganSession) sessionsLost += 1;
-  sessionWasOpen = false;
+function noteLostSession(checkFile = false) {
+  // What puts the changes back (worker/kept-changes.js) tells a loss by its own rule.
+  globalThis.__sqliteExplorerKeptChanges?.settle();
+  const fileLost = fileNoLongerAnswers(checkFile);
+  const sessionLost = sessionWasOpen && activeDb !== null && sessionIsOpen() === false;
+  if (fileLost || (sessionLost && !readBeganSession)) {
+    sessionsLost += 1;
+    restorePending = true;
+  }
+  if (sessionLost) sessionWasOpen = false;
+}
+/** The connection whose file was last asked for (fileNoLongerAnswers), how many of its calls had failed then, and whether it answered. */
+let askedFile = { db: null, failures: 0, answers: true };
+/**
+ * True once for a connection whose file is found not to answer any more, asked
+ * only behind a call that failed as they do then. Its transaction still stands,
+ * so nothing else tells the page that it has lost it: no Save can write it. Counted
+ * also with nothing unsaved, since every read of the file fails from here on.
+ * Either way restoreUnsavedChanges opens the file again.
+ */
+function fileNoLongerAnswers(checkFile) {
+  if (activeDb === null) return false;
+  if (askedFile.db !== activeDb) askedFile = { db: activeDb, failures: 0, answers: true };
+  if (!askedFile.answers || (!checkFile && activeDb.fileFailures === askedFile.failures)) return false;
+  askedFile.failures = activeDb.fileFailures;
+  askedFile.answers = fileAnswers(activeDb);
+  return !askedFile.answers;
 }
 /** What every answer says of them; nothing while there is none. */
 const lostSessions = () => (sessionsLost === 0 ? undefined : { sessionsLost });
@@ -879,6 +991,8 @@ const withSessionState = (message) => {
   const kind = message?.channel === 'rpc' ? message.content?.kind : undefined;
   if (kind !== 'response' && kind !== 'transfer') return message;
   const refused = message.content.success === false;
+  // A session change leaves the transaction open, or says that it ended it (worker.js endUndoneTransaction).
+  if (!refused && servesSessionChange && message.content.nativeSession?.open !== false) frameEndsSession = 'never';
   if (frameEndsSession === 'never' || (refused && frameEndsSession === 'answered')) noteLostSession();
   let nativeSession;
   if (refused && refusalNamesSession) {
@@ -911,7 +1025,7 @@ const messageIdOf = (message) => {
  * back into worker.js.
  */
 const sendGuarded = (message) => {
-  let reply = withSessionState(message);
+  let reply = withConnectionWord(withSessionState(message));
   for (let round = 0; ; round++) {
     let failure;
     try {
@@ -943,7 +1057,7 @@ const sendGuarded = (message) => {
     }
     try {
       const bounded = frameErrorResponse(nameEngineFailure(failure), messageIdOf(message));
-      transport.postMessage({ ...bounded, content: { ...bounded.content, ...lostSessions() } });
+      transport.postMessage(withConnectionWord({ ...bounded, content: { ...bounded.content, ...lostSessions() } }));
     } catch (secondary) {
       console.error(
         `[native-worker] failed to send bounded error response: ${secondary?.message ?? secondary}`
@@ -1195,6 +1309,11 @@ async function handleShellExport(content) {
     if (method !== 'exportDatabase' && method !== 'exportTable') {
       throw new Error(`unknown shell export method ${JSON.stringify(method ?? null)}`);
     }
+    // The shell's own frame can arrive before recovery or after a refused
+    // restore. Neither the table nor a database copy is ready in that state.
+    if (restorePending || globalThis.__sqliteExplorerKeptChanges?.awaitingRestore()) {
+      throw new Error('The database connection was interrupted. Check the table and try exporting again.');
+    }
 
     let bytesWritten;
     if (content.held !== undefined) {
@@ -1422,12 +1541,14 @@ function rollbackReplySavepoint(startedTxn) {
  * when the write went back to its reply savepoint (rollbackReplySavepoint).
  */
 function discardParkedWrite(startedTxn, why) {
+  globalThis.__sqliteExplorerKeptChanges?.takenBack();
   try {
     return rollbackReplySavepoint(startedTxn);
   } catch (error) {
     console.error(`[native-worker] rolling back ${why} failed: ${error?.message ?? error}`);
   }
   try {
+    globalThis.__sqliteExplorerKeptChanges?.sessionGoes();
     if (activeDb?.inTransaction) activeDb.run('ROLLBACK');
     return false;
   } catch (error) {
@@ -1438,6 +1559,8 @@ function discardParkedWrite(startedTxn, why) {
   }
   tjs.exit(EXIT_TRANSPORT_FATAL);
 }
+/** A restore that stopped part way and could not be taken back (worker.js keptChanges): the same end, before a Save could write the part. */
+globalThis.__sqliteExplorerCannotRollBack = () => tjs.exit(EXIT_TRANSPORT_FATAL);
 
 /** End the open transfer without completing it: free it, and take a parked write back. */
 function abandonOpenTransfer() {
@@ -1784,9 +1907,11 @@ async function runConsoleInFrame(content) {
   try {
     if (session?.begin === true && !activeDb.inTransaction) {
       activeDb.run('BEGIN');
+      sessionWasOpen = true;
       globalThis.__sqliteExplorerTransactionBegan?.();
       began = true;
     }
+    if (activeDb.inTransaction) activeDb.holdSession(true);
     // The run's stop channel for the worker (consoleStop), for exactly as long as it runs.
     activeConsoleRun = consoleRuns.get(messageId) ?? null;
     try {
@@ -1865,6 +1990,10 @@ async function dispatchFrame(event) {
   const envelope = event?.data;
   refusalNamesSession = servesSessionChange = false;
   frameEndsSession = 'never';
+  // First, so that every answer to it has the word, one to a call that fails below too.
+  const called = envelope?.channel === 'rpc' && envelope.content?.kind === 'invoke' ? envelope.content : undefined;
+  openingCall = called !== undefined && (called.targetMethod === 'initializeDatabase' || called.targetMethod === 'restoreUnsavedChanges')
+    ? { messageId: called.messageId, before: connectionsMade } : null;
   try {
     // A sidecar started unbound reads the shell's bind first, and once: any
     // other first frame, or a second bind, is a shell bug and ends the process
@@ -1888,7 +2017,9 @@ async function dispatchFrame(event) {
       : null;
     // An open transfer survives only the frames that continue it. Any other
     // frame, rpc or shell, ends it BEFORE it runs: a parked write goes back.
-    noteLostSession();
+    // When the shell could not reach the file, the connection may have
+    // heard nothing of it. A SELECT from SQLite's cache would say too little.
+    noteLostSession(called?.targetMethod === 'ping' && called.payload?.[0] === 'file');
     if (openTransfer !== null && !continuesOpenTransfer(openTransfer, content)) abandonOpenTransfer();
     if (envelope?.channel === 'shell') {
       if (envelope.content?.kind === 'export') {
@@ -1925,13 +2056,38 @@ async function dispatchFrame(event) {
     if (content?.kind === 'invoke' && content.targetMethod === 'startKeyOrderRead' && content.inSession !== undefined) {
       throw new Error('startKeyOrderRead never runs in the session transaction');
     }
+    // It begins the transaction itself, and says so when one stands.
+    if (content?.kind === 'invoke' && content.targetMethod === 'restoreUnsavedChanges' && content.inSession !== undefined) {
+      throw new Error('restoreUnsavedChanges begins its own session transaction');
+    }
+    mustOpenAgain = false;
+    if (content?.kind === 'invoke' && content.openAgain !== undefined) {
+      if (content.targetMethod !== 'restoreUnsavedChanges' || content.openAgain !== true) {
+        throw new Error('only restoreUnsavedChanges is told to open the file again');
+      }
+      mustOpenAgain = true;
+    }
+    // A transfer has delivered its arguments, but nothing of this call has
+    // run yet, even the BEGIN. Only here may the page be told to send it again.
+    if (openingCall !== null || (called?.targetMethod === 'runQuery' && called.payload?.[0] === 'ROLLBACK')) restorePending = false;
+    else if (restorePending && content?.kind === 'invoke' && (
+      content.inSession === true || content.targetMethod === 'runConsole' || content.targetMethod === 'setPragma'
+      || (content.targetMethod === 'runQuery' && ['BEGIN', 'COMMIT'].includes(content.payload?.[0]))
+    )) {
+      const error = new Error('The request did not run because the database connection was interrupted.');
+      error.code = NATIVE_SESSION_LOST_BEFORE_CALL;
+      sendGuarded(frameErrorResponse(error, content.messageId));
+      return;
+    }
     servesSessionChange = activeDb !== null && content?.kind === 'invoke' && content.inSession === true;
     refusalNamesSession = servesSessionChange || (activeDb !== null && content?.kind === 'invoke'
-      && content.targetMethod === 'runQuery' && content.payload?.[0] === 'COMMIT');
+      && content.targetMethod === 'runQuery' && (content.payload?.[0] === 'COMMIT' || content.payload?.[0] === 'ROLLBACK'));
     if (content?.kind === 'invoke') {
       // A console run may end it itself: runConsoleInFrame tells that from a loss.
-      if (content.targetMethod === 'runConsole' || content.targetMethod === 'initializeDatabase') frameEndsSession = 'always';
-      else if (servesSessionChange || content.targetMethod === 'runQuery') frameEndsSession = 'answered';
+      // A restore that fails ends its own, and its answer says so.
+      if (content.targetMethod === 'runConsole' || content.targetMethod === 'initializeDatabase'
+        || content.targetMethod === 'restoreUnsavedChanges') frameEndsSession = 'always';
+      else if (servesSessionChange || (content.targetMethod === 'runQuery' && !READ_SQL.test(content.payload?.[0]))) frameEndsSession = 'answered';
     }
     // A change the page runs inside its session transaction (desktop-host.js
     // callMutationGuarded) opens one when none is open, here in its own frame:
@@ -1944,6 +2100,7 @@ async function dispatchFrame(event) {
       sessionWasOpen = true;
       globalThis.__sqliteExplorerTransactionBegan?.();
     }
+    if (servesSessionChange && !activeDb.isReadOnly) activeDb.holdSession(true);
     if (content?.kind === 'invoke' && content.targetMethod === 'exportDatabase') {
       await handleExportDatabase(content.messageId);
       return;
@@ -1972,11 +2129,20 @@ async function dispatchFrame(event) {
   } catch (error) {
     sendGuarded(frameErrorResponse(nameEngineFailure(error), messageIdOf(envelope)));
   } finally {
+    activeDb?.holdSession(false);
     // An export's answer goes to the shell: what it lost is told by the next one.
     if (frameEndsSession === 'never') noteLostSession();
     sessionWasOpen = sessionIsOpen() ?? sessionWasOpen;
     readBeganSession = sessionWasOpen && globalThis.__sqliteExplorerReadBeganTransaction?.() === true;
     frameEndsSession = 'unserved';
+    const keptChanges = globalThis.__sqliteExplorerKeptChanges;
+    if (keptChanges?.frameEnded(openTransfer?.kind === 'reply') === true) {
+      // Copied behind the answer, which the page then does not wait for, and before the next frame.
+      await transport.flush();
+      if (transport.lastFrameBytes > PIPE_BUFFER_BYTES) await nextFrameOr(LARGE_ANSWER_MS);
+      keptChanges.keep();
+      noteLostSession();
+    }
   }
 }
 
@@ -1992,7 +2158,7 @@ async function dispatchFrame(event) {
  * forgotten when its dispatch ends. A stop naming any other id finds nothing
  * and answers 'idle': a stop that arrives after its run ended cannot touch
  * the run after it, whose id is another.
- * @type {Map<string, { controller: AbortController, statement: number, stopped: boolean }>}
+ * @type {Map<string, { controller: AbortController, statement: number, stopped: boolean, forced: boolean }>}
  */
 const consoleRuns = new Map();
 /** The run whose runConsole the worker is executing (runConsoleInFrame), or the count it reads (dispatchFrame). */
@@ -2005,6 +2171,8 @@ function consoleStop() {
   return {
     signal: run.controller.signal,
     get stopped() { return run.stopped; },
+    /** The user gave the unsaved changes up for it. */
+    get discards() { return run.forced; },
     pending() { return run.stopped; },
     publish(statementClass) { run.statement = statementClass; },
     poll() { return run.stopped; }
@@ -2041,6 +2209,7 @@ function answerConsoleStop(envelope) {
   if (run !== undefined) {
     const decision = run.stopped ? 'stop' : decideConsoleStop(force ? STOP_FORCE : STOP_IF_SAFE, run.statement);
     if (decision === 'stop') stopConsoleRun(run);
+    if (force) run.forced = true;
     outcome = decision === 'stop' ? 'stopped' : 'confirm';
   }
   sendGuarded({ channel: 'shell', content: { kind: 'stop-console-result', messageId, outcome } });
@@ -2063,7 +2232,7 @@ function noteConsoleRun(envelope) {
   const content = envelope?.channel === 'rpc' ? envelope.content : undefined;
   if (content?.kind !== 'invoke' || (content.targetMethod !== 'runConsole' && !yieldsToAStop(content)) || !isWorkerMessageId(content.messageId)
     || consoleRuns.has(content.messageId)) return null;
-  consoleRuns.set(content.messageId, { controller: new AbortController(), statement: STATEMENT_NONE, stopped: false });
+  consoleRuns.set(content.messageId, { controller: new AbortController(), statement: STATEMENT_NONE, stopped: false, forced: false });
   return content.messageId;
 }
 
@@ -2092,10 +2261,27 @@ function reportBackgroundStopFailure(error) {
   console.error(`[native-worker] stopping the read between requests failed: ${error?.message ?? error}`);
 }
 
+/** What a pipe takes at once: a larger answer is still leaving when transport.flush resolves. */
+const PIPE_BUFFER_BYTES = 65536;
+const LARGE_ANSWER_MS = 50;
+/** Ends nextFrameOr's wait. */
+let frameArrived = null;
+/**
+ * Lets a large answer leave before the loop is held: until the page, which has it then, sends its next frame, or `ms`.
+ * The runtime's timers count from the start of the loop's turn, which a long change has used up: a turn goes first.
+ */
+function nextFrameOr(ms) {
+  return new Promise((resolve) => {
+    let timer = setTimeout(() => { timer = setTimeout(resolve, ms); }, 0);
+    frameArrived = () => { clearTimeout(timer); resolve(); };
+  }).finally(() => { frameArrived = null; });
+}
+
 let frameChain = Promise.resolve();
 transport.onmessage = (event) => {
   // A console stop skips the chain (answerConsoleStop).
   if (answerConsoleStop(event?.data)) return undefined;
+  frameArrived?.();
   const consoleRunId = noteConsoleRun(event?.data);
   let held = false;
   let idle = false;

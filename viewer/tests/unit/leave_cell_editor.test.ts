@@ -256,6 +256,30 @@ describe('leaving a cell editor', () => {
         assert.equal(state.cellPreviewInfo, null);
     });
 
+    it('takes the Batch Update panel away with the selection an edit or the value window ends', async () => {
+        const { updateBatchSidebar } = await import(modules + 'sidebar.js');
+        const window = (text: string, dirty: boolean) => {
+            editor.openCellPreview(0, 0, 1);
+            elements.get('cellPreviewTextarea').value = text;
+            state.cellPreviewInfo.dirty = dirty;
+            return editor.saveCellPreview();
+        };
+        for (const [what, change] of [
+            ['an edit', () => { typeInline('typed'); return editor.saveCellEdit(); }],
+            ['an edit that changed nothing', () => { typeInline('one'); return editor.saveCellEdit(); }],
+            ['a change in the value window', () => window('large', true)],
+            ['the value window saved as it was', () => window('large', false)]
+        ] as const) {
+            state.gridData = [[1, 'one'], [2, 'two']];
+            state.selectedCells = [{ rowIdx: 0, colIdx: 0, rowId: 1, value: 'one' }];
+            updateBatchSidebar();
+            const hidden = () => elements.get('batchUpdateList').classList.contains('hidden');
+            assert.equal(hidden(), false, what);
+            assert.equal(await change(), true, what);
+            assert.deepEqual([state.selectedCells, state.lastSelectedCell, hidden()], [[], null, true], what);
+        }
+    });
+
     it('keeps a typed text through a refresh, and tells it when its cell is gone', async () => {
         const input = typeInline('typed');
         editor.releaseCellEdit();

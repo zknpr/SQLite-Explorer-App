@@ -20,7 +20,14 @@
  *     (worker.js primaryKeyOrderScanSql) over row sequences, every pair of a
  *     list of near neighbours and WITHOUT ROWID tables read through their key
  *     b-tree, in all three encodings, and frees what it holds when a read is
- *     interrupted (check_key_orders below).
+ *     interrupted (check_key_orders below);
+ *   - keep_*: gives back every kept value as it was stored, whatever became
+ *     of the transaction and the connection it was kept from; refuses a call
+ *     without the token; and a copy that fails, a full one included, leaves
+ *     the caller's transaction and the copies before it alone (check_keep);
+ *   - file_read: 0 for every file that answers, an empty one included, and
+ *     the read's own code for one that does not, also where SQLite still
+ *     answers the database from its cache (check_file_read).
  * The SQL oracles run in UTF-8 databases only, where engines use them.
  */
 #include <math.h>
@@ -28,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "sqlite3.h"
 
 int sqlite_explorer_register_query_plan(void);
@@ -939,6 +947,266 @@ static void check_key_orders(sqlite3 *db, int encoding, int sequences, int pairs
     check_key_order_interrupt(db, encoding);
 }
 
+/* ---- kept rows ------------------------------------------------------------ */
+
+#ifndef SQLITE_EXPLORER_KEEP_MAX_BYTES
+#error "build with the same SQLITE_EXPLORER_KEEP_MAX_BYTES as query-plan.c"
+#endif
+#define KEEP_SOURCES 6
+static long keep_values_checked, keep_full_checked, keep_interrupts_checked;
+static unsigned char keep_token[32], keep_other[32];
+
+/* One call that answers one integer, with ?1 the token and ?2, ?3 as given: its result code. */
+static int keep_call(sqlite3 *db, const char *sql, const unsigned char *token, sqlite3_int64 a, sqlite3_int64 b, sqlite3_int64 *answer) {
+    sqlite3_stmt *stmt = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, 0) != SQLITE_OK) { fail(sqlite3_errmsg(db), sql); return -1; }
+    sqlite3_bind_blob(stmt, 1, token, 32, SQLITE_STATIC);
+    if (sqlite3_bind_parameter_count(stmt) > 1) sqlite3_bind_int64(stmt, 2, a);
+    if (sqlite3_bind_parameter_count(stmt) > 2) sqlite3_bind_int64(stmt, 3, b);
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW && answer) *answer = sqlite3_column_int64(stmt, 0);
+    if (rc == SQLITE_ROW) rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? SQLITE_OK : rc;
+}
+
+static void keep_must(sqlite3 *db, const char *sql, sqlite3_int64 a, sqlite3_int64 want) {
+    sqlite3_int64 answer = -1;
+    if (keep_call(db, sql, keep_token, a, 0, &answer) != SQLITE_OK) fail(sqlite3_errmsg(db), sql);
+    else if (want >= 0 && answer != want) fail("another answer than expected", sql);
+}
+
+static void keep_refused(sqlite3 *db, const char *sql, const unsigned char *token, sqlite3_int64 a, sqlite3_int64 b) {
+    int rc = keep_call(db, sql, token, a, b, 0);
+    if (rc != SQLITE_ERROR || sqlite3_extended_errcode(db) != SQLITE_ERROR) fail("was not refused as a plain error", sql);
+}
+
+static void keep_source_columns(struct sql *s, int columns) {
+    char piece[16];
+    for (int i = 0; i < columns; i++) { snprintf(piece, sizeof piece, i ? ", c%d" : "c%d", i); add(s, piece); }
+}
+
+/* The bytes of a TEXT or BLOB column as stored: another order of calls would convert UTF-16. */
+static int keep_column_bytes(sqlite3_stmt *stmt, int column, int utf8) {
+    return sqlite3_column_type(stmt, column) == SQLITE_TEXT && !utf8 ? sqlite3_column_bytes16(stmt, column) : sqlite3_column_bytes(stmt, column);
+}
+
+static int keep_same_value(sqlite3_stmt *a, int i, sqlite3_stmt *b, int j, int utf8) {
+    int type = sqlite3_column_type(a, i);
+    if (type != sqlite3_column_type(b, j)) return 0;
+    if (type == SQLITE_INTEGER) return sqlite3_column_int64(a, i) == sqlite3_column_int64(b, j);
+    if (type == SQLITE_FLOAT) { double x = sqlite3_column_double(a, i), y = sqlite3_column_double(b, j); return memcmp(&x, &y, sizeof x) == 0; }
+    if (type == SQLITE_NULL) return 1;
+    int length = keep_column_bytes(a, i, utf8);
+    return length == keep_column_bytes(b, j, utf8) && (length == 0 || memcmp(sqlite3_column_blob(a, i), sqlite3_column_blob(b, j), (size_t) length) == 0);
+}
+
+/* Every value of source `number`, kept as entry `number`, in the order of its rows or in any order. */
+static void keep_compare(sqlite3 *db, int number, int columns, int rows, int utf8) {
+    struct sql source = { 0 }, kept = { 0 };
+    add(&source, "SELECT "); keep_source_columns(&source, columns);
+    char piece[96];
+    snprintf(piece, sizeof piece, " FROM s%d WHERE i = ?1", number); add(&source, piece);
+    add(&kept, "SELECT ");
+    for (int i = 0; i < columns; i++) { snprintf(piece, sizeof piece, "%ssqlite_explorer_keep_value(?1, %d, 1, ?2, %d)", i ? ", " : "", number, i); add(&kept, piece); }
+    sqlite3_stmt *a = 0, *b = 0;
+    if (sqlite3_prepare_v2(db, source.text, -1, &a, 0) != SQLITE_OK || sqlite3_prepare_v2(db, kept.text, -1, &b, 0) != SQLITE_OK) { fail(sqlite3_errmsg(db), kept.text); return; }
+    int any = (int) pick(2);
+    for (int read = 0; read < rows; read++) {
+        int row = any ? (int) pick((unsigned) rows) : read;
+        sqlite3_bind_int(a, 1, row);
+        sqlite3_bind_blob(b, 1, keep_token, 32, SQLITE_STATIC);
+        sqlite3_bind_int(b, 2, row);
+        if (sqlite3_step(a) != SQLITE_ROW || sqlite3_step(b) != SQLITE_ROW) { fail(sqlite3_errmsg(db), kept.text); break; }
+        for (int i = 0; i < columns; i++) {
+            if (!keep_same_value(a, i, b, i, utf8)) fail("a kept value came back changed", kept.text);
+            keep_values_checked++;
+        }
+        sqlite3_reset(a); sqlite3_reset(b);
+    }
+    sqlite3_finalize(a); sqlite3_finalize(b);
+    free(source.text); free(kept.text);
+}
+
+static sqlite3 *keep_connection(const char *encoding) {
+    sqlite3 *db = 0;
+    char pragma[64];
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) exit(2);
+    snprintf(pragma, sizeof pragma, "PRAGMA encoding = '%s'", encoding);
+    sqlite3_exec(db, pragma, 0, 0, 0);
+    return db;
+}
+
+/* On the native runtime's SQLite, where these functions run: before 3.55.0
+ * sqlite3_bind_value took the byte order mark off a UTF-16 TEXT. */
+static int keep_runs_here(void) { return sqlite3_libversion_number() >= 3055000; }
+
+static void check_keep(int encoding) {
+    if (!keep_runs_here()) return;
+    static const char *names[] = { "UTF-8", "UTF-16le", "UTF-16be" };
+    static const char *begin = "SELECT sqlite_explorer_keep_begin(?1, 'e')", *commit = "SELECT sqlite_explorer_keep_commit(?1)",
+        *rollback = "SELECT sqlite_explorer_keep_rollback(?1)", *bytes = "SELECT sqlite_explorer_keep_bytes(?1)",
+        *value = "SELECT typeof(sqlite_explorer_keep_value(?1, ?2, 1, ?3, 0)) IS NOT NULL",
+        *column = "SELECT typeof(sqlite_explorer_keep_value(?1, ?2, 1, 0, ?3)) IS NOT NULL";
+    static int claimed;
+    int utf8 = encoding == 0, columns[KEEP_SOURCES], rows[KEEP_SOURCES];
+    sqlite3_int64 memory = sqlite3_memory_used();
+    sqlite3 *db = keep_connection(names[encoding]);
+    for (int i = 0; i < 32; i++) { if (!claimed) keep_token[i] = (unsigned char) rng(); keep_other[i] = keep_token[i]; }
+    keep_other[pick(32)] ^= 1;
+    if (!claimed) {
+        keep_refused(db, begin, keep_token, 0, 0);
+        keep_refused(db, "SELECT sqlite_explorer_keep_claim(substr(?1, 2))", keep_token, 0, 0);
+        claimed = 1;
+    }
+    keep_must(db, "SELECT sqlite_explorer_keep_claim(?1)", 0, 1);
+    static const char *const calls[] = { "SELECT sqlite_explorer_keep_claim(?1)", "SELECT sqlite_explorer_keep_begin(?1, 'e')",
+        "SELECT sqlite_explorer_keep_commit(?1)", "SELECT sqlite_explorer_keep_rollback(?1)", "SELECT sqlite_explorer_keep_clear(?1)",
+        "SELECT sqlite_explorer_keep_bytes(?1)", "SELECT sqlite_explorer_keep_rows(?1, 1, 1, 'x')", "SELECT sqlite_explorer_keep_value(?1, 1, 1, 0, 0)" };
+    for (unsigned i = 0; i < sizeof calls / sizeof *calls; i++) keep_refused(db, calls[i], keep_other, 0, 0);
+    keep_must(db, bytes, 0, 0);
+    keep_refused(db, "SELECT sqlite_explorer_keep_rows(?1, 1, 1, 'x')", keep_token, 0, 0);
+
+    exec_ok(db, "CREATE TABLE changed(x); BEGIN");
+    for (int number = 0; number < KEEP_SOURCES; number++) {
+        struct sql create = { 0 }, insert = { 0 }, copy = { 0 };
+        char piece[64];
+        columns[number] = number == 5 ? 900 : 1 + (int) pick(9);
+        rows[number] = number == 5 ? 2 : 2 + (int) pick(12);
+        snprintf(piece, sizeof piece, "CREATE TABLE s%d(i INTEGER PRIMARY KEY, ", number); add(&create, piece);
+        keep_source_columns(&create, columns[number]); add(&create, ")");
+        exec_ok(db, create.text);
+        /* Half the TEXT goes in as the bytes of a BLOB, which is how TEXT that is not valid in the encoding gets in. */
+        snprintf(piece, sizeof piece, "INSERT INTO s%d VALUES(?1", number); add(&insert, piece);
+        for (int i = 0; i < columns[number]; i++) { snprintf(piece, sizeof piece, pick(2) ? ", ?%d" : ", CAST(?%d AS TEXT)", i + 2); add(&insert, piece); }
+        add(&insert, ")");
+        sqlite3_stmt *stmt = 0;
+        if (sqlite3_prepare_v2(db, insert.text, -1, &stmt, 0) != SQLITE_OK) { fail(sqlite3_errmsg(db), insert.text); return; }
+        for (int row = 0; row < rows[number]; row++) {
+            uint64_t hash = 0;
+            sqlite3_bind_int(stmt, 1, row);
+            for (int i = 0; i < columns[number]; i++) bind_value(stmt, i + 2, &hash);
+            if (sqlite3_step(stmt) != SQLITE_DONE) fail(sqlite3_errmsg(db), insert.text);
+            sqlite3_reset(stmt);
+        }
+        sqlite3_finalize(stmt);
+        add(&copy, "SELECT sqlite_explorer_keep_rows(?1, ?2, 1, "); keep_source_columns(&copy, columns[number]);
+        snprintf(piece, sizeof piece, ") FROM s%d", number); add(&copy, piece);
+        if (number == 0) exec_ok(db, "COMMIT; BEGIN; INSERT INTO changed VALUES(1)");
+        else if (pick(2)) exec_ok(db, "COMMIT; BEGIN; INSERT INTO changed VALUES(1)");
+        keep_must(db, begin, 0, 1);
+        keep_must(db, copy.text, number, rows[number]);
+        keep_must(db, commit, 0, 1);
+        if (number == 2) {
+            /* A copy taken back, whose table is made again after it, and a read that goes on past it. */
+            keep_must(db, value, 0, 1);
+            keep_must(db, begin, 0, 1);
+            keep_must(db, "SELECT sqlite_explorer_keep_rows(?1, 100, 1, 1,2,3,4,5,6,7,8,9,10,11)", 0, 1);
+            keep_must(db, rollback, 0, 1);
+            if (keep_call(db, value, keep_token, 0, 1, 0) != SQLITE_OK) fail(sqlite3_errmsg(db), "a read past a copy taken back");
+            keep_refused(db, value, keep_token, 100, 0);
+            keep_must(db, begin, 0, 1);
+            keep_must(db, "SELECT sqlite_explorer_keep_rows(?1, 101, 1, 1,2,3,4,5,6,7,8,9,10,11)", 0, 1);
+            keep_must(db, commit, 0, 1);
+        }
+        free(create.text); free(insert.text); free(copy.text);
+    }
+    exec_ok(db, "COMMIT; BEGIN; DELETE FROM changed; ROLLBACK");
+    for (int number = 0; number < KEEP_SOURCES; number++) keep_compare(db, number, columns[number], rows[number], utf8);
+    for (int number = 0; number < KEEP_SOURCES; number++) {
+        keep_refused(db, value, keep_token, number, rows[number]);
+        keep_refused(db, value, keep_token, number, -1);
+        keep_refused(db, column, keep_token, number, columns[number]);
+        keep_refused(db, column, keep_token, number, -1);
+    }
+    keep_refused(db, value, keep_token, KEEP_SOURCES, 0);
+
+    /* No room: a plain error, the caller's transaction open with its change, the copies before it as they were. */
+    exec_ok(db, "CREATE TABLE large(x); BEGIN; INSERT INTO changed VALUES(2)");
+    for (int whole = 0; whole < 2; whole++) {
+        char fill[200];
+        snprintf(fill, sizeof fill, "DELETE FROM large; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < %d) INSERT INTO large SELECT randomblob(%d) FROM n",
+            whole ? 1 : 40, whole ? SQLITE_EXPLORER_KEEP_MAX_BYTES + 1 : SQLITE_EXPLORER_KEEP_MAX_BYTES / 32);
+        exec_ok(db, fill);
+        keep_must(db, begin, 0, 1);
+        keep_refused(db, "SELECT sqlite_explorer_keep_rows(?1, 200, 1, x) FROM large", keep_token, 0, 0);
+        if (!strstr(sqlite3_errmsg(db), "the copy is full")) fail(sqlite3_errmsg(db), "a full copy");
+        if (sqlite3_get_autocommit(db)) fail("a full copy ended the caller's transaction", "keep_rows");
+        keep_must(db, rollback, 0, 1);
+        keep_refused(db, value, keep_token, 200, 0);
+        sqlite3_int64 size = 0;
+        if (keep_call(db, bytes, keep_token, 0, 0, &size) != SQLITE_OK || size <= 0 || size > SQLITE_EXPLORER_KEEP_MAX_BYTES) fail("a copy over its bound", bytes);
+        keep_full_checked++;
+    }
+    if (single_answer(db, "SELECT count(*) FROM changed WHERE x = 2") != 1) fail("the caller's change is gone", "keep_rows");
+
+    /* Interrupted while it copies. */
+    exec_ok(db, "DELETE FROM large; WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) INSERT INTO large SELECT i FROM n");
+    keep_must(db, begin, 0, 1);
+    interrupt_after = 2 + (int) pick(60);
+    sqlite3_progress_handler(db, 20, interrupt_progress, 0);
+    int rc = keep_call(db, "SELECT sqlite_explorer_keep_rows(?1, 300, 1, x) FROM large", keep_token, 0, 0, 0);
+    sqlite3_progress_handler(db, 0, 0, 0);
+    if (rc == SQLITE_INTERRUPT) keep_interrupts_checked++;
+    keep_must(db, rollback, 0, 1);
+    keep_refused(db, value, keep_token, 300, 0);
+    for (int number = 0; number < KEEP_SOURCES; number++) keep_compare(db, number, columns[number], rows[number], utf8);
+
+    /* The rows outlive the connection they came from. */
+    sqlite3_exec(db, "ROLLBACK", 0, 0, 0);
+    if (sqlite3_close(db) != SQLITE_OK) { fprintf(stderr, "close: %s\n", sqlite3_errmsg(db)); failures++; }
+    db = keep_connection(names[encoding]);
+    for (int number = 0; number < KEEP_SOURCES; number++) keep_must(db, value, number, 1);
+    keep_must(db, "SELECT sqlite_explorer_keep_clear(?1)", 0, 1);
+    keep_must(db, bytes, 0, 0);
+    keep_refused(db, value, keep_token, 0, 0);
+    sqlite3_close(db);
+    if (sqlite3_memory_used() != memory) fail("a cleared copy kept memory", "SELECT sqlite_explorer_keep_clear(?1)");
+}
+
+/* ---- the read of the main file -------------------------------------------- */
+
+static int file_read_fails(sqlite3_file *file, void *out, int amount, sqlite3_int64 offset) {
+    (void) file; (void) out; (void) amount; (void) offset;
+    return SQLITE_IOERR_READ;
+}
+
+static void file_read_is(sqlite3 *db, sqlite3_int64 want, const char *what) {
+    static const char *const sql = "SELECT sqlite_explorer_file_read()";
+    sqlite3_stmt *stmt = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, 0) != SQLITE_OK || sqlite3_step(stmt) != SQLITE_ROW) fail(sqlite3_errmsg(db), sql);
+    else if (sqlite3_column_int64(stmt, 0) != want) fail(what, sql);
+    sqlite3_finalize(stmt);
+}
+
+static void check_file_read(void) {
+    const char *folder = getenv("TMPDIR");
+    char name[1024];
+    snprintf(name, sizeof name, "%s/file-read-XXXXXX", folder && *folder ? folder : "/tmp");
+    int made = mkstemp(name);
+    if (made < 0) { fail("no temporary file", name); return; }
+    close(made);
+    sqlite3 *db = 0;
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK) { fail("no database in memory", name); return; }
+    file_read_is(db, SQLITE_OK, "a database in memory did not pass for read");
+    sqlite3_close(db);
+    sqlite3_file *file = 0;
+    if (sqlite3_open(name, &db) != SQLITE_OK || sqlite3_file_control(db, 0, SQLITE_FCNTL_FILE_POINTER, &file) != SQLITE_OK || !file) { fail("no database file", name); return; }
+    file_read_is(db, SQLITE_OK, "an empty file did not pass for read");
+    if (sqlite3_exec(db, "CREATE TABLE t(a); INSERT INTO t VALUES (1); BEGIN; SELECT * FROM t", 0, 0, 0) != SQLITE_OK) fail(sqlite3_errmsg(db), name);
+    file_read_is(db, SQLITE_OK, "a file did not pass for read");
+    const sqlite3_io_methods *methods = file->pMethods;
+    sqlite3_io_methods failing = *methods;
+    failing.xRead = file_read_fails;
+    file->pMethods = &failing;
+    if (sqlite3_exec(db, "SELECT * FROM t", 0, 0, 0) != SQLITE_OK) fail("the cache did not answer", name);
+    file_read_is(db, SQLITE_IOERR_READ, "a file that cannot be read passed for read");
+    file->pMethods = methods;
+    file_read_is(db, SQLITE_OK, "a file that is read again did not pass for read");
+    if (sqlite3_close(db) != SQLITE_OK) fail("the database file was not closed", name);
+    unlink(name);
+}
+
 int main(int argc, char **argv) {
     uint64_t seed = argc > 1 ? strtoull(argv[1], 0, 10) : 1;
     long databases = argc > 2 ? atol(argv[2]) : 30, per_database = argc > 3 ? atol(argv[3]) : 2000;
@@ -946,6 +1214,7 @@ int main(int argc, char **argv) {
     seen = calloc(SEEN_SLOTS, sizeof *seen);
     if (!seen) return 2;
     if (sqlite_explorer_register_query_plan() != SQLITE_OK) { fprintf(stderr, "registration failed\n"); return 2; }
+    check_file_read();
     for (long index = 0; index < databases; index++) {
         rng_state = (seed + (uint64_t) index) * 0x9E3779B97F4A7C15ULL + 1;
         for (int warm = 0; warm < 8; warm++) rng();
@@ -961,6 +1230,7 @@ int main(int argc, char **argv) {
         for (long step = 0; step < per_database; step++) run_statement(db, index % 3 == 0);
         check_real_texts(db, 400);
         check_key_orders(db, (int) (index % 3), 150, index < 3);
+        check_keep((int) (index % 3));
         if (sqlite3_close(db) != SQLITE_OK) { fprintf(stderr, "close: %s\n", sqlite3_errmsg(db)); failures++; }
     }
     if (!console_rows_checked) { fprintf(stderr, "FAIL: no console row was checked against its SQL expression\n"); failures++; }
@@ -975,10 +1245,12 @@ int main(int argc, char **argv) {
         }
     }
     if (!key_interrupts_checked) { fprintf(stderr, "FAIL: no key_order read was interrupted mid-walk\n"); failures++; }
+    if (keep_runs_here() && (!keep_values_checked || !keep_full_checked || (databases > 5 && !keep_interrupts_checked))) { fprintf(stderr, "FAIL: no kept value, full copy or interrupted copy was checked\n"); failures++; }
     printf("seed %llu: %ld statements (%ld distinct inputs), %ld rows; packs %ld, previews %ld, likes %ld (%ld decided), REAL texts %ld, console rows %ld, "
-        "key orders: %ld sequences, %ld pairs, %ld tables, %ld interrupts; failures %ld\n",
+        "key orders: %ld sequences, %ld pairs, %ld tables, %ld interrupts; kept values %ld, full copies %ld, interrupted %ld; failures %ld\n",
         (unsigned long long) seed, statements, distinct_inputs, rows_checked, packs_checked, previews_checked, likes_checked, likes_decided,
-        real_texts_checked, console_rows_checked, key_sequences_checked, key_pairs_checked, key_tables_checked, key_interrupts_checked, failures);
+        real_texts_checked, console_rows_checked, key_sequences_checked, key_pairs_checked, key_tables_checked, key_interrupts_checked,
+        keep_values_checked, keep_full_checked, keep_interrupts_checked, failures);
     free(seen);
     /* Release SQLite's own allocations so a leak report names only real leaks. */
     sqlite3_reset_auto_extension();

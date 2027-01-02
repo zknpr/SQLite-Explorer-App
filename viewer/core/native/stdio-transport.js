@@ -74,6 +74,7 @@ export function createStdioTransport(options = {}) {
     let fatalError = null;
     /** Serialises writes and carries backpressure; never rejects. */
     let writeChain = Promise.resolve();
+    let lastFrameBytes = 0;
 
     /**
      * Never lets a user callback's own failure escape. These run from the read
@@ -99,6 +100,7 @@ export function createStdioTransport(options = {}) {
      *   ignoring caller cannot produce an unhandled rejection.
      */
     const writeBytes = (bytes) => {
+        lastFrameBytes = bytes.length;
         const done = writeChain.then(() => writer.write(bytes));
         // Keep the chain alive after a failed write so one broken frame does
         // not wedge every later response behind a rejected promise.
@@ -212,9 +214,16 @@ export function createStdioTransport(options = {}) {
             return readLoop();
         },
 
-        /** Flush whatever is queued. Used by the shutdown path. */
+        /**
+         * Flush whatever is queued. Used by the shutdown path. The runtime's
+         * write resolves once it has the frame: of one larger than the pipe's
+         * buffer (64 KiB) the rest leaves over the next turns of its loop.
+         */
         flush() {
             return writeChain;
-        }
+        },
+
+        /** The size of the last frame written, its header included. */
+        get lastFrameBytes() { return lastFrameBytes; }
     };
 }

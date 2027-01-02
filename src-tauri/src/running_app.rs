@@ -3,9 +3,10 @@
 //!
 //! The rule over everything here: a file is never lost. Whatever goes wrong, a running app that
 //! hangs, is ending or is not the user's, the start goes on as a copy of its own, as every start did
-//! before. So the running app answers only once it has the files (`TAKEN`, from its main thread), and
-//! a start that has waited long enough says that it gives up (`GIVEN_UP`), which the running app looks for right
-//! before it takes anything: nothing is opened twice. Only a process stopped between that look and
+//! before, and becomes the running app if the other is gone soon (`RunningApp::beside`). So the running
+//! app answers only once it has the files (`TAKEN`, from its main thread), and a start that has waited
+//! long enough says that it gives up (`GIVEN_UP`), which the running app looks for right before it
+//! takes anything: nothing is opened twice. Only a process stopped between that look and
 //! its answer for longer than `Waits::given_up` would open a file the start opens too.
 //!
 //! Explorer starts one process for each file of a selection, so with the app closed they all come at
@@ -129,7 +130,7 @@ impl Request {
 struct Waits {
     /// For the first answer, which needs nothing but a thread of the app.
     first: Duration,
-    /// For an app that is still starting.
+    /// For an app that is still starting. And how long an app without the address asks for it.
     starting: Duration,
     /// For a running one to take the files: it looks at them, and its main thread takes them. A file
     /// on a share that does not answer is better waited for by a copy of its own, and an app that hangs is no use.
@@ -245,6 +246,9 @@ impl Shared {
     /// Asks for the address once. Whether that settled it: not where another process has it, or a start
     /// this app still serves.
     fn take_address(self: &Arc<Self>) -> bool {
+        if self.listener.lock().unwrap().is_some() {
+            return true;
+        }
         match self.address.listen() {
             Ok(Some(listener)) => self.listen(listener),
             Ok(None) => return false,
@@ -294,17 +298,49 @@ pub(crate) fn take(mut line: Box<dyn Line>, running: impl Fn() -> bool, opens: i
     }
 }
 
-/// The address, held by the app that is running.
+/// The address, held by the app that is running or asked for by one that goes on by itself.
 pub(crate) struct RunningApp {
     shared: Arc<Shared>,
 }
 
 impl RunningApp {
-    fn at(address: transport::Address, listener: transport::Listener, waits: Waits) -> RunningApp {
+    fn new(address: transport::Address, waits: Waits) -> RunningApp {
         let (phase, changed) = (Mutex::new(Phase::Starting), Condvar::new());
         let shared = Arc::new(Shared { phase, changed, served: AtomicUsize::new(0), address, listener: Mutex::new(None), waits });
-        shared.listen(listener);
         RunningApp { shared }
+    }
+
+    fn at(address: transport::Address, listener: transport::Listener, waits: Waits) -> RunningApp {
+        let app = RunningApp::new(address, waits);
+        app.shared.listen(listener);
+        app
+    }
+
+    /// A copy beside a process that has the address and did not take its files. One that crashed is gone
+    /// once the system has looked at it, seconds later. One that only hung keeps the address.
+    fn beside(address: transport::Address, waits: Waits) -> RunningApp {
+        let app = RunningApp::new(address, waits);
+        app.asks();
+        app
+    }
+
+    /// Asks for the address, for a while, unless the app ends first.
+    fn asks(&self) {
+        let shared = Arc::clone(&self.shared);
+        std::thread::spawn(move || {
+            let mut until = Instant::now() + shared.waits.starting;
+            while Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(25));
+                if matches!(*shared.phase.lock().unwrap(), Phase::Stopped) || shared.take_address() {
+                    return;
+                }
+                // Counted from when the last start from before is served: its file can be on a volume that does not answer.
+                if shared.served.load(Ordering::Acquire) > 0 {
+                    until = Instant::now() + shared.waits.starting;
+                }
+            }
+            eprintln!("another copy of the app opens files from now on");
+        });
     }
 
     /// The app has started: what waited is opened now.
@@ -333,25 +369,9 @@ impl RunningApp {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn go_on(&self, open: impl Fn(Request, Box<dyn Line>) + Send + Sync + 'static) {
         self.opens(open);
-        if self.shared.take_address() {
-            return;
+        if !self.shared.take_address() {
+            self.asks();
         }
-        let shared = Arc::clone(&self.shared);
-        std::thread::spawn(move || {
-            let mut until = Instant::now() + shared.waits.starting;
-            while matches!(*shared.phase.lock().unwrap(), Phase::Running(_)) {
-                std::thread::sleep(Duration::from_millis(25));
-                if shared.take_address() {
-                    return;
-                }
-                // Counted from when the last of those starts is served: its file can be on a volume that does not answer.
-                if shared.served.load(Ordering::Acquire) > 0 {
-                    until = Instant::now() + shared.waits.starting;
-                } else if Instant::now() >= until {
-                    return eprintln!("another copy of the app opens files from now on");
-                }
-            }
-        });
     }
 }
 
@@ -359,7 +379,7 @@ impl RunningApp {
 pub(crate) enum Start {
     /// The running app has its files: this process ends.
     HandedOver,
-    /// As an app of its own, which takes the files of later starts where it could take the address.
+    /// As an app of its own, which takes the files of later starts where it could take the address, or can soon.
     Here(Option<RunningApp>),
 }
 
@@ -381,9 +401,10 @@ fn start_at(address: transport::Address, request: &Request, waits: Waits) -> Sta
                     return Start::Here(None);
                 }
             },
+            // On Windows also a process that crashed, once a start has taken the one free end of its pipe.
             Err(e) => {
                 eprintln!("could not ask the running app: {e}");
-                return Start::Here(None);
+                return Start::Here(Some(RunningApp::beside(address, waits)));
             }
         };
         match asked {
@@ -391,7 +412,7 @@ fn start_at(address: transport::Address, request: &Request, waits: Waits) -> Sta
             Asked::NotTaken if Instant::now() < until => std::thread::sleep(Duration::from_millis(25)),
             Asked::NotTaken | Asked::GaveUp => {
                 eprintln!("the running app did not take the files: opening them here");
-                return Start::Here(None);
+                return Start::Here(Some(RunningApp::beside(address, waits)));
             }
         }
     }
@@ -498,11 +519,15 @@ mod tests {
         all
     }
 
+    fn has_it(app: &RunningApp) -> bool {
+        app.shared.listener.lock().unwrap().is_some()
+    }
+
     /// Waits until `app` has the address: a process another test starts just then holds what it was let go
     /// with (the lock's file, elsewhere than on Windows) until it has become its own program.
     fn has_the_address(app: &RunningApp) {
         let until = Instant::now() + SHORT.first;
-        while app.shared.listener.lock().unwrap().is_none() {
+        while !has_it(app) {
             assert!(Instant::now() < until, "it does not have the address");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -571,8 +596,60 @@ mod tests {
         let app = becomes_the_app(start_at(address(&place), &files(&[]), waits));
         let (asked, hung) = mpsc::channel();
         app.opens(move |_, line| asked.send(line).unwrap());
-        assert!(matches!(start_at(address(&place), &files(&["/a.db"]), waits), Start::Here(None)));
+        let copy = becomes_the_app(start_at(address(&place), &files(&["/a.db"]), waits));
         take(hung.recv().unwrap(), || true, || panic!("opened twice"));
+        // It hangs no more, and its address is still its own.
+        let opened = opens_all(&app);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!has_it(&copy));
+        assert!(matches!(start_at(address(&place), &files(&["/b.db"]), SHORT), Start::HandedOver));
+        assert_eq!(opened.try_iter().collect::<Vec<_>>(), [files(&["/b.db"])]);
+    }
+
+    /// A process that crashed answers nothing and keeps the address for as long as the system looks at it.
+    /// The starts meanwhile open their own files, and one of them is the app once it is gone, unless it ends first.
+    #[test]
+    fn a_start_beside_a_process_that_crashed_is_the_app_once_that_is_gone() {
+        let waits = Waits { first: Duration::from_millis(50), given_up: Duration::from_millis(50), ..SHORT };
+        for ends in [false, true] {
+            let place = place();
+            let crashed = address(&place).listen().unwrap().expect("nobody else is there");
+            // On Windows nothing is left to connect to for the second.
+            let copies = ["/a.db", "/b.db"].map(|file| becomes_the_app(start_at(address(&place), &files(&[file]), waits)));
+            assert!(!copies.iter().any(has_it), "the address is taken");
+            if ends {
+                copies.iter().for_each(RunningApp::stop);
+            }
+            drop(crashed);
+            if ends {
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!copies.iter().any(has_it));
+                becomes_the_app(start_at(address(&place), &files(&["/c.db"]), SHORT));
+                continue;
+            }
+            let until = Instant::now() + SHORT.first;
+            while !copies.iter().any(has_it) {
+                assert!(Instant::now() < until, "no copy has the address");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let (opened, all) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let start = scope.spawn(|| start_at(address(&place), &files(&["/c.db"]), SHORT));
+                std::thread::sleep(Duration::from_millis(100));
+                assert!(!start.is_finished(), "it waits for the copy to have started");
+                for copy in &copies {
+                    let opened = opened.clone();
+                    copy.opens(move |request, line| take(line, || true, || opened.send(request).is_ok()));
+                }
+                assert!(matches!(start.join().unwrap(), Start::HandedOver));
+            });
+            assert_eq!(all.try_iter().collect::<Vec<_>>(), [files(&["/c.db"])]);
+            assert_eq!(copies.iter().filter(|copy| has_it(copy)).count(), 1);
+            // The other is the app after it.
+            let (first, other) = if has_it(&copies[0]) { (&copies[0], &copies[1]) } else { (&copies[1], &copies[0]) };
+            first.stop();
+            has_the_address(other);
+        }
     }
 
     /// The answer of an app that took the files crosses the start's giving up: the start believes it.
@@ -614,7 +691,7 @@ mod tests {
         let waits = Waits { again: Duration::from_millis(100), ..SHORT };
         let app = becomes_the_app(start_at(address(&place), &files(&[]), waits));
         app.opens(|_, line| take(line, || true, || false));
-        assert!(matches!(start_at(address(&place), &files(&["/a.db"]), waits), Start::Here(None)));
+        assert!(!has_it(&becomes_the_app(start_at(address(&place), &files(&["/a.db"]), waits))));
     }
 
     /// An app that is ending gives the address up first: the next start, its own restart after an update too,
@@ -644,7 +721,8 @@ mod tests {
     }
 
     /// Windows: an update's installer did not start while a start was still served, whose end of the pipe
-    /// keeps the name taken. The app has it again once that start is let go, unless it ends first.
+    /// keeps the name taken. The app has it again once that start is let go, unless it ends first. (The start,
+    /// which asks for it too from then on, is given no time to here.)
     #[test]
     fn an_app_that_goes_on_has_the_address_again_once_the_starts_before_are_let_go() {
         for ends in [false, true] {
@@ -652,24 +730,25 @@ mod tests {
             let app = becomes_the_app(start_at(address(&place), &files(&[]), SHORT));
             let (asked, served) = mpsc::channel();
             app.opens(move |_, line| asked.send(line).unwrap());
-            let listens = || app.shared.listener.lock().unwrap().is_some();
             let (opened, again) = mpsc::channel();
+            let at = address(&place);
             std::thread::scope(|scope| {
-                let start = scope.spawn(|| start_at(address(&place), &files(&["/a.db"]), Waits { again: Duration::ZERO, ..SHORT }));
+                let waits = Waits { starting: Duration::ZERO, again: Duration::ZERO, ..SHORT };
+                let start = scope.spawn(move || start_at(at, &files(&["/a.db"]), waits));
                 let line = served.recv().unwrap();
                 app.stop();
                 app.go_on(move |request, line| take(line, || true, || opened.send(request).is_ok()));
                 #[cfg(windows)]
-                assert!(!listens(), "the pipe's name is taken");
+                assert!(!has_it(&app), "the pipe's name is taken");
                 if ends {
                     app.stop();
                 }
                 take(line, || false, || panic!("opened"));
-                assert!(matches!(start.join().unwrap(), Start::Here(None)));
+                assert!(!has_it(&becomes_the_app(start.join().unwrap())));
             });
             if ends {
                 std::thread::sleep(Duration::from_millis(200));
-                assert!(!listens());
+                assert!(!has_it(&app));
                 becomes_the_app(start_at(address(&place), &files(&["/b.db"]), SHORT));
                 continue;
             }
@@ -721,13 +800,14 @@ mod tests {
             volume.lock().unwrap().recv_timeout(SHORT.first).expect("the volume answers in the end");
             take(line, || true, || panic!("opened, and the start has given up"));
         });
-        assert!(matches!(start_at(address(&place), &files(&["/a.db"]), waits), Start::Here(None)));
+        let alone = Waits { starting: Duration::ZERO, ..waits };
+        assert!(!has_it(&becomes_the_app(start_at(address(&place), &files(&["/a.db"]), alone))));
         app.stop();
         #[cfg(unix)]
         let other = becomes_the_app(start_at(address(&place), &files(&[]), SHORT));
         app.go_on(|_, line| take(line, || true, || true));
         std::thread::sleep(8 * soon);
-        assert!(app.shared.listener.lock().unwrap().is_none(), "the address is taken");
+        assert!(!has_it(&app), "the address is taken");
         #[cfg(unix)]
         other.stop();
         #[cfg(windows)]

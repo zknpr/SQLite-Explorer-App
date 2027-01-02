@@ -5,7 +5,7 @@ import { state } from './state.js';
 import { backendApi } from './api.js';
 import { getErrorMessage, validateRowId, formatCellValueAsText, parseGridInputValue, storedEditValue } from './utils.js';
 import { updateStatus } from './ui.js';
-import { updateSelectionStates, clearSelection } from './grid-selection.js';
+import { clearCellSelection, clearSelection } from './grid-selection.js';
 import { editKeepsRowOrder, loadTableData, ownEditGenerationBaseline } from './grid-data.js';
 import { noteCellValuesChanged } from './count-cache.js';
 import {
@@ -532,9 +532,8 @@ async function saveCellEditOnce() {
 
     if (sent === originalTextOf(editSession)) {
         cancelCellEdit();
-        state.selectedCells = [];
         state.lastSelectedCell = null;
-        updateSelectionStates();
+        clearCellSelection();
         return true;
     }
 
@@ -613,9 +612,8 @@ async function saveCellEditOnce() {
         }
 
         if (state.matchNav.scope !== null) resetMatchNav();
-        state.selectedCells = [];
         state.lastSelectedCell = null;
-        updateSelectionStates();
+        clearCellSelection();
 
         // The edit is pending: only a Save writes the file.
         reportStored(`Cell updated - ${saveHint()}`);
@@ -1171,9 +1169,8 @@ async function saveCellPreviewOnce() {
     const nullUnchanged = valueMode === 'null' && originalValue === null;
     if (explicitlyUnchanged || textUnchanged || nullUnchanged) {
         closeCellPreview();
-        state.selectedCells = [];
         state.lastSelectedCell = null;
-        updateSelectionStates();
+        clearCellSelection();
         return true;
     }
 
@@ -1240,9 +1237,8 @@ async function saveCellPreviewOnce() {
         if (state.selectedTable !== targetTable) return true;
         if (state.matchNav.scope !== null) resetMatchNav();
 
-        state.selectedCells = [];
         state.lastSelectedCell = null;
-        updateSelectionStates();
+        clearCellSelection();
 
         reportStored(`Cell updated - ${saveHint()}`);
         return true;

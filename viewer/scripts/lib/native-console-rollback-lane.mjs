@@ -164,13 +164,15 @@ const CASES = [
         const outcome = { mutated: run.mutated, unsaved: host.hasUnsavedChanges(), db: await values(), file: disk(), undo: await settled(host.invoke('triggerUndo', [])), undone: await values() };
         return [same(outcome, { mutated: false, unsaved: false, db: 'x,y', file: 'x,y', undo: { performed: true }, undone: 'a,b' }), JSON.stringify(outcome)];
     }],
-    ['review2-an-on-conflict-rollback-is-clean', async ({ host, edit, consoleRun, values, disk }) => {
+    // Nobody asked for that rollback: the edits before the run are put back (desktop-host.js putBack).
+    ['review2-an-on-conflict-rollback-takes-only-the-run', async ({ host, edit, consoleRun, values, disk }) => {
         await consoleRun('CREATE TABLE u (k UNIQUE ON CONFLICT ROLLBACK)');
         await host.saveToDisk();
         await edit('x', 'y');
         const run = await consoleRun('INSERT INTO u VALUES (1); INSERT INTO u VALUES (1)');
-        const outcome = { mutated: run.mutated, rolledBackTo: run.rolledBackTo, unsaved: host.hasUnsavedChanges(), db: await values(), file: disk() };
-        return [same(outcome, { mutated: false, rolledBackTo: 'transaction', unsaved: false, db: 'a,b', file: 'a,b' }), JSON.stringify(outcome)];
+        const outcome = { mutated: run.mutated, rolledBack: run.rolledBack, notice: run.notice, unsaved: host.hasUnsavedChanges(), db: await values(), file: disk() };
+        return [same(outcome, { mutated: false, rolledBack: false, notice: 'This run changed nothing. The unsaved changes made before it are still there.',
+            unsaved: true, db: 'x,y', file: 'a,b' }), JSON.stringify(outcome)];
     }],
     ['review2-a-rollback-to-an-earlier-savepoint-then-commit-is-clean-behind-a-barrier', async ({ host, edit, consoleRun, values, disk }) => {
         await edit('x', 'b');

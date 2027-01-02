@@ -1103,6 +1103,365 @@ static void key_order_final(sqlite3_context *context) {
     sqlite3_result_int(context, bad);
 }
 
+#ifndef __EMSCRIPTEN__
+/*
+ * sqlite_explorer_file_read(): 0 while the main database's file answers a read
+ * through the file SQLite has open, else the result code of that read. No
+ * statement tells this: SQLite answers it from its page cache, and reports a
+ * page it cannot read as a damaged database. 0 too where SQLite has no file
+ * open for it (in memory).
+ */
+static void file_read(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    unsigned char header[16];
+    sqlite3_file *file = 0;
+    int rc = SQLITE_OK;
+    (void) argc;
+    (void) argv;
+    if (sqlite3_file_control(sqlite3_context_db_handle(context), "main", SQLITE_FCNTL_FILE_POINTER, &file) == SQLITE_OK && file && file->pMethods) {
+        rc = file->pMethods->xRead(file, header, (int) sizeof header, 0);
+        /* An empty file. */
+        if (rc == SQLITE_IOERR_SHORT_READ) rc = SQLITE_OK;
+    }
+    sqlite3_result_int(context, rc);
+}
+
+/*
+ * sqlite_explorer_keep_*: rows kept a second time, in an in-memory database of
+ * the library's own, where a ROLLBACK of the caller's transaction does not
+ * reach them. worker/kept-changes.js keeps the undo history of the unsaved
+ * changes there and writes it back when SQLite has rolled them back. The
+ * database belongs to the process, not to the connection that filled it
+ * (sqlite3_sqliteexplorer_init answers SQLITE_OK_LOAD_PERMANENTLY), holds at
+ * most SQLITE_EXPLORER_KEEP_MAX_BYTES of pages and never touches a file.
+ *
+ *   keep_claim(token)     the first caller's 32 bytes are the token from then
+ *                         on; every function refuses a call without it, so a
+ *                         statement of the console's cannot reach the rows
+ *   keep_begin(token, t)  begins a copy; the database is made when there is
+ *                         none, in the encoding of the TEXT t
+ *   keep_rows(token, entry, part, v0, ...)
+ *                         an aggregate: keeps each row's values as they are
+ *                         (a UTF-16 TEXT that begins with a byte order mark
+ *                         from SQLite 3.55.0 on, whose sqlite3_bind_value
+ *                         leaves it there) and answers how many; once for
+ *                         each (entry, part)
+ *   keep_value(token, entry, part, row, column)
+ *                         one value of them, rows and columns from 0
+ *   keep_commit(token), keep_rollback(token), keep_clear(token)
+ *   keep_bytes(token)     the pages the database has, in bytes
+ *
+ * The SQL here is built from integers alone: the rows of every part with n
+ * columns are in the table r<n>, one after the other, and part says where.
+ *
+ * Every failure is a plain SQLITE_ERROR, never the code the copy's own database
+ * gave: SQLite rolls a transaction back when a statement in it ends with
+ * SQLITE_FULL, SQLITE_NOMEM or SQLITE_IOERR, and a copy that finds no room
+ * would take with it the changes it is made for.
+ */
+#ifndef SQLITE_EXPLORER_KEEP_MAX_BYTES
+#define SQLITE_EXPLORER_KEEP_MAX_BYTES (256 * 1024 * 1024)
+#endif
+#define KEEP_PAGE_BYTES 4096
+#define KEEP_TOKEN_BYTES 32
+/* With the three arguments before them within SQLite's 1000 a function. */
+#define KEEP_MAX_COLUMNS 900
+
+static struct {
+    sqlite3 *db;
+    int claimed;
+    unsigned char token[KEEP_TOKEN_BYTES];
+    /* INSERT INTO r<insert_columns>, and the read of r<read_columns> that stands on row read_row of a part. */
+    sqlite3_stmt *insert;
+    int insert_columns;
+    sqlite3_stmt *read;
+    int read_columns;
+    sqlite3_int64 read_entry, read_part, read_first, read_rows, read_row;
+} keep;
+
+static void keep_error(sqlite3_context *context, const char *what, int rc) {
+    char message[160];
+    if (rc == SQLITE_FULL) what = "the copy is full";
+    sqlite3_snprintf((int) sizeof message, message, "sqlite_explorer_keep: %s (%d)", what, rc);
+    sqlite3_result_error(context, message, -1);
+}
+
+static void keep_stop_read(void) {
+    sqlite3_finalize(keep.read);
+    keep.read = 0;
+}
+
+static void keep_stop_insert(void) {
+    sqlite3_finalize(keep.insert);
+    keep.insert = 0;
+}
+
+static void keep_close(void) {
+    keep_stop_read();
+    keep_stop_insert();
+    sqlite3_close(keep.db);
+    keep.db = 0;
+}
+
+static int keep_open(int encoding) {
+    int rc = sqlite3_open_v2(":memory:", &keep.db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY, 0);
+    if (rc == SQLITE_OK) {
+        char settings[160];
+        sqlite3_snprintf((int) sizeof settings, settings, "PRAGMA encoding = '%s'; PRAGMA page_size = %d; PRAGMA max_page_count = %d;",
+            encoding == SQLITE_UTF8 ? "UTF-8" : encoding == SQLITE_UTF16LE ? "UTF-16le" : "UTF-16be",
+            KEEP_PAGE_BYTES, SQLITE_EXPLORER_KEEP_MAX_BYTES / KEEP_PAGE_BYTES);
+        rc = sqlite3_exec(keep.db, settings, 0, 0, 0);
+    }
+    if (rc == SQLITE_OK) rc = sqlite3_exec(keep.db, "CREATE TABLE part(entry INTEGER NOT NULL, part INTEGER NOT NULL, "
+        "columns INTEGER NOT NULL, first INTEGER NOT NULL, rows INTEGER NOT NULL, PRIMARY KEY(entry, part)) WITHOUT ROWID", 0, 0, 0);
+    if (rc != SQLITE_OK) keep_close();
+    return rc;
+}
+
+static int keep_admits(sqlite3_context *context, sqlite3_value *token) {
+    int same = keep.claimed && sqlite3_value_type(token) == SQLITE_BLOB;
+    const unsigned char *bytes = same ? (const unsigned char *) sqlite3_value_blob(token) : 0;
+    same = bytes && sqlite3_value_bytes(token) == KEEP_TOKEN_BYTES;
+    for (int i = 0; same && i < KEEP_TOKEN_BYTES; i++) same = bytes[i] == keep.token[i];
+    if (!same) keep_error(context, "not available here", 0);
+    return same;
+}
+
+static void keep_claim(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    (void) argc;
+    if (!keep.claimed) {
+        const unsigned char *bytes = sqlite3_value_type(argv[0]) == SQLITE_BLOB ? (const unsigned char *) sqlite3_value_blob(argv[0]) : 0;
+        if (!bytes || sqlite3_value_bytes(argv[0]) != KEEP_TOKEN_BYTES) {
+            keep_error(context, "a token is 32 bytes", 0);
+            return;
+        }
+        for (int i = 0; i < KEEP_TOKEN_BYTES; i++) keep.token[i] = bytes[i];
+        keep.claimed = 1;
+    }
+    if (keep_admits(context, argv[0])) sqlite3_result_int(context, 1);
+}
+
+static void keep_begin(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    (void) argc;
+    if (!keep_admits(context, argv[0])) return;
+    if (sqlite3_value_type(argv[1]) != SQLITE_TEXT) {
+        keep_error(context, "keep_begin takes a TEXT", 0);
+        return;
+    }
+    int rc = keep.db ? SQLITE_OK : keep_open(sqlite3_value_encoding(argv[1]));
+    if (rc == SQLITE_OK) rc = sqlite3_exec(keep.db, "BEGIN", 0, 0, 0);
+    if (rc != SQLITE_OK) keep_error(context, "a copy could not be begun", rc);
+    else sqlite3_result_int(context, 1);
+}
+
+static void keep_commit(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    (void) argc;
+    if (!keep_admits(context, argv[0])) return;
+    int rc = keep.db ? sqlite3_exec(keep.db, "COMMIT", 0, 0, 0) : SQLITE_MISUSE;
+    if (rc != SQLITE_OK) keep_error(context, "a copy could not be committed", rc);
+    else sqlite3_result_int(context, 1);
+}
+
+/* Also behind a failure that rolled it back already (SQLITE_FULL). */
+static void keep_rollback(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    (void) argc;
+    if (!keep_admits(context, argv[0])) return;
+    int rc = SQLITE_OK;
+    /* A read under way fails at its next row when a ROLLBACK takes a table back. */
+    keep_stop_read();
+    /* The table the kept INSERT names may be one this copy made. */
+    keep_stop_insert();
+    if (keep.db && !sqlite3_get_autocommit(keep.db)) rc = sqlite3_exec(keep.db, "ROLLBACK", 0, 0, 0);
+    if (rc != SQLITE_OK) keep_error(context, "a copy could not be taken back", rc);
+    else sqlite3_result_int(context, 1);
+}
+
+static void keep_clear(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    (void) argc;
+    if (!keep_admits(context, argv[0])) return;
+    keep_close();
+    sqlite3_result_int(context, 1);
+}
+
+static void keep_bytes(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    (void) argc;
+    if (!keep_admits(context, argv[0])) return;
+    sqlite3_stmt *count = 0;
+    sqlite3_int64 bytes = 0;
+    int rc = keep.db ? sqlite3_prepare_v2(keep.db, "PRAGMA page_count", -1, &count, 0) : SQLITE_OK;
+    if (count && sqlite3_step(count) == SQLITE_ROW) bytes = sqlite3_column_int64(count, 0) * KEEP_PAGE_BYTES;
+    if (rc == SQLITE_OK) rc = sqlite3_finalize(count);
+    if (rc != SQLITE_OK) keep_error(context, "the copy's size could not be read", rc);
+    else sqlite3_result_int64(context, bytes);
+}
+
+/* The kept INSERT of a row of this many columns, and its table. */
+static int keep_prepare_insert(int columns) {
+    if (keep.insert && keep.insert_columns == columns) return SQLITE_OK;
+    keep_stop_insert();
+    sqlite3_str *create = sqlite3_str_new(keep.db), *insert = sqlite3_str_new(keep.db);
+    sqlite3_str_appendf(create, "CREATE TABLE IF NOT EXISTS r%d(", columns);
+    sqlite3_str_appendf(insert, "INSERT INTO r%d VALUES(", columns);
+    for (int i = 0; i < columns; i++) {
+        sqlite3_str_appendf(create, i ? ",c%d" : "c%d", i);
+        sqlite3_str_appendall(insert, i ? ",?" : "?");
+    }
+    sqlite3_str_appendchar(create, 1, ')');
+    sqlite3_str_appendchar(insert, 1, ')');
+    char *create_sql = sqlite3_str_finish(create), *insert_sql = sqlite3_str_finish(insert);
+    int rc = create_sql && insert_sql ? sqlite3_exec(keep.db, create_sql, 0, 0, 0) : SQLITE_NOMEM;
+    if (rc == SQLITE_OK) rc = sqlite3_prepare_v2(keep.db, insert_sql, -1, &keep.insert, 0);
+    keep.insert_columns = columns;
+    sqlite3_free(create_sql);
+    sqlite3_free(insert_sql);
+    return rc;
+}
+
+/* The bytes of a TEXT or BLOB as it is: sqlite3_value_bytes would convert a UTF-16 TEXT. */
+static int keep_value_bytes(sqlite3_value *value) {
+    int type = sqlite3_value_type(value);
+    if (type == SQLITE_BLOB) return sqlite3_value_bytes(value);
+    if (type != SQLITE_TEXT) return 0;
+    return sqlite3_value_encoding(value) == SQLITE_UTF8 ? sqlite3_value_bytes(value) : sqlite3_value_bytes16(value);
+}
+
+typedef struct KeepRows {
+    int started, failed, columns;
+    sqlite3_int64 entry, part, first, rows;
+} KeepRows;
+
+static void keep_rows_step(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    KeepRows *state = (KeepRows *) sqlite3_aggregate_context(context, (int) sizeof(KeepRows));
+    if (!state) {
+        keep_error(context, "no memory for a copy", SQLITE_NOMEM);
+        return;
+    }
+    if (state->failed) return;
+    state->failed = 1;
+    if (argc < 4 || argc > 3 + KEEP_MAX_COLUMNS) {
+        keep_error(context, "keep_rows takes 1 to 900 values", 0);
+        return;
+    }
+    if (!keep_admits(context, argv[0])) return;
+    int columns = argc - 3, rc = SQLITE_OK;
+    if (!state->started) {
+        if (!keep.db || sqlite3_get_autocommit(keep.db)) {
+            keep_error(context, "no copy was begun", 0);
+            return;
+        }
+        rc = keep_prepare_insert(columns);
+        if (rc != SQLITE_OK) {
+            keep_error(context, "a copy could not be prepared", rc);
+            return;
+        }
+        state->entry = sqlite3_value_int64(argv[1]);
+        state->part = sqlite3_value_int64(argv[2]);
+        state->columns = columns;
+        state->started = 1;
+    }
+    /* Measured before a byte is copied. */
+    sqlite3_int64 bytes = 0;
+    for (int i = 0; i < columns; i++) bytes += keep_value_bytes(argv[3 + i]);
+    if (bytes > SQLITE_EXPLORER_KEEP_MAX_BYTES) rc = SQLITE_FULL;
+    for (int i = 0; i < columns && rc == SQLITE_OK; i++) rc = sqlite3_bind_value(keep.insert, i + 1, argv[3 + i]);
+    if (rc == SQLITE_OK) {
+        sqlite3_step(keep.insert);
+        rc = sqlite3_reset(keep.insert);
+    }
+    sqlite3_clear_bindings(keep.insert);
+    if (rc != SQLITE_OK) {
+        keep_error(context, "a row could not be kept", rc);
+        return;
+    }
+    sqlite3_int64 rowid = sqlite3_last_insert_rowid(keep.db);
+    if (state->rows == 0) state->first = rowid;
+    if (rowid != state->first + state->rows) {
+        keep_error(context, "two copies at once", 0);
+        return;
+    }
+    state->rows++;
+    state->failed = 0;
+}
+
+static void keep_rows_final(sqlite3_context *context) {
+    KeepRows *state = (KeepRows *) sqlite3_aggregate_context(context, 0);
+    if (!state || !state->started) {
+        sqlite3_result_int(context, 0);
+        return;
+    }
+    if (state->failed) return;
+    sqlite3_stmt *insert = 0;
+    int rc = sqlite3_prepare_v2(keep.db, "INSERT INTO part VALUES(?1, ?2, ?3, ?4, ?5)", -1, &insert, 0);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_int64(insert, 1, state->entry);
+        sqlite3_bind_int64(insert, 2, state->part);
+        sqlite3_bind_int(insert, 3, state->columns);
+        sqlite3_bind_int64(insert, 4, state->first);
+        sqlite3_bind_int64(insert, 5, state->rows);
+        sqlite3_step(insert);
+        rc = sqlite3_finalize(insert);
+    }
+    if (rc != SQLITE_OK) keep_error(context, "a part could not be kept", rc);
+    else sqlite3_result_int64(context, state->rows);
+}
+
+/* Puts the read on a row of a part: the next row by a step, any other by a search. */
+static int keep_read_row(sqlite3_int64 entry, sqlite3_int64 part, sqlite3_int64 row) {
+    if (!keep.db || row < 0) return SQLITE_NOTFOUND;
+    if (!keep.read || keep.read_entry != entry || keep.read_part != part) {
+        sqlite3_stmt *find = 0;
+        int columns = 0;
+        int rc = sqlite3_prepare_v2(keep.db, "SELECT columns, first, rows FROM part WHERE entry = ?1 AND part = ?2", -1, &find, 0);
+        if (rc != SQLITE_OK) return rc;
+        sqlite3_bind_int64(find, 1, entry);
+        sqlite3_bind_int64(find, 2, part);
+        if (sqlite3_step(find) == SQLITE_ROW) {
+            columns = sqlite3_column_int(find, 0);
+            keep.read_first = sqlite3_column_int64(find, 1);
+            keep.read_rows = sqlite3_column_int64(find, 2);
+        }
+        rc = sqlite3_finalize(find);
+        if (rc != SQLITE_OK || columns == 0) {
+            keep_stop_read();
+            return rc != SQLITE_OK ? rc : SQLITE_NOTFOUND;
+        }
+        if (!keep.read || keep.read_columns != columns) {
+            keep_stop_read();
+            char sql[80];
+            sqlite3_snprintf((int) sizeof sql, sql, "SELECT * FROM r%d WHERE rowid >= ?1 ORDER BY rowid", columns);
+            rc = sqlite3_prepare_v2(keep.db, sql, -1, &keep.read, 0);
+            if (rc != SQLITE_OK) return rc;
+            keep.read_columns = columns;
+        }
+        keep.read_entry = entry;
+        keep.read_part = part;
+        keep.read_row = -2;
+    }
+    if (row >= keep.read_rows) return SQLITE_NOTFOUND;
+    if (row == keep.read_row) return SQLITE_OK;
+    if (row != keep.read_row + 1) {
+        sqlite3_reset(keep.read);
+        sqlite3_bind_int64(keep.read, 1, keep.read_first + row);
+    }
+    if (sqlite3_step(keep.read) != SQLITE_ROW) {
+        int rc = sqlite3_reset(keep.read);
+        keep_stop_read();
+        return rc != SQLITE_OK ? rc : SQLITE_NOTFOUND;
+    }
+    keep.read_row = row;
+    return SQLITE_OK;
+}
+
+static void keep_value(sqlite3_context *context, int argc, sqlite3_value **argv) {
+    (void) argc;
+    if (!keep_admits(context, argv[0])) return;
+    sqlite3_int64 column = sqlite3_value_int64(argv[4]);
+    int rc = keep_read_row(sqlite3_value_int64(argv[1]), sqlite3_value_int64(argv[2]), sqlite3_value_int64(argv[3]));
+    if (rc == SQLITE_OK && (column < 0 || column >= keep.read_columns)) rc = SQLITE_NOTFOUND;
+    if (rc != SQLITE_OK) keep_error(context, "a kept value could not be read", rc);
+    else sqlite3_result_value(context, sqlite3_column_value(keep.read, (int) column));
+}
+#endif
+
 #ifdef _WIN32
 __declspec(dllexport)
 #endif
@@ -1126,6 +1485,15 @@ int sqlite3_sqliteexplorer_init(sqlite3 *db, char **error, const sqlite3_api_rou
 #ifndef __EMSCRIPTEN__
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_console_row", -1,
         SQLITE_UTF8 | SQLITE_DIRECTONLY | SQLITE_DETERMINISTIC, 0, console_row, 0, 0, 0);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_file_read", 0, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, file_read, 0, 0, 0);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_keep_claim", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, keep_claim, 0, 0, 0);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_keep_begin", 2, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, keep_begin, 0, 0, 0);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_keep_commit", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, keep_commit, 0, 0, 0);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_keep_rollback", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, keep_rollback, 0, 0, 0);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_keep_clear", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, keep_clear, 0, 0, 0);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_keep_bytes", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, keep_bytes, 0, 0, 0);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_keep_rows", -1, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, 0, keep_rows_step, keep_rows_final, 0);
+    if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_keep_value", 5, SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, keep_value, 0, 0, 0);
 #endif
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_key_order", -1,
         SQLITE_UTF8 | SQLITE_DIRECTONLY, 0, 0, key_order_step, key_order_final, 0);
@@ -1133,6 +1501,10 @@ int sqlite3_sqliteexplorer_init(sqlite3 *db, char **error, const sqlite3_api_rou
     if (rc == SQLITE_OK) rc = sqlite3_create_function_v2(db, "sqlite_explorer_like_any", -1,
         SQLITE_UTF8 | SQLITE_DIRECTONLY | SQLITE_DETERMINISTIC,
         sqlite3_compileoption_used("LIKE_DOESNT_MATCH_BLOBS") ? 0 : (void *) db, like_any, 0, 0, 0);
+#if !defined(__EMSCRIPTEN__) && !defined(SQLITE_CORE)
+    /* The kept rows (keep) outlive this connection, and the library with them. */
+    if (rc == SQLITE_OK) rc = SQLITE_OK_LOAD_PERMANENTLY;
+#endif
     return rc;
 }
 
