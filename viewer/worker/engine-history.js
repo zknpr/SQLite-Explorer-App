@@ -646,6 +646,27 @@ export function createEngineHistory(env) {
   }
 
   /**
+   * A stored key has values in order. Keep what those values name with the
+   * entry, since another program can rebuild the table between transactions.
+   * An INTEGER PRIMARY KEY names the rowid just as a declared key names its
+   * members. A table with only the intrinsic rowid has no such column.
+   */
+  function historyIdentity(table, identity) {
+    if (identity.kind === 'rowid') return { identity: 'rowid', width: 1, key: env.rowIdAliasColumn(table) ?? null };
+    const key = identity.columns.map(({ identifier, declaredType, collation }) => [identifier, declaredType, collation ?? null]);
+    return { identity: 'primaryKey', width: key.length, key };
+  }
+
+  function sameIdentity({ table, meta }, identity) {
+    if (identity.kind !== meta.identity) return false;
+    if (identity.kind === 'rowid') return meta.key === (env.rowIdAliasColumn(table) ?? null);
+    return identity.columns.length === meta.width && identity.columns.every(({ identifier, declaredType, collation }, i) => {
+      const [name, type, collate] = meta.key[i];
+      return name === identifier && type === declaredType && collate === (collation ?? null);
+    });
+  }
+
+  /**
    * The request's identity element e.id (JSON) matched against t's row, the way
    * buildRecordIdentityPredicate matches a record id: a rowid by value; a key
    * member under its key collation, with the value's affinity dropped (unary
@@ -940,7 +961,7 @@ export function createEngineHistory(env) {
           st.run('UPDATE ' + H + ' AS h SET o = x.r FROM (SELECT seq, row_number() OVER (ORDER BY g, seq) AS r FROM ' + H + ') AS x WHERE x.seq = h.seq', []);
         }
       }
-      const meta = { kind: 'cells', columns, n, rows, moves, keyIndices, identity: identity.kind, width: idn.width, rowGrouped, shared: shape !== null };
+      const meta = { kind: 'cells', columns, n, rows, moves, keyIndices, ...historyIdentity(table, identity), rowGrouped, shared: shape !== null };
       if (ordered) orderedPass(st, H, meta, ctx, 'edit');
       else setBasedPass(st, H, meta, ctx, 'edit');
       // What SQLite stored, after affinity and any key move: the next undo's guard.
@@ -1219,7 +1240,7 @@ export function createEngineHistory(env) {
         if (entry.kind !== 'cells') throw new Error('History entry ' + id + ' is not a cell edit');
         const meta = entry.meta;
         const ctx = resolve(entry.table);
-        if (ctx.identity.kind !== meta.identity || identitySql(ctx.identity).width !== meta.width) {
+        if (!sameIdentity(entry, ctx.identity)) {
           throw new CellHistoryConflictError(entry.table, meta.columns);
         }
         ctx.refuseOtherRows(meta.columns);
@@ -1568,11 +1589,16 @@ export function createEngineHistory(env) {
   function validMeta(kind, meta) {
     if (meta === null || typeof meta !== 'object' || Array.isArray(meta) || meta.kind !== kind) return false;
     if (typeof meta.bytes !== 'number' || !Number.isFinite(meta.bytes) || meta.bytes < 0 || !isCount(meta.n)) return false;
+    if (!IDENTITY_KINDS.includes(meta.identity) || !Number.isSafeInteger(meta.width) || meta.width < 1 || meta.width > 2000) return false;
+    if (meta.identity === 'rowid') {
+      if (meta.width !== 1 || (meta.key !== null && typeof meta.key !== 'string')) return false;
+    } else if (!Array.isArray(meta.key) || meta.key.length !== meta.width || !meta.key.every(member =>
+      Array.isArray(member) && member.length === 3 && typeof member[0] === 'string' && typeof member[1] === 'string'
+        && (member[2] === null || typeof member[2] === 'string'))) return false;
     if (kind === 'cells-js') return true;
     // Kept in its shape's shared tables (true), or in a table of its own.
     if (meta.shared !== undefined && typeof meta.shared !== 'boolean') return false;
     if (!Array.isArray(meta.columns) || !meta.columns.every((c) => typeof c === 'string')) return false;
-    if (!IDENTITY_KINDS.includes(meta.identity) || !Number.isSafeInteger(meta.width) || meta.width < 1 || meta.width > 2000) return false;
     if (kind === 'rows') return meta.op === 'delete' || meta.op === 'insert';
     if (kind !== 'cells') return false;
     const C = meta.columns.length;
@@ -1752,7 +1778,7 @@ export function createEngineHistory(env) {
       }
       bytes ??= ctx.entryBytes(Number(st.rows('SELECT coalesce(sum(' +
         (joinExpressionTerms(imageColumns(columns).map((c) => valueBytesSql('x.' + c)), '+') || '0') + '), 0) FROM ' + H + ' AS x', [])[0][0]), n);
-      const meta = { kind: 'rows', op: 'delete', n, identity: identity.kind, width: idn.width, bytes, shared: shape !== null };
+      const meta = { kind: 'rows', op: 'delete', n, ...historyIdentity(table, identity), bytes, shared: shape !== null };
       if (shape) storeShared(st, shape, id, n, ctx.missingRows);
       admitEntry(st, id, 'rows', table, rowMetaText(texts, meta), bytes);
       named.set(id, { kind: 'rows', table, columns });
@@ -1792,7 +1818,7 @@ export function createEngineHistory(env) {
       const H = rowHistoryTable(st, shape, id, idn, columns);
       if (captureRows(st, H, texts, request.ids, ctx) !== n) throw ctx.missingRows();
       if (identity.kind === 'primaryKey' && capturedOtherKeys(st, H, identity, request.ids) !== 0) throw ctx.missingRows();
-      const meta = { kind: 'rows', op: 'insert', n, identity: identity.kind, width: idn.width, bytes, shared: shape !== null };
+      const meta = { kind: 'rows', op: 'insert', n, ...historyIdentity(table, identity), bytes, shared: shape !== null };
       if (shape) storeShared(st, shape, id, n, ctx.missingRows);
       admitEntry(st, id, 'rows', table, rowMetaText(texts, meta), bytes);
       named.set(id, { kind: 'rows', table, columns });
@@ -1818,7 +1844,7 @@ export function createEngineHistory(env) {
       const ctx = resolve(entry.table);
       const { identity } = ctx;
       const idn = identitySql(identity);
-      if (identity.kind !== meta.identity || idn.width !== meta.width ||
+      if (!sameIdentity(entry, identity) ||
           ctx.columns.length !== meta.columns.length || ctx.columns.some((c, i) => c !== meta.columns[i])) {
         throw new RowHistoryConflictError(entry.table);
       }
@@ -1915,7 +1941,7 @@ export function createEngineHistory(env) {
    * Runs inside the caller's savepoint, so the edit and its history land or
    * fail together.
    */
-  function keepJsCells(table, cellsJson, count, bytes) {
+  function keepJsCells(table, identity, cellsJson, count, bytes) {
     const st = env.statements();
     try {
       ensureTemp(st);
@@ -1926,7 +1952,7 @@ export function createEngineHistory(env) {
       if (env.changes() !== count) throw new Error('Could not keep the history of an edit of ' + table);
       // At least what it stores, whatever the caller's estimate.
       const charged = Math.max(bytes, Number(st.rows('SELECT coalesce(sum(octet_length(cell)), 0) FROM ' + H, [])[0][0]));
-      admitEntry(st, id, 'cells-js', table, JSON.stringify({ kind: 'cells-js', n: count, bytes: charged }), charged);
+      admitEntry(st, id, 'cells-js', table, JSON.stringify({ kind: 'cells-js', n: count, bytes: charged, ...historyIdentity(table, identity) }), charged);
       named.set(id, { kind: 'cells', table, columns: [] });
       return { id, bytes: charged };
     } finally {
@@ -1935,11 +1961,11 @@ export function createEngineHistory(env) {
   }
 
   /** The cells keepJsCells kept, in order, as their JSON texts; null when the history is gone. */
-  function readJsCells(id) {
+  function readJsCells(id, identity) {
     const st = env.statements();
     try {
       const entry = catalogEntry(st, id);
-      if (!entry || entry.kind !== 'cells-js') return null;
+      if (!entry || entry.kind !== 'cells-js' || !sameIdentity(entry, identity)) return null;
       const rows = st.rows('SELECT cell FROM ' + entryTable(id) + ' ORDER BY seq', []);
       if (rows.length !== entry.meta.n) return null;
       return { table: entry.table, cells: rows.map((row) => String(row[0])) };

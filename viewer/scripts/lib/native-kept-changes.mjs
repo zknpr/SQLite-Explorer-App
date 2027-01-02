@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
+import { encodePrimaryKeyRecordId } from '../../src/core/row-identity.ts';
 import { cellEditArgs, rowDeleteArgs } from './native-sidecar-lane.mjs';
 import { client, runKeptRandomCase } from './native-kept-random.mjs';
 import { withoutLog } from './native-lost-session.mjs';
@@ -31,6 +32,38 @@ const refusal = ({ message, own, ...rest }) => {
 };
 
 const CASES = [
+    ...[
+        ['rowid alias', 'k1', 'k2', false],
+        ['declared key', 'k1', 'k2', true],
+        ['key order', 'k1, k2', 'k2, k1', true],
+        ['key collation', 'k1, k2', 'k1 COLLATE NOCASE, k2', true]
+    ].flatMap(([name, from, to, without]) => ['edit', 'JSON merge', 'delete', 'insert'].map(operation => ({
+        name: 'the ' + name + ' of a restored ' + operation,
+        async run({ change, side, other, lose, restore, save }) {
+            const create = key => 'CREATE TABLE k(k1 INTEGER, k2 INTEGER, v TEXT, PRIMARY KEY(' + key + '))' +
+                (without ? ' WITHOUT ROWID' : '') + "; INSERT INTO k VALUES (1, 2, '{}'), (2, 1, '{}')";
+            const disk = () => other.prepare('SELECT * FROM k ORDER BY k1').all().map(row => Object.values(row));
+            const initial = [[1, 2, '{}'], [2, 1, '{}']];
+            other.exec(create(from));
+            const names = from.split(', ');
+            const id = without ? encodePrimaryKeyRecordId(names.map((identifier, index) =>
+                ({ identifier, declaredType: 'INTEGER', position: index + 1 })), names.map((_, index) => BigInt(index + 1))) : 1;
+            if (operation === 'delete') await change('deleteRows', rowDeleteArgs('k', [id]));
+            else if (operation === 'insert') await change('insertRowWithHistory', ['k', { k1: 3, k2: 4, v: 'new' }]);
+            else await change('updateCellBatch', cellEditArgs('k', [{ rowId: id, column: 'v', value: '{"a":1}',
+                ...(operation === 'JSON merge' ? { operation: 'json_patch' } : {}) }]));
+            const expected = await side.rows('SELECT * FROM k ORDER BY k1');
+            await lose();
+            other.exec('DROP TABLE k; ' + create(to));
+            same(refusal(await restore()), { state: 'refused', code: 'conflict', of: 1, open: false }, 'changed key');
+            same(disk(), initial, 'the file');
+            other.exec('DROP TABLE k; ' + create(from));
+            same(await restore(), restored(1, 1, null, [1]), 'original key');
+            same(disk(), initial, 'before Save');
+            await save();
+            same(disk(), expected, 'after Save');
+        }
+    }))),
     {
         name: 'edits, a delete, an insert, an import and an undo come back, and the next Save writes them',
         async run({ edit, change, undo, codes, lose, restore, save, file }) {

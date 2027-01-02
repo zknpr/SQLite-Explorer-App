@@ -11247,6 +11247,7 @@ const engineHistory = createEngineHistory({
   // shared small-entry tables (a large limit) or none of them (0).
   smallEntryLimit: self.__sqliteExplorerHistorySmallEntryLimit,
   statements: createHistoryStatementCache,
+  rowIdAliasColumn: factRowIdAliasColumn,
   changes: readChangesCount,
   savepoint: createViewSavepointName,
   rollbackSavepoint: safeRollbackSavepoint,
@@ -11763,7 +11764,7 @@ async function updateCellBatchKeepingJsHistory(table, request, identity, textEnc
     // What the tracker charged such an entry when the page held it.
     const budget = resolveUndoBudget(maxUndoSnapshotBytes, 'Batch update');
     const bytes = (budget?.limit?.reservedBytes ?? 0) + estimateUndoMemoryBytes(results.map(result => [result.priorState, result.postState]));
-    const kept = engineHistory.keepJsCells(table, JSON.stringify(cells.map(cell => JSON.stringify(cell))), cells.length, bytes);
+    const kept = engineHistory.keepJsCells(table, identity, JSON.stringify(cells.map(cell => JSON.stringify(cell))), cells.length, bytes);
     // The rows whose identity moved, named by the index of their first cell.
     const firstIndex = new Map();
     updates.forEach((update, index) => { if (!firstIndex.has(String(update.rowId))) firstIndex.set(String(update.rowId), index); });
@@ -11906,7 +11907,7 @@ async function replayHistoryEntry(id, phase, page) {
     throw new HistoryEntryGoneError(known?.table, 'cells');
   }
   if (found.kind === 'cells-js') {
-    const kept = engineHistory.readJsCells(id);
+    const kept = engineHistory.readJsCells(id, await factTableIdentity(found.table));
     if (!kept) throw new CellHistoryConflictError(found.table, []);
     const affectedCells = kept.cells.map(text => {
       const cell = JSON.parse(text);

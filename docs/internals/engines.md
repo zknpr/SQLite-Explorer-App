@@ -557,7 +557,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   restore too, with one that never does: what the user is told, sees, can undo and finds in the file.
 - **`restoreUnsavedChanges`** (no argument, never `inSession`) begins a deferred transaction, writes the entries back
   into TEMP, held to what an entry in TEMP is (`restoreKept`: `validMeta`, the row counts, the shape's tables), and runs
-  the list through the worker's own undo and redo, which write only where the recorded value still stands. So another
+  the list through the worker's own undo and redo. All three kinds of history entry keep the identity a key
+  named when the entry was made (`engine-history.js` `historyIdentity`). A changed INTEGER PRIMARY KEY alias or
+  a change to the names, order, declared types or collations of a WITHOUT ROWID key refuses replay as a
+  conflict (`sameIdentity`). The worker writes only where the recorded value still stands. So another
   program's later writes elsewhere stay, and one to the same cell refuses the whole. An entry the page no longer holds
   is dropped again once it is replayed. What comes back is a state the transaction had, all of the list or nothing,
   and is as unsaved as it was: only a Save writes it, and the next loss can be put back again. Its answer (always with
