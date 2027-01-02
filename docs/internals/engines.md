@@ -567,6 +567,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   refuses both shell export routes until a pending restore or a conflict is settled. Save Full checks
   for held or lost changes before its read, when its snapshot opens and again once it closes, before
   sending bytes to the dialog. The inspector can still read a file while changes are held.
+  A cell snapshot only admits its own reads and close. A close therefore runs before a pending
+  file check. If it gets no answer the host remembers the snapshot by id and finishes that close
+  in the next turn (`finishCellClose`). The worker acknowledges a second close by the same id.
   The native lane's `lost-session` cases hold this, and its `host-random` runs
   (`native-host-random.mjs`) compare the host over a sidecar that loses its transaction at random calls, inside a
   restore too, with one that never does: what the user is told, sees, can undo and finds in the file.

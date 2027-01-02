@@ -268,6 +268,97 @@ const CASES = [
             same([codes(), host.hasUnsavedChanges()], ['first two c', false], 'the file');
         }
     },
+    ...['close', 'file check', 'edit'].map(what => ({
+        name: 'the edit and its undo history after a missed answer to the ' + what,
+        async run({ host, edit, bridge, call, codes, page }) {
+            same(await edit(1, 'first'), 'ok', 'the original edit');
+            const { nativeRpc } = bridge;
+            let away = what !== 'edit';
+            let missed = false;
+            let edits = 0;
+            const target = what === 'edit' ? 'updateCellBatch' : what === 'close' ? 'closeCellReadSession' : 'ping';
+            bridge.nativeRpc = async (id, json) => {
+                const { targetMethod } = JSON.parse(json).content;
+                if (away && (targetMethod === 'getTableInfo' || targetMethod === 'closeCellReadSession')) {
+                    away = false;
+                    throw new Error('ERR_NATIVE_FILE_UNREACHABLE: file away');
+                }
+                if (targetMethod === 'updateCellBatch') edits++;
+                const answer = await nativeRpc(id, json);
+                if (!missed && targetMethod === target) {
+                    missed = true;
+                    throw new Error('ERR_NATIVE_RPC_TIMEOUT: no answer');
+                }
+                return answer;
+            };
+            if (what === 'close') {
+                const { sessionId } = await host.invoke('openCellReadSession', [{ table: 't', rowId: 1, column: 'code' }]);
+                refusedFor(await call('closeCellReadSession', sessionId), /file away/, 'the close');
+            }
+            if (what === 'file check') refusedFor(await call('getTableInfo', 't'), /file away/, 'while away');
+            const result = await edit(2, 'second');
+            const sent = what === 'edit';
+            same([missed, edits, await page(), codes()], [true, sent ? 1 : 0, sent ? 'first second c' : 'first b c', 'a b c'], 'what ran');
+            same((await host.invoke('triggerUndo', [])).performed, !sent, 'undo of the first edit');
+            refusedFor(result, sent ? /may have been applied/ : /TIMEOUT/, 'the second edit');
+        }
+    })),
+    ...['read', 'close', 'close twice', 'Save Full read', 'Save Full close', 'Save Full lost answer'].map(what => ({
+        name: 'close the snapshot before checking the file after an interruption of ' + what,
+        async run({ host, edit, bridge, call, codes }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            const { nativeRpc } = bridge;
+            const order = [];
+            let dialogs = 0;
+            let remaining = what === 'close twice' ? 2 : 1;
+            bridge.saveFileAs = async name => { dialogs++; return name; };
+            bridge.nativeRpc = async (id, json) => {
+                const { targetMethod, payload } = JSON.parse(json).content;
+                order.push(targetMethod === 'runQuery' ? payload[0] : targetMethod);
+                if (remaining > 0 && targetMethod === (what.endsWith('read') ? 'readCellChunk' : 'closeCellReadSession')) {
+                    remaining--;
+                    if (what.endsWith('lost answer')) {
+                        await nativeRpc(id, json);
+                        throw new Error('ERR_NATIVE_RPC_TIMEOUT: no answer');
+                    }
+                    throw new Error('ERR_NATIVE_FILE_UNREACHABLE: file away');
+                }
+                return nativeRpc(id, json);
+            };
+            if (what.startsWith('Save Full')) {
+                refusedFor(await call('openCellEditor', { table: 't' }, 1, 'code', null, { download: true }),
+                    what.endsWith('lost answer') ? /no answer/ : /file away/, 'download');
+            } else {
+                const { sessionId } = await host.invoke('openCellReadSession', [{ table: 't', rowId: 1, column: 'code' }]);
+                if (what === 'read') refusedFor(await call('readCellChunk', sessionId, 0, 100), /file away/, 'the read');
+                else refusedFor(await call('closeCellReadSession', sessionId), /file away/, 'the close');
+                if (what === 'close twice') {
+                    refusedFor(await host.saveToDisk().then(() => 'ok', error => error.message), /file away/, 'Save while away');
+                } else same(await call('closeCellReadSession', sessionId), 'ok', 'the close on return');
+            }
+            same([remaining, codes(), host.hasUnsavedChanges(), dialogs], [0, 'a b c', true, 0], 'before Save');
+            same((await host.saveToDisk()).success, true, 'Save');
+            const close = order.lastIndexOf('closeCellReadSession');
+            if (!what.endsWith('lost answer')) same(order.slice(close), ['closeCellReadSession', 'ping', 'COMMIT'], 'the file check');
+            same([codes(), host.hasUnsavedChanges()], ['first b c', false], 'after Save');
+            bridge.nativeExportDatabase = async () => ({ success: false });
+            same((await host.invoke('exportDb', ['x.db'])).cancelled, true, 'the database export can open its dialog');
+        }
+    })),
+    {
+        name: 'acknowledging the close of an earlier snapshot leaves the current one open',
+        async run({ host, call, bridge }) {
+            const open = () => host.invoke('openCellReadSession', [{ table: 't', rowId: 1, column: 'code' }]);
+            const first = await open();
+            await host.invoke('closeCellReadSession', [first.sessionId]);
+            const second = await open();
+            await host.invoke('closeCellReadSession', [first.sessionId]);
+            bridge.nativeExportDatabase = async () => ({ success: false });
+            refusedFor(await call('exportDb', 'x.db'), /snapshot is active/, 'the database export');
+            await host.invoke('closeCellReadSession', [second.sessionId]);
+            same((await host.invoke('exportDb', ['x.db'])).cancelled, true, 'after the second snapshot');
+        }
+    },
     ...['restored', 'held', 'partly restored'].map(outcome => ({
         name: 'Save Full queued while the changes are being ' + outcome,
         async run({ host, edit, bridge, other, codes, held, partly }) {

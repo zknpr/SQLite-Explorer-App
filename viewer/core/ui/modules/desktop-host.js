@@ -673,7 +673,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // here because the sidecar serves exportDatabase ABOVE that guard:
             // the host refuses native exports while a session is open, with the
             // worker's own message, so both engines answer identically.
-            cellReadSessionOpen: false,
+            cellReadSession: null,
             // The boot placeholder: an empty in-memory database nobody asked
             // for. Replaced (not accumulated) by the first real open.
             isScratch: isScratch === true,
@@ -692,7 +692,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     /** What an engine and its open session give an entry (createEntry, initializeWorkerDatabase); the rest is the tab's own. */
     const ENGINE_SESSION_FIELDS = ['engine', 'worker', 'sharedWords', 'nativeDbId', 'nativeBoundPath', 'canonicalPath',
         'connectionInfo', 'leftNativeForTables', 'copyOfLocked', 'moduleCandidates', 'queryTimeoutMs', 'rowPageTables',
-        'cellReadSessionOpen', 'nativeTxnOpen', 'sessionBegin', 'failedCommit', 'lostSessions', 'reopened', 'retryOpen'];
+        'cellReadSession', 'nativeTxnOpen', 'sessionBegin', 'failedCommit', 'lostSessions', 'reopened', 'retryOpen'];
 
     const hasNativeBridge = () =>
         typeof bridge.nativeAvailable === 'function'
@@ -1293,6 +1293,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     function runNativeTurn(entry, method, send, args = []) {
         countGivesWay(entry, method, args);
         const issuedTo = entry.nativeDbId;
+        let started = false;
         const run = () => {
             if (entry.invalidatedError) throw entry.invalidatedError;
             if (entry.engine !== 'native' || entry.nativeDbId === null || entry.nativeDbId !== issuedTo) {
@@ -1302,15 +1303,32 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             if (entry.held && !ANSWERED_WHILE_HELD.has(method) && !(method === 'runQuery' && args[0] === 'ROLLBACK')) {
                 throw refusedWhileHeld(entry);
             }
+            started = true;
             return send(issuedTo);
         };
-        const turn = entry.nativeQueue.then(() => {
-            if (entry.retryOpen && runsOn(entry, issuedTo) && method !== 'initializeDatabase' && method !== 'restoreUnsavedChanges') {
+        const closing = method === 'closeCellReadSession';
+        const checked = () => {
+            // A snapshot refuses the file check itself. Close it first, leaving
+            // the check due before the next ordinary call on this connection.
+            if (entry.retryOpen && !closing && runsOn(entry, issuedTo) && method !== 'initializeDatabase' && method !== 'restoreUnsavedChanges') {
                 return retryOpening(entry, issuedTo).then(run);
             }
             return run();
+        };
+        const turn = entry.nativeQueue.then(() => {
+            if (entry.cellReadSession?.retry && !closing && method !== 'initializeDatabase' && runsOn(entry, issuedTo)) {
+                return finishCellClose(entry, issuedTo, entry.cellReadSession).then(checked);
+            }
+            return checked();
         }).catch((error) => {
-            if (!isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE')) throw error;
+            if (closing && answerWasLost(error) && runsOn(entry, issuedTo) && entry.cellReadSession?.id === args[0]
+                && typeof args[0] === 'string') entry.cellReadSession.retry = true;
+            if (!isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE')) {
+                // A missing answer to the close or file check is not a
+                // missing answer to a change that never reached send().
+                if (!started && answerWasLost(error)) throw new Error(errorText(error), { cause: error });
+                throw error;
+            }
             // The sidecar may never have seen the drive go. Check the handle
             // before a new change can run entirely from SQLite's cache.
             if (runsOn(entry, issuedTo) && !entry.held) entry.retryOpen ??= 'check';
@@ -1319,6 +1337,27 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         entry.nativeQueue = turn.then(() => undefined, () => undefined);
         return turn;
     }
+
+    /**
+     * The inspector and Save Full both release their snapshot even on a failed
+     * read. If that close got no answer, finish it in the next native turn.
+     * The worker acknowledges an already closed or expired session by id.
+     */
+    async function finishCellClose(entry, nativeDbId, session) {
+        const method = 'closeCellReadSession';
+        let reply;
+        try {
+            reply = await callInTurn(entry, nativeDbId, method, [session.id]);
+        } catch (error) {
+            throw nativeCallFailed(entry, nativeDbId, method, error);
+        }
+        await hearOfLoss(entry, nativeDbId, reply, method);
+        if (reply.success !== true) throw new Error(reply.errorMessage || FILE_NOT_READY);
+        if (entry.cellReadSession === session) entry.cellReadSession = null;
+    }
+
+    /** A close already requested can finish in the next turn. */
+    const snapshotActive = entry => entry.cellReadSession !== null && !entry.cellReadSession.retry;
 
     // ---- row counts --------------------------------------------------------
     // COUNT(*) can read a whole table, and an engine answers one call at a
@@ -1369,7 +1408,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * waits and is asked again. The flag can outlast a session the engine
      * expired, so countWaits still ends and the engine decides.
      */
-    const besideSnapshot = (entry) => entry.cellReadSessionOpen && !entry.invalidatedError && databases.has(entry.dbId);
+    const besideSnapshot = (entry) => snapshotActive(entry) && !entry.invalidatedError && databases.has(entry.dbId);
 
     async function runCount(entry, count, [table, options]) {
         for (let again = false; ; again = true) {
@@ -1724,7 +1763,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         replaceTracker(entry, { dropOld: false });
         // initializeDatabase closes any open cell read session worker-side and
         // opens a fresh engine session with no transaction.
-        entry.cellReadSessionOpen = false;
+        entry.cellReadSession = null;
         entry.nativeTxnOpen = false;
         entry.sessionBegin = null;
         entry.failedCommit = null;
@@ -2016,7 +2055,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             entry.reopened = { count: answer.reopened, awaitingHistory: true };
             entry.connectionGeneration += 1;
             entry.rowPageTables = undefined;
-            entry.cellReadSessionOpen = false;
+            entry.cellReadSession = null;
         }
         answer = withUnheard(entry, nativeDbId, answer);
         if (answer?.state === 'standing' && answer.open && REPLAYS.has(method)) {
@@ -3635,7 +3674,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         // invalidated entry and sends nothing).
         replaceTracker(entry, { dropOld: false });
         entry.nativeTxnOpen = false;
-        entry.cellReadSessionOpen = false;
+        entry.cellReadSession = null;
         failEntryPendingCalls(entry, error);
         // The sidecar's open transaction targeted the orphaned inode; closing
         // it rolls that back by journal semantics and releases the shell's
@@ -3909,7 +3948,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const later = () => { wait.timer = setTimeout(() => { void tryAgain(); }, SAVE_RETRY_MS); };
         const tryAgain = async () => {
             // A cell read session's own transaction refuses a COMMIT.
-            if (entry.turns.size > 0 || entry.comingChanges.size > 0 || entry.saveHolds > 0 || entry.cellReadSessionOpen
+            if (entry.turns.size > 0 || entry.comingChanges.size > 0 || entry.saveHolds > 0 || snapshotActive(entry)
                 || [...pendingCalls.values()].some(call => call.dbId === entry.dbId)) {
                 later();
                 return;
@@ -4970,7 +5009,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // The sidecar answers exportDatabase at its dispatch layer,
                 // above the worker's cell-read-session guard — replicate the
                 // refusal here so both engines answer identically.
-                if (entry.cellReadSessionOpen) {
+                if (snapshotActive(entry)) {
                     throw new Error('A cell read snapshot is active; close it before another database operation');
                 }
                 if (entry.nativeTxnOpen) {
@@ -5018,7 +5057,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             ready?.();
             // Bind the complete read to this entry, even if the active tab changes.
             const session = await callWorker(entry, 'openCellReadSession', [{ table: params?.table, rowId, column }], { beforeSend: ready });
-            entry.cellReadSessionOpen = true;
+            entry.cellReadSession = { id: session.sessionId };
             let bytes;
             let readError;
             try {
@@ -5052,7 +5091,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // visible and keeps the native export guard armed.
             try {
                 await callWorker(entry, 'closeCellReadSession', [session.sessionId]);
-                entry.cellReadSessionOpen = false;
+                if (entry.cellReadSession?.id === session.sessionId) entry.cellReadSession = null;
             } catch (error) {
                 if (readError) throw new AggregateError([readError, error], `${readError.message}; snapshot close failed: ${error.message}`);
                 throw error;
@@ -5541,7 +5580,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 // leave this stale-open; the inspector's eventual close (which
                 // the worker tolerates for expired sessions) re-syncs it.
                 const result = await callWorker(entry, method, args);
-                entry.cellReadSessionOpen = method === 'openCellReadSession';
+                if (method === 'openCellReadSession') entry.cellReadSession = { id: result.sessionId };
+                else if (entry.cellReadSession?.id === args[0]) entry.cellReadSession = null;
                 return result;
             }
             if (method === 'runConsole') {
