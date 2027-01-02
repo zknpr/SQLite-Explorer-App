@@ -2392,10 +2392,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * engine ended theirs some other way, which is no Save.
      *
      * @param {'COMMIT' | 'ROLLBACK'} statement
-     * @param {{ lockWait?: boolean }} [options]
+     * @param {{ ended: Error }} [wait] The waiting Save whose turn this is.
      */
-    async function endSessionTxn(entry, statement, { lockWait } = {}) {
+    async function endSessionTxn(entry, statement, wait) {
         if (entry.engine !== 'native') return;
+        if (wait && entry.saveWait !== wait) throw wait.ended;
         const unsaved = () => statement === 'COMMIT' && entry.tracker.hasUncommittedChanges();
         const hadUnsaved = unsaved();
         if (!entry.nativeTxnOpen && !hadUnsaved) return;
@@ -2405,9 +2406,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         let sent = false;
         try {
             await callWorker(entry, 'runQuery', [statement], {
-                lockWait,
+                lockWait: wait ? false : undefined,
                 nativeContent: (content) => { ({ nativeSession: session, kept } = content); },
                 beforeSend: () => {
+                    // A check of the file can end the wait in this very turn.
+                    if (wait && entry.saveWait !== wait) throw wait.ended;
                     // A call ahead of it lost some of the changes: what is left is not what was to be saved.
                     if (statement === 'COMMIT' && hadUnsaved && entry.loss !== loss) throw entry.loss;
                     sent = true;
@@ -2415,6 +2418,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             });
         } catch (error) {
             // Never sent: the transaction and its changes are as they were.
+            if (!sent && wait && entry.saveWait !== wait) throw wait.ended;
             if (fileUnreachable(error)) {
                 keptPending.add(error);
                 throw error;
@@ -3760,7 +3764,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * export's save-first) already guards on `entry.currentPath`; the public
      * `host.saveToDisk` routes the path-less case to Save As instead.
      */
-    async function saveToDisk(entry, { lockWait, loss = entry.loss } = {}) {
+    async function saveToDisk(entry, { wait, loss = entry.loss } = {}) {
         if (!entry.currentPath) {
             throw new Error(
                 `"${entry.currentName}" has no file on disk yet — use Save As (host.saveToDisk `
@@ -3787,12 +3791,12 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             // Lost since it was asked for, while it waited its turn or for the
             // grid: with nothing left unsaved it would be called saved.
             if (entry.loss !== loss) throw entry.loss;
-            await endSessionTxn(entry, 'COMMIT', { lockWait });
+            await endSessionTxn(entry, 'COMMIT', wait);
             await entry.tracker.createCheckpoint();
             updateTitle();
             endSaveWait(entry);
             // Of a try the page hears in any case: it may have ended the wait since.
-            if (entry.saveLine !== null || lockWait === false) tellSave(entry, 'saved');
+            if (entry.saveLine !== null || wait) tellSave(entry, 'saved');
             return true;
         }
         // One write at a time: two images of one database written side by side
@@ -3882,7 +3886,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         endSaveWait(entry);
         const { tracker } = entry;
         const revision = tracker.getMutationRevision();
-        const wait = { timer: null };
+        const wait = { timer: null, ended: new Error('The waiting Save ended.') };
         entry.saveWait = wait;
         tellSave(entry, 'waiting');
         const later = () => { wait.timer = setTimeout(() => { void tryAgain(); }, SAVE_RETRY_MS); };
@@ -3899,8 +3903,9 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 return;
             }
             try {
-                await inTurn(entry, 'save', 'Save', () => saveToDisk(entry, { lockWait: false }));
+                await inTurn(entry, 'save', 'Save', () => saveToDisk(entry, { wait }));
             } catch (error) {
+                if (error === wait.ended) return;
                 if (saveLocked(error)) {
                     if (entry.saveWait === wait) later();
                     return;

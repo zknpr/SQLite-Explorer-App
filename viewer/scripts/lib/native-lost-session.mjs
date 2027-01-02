@@ -207,6 +207,40 @@ const CASES = [
         }
     })),
     {
+        name: 'a Save that stopped while checking the file waits for a new Save',
+        losing: true,
+        rollbackJournal: true,
+        async run({ host, edit, call, other, page, codes, bridge, loseNext, progress, dbPath }) {
+            const before = readFileSync(dbPath);
+            const { nativeRpc } = bridge;
+            let commits = 0;
+            let away = false;
+            bridge.nativeRpc = async (id, json) => {
+                if (away) throw new Error('ERR_NATIVE_FILE_UNREACHABLE: file away');
+                if (JSON.parse(json).content.payload?.[0] === 'COMMIT') commits++;
+                return nativeRpc(id, json);
+            };
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            other.exec('BEGIN; SELECT * FROM t');
+            try {
+                same((await host.saveToDisk(null, undefined, { waitForLock: true })).reason, 'waiting', 'the reader');
+                away = true;
+                refusedFor(await call('getTableInfo', 't'), /file away/, 'while away');
+                away = false;
+                await loseNext('header');
+            } finally { other.exec('ROLLBACK'); }
+            for (const end = Date.now() + 10000; progress.length < 2; await new Promise(resolve => setTimeout(resolve, 40))) {
+                if (Date.now() > end) throw new Error('Save kept waiting');
+            }
+            same(await page(), 'first b c', 'the edit after the check');
+            // SQLite can keep the pending lock after the refusal, which keeps out a new reader.
+            same([progress, commits, readFileSync(dbPath).equals(before), host.hasUnsavedChanges()],
+                [['waiting', 'stopped'], 1, true, true], 'before the next Save');
+            await host.saveToDisk();
+            same([commits, codes()], [2, 'first b c'], 'after the next Save');
+        }
+    },
+    {
         name: 'the file answers again on the same connection, with the entire transaction intact',
         losing: true,
         async run({ host, edit, page, codes, told, partly, loseNext, bridge }) {
@@ -732,7 +766,7 @@ export async function runLostSessionCases({ binary, scratch, note, only }) {
         checks++;
         await run(binary, scratch).then(() => note(true, label, ''), error => note(false, label, String(error?.message ?? error)));
     }
-    for (const [index, { name, run, losing }] of CASES.entries()) {
+    for (const [index, { name, run, losing, rollbackJournal }] of CASES.entries()) {
         const label = `lost-session/${name}`;
         if (only && !only.test(label)) continue;
         checks++;
@@ -764,11 +798,14 @@ export async function runLostSessionCases({ binary, scratch, note, only }) {
         const host = createDesktopHost({ bridge, createWorker: scratchWorker, confirmAction: async () => true });
         const told = [];
         const partly = [];
+        const progress = [];
         let holding = false;
         try {
             other.exec(TABLES);
+            if (rollbackJournal) other.exec('PRAGMA journal_mode = DELETE');
             await host.start();
             host.setWebviewMethods({ refreshContent: async () => ({ success: true }), changesLost: async (notice) => { told.push(notice); },
+                saveProgress: async (notice) => { progress.push(notice.state); },
                 changesPartlyBack: async (notice) => { partly.push(notice); }, changesHeld: async (notice) => { holding = notice.held; } });
             await host.openFromShellPath(dbPath);
             if ((await host.invoke('initialize', []))?.engine !== 'native') throw new Error('not opened natively');
@@ -777,7 +814,7 @@ export async function runLostSessionCases({ binary, scratch, note, only }) {
                 .rows.map(row => row[1]).join(' ');
             same(await page(), 'a b c', 'the first page');
             await run({
-                host, call, page, told, partly, other, refused, bridge,
+                host, call, page, told, partly, other, refused, bridge, progress, dbPath,
                 atCheck: (action) => { atCheck = action; },
                 // Only the shell gets this answer. Nothing on the page sees the loss yet.
                 async loseByExport() {

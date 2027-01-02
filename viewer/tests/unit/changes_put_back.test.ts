@@ -429,6 +429,32 @@ test('a Save that finds no transaction without a refusal before the call stays a
   assert.deepEqual([engine.saved, host.hasUnsavedChanges(), order().slice(-2)], [[], true, ['COMMIT', 'restoreUnsavedChanges']]);
 });
 
+for (const end of ['cancelled', 'stopped', 'changed']) {
+  test('a waiting Save ' + end + ' during its file check sends no COMMIT', async () => {
+    const { host, edit, lose, engine, states, order } = await keepingSession();
+    await edit('one');
+    engine.locked = true;
+    assert.equal((await host.saveToDisk(null, undefined, { waitForLock: true }) as any).reason, 'waiting');
+    engine.locked = false;
+    let change: Promise<unknown> | undefined;
+    engine.before = ({ targetMethod }) => {
+      if (targetMethod === 'getTableInfo') throw new Error('ERR_NATIVE_FILE_UNREACHABLE: file away');
+      if (targetMethod !== 'ping') return;
+      engine.before = undefined;
+      if (end === 'cancelled') host.cancelSave(host.activeDatabaseId()!);
+      if (end === 'stopped') lose();
+      if (end === 'changed') change = edit('two');
+    };
+    await assert.rejects(read(host), /file away/);
+    await new Promise(resolve => setTimeout(resolve, 800));
+    await change;
+    assert.ok(order().includes('ping'));
+    assert.deepEqual([states(), engine.commits().length, engine.saved, host.hasUnsavedChanges()], [['waiting', end], 1, [], true]);
+    await host.saveToDisk();
+    assert.deepEqual(engine.saved, [end === 'changed' ? 2 : 1]);
+  });
+}
+
 test('a waiting Save that meets a refusal before the call leaves the changes unsaved', async () => {
   const { host, edit, failNext, engine, states } = await keepingSession();
   await edit('one');

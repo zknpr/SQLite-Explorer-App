@@ -408,7 +408,8 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   open or the user is asked whether to close or refresh. It writes only what was there when Save was pressed: a
   change, an undo, a redo, a pragma change and a console run that may write end the wait as they are asked for
   (`takeTurn`), and so do a refresh, a close, a new Save and Cancel; a try whose history moved since the refusal
-  sends nothing. A refused try keeps the key order, and drops the facts as any failure does. The title, the tab and the shell say unsaved until it is through, and the footer has a line of
+  sends nothing. Each try checks that this same wait is still active just before sending COMMIT, after
+  any check of the file or recovery. A refused try keeps the key order, and drops the facts as any failure does. The title, the tab and the shell say unsaved until it is through, and the footer has a line of
   its own (`saveProgress`, `unsaved-notice.js`), with how it ended. Any other failure ends it and is told. An export
   that saves first is refused at once (`waitForLock` is the caller's choice) and starts no wait.
 - **Auto-Commit** (`instantCommit`, `desktop-host.js` `saveOnChange`). Each change is saved in its own turn
