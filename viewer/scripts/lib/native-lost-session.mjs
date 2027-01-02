@@ -268,6 +268,39 @@ const CASES = [
             same([codes(), host.hasUnsavedChanges()], ['first two c', false], 'the file');
         }
     },
+    ...['restored', 'held', 'partly restored'].map(outcome => ({
+        name: 'Save Full queued while the changes are being ' + outcome,
+        async run({ host, edit, bridge, other, codes, held, partly }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            if (outcome === 'partly restored') await host.invoke('runConsole', ["UPDATE t SET code = 'two' WHERE id = 2", {}]);
+            const { nativeRpc } = bridge;
+            const saved = [];
+            bridge.saveFileAs = async (name, bytes) => { saved.push(new TextDecoder().decode(bytes)); return name; };
+            const download = () => host.invoke('openCellEditor', [{ table: 't' }, 1, 'code', null, { download: true }])
+                .then(answer => answer.success, error => error.message);
+            let queued;
+            bridge.nativeRpc = async (id, json) => {
+                if (!queued && JSON.parse(json).content.targetMethod === 'restoreUnsavedChanges') {
+                    if (outcome === 'held') other.exec("UPDATE t SET code = 'theirs' WHERE id = 1");
+                    queued = download();
+                }
+                return nativeRpc(id, json);
+            };
+            await host.invoke('runConsole', ["INSERT OR ROLLBACK INTO t VALUES (2, 'x')", {}]);
+            const result = await queued;
+            same(saved, outcome === 'restored' ? ['first'] : [], 'at the dialog');
+            if (outcome === 'restored') same(result, true, 'download');
+            else refusedFor(result, outcome === 'held' ? /changed the same data/ : /Nothing was exported/, 'download');
+            same([held(), partly.length, codes(), host.hasUnsavedChanges()],
+                [outcome === 'held', outcome === 'partly restored' ? 1 : 0, outcome === 'held' ? 'theirs b c' : 'a b c', true], 'file and tab');
+            if (outcome === 'held') {
+                refusedFor(await download(), /changed the same data/, 'another download');
+                other.exec("UPDATE t SET code = 'a' WHERE id = 1");
+            }
+            await host.saveToDisk();
+            same(codes(), 'first b c', 'a new Save');
+        }
+    })),
     ...['page', 'cell'].map(read => ({
         name: 'the first ' + read + ' read after an interrupted copy sees the restored rows',
         losing: true,

@@ -5010,14 +5010,19 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             if (options.download !== true) {
                 return { success: false, message: 'Use the cell inspector to view this value, or Save Full to download its stored bytes.' };
             }
-            // The value in the file may not be the one that waits to come back.
-            if (entry.held) throw refusedWhileHeld(entry);
+            // An inspector may read the file while edits are held. Save Full
+            // needs the requested state, including after a queued snapshot or
+            // a loss reported by its close.
+            const { nativeDbId, loss } = entry;
+            const ready = entry.engine === 'native' ? () => checkExport(entry, nativeDbId, loss, 'Save Full') : undefined;
+            ready?.();
             // Bind the complete read to this entry, even if the active tab changes.
-            const session = await callWorker(entry, 'openCellReadSession', [{ table: params?.table, rowId, column }]);
+            const session = await callWorker(entry, 'openCellReadSession', [{ table: params?.table, rowId, column }], { beforeSend: ready });
             entry.cellReadSessionOpen = true;
             let bytes;
             let readError;
             try {
+                ready?.();
                 const size = session.metadata?.byteLength;
                 if (!Number.isSafeInteger(size) || size < 0 || size > DESKTOP_EXPORT_MAX_BYTES) {
                     throw new Error('Cell download exceeds the 512 MiB limit or has an invalid byte length.');
@@ -5053,6 +5058,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 throw error;
             }
             if (readError) throw readError;
+            ready?.();
             const extension = /^[a-z0-9]{1,8}$/i.test(options.type?.ext ?? '') ? options.type.ext
                 : session.metadata.storageClass === 'text' ? 'txt' : 'bin';
             const basename = `${params.table}_${column}`.replace(/[\\/:\x00-\x1f]/g, '_');

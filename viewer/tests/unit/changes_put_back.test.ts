@@ -559,6 +559,29 @@ test('a console timeout followed by a held restore keeps the database open witho
   assert.deepEqual(engine.saved, [1]);
 });
 
+for (const at of ['openCellReadSession', 'closeCellReadSession']) {
+  for (const recovery of ['held', 'partial']) test('Save Full at ' + at + ' with changes ' + recovery, async () => {
+    const { host, edit, bridge, answers, lose, order } = await keepingSession();
+    await edit('one');
+    await edit('two');
+    answers.push(recovery === 'held' ? refused('conflict') : part(1, 2));
+    const { nativeRpc } = bridge;
+    let interrupted = false;
+    let dialogs = 0;
+    bridge.nativeRpc = async (id: string, json: string) => {
+      const { targetMethod } = JSON.parse(json).content;
+      if (!interrupted && targetMethod === at) { interrupted = true; lose(); }
+      const reply = JSON.parse(await nativeRpc(id, json));
+      if (targetMethod === 'openCellReadSession') reply.content.data = { sessionId: 'snapshot', metadata: { byteLength: 0 } };
+      return JSON.stringify(reply);
+    };
+    bridge.saveFileAs = async () => { dialogs++; return 't.bin'; };
+    await assert.rejects(host.invoke('openCellEditor', [{ table: 't' }, 1, 'v', {}, { download: true }]),
+      recovery === 'held' ? /changed the same data/ : /Nothing was exported/);
+    assert.deepEqual([interrupted, order().filter(method => method === 'closeCellReadSession').length, dialogs], [true, 1, 0]);
+  });
+}
+
 for (const outcome of ['not sent', 'refused', 'unresponsive', 'no transaction', 'no state']) {
   test('a table export waits for confirmation of unsaved changes, check ' + outcome, async () => {
     const { host, edit, bridge, engine } = await keepingSession();
