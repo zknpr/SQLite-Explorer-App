@@ -2,35 +2,34 @@
 
 ## Unreleased
 
-- On the native engine, undoing every unsaved change now frees the file for other programs also when
-  queries ran in the SQL console in between. Before, the file stayed locked until the next Save. It
-  still does after a statement other than a `SELECT`, or a `VALUES` or `WITH` that only reads.
-- On Linux and Windows, when the app has crashed, each file opened while the system still holds the
-  crashed process starts a copy of the app. Files opened later now come to one of these copies as tabs,
-  if the process is gone within 30 seconds. Before, each of them started one more copy for as long as the
-  first was open.
-- The Batch Update panel now closes when the selection of its cells ends with an edit, a change in the
-  value window, a clear or a dropped column. Before, it stayed open with the old value, and its Apply did
-  nothing.
-- On the WebAssembly engine, a `BEGIN` in one SQL console run and a `ROLLBACK` in a later one no longer
-  mark the database as edited when it is as saved again, also where changes were made in between. Before,
-  every such `ROLLBACK` did. It still does where changes were already unsaved at the `BEGIN`, after a Save
-  in between, for a `ROLLBACK TO` a savepoint, and with `PRAGMA journal_mode = OFF`.
-- On the native engine, the app now keeps a copy of unsaved edits in memory. If a read fails or the
-  disk fills up during Save, it puts the edits back when it can. They stay unsaved. You can try Save
-  again. If another program has changed the same data, the app keeps your edits aside and offers
-  Try again and Discard changes below the table. Further edits, saves and exports wait until your
-  edits are back or you discard them.
-  Recovery stops at a write in the SQL console, a change to the schema or a view, or the limit on
-  the copy (256 MB). The app tells you how many changes came back. A table that could not be read
-  during the error can be read again without closing the database.
-- When a database folder moves, the app keeps your unsaved edits while it waits for the folder to
-  return. On a Mac, the native engine can also resume work when a drive returns with the same file
-  in the same place. You can save the edits it recovered. Reopening the file clears the undo history
-  from before the last Save. This drive recovery applies to rollback journals only. Databases in WAL
-  mode have to be opened again and lose their unsaved changes.
-- On the native engine, if SQLite rolls back the transaction in the middle of a change, the rest of
-  that change stops too. Previously, part of it could reach the file before Save.
+- The native engine now keeps a copy of unsaved edits in memory. If SQLite rolls them back after
+  a read error or a full disk during Save, the app puts back as many as it can, in order. They stay
+  unsaved. You can review them and try Save again.
+  Recovery stops at the first change the app cannot copy, such as a write in the SQL console, a
+  change to a table's structure, a view or a database setting, or an edit that would take the copy
+  over 256 MiB. The app tells you if any changes were lost.
+  If another program has changed the same data, the app keeps your edits aside and offers Try again
+  and Discard changes below the table. Further edits, saves and exports wait until your edits are
+  back or you discard them.
+- On a Mac, the native engine can resume work when a drive returns with the same database in the
+  same place. You can save the edits it recovered. If the app had to reopen the file, undo history
+  from before the last Save is gone. This was tested with disk images and rollback journals. If a
+  drive goes away with a database in WAL mode, you can lose all unsaved changes and have to reopen it.
+- If SQLite rolls back a transaction in the middle of a change, the native engine now stops the
+  rest of that change too. Previously, part of it could reach the file before Save.
+- On the native engine, undoing every unsaved change now frees the file for other programs even if
+  you ran queries in the SQL console in between. The console statements must all be `SELECT`,
+  `VALUES` or `WITH` queries that only read.
+- On Linux and Windows, opening files just after a crash can start several copies of the app while
+  the system still holds the crashed process. If it clears within 30 seconds, one copy now takes
+  over and opens later files as tabs.
+- The Batch Update panel now closes when editing or clearing cells, changing a value in the value
+  window or dropping a column ends the selection. Previously, the panel stayed open with the old
+  value and Apply did nothing.
+- On the WebAssembly engine, a `BEGIN` in one SQL console run and a `ROLLBACK` in a later one no
+  longer leave the database marked as edited when the rollback brings it back to its saved state.
+  The flag stays if you had unsaved changes at `BEGIN`, saved in between, used `ROLLBACK TO` a
+  savepoint or set `PRAGMA journal_mode = OFF`.
 
 ## 0.5.4
 
