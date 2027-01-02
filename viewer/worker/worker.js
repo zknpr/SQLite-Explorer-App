@@ -2420,7 +2420,9 @@ function settleHistoryDrops(context) {
   try {
     engineHistory.settleDrops();
   } catch (error) {
-    console.warn('[Worker] settling dropped history after ' + context + ' failed:', getErrorMessage(error));
+    const message = getErrorMessage(error);
+    console.warn('[Worker] settling dropped history after ' + context + ' failed:', message);
+    return message;
   }
 }
 
@@ -4300,12 +4302,12 @@ async function runConsole(sql, options = {}, cancellationFlag) {
     keyOrderConsoleDrops += 1;
     const counted = mutationMetadataAfterFailure();
     const markGone = consoleRunRolledBack(mark);
+    settleHistoryDrops('runConsole');
     // Again behind the last read: a failure there takes the transaction as one of the script's does.
     consoleTransaction.settle();
     const metadata = { ...counted, ...consoleMutation(consoleTransaction) };
     const rollback = consoleRollbackAnswer(consoleTransaction.state, markGone);
     const rolledBackLater = import.meta.env.DESKTOP_NATIVE_ENGINE && consoleTransaction.state.later;
-    settleHistoryDrops('runConsole');
     return fitConsoleAnswer({
       results: endRefused ? collected : [],
       error: message,
@@ -4332,13 +4334,18 @@ async function runConsole(sql, options = {}, cancellationFlag) {
   // after answers as the failure path does: its statements ran.
   const counted = mutationMetadataAfterFailure(consoleTransaction.lastCounters);
   const markGone = consoleRunRolledBack(mark);
-  // Behind every read of the run's own: a failure there takes the transaction as one of the script's does.
+  // Checking the history reads TEMP too. Only after it can we say which
+  // changes still stand, including writes after the run's own COMMIT.
+  const dropError = settleHistoryDrops('runConsole');
   consoleTransaction.settle();
   const metadata = { ...counted, ...consoleMutation(consoleTransaction) };
   const rollback = consoleRollbackAnswer(consoleTransaction.state, markGone);
-  settleHistoryDrops('runConsole');
+  const { byError, later } = consoleTransaction.state;
+  const failure = import.meta.env.DESKTOP_NATIVE_ENGINE && (byError || later)
+    ? { error: dropError || 'SQLite rolled back the transaction during the run.', ...(later ? { rolledBackLater: true } : {}) }
+    : {};
   const notice = consoleNotice(untimedWriteNotice(untimedPastDeadlineMs), ignoredForeignKeysNotice(ignoredForeignKeys));
-  return fitConsoleAnswer({ results, statementsSkipped, ...metadata, ...notice, ...rollback });
+  return fitConsoleAnswer({ results, statementsSkipped, ...metadata, ...notice, ...rollback, ...failure });
 }
 
 /**

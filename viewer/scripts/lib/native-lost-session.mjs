@@ -614,6 +614,39 @@ const CASES = [
             same(codes(), 'a b c', 'the file');
         }
     },
+    ...['kept', 'uninterrupted', 'COMMIT', 'ROLLBACK', 'statement error', 'COMMIT then error', 'mark', 'COMMIT then mark'].map(how => ({
+        name: 'the last read of a console write after Redo was cleared, ' + how,
+        losing: true,
+        async run({ host, edit, page, codes, told, partly, held, side }) {
+            same([await edit(1, 'first'), await edit(2, 'old')], ['ok', 'ok'], 'two edits');
+            same((await host.invoke('triggerUndo', [])).performed, true, 'undo');
+            same(await edit(3, 'third'), 'ok', 'a new edit clears redo');
+            // Send the drop of the second entry now, without waiting for a full batch.
+            const drop = await side.rpc(JSON.stringify({ channel: 'rpc', content: {
+                kind: 'invoke', messageId: 'lane_drop', targetMethod: 'dropHistoryEntries', payload: [[2]]
+            } }));
+            same(JSON.parse(drop).content.success, true, 'forget the undone edit');
+            const commit = how.startsWith('COMMIT');
+            const rollback = how === 'ROLLBACK';
+            const lose = how !== 'uninterrupted';
+            const end = commit ? 'COMMIT; ' : rollback ? 'ROLLBACK; ' : '';
+            const at = how.endsWith('mark') ? 'mark' : 'drops';
+            const write = "UPDATE t SET code = 'two' WHERE id = 2" + (lose ? " AND 'lose:" + at + ":1' <> ''" : '');
+            const sql = end + write + (how.endsWith('error') ? '; SELECT * FROM absent' : '');
+            const run = await host.invoke('runConsole', [sql, {}]);
+            if (lose) {
+                const why = at === 'mark' ? /rolled back the transaction/ : /disk I\/O error/;
+                refusedFor(run.error ?? 'ok', how.endsWith('error') ? /no such table/ : why, 'the console result');
+                refusedFor(run.notice ?? 'ok', end ? /rolled back what the run changed after/ : /This run changed nothing/, 'the notice');
+            } else same([run.error, run.mutated], [undefined, true], 'the write');
+            const expected = rollback ? 'a b c' : lose ? 'first b third' : 'first two third';
+            same([run.committed, run.pendingAtEnd, host.hasUnsavedChanges(), await page(), codes()],
+                [commit, !lose, !end, expected, commit ? 'first b third' : 'a b c'], 'after the run');
+            same([told, partly, held()], [[], [], false], 'no other loss');
+            await host.saveToDisk();
+            same([codes(), host.hasUnsavedChanges()], [expected, false], 'after Save');
+        }
+    })),
     ...['standalone', 'COMMIT', 'ROLLBACK', 'new transaction'].map(how => ({
         name: 'export after a completed write, ' + how,
         async run({ host, call, bridge, side, dbPath, codes, told, held, partly }) {

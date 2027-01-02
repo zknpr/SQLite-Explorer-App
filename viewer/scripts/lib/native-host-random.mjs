@@ -804,7 +804,7 @@ export async function runHostRandomCases({ binary, scratch, note }) {
         for (const result of results) if (result.status === 'rejected') throw result.reason;
     }
     await check('random runs of the host against a twin that loses nothing', async (one) => {
-        await batch([...first(24), 67, 271, 5631, 5653, 5896, 5994, 6045, 6342, 6642, 7808, 8209, 8284],
+        await batch([...first(24), 67, 271, 5631, 5653, 5896, 5994, 6045, 6342, 6642, 7808, 8209, 8284, 8405],
             seed => one(seed, { steps: seed === 8209 ? 60 : 30 }));
     }, { losses: 100, back: 40, partly: 4, gone: 10, held: 8, saves: 100, cut: 1 });
     await check('the file goes away during a read, a change or a Save', async one => {

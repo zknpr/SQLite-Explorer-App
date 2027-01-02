@@ -91,8 +91,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   the answer names its own, and what the host does then is below (The host and a lost session). A console run may end the transaction itself, so its frame counts only an end no statement of
   it asked for (a failed or an explained statement, a run refused before its first). A statement can lose it as it
   compiles, before it runs: a virtual table is opened then and reads its own tables (`trackConsoleTransaction`
-  `settle`). It can also go around a statement that succeeded, at a read of the run's own: the run then says
-  `rolledBackBy: 'error'` and that it changed nothing. The transaction a cell read session's own savepoint began holds no change, so its end is no loss
+  `settle`). It can also go around a statement that succeeded, at a read of the run's own, including its
+  last check of the console mark and the history it dropped. Only after these reads does the run answer.
+  It reports an error and says `rolledBackBy: 'error'` for the first transaction, or `rolledBackLater` for
+  changes after the run's own COMMIT or ROLLBACK. The transaction a cell read session's own savepoint began holds no change, so its end is no loss
   (`readBeganSession`); one that ends while the session only sits inside the unsaved changes' transaction is.
   A `COMMIT` that arrives before the host knows waits for recovery (below). A Save waits for what was asked for
   before it, and with the changes lost meanwhile nothing would be unsaved and it would answer "Saved". So a loss that
