@@ -268,6 +268,37 @@ const CASES = [
             same([codes(), host.hasUnsavedChanges()], ['first two c', false], 'the file');
         }
     },
+    ...['heard', 'missed'].map(how => ({
+        name: 'the file answers again after a partial restore, first answer ' + how,
+        losing: true,
+        async run({ host, edit, page, call, partly, codes, told, held, loseNext, bridge }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            await host.invoke('runConsole', ["UPDATE t SET code = 'two' WHERE id = 2", {}]);
+            const { nativeRpc } = bridge;
+            let first = true;
+            bridge.nativeRpc = async (id, json) => {
+                const reply = await nativeRpc(id, json);
+                if (first && JSON.parse(json).content.targetMethod === 'restoreUnsavedChanges') {
+                    first = false;
+                    if (how === 'missed') throw new Error('ERR_NATIVE_RPC_TIMEOUT: no restore answer');
+                }
+                return reply;
+            };
+            await loseNext();
+            refusedFor(await call('fetchTableData', ...BIG_PAGE), /disk I\/O error/, 'the read');
+            same([partly.length, held()], how === 'missed' ? [0, true] : [1, false], 'after the first restore');
+            if (held()) await host.tryHeldChanges(host.activeDatabaseId());
+            same([partly.length, held()], [1, false], 'after hearing the answer');
+            bridge.nativeRpc = async () => { throw new Error('ERR_NATIVE_FILE_UNREACHABLE: file away'); };
+            refusedFor(await page().then(() => 'ok', error => error.message), /file away/, 'while away');
+            bridge.nativeRpc = nativeRpc;
+            await loseNext('header');
+            same([await page(), host.hasUnsavedChanges(), codes()], ['first b c', true, 'a b c'], 'on return');
+            same([partly.map(({ restored, of }) => [restored, of]), told], [[[1, 2]], []], 'one notice');
+            same((await host.saveToDisk()).success, true, 'Save');
+            same([codes(), host.hasUnsavedChanges()], ['first b c', false], 'the file');
+        }
+    })),
     ...['no interruption', 'restored', 'held at the check', 'held at the read', 'held while away', 'held for a conflict', 'console held while away'].map(what => ({
         name: 'the first edit without an answer, ' + what,
         losing: true,

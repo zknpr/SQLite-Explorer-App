@@ -299,6 +299,19 @@ test('an answer that got lost had said what is gone: the next one tells the user
   }
 });
 
+test('a repeated partial restore is counted once, a later partial restore of the same size counts again', async () => {
+  const { host, edit, lose, answers, told } = await keepingSession();
+  await edit('one');
+  await edit('two');
+  for (const [said, expected] of [[1, 1], [1, 1], [2, 2]]) {
+    if (said === 2) await edit('three');
+    answers[0] = part(1, 2, { said });
+    lose();
+    await read(host);
+    assert.deepEqual([host.hasUnsavedChanges(), told('changesPartlyBack').length, told('changesLost').length], [true, expected, 0]);
+  }
+});
+
 test('a COMMIT in the console behind a loss saved nothing of what was lost, also where that is not known yet', async () => {
   const { host, edit, answers, failNext, told } = await keepingSession();
   await edit('one');

@@ -2,7 +2,7 @@
   "source": "viewer/ in this repository (npm run build:viewer)",
   "target": "aarch64-macos",
   "files": {
-    "web/viewer.html": "22bf73f6347229b987d705de53aa03c741d2c29f33e3167229992f3e83e34893",
+    "web/viewer.html": "863fbb7279b1aa0243c7f75bbcff2c53172ddf922e48f5f05d4ff442030392e7",
     "web/worker.js": "e469ba2e9c84e4b8918c7ebee1b84abc4fbb997daf3ef71c20953b482c959bca",
     "web/sql-wasm.js": "fe4ff00858f49f7da210df3eac10ec6da601ab5a57cb5ebd95f0f818fbc73ba3",
     "web/sql-wasm.wasm": "7547a5a6add4bad61bbcaa542bb0b0fc37bbe3b32adcdce953f8afd2c90dcd3c",

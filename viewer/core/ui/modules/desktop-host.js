@@ -2185,6 +2185,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      */
     function withUnheard(entry, nativeDbId, answer) {
         const heard = entry.heardMissing?.nativeDbId === nativeDbId ? entry.heardMissing.said : 0;
+        // A file check can return the very same partial restore while its
+        // transaction is still open. Another loss of changes has a new number.
+        if (heard > 0 && answer?.said === heard && answer.state === 'restored' && answer.open && answer.restored < answer.of) {
+            return { ...answer, of: answer.restored, own: 0, stoppedBy: null };
+        }
         if (Number.isSafeInteger(answer?.said)) entry.heardMissing = { nativeDbId, said: answer.said };
         const unheard = answer?.state === 'restored' && Array.isArray(answer.before) ? answer.before.filter(({ said }) => !(said <= heard)) : [];
         if (unheard.length === 0) return answer;

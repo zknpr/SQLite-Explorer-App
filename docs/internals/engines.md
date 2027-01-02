@@ -592,7 +592,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     and how many it had let go of that are not as the file has them. Asked again before anything else is done, it says
     the same again: the answer may have been lost on its way. Where something is gone for good the answer has a number
     (`said`), and until something is done the answers after it, those after another loss too, repeat it as `before`.
-    The host keeps the last number it heard and counts what came with a later one (`withUnheard`).
+    The host keeps the last number it heard and counts what came with a later one (`withUnheard`). A file
+    check that finds the same transaction still open can repeat the last partial answer itself. That answer
+    leaves the already reported changes where they are and gives no second notice.
   - `{state: 'refused', code, message, of, own}`: nothing was changed, no transaction is open and the copy is kept, so it can
     be asked for again. `conflict` (another program changed what it would write, or a constraint), `unreadable` (the
     file cannot be read or is locked, or SQLite took this transaction back too), `full`, `failed`. A loss inside a
