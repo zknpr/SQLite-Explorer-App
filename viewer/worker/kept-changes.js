@@ -161,6 +161,13 @@ export function createKeptChanges(env) {
     reopened() {
       failuresSeen = env.failures();
     },
+    /** The same file answered again, without losing the transaction. Preserve
+     * an earlier answer until the page can hear it, as for a replay. */
+    fileAnswered() {
+      if (!changes.lost && !isEmpty() && givenUp === 0 && missing.length === 0 && env.inTransaction() === true) {
+        told ??= { state: 'intact' };
+      }
+    },
     /**
      * The open transaction is about to be given up though nobody asked for it: with its connection, whose file does not
      * answer any more (worker.js openAgain), or because a write in it could not be taken back alone

@@ -16319,6 +16319,73 @@ mod tests {
         eprintln!("[live drive] {same_numbers} of 4 twins had the numbers of the drive's file");
     }
 
+    /// The page's host chooses what to send after the shell has refused calls while the
+    /// drive was away. Only the disk image and the independent reads belong to this end.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs hdiutil, native artifacts, sqlite3 and Node with the viewer dependencies"]
+    fn live_joined_host_after_a_drive_returns() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::Stdio;
+
+        let _alone = images_one_at_a_time();
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let paths = locate_native_dir(&[repo.join("viewer-dist/native")]).expect("build the native artifacts first");
+        let dir = fs::canonicalize(scratch("live-joined-drive")).unwrap();
+        let mount = dir.join("mount");
+        let db = mount.join("x.db");
+        let sqlite3 = |sql: &str| {
+            let out = Command::new("sqlite3").arg(&db).arg(sql).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let check = "SELECT group_concat(code, ' ') FROM (SELECT * FROM t ORDER BY id); PRAGMA integrity_check;";
+        for (first, saved) in [("save", "one b c"), ("undo", "a b c"), ("console", "one b third"), ("clean", "a b third")] {
+            let mut drive = Drive::create(dir.join(format!("{first}.dmg")), "HFS+");
+            drive.attach(&mount);
+            sqlite3(
+                "PRAGMA journal_mode=DELETE; CREATE TABLE t(id INTEGER PRIMARY KEY, code TEXT);
+                 INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');",
+            );
+            let bound = db.to_str().unwrap();
+            let identity = FileIdentity::of(&db).unwrap();
+            let manager = NativeSidecar::default();
+            let (core, child) = launch_sidecar(&paths, bound, false, identity, admitted_folder(bound)).expect("spawn + handshake");
+            let id = register_sidecar(&manager, SidecarHandle::unclaimed(core, child)).unwrap();
+            let mut host = Command::new("node")
+                .current_dir(repo.join("viewer"))
+                .args(["--import", "tsx", "scripts/lib/native-host-live-drive.mjs", bound, &id, first])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = host.stdin.take().unwrap();
+            for line in BufReader::new(host.stdout.take().unwrap()).lines() {
+                let line = line.unwrap();
+                let reply = match line.as_str() {
+                    "detach" => {
+                        drive.pull();
+                        Ok(String::new())
+                    }
+                    "attach" => {
+                        drive.attach(&mount);
+                        assert_eq!(FileIdentity::of(&db).unwrap(), identity);
+                        Ok(String::new())
+                    }
+                    "sqlite3" => Ok(sqlite3(check)),
+                    _ => tauri::async_runtime::block_on(rpc_awaited(&manager, &id, &line)),
+                };
+                writeln!(input, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+            }
+            let status = host.wait().unwrap();
+            close_all_inner(&manager, "end of test");
+            assert!(status.success(), "{first}: {status}");
+            assert_eq!(sqlite3(check), format!("{saved}\nok"), "after Close ({first})");
+            drive.pull();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The same through the shell's own route, with the real sidecar and unsaved changes: while
     /// the drive is away, attached elsewhere or replaced by its twin no call reaches the sidecar,
     /// the restore among them, and the twin stays as it was. Once it is back the connection has

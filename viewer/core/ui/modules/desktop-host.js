@@ -640,7 +640,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             lostSessions: { nativeDbId: null, count: 0 },
             // A restore can open the same file again before it can put the changes back.
             reopened: { count: 0, awaitingHistory: false },
-            // A clean tab whose last restore or Refresh still needs a confirmed connection.
+            // A restore or Refresh still to confirm, or a file the shell could not reach.
             retryOpen: null,
             // Native: the unsaved changes are kept beside the database and could not be
             // put back yet: why, and the next try (holdChanges), or null.
@@ -972,6 +972,8 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 onWaiting?.();
                 await turn.ready;
             }
+            // Opening the file again changes which undo and redo entries exist.
+            if (kind === 'step' && entry.retryOpen) await runNativeTurn(entry, method, () => {});
             const running = run();
             turn.begun();
             return await running;
@@ -1308,7 +1310,11 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
             }
             return run();
         }).catch((error) => {
-            throw isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE') ? shellRefusal(error) : error;
+            if (!isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE')) throw error;
+            // The sidecar may never have seen the drive go. Check the handle
+            // before a new change can run entirely from SQLite's cache.
+            if (runsOn(entry, issuedTo) && !entry.held) entry.retryOpen ??= 'check';
+            throw shellRefusal(error);
         });
         entry.nativeQueue = turn.then(() => undefined, () => undefined);
         return turn;
@@ -1726,27 +1732,32 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         releaseHeld(entry);
     }
 
-    /** A clean tab has no held changes to try again. Ask before its next call, inside that call's turn. */
+    /** Check the connection before the next call, inside that call's turn. */
     async function retryOpening(entry, nativeDbId) {
         if (entry.retryOpen === 'restore') {
             await putBack(entry, nativeDbId);
             if (entry.retryOpen) throw new Error(FILE_NOT_READY);
             return;
         }
-        // A Refresh refused before it ran leaves the old connection usable. A shell that
-        // could not confirm the open refuses even a ping until it sees another open.
+        // A refusal of an ordinary call leaves the session alone. Only an unconfirmed
+        // Refresh of a clean tab may need a new open when even the ping cannot be sent.
+        const checking = entry.retryOpen === 'check';
+        let ping;
         try {
-            const ping = await callInTurn(entry, nativeDbId, 'ping', []);
-            if (ping.success === true) {
-                entry.retryOpen = null;
-                await hearOfLoss(entry, nativeDbId, ping, 'ping');
-                if (entry.retryOpen) throw new Error(FILE_NOT_READY);
-                return;
-            }
+            ping = await callInTurn(entry, nativeDbId, 'ping', ['file']);
         } catch (error) {
-            if (!isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE')) throw nativeCallFailed(entry, nativeDbId, 'ping', error);
+            if (checking || !isShellError(error, 'ERR_NATIVE_FILE_UNREACHABLE')) throw nativeCallFailed(entry, nativeDbId, 'ping', error);
             if (!runsOn(entry, nativeDbId)) return;
         }
+        if (ping?.success === true) {
+            entry.retryOpen = null;
+            const loss = entry.loss;
+            await hearOfLoss(entry, nativeDbId, ping, 'ping');
+            if (entry.loss !== loss) throw entry.loss;
+            if (entry.retryOpen) throw new Error(FILE_NOT_READY);
+            return;
+        }
+        if (checking) throw new Error(ping?.errorMessage || FILE_NOT_READY);
         const config = { queryTimeout: settings.queryTimeout, path: entry.nativeBoundPath, readOnlyMode: false };
         let content;
         try {
@@ -2113,6 +2124,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const ids = (value) => Array.isArray(value) && value.every(id => Number.isSafeInteger(id));
         if (answer?.state === 'refused') return 'held';
         if (answer?.state === 'nothing') return had ? 'lost' : 'nothing';
+        if (answer?.state === 'intact' && answer.open === true) return 'all';
         if (answer?.state !== 'restored' || typeof answer.open !== 'boolean' || !counts(answer.restored, answer.of, answer.own, answer.others)
             || !ids(answer.applied) || !ids(answer.redoable)) return 'lost';
         // Nothing unsaved stands there although something was: they are not back, whatever it counts.
@@ -2353,7 +2365,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         const unsaved = () => statement === 'COMMIT' && entry.tracker.hasUncommittedChanges();
         const hadUnsaved = unsaved();
         if (!entry.nativeTxnOpen && !hadUnsaved) return;
-        const { tracker } = entry;
+        const { tracker, loss } = entry;
         let session;
         let kept;
         let sent = false;
@@ -2363,7 +2375,7 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
                 nativeContent: (content) => { ({ nativeSession: session, kept } = content); },
                 beforeSend: () => {
                     // A call ahead of it lost some of the changes: what is left is not what was to be saved.
-                    if (statement === 'COMMIT' && hadUnsaved && entry.tracker !== tracker && entry.loss) throw entry.loss;
+                    if (statement === 'COMMIT' && hadUnsaved && entry.loss !== loss) throw entry.loss;
                     sent = true;
                 }
             });

@@ -577,7 +577,9 @@ Which paths may be read or written, how a save is made, how a replaced file is n
   (a folder that cannot be searched for now) says nothing of the file: the call is refused as
   `ERR_NATIVE_FILE_UNREACHABLE`, the sidecar never sees it, and nothing is retired, so the session
   keeps its unsaved edits and the next call looks again
-  (`a_file_that_cannot_be_looked_at_refuses_the_call_and_keeps_the_session`).
+  (`a_file_that_cannot_be_looked_at_refuses_the_call_and_keeps_the_session`). When the shell can send ordinary
+  calls again, the host first asks the sidecar to read the file through its own handle (`engines.md`,
+  `retryOpening`). The path may be back while that handle is still dead.
   **A name that is not found says that the file is gone only while the folder it was opened in is
   still at its path** (`FolderMark`, pinned at the open by the lookup that pins the file;
   `FolderMark::judge`). With that folder gone or another one there, the drive was pulled out, the

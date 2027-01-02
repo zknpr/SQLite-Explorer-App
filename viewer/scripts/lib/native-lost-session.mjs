@@ -79,6 +79,34 @@ const CASES = [
             same(codes(), 'first second c', 'the file');
         }
     },
+    {
+        name: 'the file answers again on the same connection, with the entire transaction intact',
+        losing: true,
+        async run({ host, edit, page, codes, told, partly, loseNext, bridge }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            const run = await host.invoke('runConsole', ["UPDATE t SET code = 'two' WHERE id = 2", {}]);
+            same(run.mutated, true, 'the run');
+            const { nativeRpc } = bridge;
+            const answers = [];
+            for (let n = 0; n < 2; n++) {
+                bridge.nativeRpc = async () => { throw new Error('ERR_NATIVE_FILE_UNREACHABLE: file away'); };
+                refusedFor(await page().then(() => 'ok', error => error.message), /file away/, 'while away');
+                bridge.nativeRpc = async (...args) => {
+                    const reply = await nativeRpc(...args);
+                    if (JSON.parse(args[1]).content.targetMethod === 'restoreUnsavedChanges') {
+                        answers.push(JSON.parse(reply).content.data.state);
+                    }
+                    return reply;
+                };
+                await loseNext('header');
+                same([await page(), host.hasUnsavedChanges(), codes()], ['first two c', true, 'a b c'], 'on return');
+            }
+            same(answers, ['intact', 'intact'], 'the two checks of the same handle');
+            same([told, partly], [[], []], 'no loss');
+            same((await host.saveToDisk()).success, true, 'Save');
+            same([codes(), host.hasUnsavedChanges()], ['first two c', false], 'the file');
+        }
+    },
     ...['page', 'cell'].map(read => ({
         name: 'the first ' + read + ' read after an interrupted copy sees the restored rows',
         losing: true,
@@ -622,7 +650,7 @@ export async function runLostSessionCases({ binary, scratch, note, only }) {
                 .rows.map(row => row[1]).join(' ');
             same(await page(), 'a b c', 'the first page');
             await run({
-                host, call, page, told, partly, other, refused,
+                host, call, page, told, partly, other, refused, bridge,
                 atCheck: (action) => { atCheck = action; },
                 // Only the shell gets this answer. Nothing on the page sees the loss yet.
                 async loseByExport() {

@@ -840,6 +840,72 @@ test('a change answered as made on a new connection is counted only by its calle
 const unavailable = () => { throw new Error('ERR_NATIVE_FILE_UNREACHABLE: The file is away.'); };
 const malformed = { errorMessage: 'database disk image is malformed (SQLITE_CORRUPT)' };
 
+test('after a shell refusal the next console run waits for a check of the file and any restore', async () => {
+  for (const dead of [false, true]) {
+    const { host, edit, bridge, lose, answers, engine, order } = await keepingSession();
+    await edit('one');
+    const { nativeRpc } = bridge;
+    bridge.nativeRpc = unavailable;
+    await assert.rejects(host.saveToDisk(), /file is away/);
+    bridge.nativeRpc = nativeRpc;
+    const sent = order().length;
+    engine.before = ({ targetMethod, payload }) => {
+      if (targetMethod === 'ping' && payload[0] === 'file' && dead) lose();
+    };
+    answers.push(part(1, 1, { reopened: 1, stoppedBy: null }));
+    await host.invoke('runConsole', ['UPDATE t SET v = 2', {}]);
+    assert.deepEqual(order().slice(sent), dead ? ['ping', 'restoreUnsavedChanges', 'runConsole'] : ['ping', 'runConsole']);
+    await host.saveToDisk();
+    assert.deepEqual(engine.saved, [2]);
+  }
+});
+
+test('a Save after a shell refusal cannot save just the part put back by the file check', async () => {
+  const { host, edit, bridge, lose, answers, engine, order } = await keepingSession();
+  await edit('one');
+  await edit('two');
+  const { nativeRpc } = bridge;
+  bridge.nativeRpc = unavailable;
+  await assert.rejects(host.saveToDisk(), /file is away/);
+  bridge.nativeRpc = nativeRpc;
+  answers.push(part(1, 2, { reopened: 1, applied: [1] }));
+  lose();
+  await assert.rejects(host.saveToDisk(), /only 1 of its 2/);
+  assert.equal(order().includes('COMMIT'), false);
+  await host.saveToDisk();
+  assert.deepEqual(engine.saved, [1]);
+});
+
+test('the first Undo on return picks an entry from the restored history', async () => {
+  const { host, edit, bridge, lose, answers, engine } = await keepingSession();
+  await edit('one');
+  const { nativeRpc } = bridge;
+  bridge.nativeRpc = unavailable;
+  await assert.rejects(host.saveToDisk(), /file is away/);
+  bridge.nativeRpc = nativeRpc;
+  answers.push(part(1, 1, { reopened: 1, applied: [1], stoppedBy: null }));
+  lose();
+  assert.equal((await undo(host)).performed, true);
+  assert.equal(host.hasUnsavedChanges(), false);
+  assert.deepEqual(engine.sent.filter(c => c.targetMethod === 'undoHistoryEntry').map(c => c.payload), [[1]]);
+});
+
+test('a later Save may save everything put back after the user saw an earlier partial restore', async () => {
+  const { host, edit, bridge, lose, answers, engine } = await keepingSession();
+  await edit('one');
+  await edit('two');
+  answers.push(part(1, 2, { applied: [1] }), part(1, 1, { reopened: 1, applied: [1], stoppedBy: null }));
+  lose();
+  await read(host);
+  const { nativeRpc } = bridge;
+  bridge.nativeRpc = unavailable;
+  await assert.rejects(host.saveToDisk(), /file is away/);
+  bridge.nativeRpc = nativeRpc;
+  lose();
+  await host.saveToDisk();
+  assert.deepEqual(engine.saved, [1]);
+});
+
 test('a restore the shell cannot confirm keeps the edits until the next confirmed answer', async () => {
   const { host, edit, lose, answers, told, engine } = await keepingSession();
   await edit('one');
@@ -959,6 +1025,23 @@ test('a failed change on a connection that went away never runs twice or reports
   failNext('updateCellBatch', { ...malformed, ...OPEN });
   await assert.rejects(edit('two'), /could not be made/);
   assert.deepEqual(order().slice(-2), ['updateCellBatch', 'restoreUnsavedChanges']);
+});
+
+test('after a Refresh refused before sending, the first console run checks the old file too', async () => {
+  const { host, engine, lose, answers, order } = await keepingSession();
+  engine.before = ({ targetMethod }) => {
+    if (targetMethod === 'initializeDatabase') unavailable();
+  };
+  await assert.rejects(host.refreshFromDisk(), /file is away/);
+  const sent = order().length;
+  engine.before = ({ targetMethod, payload }) => {
+    if (targetMethod === 'ping' && payload[0] === 'file') lose();
+  };
+  answers.push({ state: 'nothing', reopened: 1, open: false });
+  await host.invoke('runConsole', ['UPDATE t SET v = 2', {}]);
+  assert.deepEqual(order().slice(sent), ['ping', 'restoreUnsavedChanges', 'runConsole']);
+  await host.saveToDisk();
+  assert.deepEqual(engine.saved, [1]);
 });
 
 test('after an unconfirmed Refresh a successful open precedes ordinary calls again', async () => {

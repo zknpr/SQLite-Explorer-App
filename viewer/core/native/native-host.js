@@ -486,7 +486,15 @@ export async function createNativeEngine(config, again = false) {
     measureReply,
     cellWire: FRAME_CELL_WIRE,
     consoleStop,
-    fileAnswers: () => !mustOpenAgain && fileAnswers(db)
+    fileAnswers() {
+      if (mustOpenAgain || !fileAnswers(db)) return false;
+      if (askedFile.db === db && !askedFile.answers) {
+        // A temporary read error can leave the very same transaction open.
+        askedFile.answers = true;
+        globalThis.__sqliteExplorerKeptChanges?.fileAnswered();
+      }
+      return true;
+    }
   };
 }
 
@@ -934,10 +942,10 @@ function sessionIsOpen() {
     return null;
   }
 }
-function noteLostSession() {
+function noteLostSession(checkFile = false) {
   // What puts the changes back (worker/kept-changes.js) tells a loss by its own rule.
   globalThis.__sqliteExplorerKeptChanges?.settle();
-  const fileLost = fileNoLongerAnswers();
+  const fileLost = fileNoLongerAnswers(checkFile);
   const sessionLost = sessionWasOpen && activeDb !== null && sessionIsOpen() === false;
   if (fileLost || (sessionLost && !readBeganSession)) {
     sessionsLost += 1;
@@ -954,10 +962,10 @@ let askedFile = { db: null, failures: 0, answers: true };
  * also with nothing unsaved, since every read of the file fails from here on.
  * Either way restoreUnsavedChanges opens the file again.
  */
-function fileNoLongerAnswers() {
+function fileNoLongerAnswers(checkFile) {
   if (activeDb === null) return false;
   if (askedFile.db !== activeDb) askedFile = { db: activeDb, failures: 0, answers: true };
-  if (!askedFile.answers || activeDb.fileFailures === askedFile.failures) return false;
+  if (!askedFile.answers || (!checkFile && activeDb.fileFailures === askedFile.failures)) return false;
   askedFile.failures = activeDb.fileFailures;
   askedFile.answers = fileAnswers(activeDb);
   return !askedFile.answers;
@@ -2004,7 +2012,9 @@ async function dispatchFrame(event) {
       : null;
     // An open transfer survives only the frames that continue it. Any other
     // frame, rpc or shell, ends it BEFORE it runs: a parked write goes back.
-    noteLostSession();
+    // When the shell could not reach the file, the connection may have
+    // heard nothing of it. A SELECT from SQLite's cache would say too little.
+    noteLostSession(called?.targetMethod === 'ping' && called.payload?.[0] === 'file');
     if (openTransfer !== null && !continuesOpenTransfer(openTransfer, content)) abandonOpenTransfer();
     if (envelope?.channel === 'shell') {
       if (envelope.content?.kind === 'export') {

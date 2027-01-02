@@ -567,6 +567,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
     file cannot be read or is locked, or SQLite took this transaction back too), `full`, `failed`. A loss inside a
     restore is this refusal and is not counted in `sessionsLost`.
   - `{state: 'nothing'}`: nothing was lost, or the user gave it up. `{state: 'lost', of}`: what was lost is given up.
+  - `{state: 'intact', open: true}`: the file answered again on the same connection. The original transaction is still
+    open with its changes, even ones that cannot be replayed. Keep the history and the unsaved flag as they were.
+    A previous restore's answer that the page may still need takes precedence.
   - `{state: 'standing', lost}`: a transaction is open. `lost` is what a loss before it cost, said once: a change made
     before the restore is asked for starts a new list, since what was lost and what came after it were never one state.
     A page asks for the restore before it sends any other change.
@@ -575,16 +578,19 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   `native-losing-bundle.mjs`, a full disk from a small disk image on macOS); `native-image-host-check.mjs` puts one change
   back on every system.
 - **A file that stopped answering** (`native-host.js` `fileAnswers`, `worker.js` `openAgain`). A drive that was pulled
-  out, or a share that was taken away, leaves a connection whose file never answers again, also once it is back.
+  out can leave a connection whose file never answers again, even once the drive is back.
   Measured with disk images detached by force on macOS (HFS+, APFS, exFAT, FAT): a read of the file fails as
   `SQLITE_CORRUPT`, one from SQLite's cache goes on answering, the transaction still stands, and the `COMMIT` fails and
   takes it back. So the file is asked itself, never by a statement the cache can answer:
   `sqlite_explorer_file_read()` (`query-plan.c`, native builds only, DIRECTONLY) reads the first 16 bytes through SQLite's
   own file and answers SQLite's code, 0 when they were read.
   - The sidecar asks behind a call that failed as they do then (`sqljs-shim.js` `FILE_FAILURES`), and counts a file that
-    does not answer in `sessionsLost`, once for a connection, also with nothing unsaved (`fileNoLongerAnswers`): no read
-    of the file works from there on. One that stops inside a restore is counted with the next answer. While the file
+    does not answer in `sessionsLost`, once until a file answers again, also with nothing unsaved
+    (`fileNoLongerAnswers`). One that stops inside a restore is counted with the next answer. While the file
     is away the shell sends the sidecar nothing (`files.md`, `ERR_NATIVE_FILE_UNREACHABLE`), a restore neither.
+    So after such a refusal the host checks the file at the start of the next native turn (`retryOpening`,
+    `ping` with `['file']`). A change might otherwise run entirely from SQLite's cache. The check and any restore
+    come before choosing an undo entry, running the console or saving. A partial restore stops that Save.
   - `restoreUnsavedChanges` always asks. Where the file does not answer it closes the connection, opens the database
     again and goes on with the restore on the new one. Closed first, since SQLite keeps one lock state a file in a
     process. The dead connection writes nothing as it closes; the journal it leaves is played back by the open, as
@@ -634,8 +640,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   (`native-losing-bundle.mjs` `die`, `die-cached`), the `opened-file` checks and the method sweep on the connection opened again, random
   runs against a twin whose file always answers, and the disk images. `native-host-drive.mjs` compares the page and
   the independently read file with what the user asked for and was told, also across two tabs and a waiting Save.
-  Through the shell:
-  `live_unsaved_changes_are_put_back_once_their_drive_is_back`.
+  The macOS tests through the shell include `live_unsaved_changes_are_put_back_once_their_drive_is_back` and
+  `live_joined_host_after_a_drive_returns`. The latter runs the host in Node (`native-host-live-drive.mjs`) over
+  the built sidecar and checks the file independently with sqlite3 before Save and after Close.
 
 ## The sidecar's bytecode image
 
