@@ -3490,6 +3490,13 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
         return { success: true, savedAs: basename(target) };
     }
 
+    function checkExport(entry, nativeDbId, loss, method) {
+        if (entry.invalidatedError) throw entry.invalidatedError;
+        if (!runsOn(entry, nativeDbId)) throw closedEntryError(entry, method);
+        if (entry.held) throw refusedWhileHeld(entry);
+        if (entry.loss !== loss) throw new Error('Nothing was exported: unsaved changes were lost meanwhile. Look at the table, then export again.');
+    }
+
     /**
      * An export the shell carries out with a frame of its own, whose answer says
      * nothing of a lost session. So the sidecar is asked before it, or the file
@@ -3497,15 +3504,21 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
      * failed, which may have been the loss.
      */
     function exportInTurn(entry, method, send) {
+        const { loss } = entry;
         return runNativeTurn(entry, method, async (nativeDbId) => {
-            const { tracker } = entry;
-            await askForLosses(entry, nativeDbId);
-            if (entry.held) throw refusedWhileHeld(entry);
-            if (entry.tracker !== tracker) throw new Error('Nothing was exported: unsaved changes were lost meanwhile. Look at the table, then export again.');
+            const check = await askForLosses(entry, nativeDbId);
+            checkExport(entry, nativeDbId, loss, method);
+            if (entry.tracker.hasUncommittedChanges() && (check?.data !== true || check.nativeSession?.open !== true)) {
+                throw new Error('The database did not confirm the unsaved changes. Try exporting again.');
+            }
             try {
                 return await send(nativeDbId);
             } catch (error) {
-                await askForLosses(entry, nativeDbId);
+                // Preserve the export's own error if the check behind it fails too.
+                await askForLosses(entry, nativeDbId).catch(failure => {
+                    if (isShellError(failure, 'ERR_NATIVE_FILE_UNREACHABLE') && runsOn(entry, nativeDbId)) entry.retryOpen ??= 'check';
+                    console.warn('Checking the session after a failed export failed:', failure);
+                });
                 throw error;
             }
         });
@@ -3514,11 +3527,15 @@ export function createDesktopHost({ bridge, createWorker, confirmAction = askNob
     /** Hears of a loss without waiting for the next call. In a native turn. */
     async function askForLosses(entry, nativeDbId) {
         if (!entry.tracker.hasUncommittedChanges() || !runsOn(entry, nativeDbId)) return;
+        let check;
         try {
-            await hearOfLoss(entry, nativeDbId, await callInTurn(entry, nativeDbId, 'ping', []), 'ping');
+            check = await callInTurn(entry, nativeDbId, 'ping', []);
         } catch (error) {
-            console.warn('Asking the native engine for lost changes failed:', error);
+            throw nativeCallFailed(entry, nativeDbId, 'ping', error);
         }
+        await hearOfLoss(entry, nativeDbId, check, 'ping');
+        if (check.success !== true) throw new Error(check.errorMessage || FILE_NOT_READY);
+        return check;
     }
 
     /** Same contract for the shell's out-of-band native export routes, whose `{success:false}` is a clean dialog cancel. */

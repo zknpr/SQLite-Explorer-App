@@ -559,6 +559,47 @@ test('a console timeout followed by a held restore keeps the database open witho
   assert.deepEqual(engine.saved, [1]);
 });
 
+for (const outcome of ['not sent', 'refused', 'unresponsive', 'no transaction', 'no state']) {
+  test('a table export waits for confirmation of unsaved changes, check ' + outcome, async () => {
+    const { host, edit, bridge, engine } = await keepingSession();
+    await edit('one');
+    let exports = 0;
+    bridge.nativeExportTable = async () => { exports++; return { success: true, savedAs: 't.csv' }; };
+    const { nativeRpc } = bridge;
+    bridge.nativeRpc = async (id: string, json: string) => {
+      if (JSON.parse(json).content.targetMethod !== 'ping') return nativeRpc(id, json);
+      if (outcome === 'not sent') throw new Error('ERR_NATIVE_FILE_UNREACHABLE: file away');
+      const answer = JSON.parse(await nativeRpc(id, json));
+      if (outcome === 'refused') Object.assign(answer.content, { success: false, errorMessage: 'busy' });
+      if (outcome === 'unresponsive') answer.content.data = false;
+      if (outcome === 'no transaction') answer.content.nativeSession.open = false;
+      if (outcome === 'no state') delete answer.content.nativeSession;
+      return JSON.stringify(answer);
+    };
+    const run = () => host.invoke('exportTable', [{ table: 't' }, ['v'], {}, null, null]);
+    await assert.rejects(run(), /file away|busy|not confirm|cannot be read/);
+    assert.deepEqual([exports, engine.saved, host.hasUnsavedChanges()], [0, [], true]);
+    bridge.nativeRpc = nativeRpc;
+    await run();
+    assert.deepEqual([exports, engine.saved, host.hasUnsavedChanges()], [1, [], true]);
+  });
+}
+
+test('an export already queued when only part comes back waits for another request', async () => {
+  const { host, edit, bridge, failNext, answers } = await keepingSession();
+  await edit('one');
+  await edit('two');
+  failNext('getTableInfo');
+  answers.push(part(1, 2));
+  let exports = 0;
+  bridge.nativeExportTable = async () => { exports++; return { success: true, savedAs: 't.csv' }; };
+  const run = () => host.invoke('exportTable', [{ table: 't' }, ['v'], {}, null, null]);
+  await Promise.all([assert.rejects(read(host), /disk I\/O/), assert.rejects(run(), /Nothing was exported/)]);
+  assert.equal(exports, 0);
+  await run();
+  assert.equal(exports, 1);
+});
+
 test('a table export asks for a loss first, and is made with the changes back in', async () => {
   const { host, edit, lose, bridge, order, engine } = await keepingSession();
   await edit('one');

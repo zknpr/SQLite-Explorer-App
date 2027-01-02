@@ -1309,6 +1309,11 @@ async function handleShellExport(content) {
     if (method !== 'exportDatabase' && method !== 'exportTable') {
       throw new Error(`unknown shell export method ${JSON.stringify(method ?? null)}`);
     }
+    // The shell's own frame can arrive before recovery or after a refused
+    // restore. Neither the table nor a database copy is ready in that state.
+    if (restorePending || globalThis.__sqliteExplorerKeptChanges?.awaitingRestore()) {
+      throw new Error('The database connection was interrupted. Check the table and try exporting again.');
+    }
 
     let bytesWritten;
     if (content.held !== undefined) {

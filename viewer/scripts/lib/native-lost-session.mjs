@@ -10,7 +10,7 @@
  * in memory, and no session transaction.
  */
 import path from 'node:path';
-import { closeSync, openSync, readFileSync, truncateSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, truncateSync, writeSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { createDesktopHost } from '../../core/ui/modules/desktop-host.js';
 import { nativePageResponse } from '../../core/native/native-page.js';
@@ -409,6 +409,53 @@ const CASES = [
             same(codes(), 'a b c', 'the file');
         }
     },
+    {
+        name: 'the shell waits to export a table while changes are held for a conflict',
+        async run({ host, edit, loseByExport, other, page, held, side, dbPath }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            await loseByExport();
+            other.exec("UPDATE t SET code = 'theirs' WHERE id = 1");
+            same([await page(), held()], ['theirs b c', true], 'the conflict');
+            const csv = dbPath + '.csv';
+            const run = () => side.exportTable([{ table: 't' }, [], null, null, { format: 'csv', header: false }], csv);
+            refusedFor(await run().then(() => 'ok', error => error.message), /interrupted/, 'the export');
+            same(existsSync(csv), false, 'no CSV');
+            other.exec("UPDATE t SET code = 'a' WHERE id = 1");
+            await host.saveToDisk();
+            await run();
+            same(readFileSync(csv, 'utf8').trim().split(/\r?\n/)[0], '1,first', 'after the conflict');
+        }
+    },
+    {
+        name: 'the next export after an interrupted export and two missed checks of the session',
+        async run({ host, edit, call, failing, bridge, side, dbPath, codes }) {
+            same(await edit(1, 'first'), 'ok', 'the edit');
+            const csv = dbPath + '.csv';
+            const { nativeRpc } = bridge;
+            let missed = 0;
+            let exports = 0;
+            bridge.nativeRpc = async (id, json) => {
+                if (exports === 1 && missed < 2 && JSON.parse(json).content.targetMethod === 'ping') {
+                    missed++;
+                    throw new Error('ERR_NATIVE_FILE_UNREACHABLE: file away');
+                }
+                return nativeRpc(id, json);
+            };
+            bridge.nativeExportTable = async (_id, json) => {
+                exports++;
+                await side.exportTable(JSON.parse(json), csv);
+                return { success: true, savedAs: 't.csv' };
+            };
+            const run = table => call('exportTable', { table }, [], null, null, { format: 'csv', header: false });
+            refusedFor(await failing(() => run('big')), /disk I\/O/, 'the interrupted export');
+            const next = await run('t');
+            same([missed, exports, existsSync(csv), codes(), host.hasUnsavedChanges()], [2, 1, false, 'a b c', true], 'before recovery');
+            refusedFor(next, /file away/, 'without a session check');
+            same(await run('t'), 'ok', 'export again');
+            same([exports, readFileSync(csv, 'utf8').trim().split(/\r?\n/), codes(), host.hasUnsavedChanges()],
+                [2, ['1,first', '2,b', '3,c'], 'a b c', true], 'the CSV and the database');
+        }
+    },
     ...['edit', 'Save', 'console change', 'console COMMIT'].map(what => ({
         name: `after an export loses the transaction, restore before the next ${what}`,
         async run({ host, edit, loseByExport, page, codes, told, refused }) {
@@ -656,6 +703,14 @@ async function exportCase(binary, scratch) {
         const exported = await withoutLog(dbPath, () => session.shellExport('exportTable', path.join(scratch, 'lost-session.csv'),
             [{ table: 'big' }, [], null, null, { format: 'csv', header: false, maxExportBytes: 1 << 24 }]));
         same(exported.content?.success, false, 'the export');
+        const files = [];
+        for (const method of ['exportTable', 'exportDatabase']) {
+            const target = path.join(scratch, method + '-interrupted');
+            const result = await session.shellExport(method, target, method === 'exportDatabase' ? undefined :
+                [{ table: 't' }, [], null, null, { format: 'csv', header: false }]);
+            files.push([result.content?.success, existsSync(target)]);
+        }
+        same(files, [[false, false], [false, false]], 'the table and database exports before recovery');
         const packed = await session.invoke('fetchTableData', ['t', { columns: ['rowid', 'code'], limit: 10, offset: 0, pageTransport: 'packed' }]);
         same([packed.packed !== undefined, nativePageResponse(packed.packed, parsePackedPagePayload(packed.packed).head.messageId).content.sessionsLost], [true, 1], 'a packed page');
         same((await ask('fetchSchema', [])).sessionsLost, 1, 'the list of tables');
@@ -814,7 +869,7 @@ export async function runLostSessionCases({ binary, scratch, note, only }) {
                 .rows.map(row => row[1]).join(' ');
             same(await page(), 'a b c', 'the first page');
             await run({
-                host, call, page, told, partly, other, refused, bridge, progress, dbPath,
+                host, call, page, told, partly, other, refused, bridge, progress, dbPath, side: [...sidecars.values()].at(-1),
                 atCheck: (action) => { atCheck = action; },
                 // Only the shell gets this answer. Nothing on the page sees the loss yet.
                 async loseByExport() {

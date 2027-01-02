@@ -213,6 +213,7 @@ export function createKeptChanges(env) {
       noted = [];
     },
     settle,
+    awaitingRestore: () => changes.lost,
     /** A frame was served. `parked`: its write waits for the page to take the answer. True when keep() has work. */
     frameEnded(parked) {
       settle();

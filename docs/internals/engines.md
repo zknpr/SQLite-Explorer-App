@@ -562,7 +562,10 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   false. Otherwise a refusal or a missing reply retires the connection and the page offers Reload Database.
   The shell's own
   exports answer the page with no count, so the host asks (`ping`) before one, in its turn, and after one that failed
-  (`exportInTurn`). The native lane's `lost-session` cases hold this, and its `host-random` runs
+  (`exportInTurn`). With changes unsaved it requires a successful check and confirmation of an open
+  transaction. An export that waited through a partial recovery needs a new request. The sidecar itself
+  refuses both shell export routes until a pending restore or a conflict is settled.
+  The native lane's `lost-session` cases hold this, and its `host-random` runs
   (`native-host-random.mjs`) compare the host over a sidecar that loses its transaction at random calls, inside a
   restore too, with one that never does: what the user is told, sees, can undo and finds in the file.
 - **`restoreUnsavedChanges`** (no argument, never `inSession`) begins a deferred transaction, writes the entries back
