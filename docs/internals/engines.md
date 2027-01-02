@@ -533,6 +533,9 @@ The native sidecar and the WebAssembly worker: sessions, key order, reads and wr
   left none open (`failuresOutsideTransaction`). An end with no such failure gives the list up, with a line on stderr.
   Outside a transaction an error alone creates no entry. After a console COMMIT or ROLLBACK only a new open
   transaction can leave changes to keep, even when a later statement of the same run fails.
+  When Configuration reads back `auto_vacuum`, a read that takes back the session also takes
+  back the change to the file's header. Then `setPragma` reports the error. In autocommit
+  that change has already reached the file, and only the report of its new value is missing.
 - **The host and a lost session** (`desktop-host.js` `hearOfLoss`, `putBack`). In the turn of the call whose answer
   counted the loss, before that call settles and before the next one is sent, the host asks for
   `restoreUnsavedChanges`. The loss can come between frames or the answer carrying the count can go missing.

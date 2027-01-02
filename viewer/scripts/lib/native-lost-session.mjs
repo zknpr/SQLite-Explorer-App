@@ -647,6 +647,32 @@ const CASES = [
             same([codes(), host.hasUnsavedChanges()], [expected, false], 'after Save');
         }
     })),
+    ...['before', 'after', 'autocommit', 'uninterrupted'].map(when => ({
+        name: 'reading the setting of auto_vacuum, ' + when,
+        losing: true,
+        async run({ host, call, other, dbPath, edit, page, codes, told, partly, held, loseNext }) {
+            other.exec('PRAGMA auto_vacuum = FULL; VACUUM');
+            const mode = () => {
+                const file = new DatabaseSync(dbPath, { readOnly: true });
+                try { return file.prepare('PRAGMA auto_vacuum').get().auto_vacuum; }
+                finally { file.close(); }
+            };
+            const session = when !== 'autocommit';
+            const kept = !session || when === 'uninterrupted';
+            if (session) same(await edit(1, 'first'), 'ok', 'the edit');
+            same(mode(), 1, 'FULL before the change');
+            // Preparing and reading the first report are calls one and two.
+            if (when !== 'uninterrupted') await loseNext('vacuum', when === 'before' ? 1 : 3);
+            if (kept) {
+                const outcome = await host.invoke('setPragma', ['auto_vacuum', 2]);
+                same([outcome.previous, outcome.value], [1, session ? 2 : undefined], 'the setting');
+            } else refusedFor(await call('setPragma', 'auto_vacuum', 2), /disk I\/O error/, 'the setting');
+            same([mode(), codes(), await page(), host.hasUnsavedChanges(), told, partly, held()],
+                [session ? 1 : 2, 'a b c', session ? 'first b c' : 'a b c', session, [], [], false], 'before Save');
+            await host.saveToDisk();
+            same([mode(), codes(), host.hasUnsavedChanges()], [kept ? 2 : 1, session ? 'first b c' : 'a b c', false], 'after Save');
+        }
+    })),
     ...['standalone', 'COMMIT', 'ROLLBACK', 'new transaction'].map(how => ({
         name: 'export after a completed write, ' + how,
         async run({ host, call, bridge, side, dbPath, codes, told, held, partly }) {
@@ -1141,8 +1167,8 @@ export async function runLostSessionCases({ binary, scratch, note, only }) {
                 },
                 held: () => holding,
                 /** The next call on the connection fails and takes the transaction (native-losing-bundle.mjs). */
-                loseNext: (what = 'page') => [...sidecars.values()].at(-1).rpc(JSON.stringify({ channel: 'rpc', content: {
-                    kind: 'invoke', messageId: 'lane_arm', targetMethod: 'runQuery', payload: [`SELECT 'lose:${what}:1'`]
+                loseNext: (what = 'page', at = 1) => [...sidecars.values()].at(-1).rpc(JSON.stringify({ channel: 'rpc', content: {
+                    kind: 'invoke', messageId: 'lane_arm', targetMethod: 'runQuery', payload: [`SELECT 'lose:${what}:${at}'`]
                 } })),
                 edit: (id, value) => call('updateCell', 't', id, 'code', value, undefined, EDIT_LIMIT),
                 codes: () => other.prepare("SELECT group_concat(code, ' ') AS codes FROM (SELECT code FROM t ORDER BY id)").get().codes,

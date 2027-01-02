@@ -7066,13 +7066,15 @@ async function setPragma(pragma, value) {
   // `pragma` is one of the allowlisted names above.
   const reported = () => db.exec(`PRAGMA ${pragma}`)[0]?.values?.[0]?.[0] ?? null;
   const previous = reported();
+  const pending = import.meta.env.DESKTOP_NATIVE_ENGINE && pragma === 'auto_vacuum' && connectionInTransaction() === true;
   runSingleStatement(sql);
   let after;
   try {
     after = reported();
   } catch (error) {
-    // The change itself succeeded; failing the call now would report a
-    // change that happened as one that did not.
+    // The last read can take the pending header change back. In autocommit
+    // it is already on disk, and connection settings survive a rollback.
+    if (pending && connectionInTransaction() === false) throw error;
     console.warn(`PRAGMA ${pragma} could not be read after it was set: ${getErrorMessage(error)}`);
   }
   if (import.meta.env.DESKTOP_NATIVE_ENGINE && CARRIED_PRAGMAS.includes(pragma)) pragmasSet.set(pragma, after);
